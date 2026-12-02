@@ -851,13 +851,21 @@ mod tests {
     /// principal) and other crates are all unseen. It catches the shapes that went wrong before;
     /// a new maker column is still read by hand.
     fn principal_makers(file: &str, src: &str) -> Vec<String> {
+        // Built once for every file: built per file and statement, unoptimised, they took seconds.
+        static SCAN: std::sync::LazyLock<[regex::Regex; 4]> = std::sync::LazyLock::new(|| {
+            [r"\bprincipal\b", r#""(?:INSERT(?: OR \w+)? INTO|UPDATE) (\w+)\b((?:[^"\\]|\\.)*)""#, format!(r"\b({})\s*:\s*([^,}}\n;]*)", MAKER_COLUMNS.join("|")).as_str(), r"(?i)personal|\bowner\b"].map(|re| regex::Regex::new(re).unwrap())
+        });
+        static COLUMNS: std::sync::LazyLock<Vec<(&str, regex::Regex)>> = std::sync::LazyLock::new(|| MAKER_COLUMNS.iter().map(|&c| (c, regex::Regex::new(&format!(r"\b{c}\b")).unwrap())).collect());
+        let [principal, statement, field, personal] = &*SCAN;
         let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
         let mut found = vec![];
-        let statement = regex::Regex::new(r#""(?:INSERT(?: OR \w+)? INTO|UPDATE) (\w+)\b((?:[^"\\]|\\.)*)""#).unwrap();
+        let mut lets: std::collections::HashMap<&str, regex::Regex> = Default::default();
         for m in statement.captures_iter(src) {
             let (whole, table, sql) = (m.get(0).unwrap(), &m[1], &m[2]);
-            let cols: Vec<&str> = MAKER_COLUMNS.iter().copied().filter(|c| regex::Regex::new(&format!(r"\b{c}\b")).unwrap().is_match(sql)).collect();
+            let cols: Vec<&str> = COLUMNS.iter().filter(|(_, re)| re.is_match(sql)).map(|&(c, _)| c).collect();
+            if cols.is_empty() {
+                continue;
+            }
             // Its binds: the `[…]` or `params![…]` right after it.
             let rest = &src[whole.end()..];
             let Some(open) = rest.find('[').filter(|&i| i < 200) else { continue };
@@ -872,20 +880,19 @@ mod tests {
             let binds = &rest[open + 1..close];
             let body = &src[src[..whole.start()].rfind("fn ").unwrap_or(0)..whole.start()];
             let through_let = binds.split(',').map(|b| b.trim().trim_start_matches('&')).filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).any(|b| {
-                regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap().captures_iter(body).any(|l| principal.is_match(&l[1]))
+                let re = lets.entry(b).or_insert_with(|| regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap());
+                re.captures_iter(body).any(|l| principal.is_match(&l[1]))
             });
-            if !cols.is_empty() && (principal.is_match(binds) || through_let) {
+            if principal.is_match(binds) || through_let {
                 found.extend(cols.iter().map(|c| format!("{file}: {table}.{c}")));
             }
         }
-        let field = regex::Regex::new(&format!(r"\b({})\s*:\s*([^,}}\n;]*)", MAKER_COLUMNS.join("|"))).unwrap();
         for m in field.captures_iter(src) {
             if principal.is_match(&m[2]) {
                 found.push(format!("{file}: .{}", &m[1]));
             }
         }
-        let personal = regex::Regex::new(r"(?i)personal|\bowner\b").unwrap();
-        if src.lines().map(str::trim_start).any(|l| !l.starts_with("//") && personal.is_match(l) && principal.is_match(l)) {
+        if src.lines().map(str::trim_start).any(|l| l.contains("principal") && !l.starts_with("//") && personal.is_match(l) && principal.is_match(l)) {
             found.push(format!("{file}: secrets.owner"));
         }
         found
