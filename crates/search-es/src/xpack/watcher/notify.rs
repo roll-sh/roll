@@ -541,7 +541,7 @@ impl Run<'_> {
         // 9.5.5's keys (`EmailService`): the domain list sits under `account.`, the recipient
         // list doesn't.
         for (setting, part) in [("xpack.notification.email.account.domain_allowlist", true), ("xpack.notification.email.recipient_allowlist", false)] {
-            let patterns = notify::list_setting(self.cluster, &st, &setting).unwrap_or_else(|| vec!["*".into()]);
+            let patterns = notify::list_setting(self.cluster, &st, setting).unwrap_or_else(|| vec!["*".into()]);
             let of = |r: &String| if part { r.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default() } else { r.to_ascii_lowercase() };
             if rcpts.iter().any(|r| !patterns.iter().any(|p| crate::xcontent::filter::glob_match(&p.to_ascii_lowercase(), &of(r)))) {
                 let what = if part { "recipient domains" } else { "recipients" };
