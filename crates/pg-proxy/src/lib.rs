@@ -42,6 +42,13 @@ pub trait Router: Send + Sync + 'static {
         let _ = (endpoint, user, peer);
         async { None }
     }
+    /// Why `user` may not log in at `endpoint` at all, if it may not (the project's superuser on
+    /// roll's hosted fleet): the proxy answers that, as Postgres refuses a login it doesn't
+    /// allow, before anything else is asked or woken.
+    fn refuse(&self, endpoint: &str, user: &str) -> Option<String> {
+        let _ = (endpoint, user);
+        None
+    }
     fn connection_opened(&self, endpoint: &str);
     fn connection_closed(&self, endpoint: &str);
 }
@@ -150,6 +157,11 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         };
 
+        // Every `user` the packet names: Postgres signs in as the last, this reads the first.
+        if let Some(why) = params.iter().filter(|(k, _)| k == "user").find_map(|(_, v)| self.router.refuse(&endpoint, v)) {
+            write_all(&mut client, &error_response("28000", &why)).await?;
+            return Ok(());
+        }
         // Postgres cuts a longer name to 63 bytes, and no decoy's name is that long.
         let user = params.iter().find(|(k, _)| k == "user").map(|(_, v)| v.as_str()).filter(|u| !u.is_empty() && u.len() < 64);
         // A decoy whose image's answers roll doesn't know goes to Postgres, told all the same.
