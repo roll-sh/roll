@@ -7404,7 +7404,7 @@ async fn a_service_moves_to_another_project() {
     let (st, moved) = call(&w.api, "POST", &mv, Some(json!({"project": other}))).await;
     assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(other.as_str())), "{moved}");
     assert_eq!(moved["redeployed"][0]["environment"], "production", "{moved}");
-    assert_eq!(*w.fake.builders_removed.lock(), [w.project.clone()], "the project it left has no service: its builders go");
+    assert_eq!(*w.fake.builders_removed.lock(), std::slice::from_ref(&w.project), "the project it left has no service: its builders go");
     // Its redeploy holds nothing: the next push still goes live.
     let e = call(&w.api, "GET", &env, None).await.1;
     assert!(e["held"] != true, "{e}");
