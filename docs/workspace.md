@@ -70,9 +70,12 @@ on its own. The New project dialog and the canvas's **Add → Repository** share
 (`components/workspace/repo-picker.tsx`) and one way of making the pick real
 (`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
 App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
-project takes as many as it has. `/dashboard/code` only lists every repository with its project
-(and puts a loose one in a project); a repository's own pages lead back to the project in their
-crumb.
+project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
+project (and puts a loose one in a project); a repository's own pages lead back to the project in
+their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
+files at the default branch's head and the README, with what it is and its latest landings beside
+them; an empty one says how to push the first commit. Cloning and connecting an agent are buttons
+in its header.
 
 ## Tables
 

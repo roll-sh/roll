@@ -10,6 +10,8 @@ import {
   ListOrdered,
   LoaderCircle,
   Lock,
+  ShieldAlert,
+  ShieldCheck,
   ShieldQuestion,
   type LucideIcon,
 } from "lucide-react";
@@ -37,6 +39,34 @@ export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
     <span className="inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted">
       {visibility === "private" && <Lock className="size-3.5" />}
       {visibility}
+    </span>
+  );
+}
+
+/** How the mirror to GitHub is doing, as a dot. */
+export function MirrorDot({ state }: { state: string }) {
+  const cls =
+    state === "ok" ? "bg-ok" : state === "error" ? "bg-danger" : state === "pending" ? "bg-accent animate-pulse motion-reduce:animate-none" : "border border-line-2";
+  return <span className={`inline-block size-2 shrink-0 rounded-full ${cls}`} />;
+}
+
+/** Whether GitHub's branch protection leaves the default branch to roll. */
+export function Protection({ value }: { value: boolean | null }) {
+  if (value === true)
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <ShieldCheck className="size-3.5 text-ok" /> only roll can push
+      </span>
+    );
+  if (value === false)
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted">
+        <ShieldAlert className="size-3.5 text-danger" /> unprotected
+      </span>
+    );
+  return (
+    <span className="inline-flex items-center gap-1.5 text-subtle">
+      <ShieldQuestion className="size-3.5" /> unknown
     </span>
   );
 }

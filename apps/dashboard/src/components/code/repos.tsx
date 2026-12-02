@@ -1,19 +1,19 @@
-import { ChevronDown, Lock, Plus } from "lucide-react";
+import { ChevronDown, GitPullRequest, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
-import { codeApi, cloneCommand, formatMergeRate, shortId, type CodeInfo, type Repo } from "@/lib/code-api";
+import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { CodeShell } from "./shell";
-import { Connecting, CopyButton, ErrorNote, Offline, useCopy, useDismiss, walkArrows } from "../ui";
+import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy, useDismiss, walkArrows } from "../ui";
 import { useShownOwner } from "../agents/use-connection";
 import { KindTile } from "../workspace/kind";
 import { openNewProject } from "../workspace/new-project";
 import { ProjectIcon } from "../workspace/project-icon";
 import { RepoMark } from "../workspace/repo-picker";
-import { POLL_MS, Segmented } from "./shared";
+import { POLL_MS } from "./shared";
 
 /** Poll the control plane: code info and every repo. */
 function useRepoList() {
@@ -52,25 +52,32 @@ function useRepoList() {
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const small = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
 const solid = "flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90";
+const PROSE = new Set(["Markdown", "JSON", "YAML", "TOML", "Text", "XML", "reStructuredText"]);
+/** Past this many, the page gets a filter. */
+const FILTER_FROM = 9;
 
 /**
- * `/dashboard/code`: every repository on this roll, each with the project it's in. It's a list to
- * find one in, not where they're made: a repository is connected or started from its project (the
- * New project dialog, or the canvas's Add), so this page has no form of its own, only the way there.
+ * `/dashboard/code`: every repository on this roll as a card, each with the project it's in. It's
+ * where to find one, not where they're made: a repository is connected or started from its project
+ * (the New project dialog, or the canvas's Add), so this page has no form of its own, only the way there.
  */
 export function CodeRepos() {
   const ws = useWorkspace();
   const { info, repos: every, offline } = useRepoList();
   const [error, setError] = useState<string | null>(null);
+  const [q, setQ] = useState("");
   // An admin sees every owner's repositories; the owner they picked (the crumb's) shows first,
   // and "All owners" shows the rest.
   const shown = useShownOwner();
   const [allOwners, setAllOwners] = useState(false);
   const scope = shown?.admin && shown.owner ? shown.owner : null;
-  const repos = every && scope && !allOwners ? every.filter((r) => r.owner === scope) : every;
-  const others = every && repos ? every.length - repos.length : 0;
+  const outside = every && scope ? every.filter((r) => r.owner !== scope).length : 0;
+  const scoped = every && scope && !allOwners ? every.filter((r) => r.owner === scope) : every;
   const home = new Map<string, WorkspaceProject>();
   for (const p of ws.projects) for (const r of p.resources) if (r.kind === "repo") home.set(r.ref, p);
+  const needle = q.trim().toLowerCase();
+  const repos = scoped && [...scoped].filter((r) => !needle || r.full_name.toLowerCase().includes(needle) || (r.description ?? "").toLowerCase().includes(needle)).sort((a, b) => b.updated_at - a.updated_at);
+  const placed = scoped ? scoped.filter((r) => home.has(r.full_name)).length : 0;
 
   const add = (repo: Repo, p: WorkspaceProject) => {
     setError(null);
@@ -79,140 +86,182 @@ export function CodeRepos() {
   };
 
   return (
-    <CodeShell crumb="Repositories" actions={<AddRepository projects={ws.projects} className={small} />}>
-      <h1 className="text-2xl font-semibold tracking-[-0.04em]">Repositories</h1>
-      <p className="mt-1 text-[13px] text-muted">Every repository on this roll, and the project each one is in.</p>
+    <CodeShell crumb="Repositories">
+      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">Repositories</h1>
+          <p className="mt-1 text-[13px] text-muted">
+            {scoped && scoped.length > 0 ? (
+              <>
+                {scoped.length} {scoped.length === 1 ? "repository" : "repositories"} · {placed === scoped.length ? (placed === 1 ? "in a project" : "all in projects") : `${placed} in projects`}
+                {info && info.stats.merges_today > 0 && <> · {formatCount(info.stats.merges_today)} landed today</>}
+              </>
+            ) : (
+              "The code behind your projects."
+            )}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {scoped && scoped.length >= FILTER_FROM && (
+            <label className="flex h-7 w-52 items-center gap-1.5 rounded-md border border-line-2 bg-canvas px-2 text-[12px] focus-within:border-accent/60">
+              <Search className="size-3.5 shrink-0 text-subtle" />
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter repositories" aria-label="Filter repositories" spellCheck={false} className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-subtle" />
+            </label>
+          )}
+          {scope && outside > 0 && (
+            <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Owners">
+              {[
+                [scope, false],
+                [`All owners`, true],
+              ].map(([label, all]) => (
+                <button
+                  key={String(all)}
+                  type="button"
+                  aria-pressed={allOwners === all}
+                  onClick={() => setAllOwners(all as boolean)}
+                  className={`h-6 rounded-md px-2 text-[11.5px] whitespace-nowrap transition-colors duration-150 ${allOwners === all ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {every && every.length > 0 && <AddRepository projects={ws.projects} className={solid} />}
+        </div>
+      </div>
 
       <ErrorNote error={error} />
 
-      {scope && every && every.length > 0 && (
-        <div className="mt-5 flex items-center gap-3 whitespace-nowrap">
-          <Segmented
-            value={allOwners ? "all" : "shown"}
-            options={[
-              { label: scope, value: "shown" },
-              { label: `All owners (${every.length})`, value: "all" },
-            ]}
-            onChange={(v) => setAllOwners(v === "all")}
-          />
-          <span className="text-[12px] text-subtle">Signed in as admin</span>
-        </div>
-      )}
-
       {offline && repos === null ? (
         <Offline />
-      ) : repos === null || info === null ? (
+      ) : repos === null || scoped === null || info === null ? (
         <Connecting />
-      ) : repos.length === 0 ? (
+      ) : scoped.length === 0 ? (
         <section className={`${sheet} arrive mt-6`}>
           <div className="mx-auto flex max-w-[440px] flex-col items-center px-6 py-14 text-center">
             <KindTile kind="repo" size={36} />
-            <h2 className="mt-4 text-[15px] font-semibold tracking-[-0.03em]">{scope && others > 0 ? `${scope} has no repositories yet` : "No repositories yet"}</h2>
+            <h2 className="mt-4 text-[15px] font-semibold tracking-[-0.03em]">{scope && outside > 0 ? `${scope} has no repositories yet` : "No repositories yet"}</h2>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
               A repository belongs to a project. Connect one from GitHub or start one on roll, and its changes, checks and agents show up on the project&apos;s canvas.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               <AddRepository projects={ws.projects} className={solid} />
-              {scope && others > 0 && (
+              {scope && outside > 0 && (
                 <button onClick={() => setAllOwners(true)} className={small}>
-                  Show all owners ({others})
+                  Show all owners ({outside})
                 </button>
               )}
             </div>
           </div>
         </section>
       ) : (
-        <RepoList repos={repos} info={info} home={home} projects={ws.projects} onAdd={add} />
+        <ul className="arrive mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {repos.map((r) => (
+            <RepoCard key={r.id} repo={r} project={home.get(r.full_name)} projects={ws.projects} onAdd={add} />
+          ))}
+          {!needle && (
+            <li>
+              <AddRepository
+                projects={ws.projects}
+                bare
+                className="flex h-full min-h-[148px] w-full flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-line-2 p-4 text-center text-[12px] text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg"
+              >
+                <span className="grid size-8 place-items-center rounded-lg border border-line-2 bg-raised text-fg inset-shadow-highlight">
+                  <Plus className="size-4" />
+                </span>
+                <b className="mt-1 text-[12.5px] font-medium text-fg">Add a repository</b>
+                <span className="max-w-[230px] text-subtle">From GitHub, or a new one on roll, in the project it&apos;s for.</span>
+              </AddRepository>
+            </li>
+          )}
+          {needle && repos.length === 0 && <li className="col-span-full py-10 text-center text-[12.5px] text-subtle">No repository matches “{q.trim()}”.</li>}
+        </ul>
       )}
     </CodeShell>
   );
 }
 
-function RepoList({ repos, info, home, projects, onAdd }: { repos: Repo[]; info: CodeInfo; home: Map<string, WorkspaceProject>; projects: WorkspaceProject[]; onAdd: (r: Repo, p: WorkspaceProject) => void }) {
+/** One repository: what it is on top, how it's doing and whose it is along the bottom. The whole card opens it. */
+function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: WorkspaceProject | undefined; projects: WorkspaceProject[]; onAdd: (r: Repo, p: WorkspaceProject) => void }) {
   const { copied, copy } = useCopy();
-  const s = info.stats;
+  // What it's written in: the largest language that's code, not its prose or config.
+  const shares = languageShares(r.languages);
+  const language = (shares.find((l) => !PROSE.has(l.name)) ?? shares[0])?.name;
+  const importing = r.import?.state === "importing";
+  const fact = "flex shrink-0 items-center gap-1.5";
   return (
-    <section className={`${sheet} arrive mt-6`}>
-      <div className="flex h-10 items-center gap-2 px-3.5">
-        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">
-          {repos.length} {repos.length === 1 ? "repository" : "repositories"}
-        </h2>
-        {(s.merges_today > 0 || s.queue_depth > 0) && (
-          <span className="ml-auto truncate font-mono text-[10.5px] text-subtle">
-            {formatCount(s.merges_today)} {s.merges_today === 1 ? "merge" : "merges"} today · {formatMergeRate(s.merges_per_s)}
-            {s.queue_depth > 0 && ` · ${formatCount(s.queue_depth)} waiting to land`}
-          </span>
-        )}
+    <li className="group relative flex min-h-[148px] flex-col rounded-xl border border-line-2 bg-sheet p-3 shadow-card inset-shadow-highlight transition-[border-color,box-shadow] duration-150 hover:border-line-3 hover:shadow-card-hover">
+      <div className="flex items-center gap-2.5">
+        <RepoMark github={!!r.github} size={32} />
+        <div className="min-w-0 flex-1 leading-tight">
+          {/* The link covers the card; what else can be pressed sits above it. */}
+          <Link href={`/dashboard/code/${r.full_name}`} title={r.full_name} className="block truncate text-[13px] font-semibold tracking-[-0.015em] outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-accent/60">
+            {r.name}
+          </Link>
+          <div className="truncate text-[11px] text-subtle">{r.github ? `${r.github.owner}/${r.github.repo} on GitHub` : r.owner}</div>
+        </div>
+        <span className="relative z-10 hidden group-hover:block focus-within:block max-md:!hidden">
+          <CopyButton id={r.id} text={cloneCommand(r)} copied={copied} onCopy={copy} />
+        </span>
+        <span className="flex h-5 shrink-0 items-center gap-1 rounded-full border border-line-2 px-1.5 text-[10.5px] text-muted">
+          {r.visibility === "private" && <Lock className="size-2.5" />}
+          {r.visibility === "private" ? "Private" : "Public"}
+        </span>
       </div>
-      <ul className="border-t border-line p-1.5">
-        {repos.map((r) => {
-          const project = home.get(r.full_name);
-          return (
-            <li key={r.id} className="group flex items-center gap-1 rounded-lg transition-colors duration-150 hover:bg-fg/[0.04]">
-              <Link href={`/dashboard/code/${r.full_name}`} className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-1.5">
-                <RepoMark github={!!r.github} />
-                <span className="min-w-0 flex-[1.4] leading-tight">
-                  <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
-                    <span className="truncate">
-                      <span className="text-muted">{r.owner}/</span>
-                      {r.name}
-                    </span>
-                    {r.visibility === "private" && <Lock className="size-3 shrink-0 text-subtle" aria-label="private" />}
-                  </span>
-                  <span className="block truncate text-[11px] text-subtle">
-                    {r.description ?? (
-                      <span className="font-mono text-[10.5px]">
-                        {r.default_branch} @ {r.head ? shortId(r.head) : "empty"}
-                      </span>
-                    )}
-                  </span>
-                </span>
-                <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-subtle max-md:hidden">
-                  {r.import?.state === "importing" ? (
-                    <span className="text-muted">
-                      <span className="shimmer">importing</span> {formatCount(r.import.commits)}
-                      {r.import.total ? ` / ${formatCount(r.import.total)}` : ""} commits
-                    </span>
-                  ) : (
-                    <>
-                      {r.stats.open_changes} open {r.stats.open_changes === 1 ? "change" : "changes"} · {r.stats.open_work} work {r.stats.open_work === 1 ? "item" : "items"}
-                    </>
-                  )}
-                </span>
-              </Link>
-              <span className="hidden shrink-0 group-hover:block focus-within:block max-md:!hidden">
-                <CopyButton id={r.id} text={cloneCommand(r)} copied={copied} onCopy={copy} />
+      <p className={`mt-3 line-clamp-2 text-[12px] leading-relaxed ${r.description ? "text-muted" : "text-subtle"}`}>{r.description ?? (r.head ? "No description." : "Empty. Push the first commit to fill it.")}</p>
+      <div className="mt-auto flex min-h-6 items-center gap-3 pt-3 text-[11.5px] text-muted">
+        {importing ? (
+          <span className={fact}>
+            <span className="shimmer">Importing</span>
+            <span className="font-mono text-[10.5px] text-subtle">
+              {formatCount(r.import!.commits)}
+              {r.import!.total ? ` / ${formatCount(r.import!.total)}` : ""}
+            </span>
+          </span>
+        ) : (
+          <>
+            {language && (
+              <span className={fact}>
+                <i aria-hidden className="size-1.5 rounded-full bg-fg/50" />
+                {language}
               </span>
-              <span className="flex w-40 shrink-0 justify-end pr-1.5 max-sm:w-auto">
-                {project ? (
-                  <Link
-                    href={`/dashboard/projects/${project.id}`}
-                    title={`On ${project.name}'s canvas`}
-                    className="flex h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
-                  >
-                    <ProjectIcon project={project} className="size-4" />
-                    <span className="truncate">{project.name}</span>
-                  </Link>
-                ) : (
-                  <ProjectMenu
-                    projects={projects}
-                    label="Add to a project"
-                    className="flex h-6 items-center gap-1 rounded-md border border-dashed border-line-3 px-1.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg"
-                    onPick={(p) => onAdd(r, p)}
-                  />
-                )}
+            )}
+            {r.stats.open_changes > 0 && (
+              <span className={fact} title={`${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`}>
+                <GitPullRequest className="size-3 text-subtle" />
+                {formatCount(r.stats.open_changes)}
               </span>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
+            )}
+            {r.head && <span className="min-w-0 truncate text-subtle">Updated {ago(r.updated_at)}</span>}
+          </>
+        )}
+        <span className="relative z-10 ml-auto flex min-w-0 shrink-0">
+          {project ? (
+            <Link
+              href={`/dashboard/projects/${project.id}`}
+              title={`On ${project.name}'s canvas`}
+              className="flex h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <ProjectIcon project={project} className="size-4" />
+              <span className="max-w-28 truncate">{project.name}</span>
+            </Link>
+          ) : (
+            <ProjectMenu
+              projects={projects}
+              label="Add to a project"
+              className="flex h-6 items-center gap-1 rounded-md border border-dashed border-line-3 px-1.5 text-[11.5px] text-muted transition-colors hover:text-fg"
+              onPick={(p) => onAdd(r, p)}
+            />
+          )}
+        </span>
+      </div>
+    </li>
   );
 }
 
 /** "Add repository": to the project it's for. One project, and it goes straight to its sheet; none, and a project comes first. */
-function AddRepository({ projects, className }: { projects: WorkspaceProject[]; className: string }) {
-  const label = (
+function AddRepository({ projects, className, bare = false, children }: { projects: WorkspaceProject[]; className: string; /** What it shows is all `children`: no chevron. */ bare?: boolean; children?: React.ReactNode }) {
+  const label = children ?? (
     <>
       <Plus className="size-3.5" /> Add repository
     </>
@@ -223,7 +272,7 @@ function AddRepository({ projects, className }: { projects: WorkspaceProject[]; 
         {label}
       </Link>
     );
-  return <ProjectMenu projects={projects} label={label} className={className} href={(p) => `/dashboard/projects/${p.id}?add=repo`} />;
+  return <ProjectMenu projects={projects} label={label} className={className} bare={bare} href={(p) => `/dashboard/projects/${p.id}?add=repo`} />;
 }
 
 /**
@@ -234,12 +283,15 @@ function ProjectMenu({
   projects,
   label,
   className,
+  bare = false,
   href,
   onPick,
 }: {
   projects: WorkspaceProject[];
   label: React.ReactNode;
   className: string;
+  /** A trigger that fills its place (a card): no chevron, the menu over its middle. */
+  bare?: boolean;
   href?: (p: WorkspaceProject) => string;
   onPick?: (p: WorkspaceProject) => void;
 }) {
@@ -254,13 +306,13 @@ function ProjectMenu({
     );
   const item = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07]";
   return (
-    <span ref={root} className="relative" onKeyDown={walkArrows}>
+    <span ref={root} className={`relative ${bare ? "block h-full" : ""}`} onKeyDown={walkArrows}>
       <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="menu" className={className}>
         {label}
-        <ChevronDown className="size-3.5 opacity-60" />
+        {!bare && <ChevronDown className="size-3.5 opacity-60" />}
       </button>
       {open && (
-        <span role="menu" className="rise absolute top-full right-0 z-30 mt-1.5 block w-56 rounded-xl border border-line-2 bg-popover p-1 text-left font-normal text-fg shadow-pop inset-shadow-highlight">
+        <span role="menu" className={`rise absolute z-30 block w-56 ${bare ? "top-[62%] left-1/2 -translate-x-1/2" : "top-full right-0 mt-1.5"} rounded-xl border border-line-2 bg-popover p-1 text-left font-normal text-fg shadow-pop inset-shadow-highlight`}>
           <span className="block px-2 pt-1 pb-1 text-[10.5px] font-medium text-subtle">Which project?</span>
           {projects.map((p) =>
             href ? (
