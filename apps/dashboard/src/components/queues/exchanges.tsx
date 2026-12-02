@@ -89,7 +89,7 @@ export function Exchanges() {
         ) : exchanges.length === 0 ? (
           <Empty>No exchanges{hideSystem ? " besides the built-in ones" : ""}.</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>
