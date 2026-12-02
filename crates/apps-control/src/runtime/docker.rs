@@ -149,7 +149,7 @@ pub const HOME_LABEL: &str = "sh.roll.apps.home";
 /// A network `name` on a free `/size` of `pool`, labelled `home_label`, with `args` (labels,
 /// options) before its name. "already exists" is the caller's to judge.
 async fn create_network(pool: &super::subnets::NetworkPool, home_label: &str, name: &str, size: u8, args: &[&str]) -> anyhow::Result<()> {
-    pool.create(size, None, super::subnets::used, |subnet| async move {
+    super::subnets::create(pool, size, super::subnets::used, |subnet| async move {
         let base = ["network", "create", "--subnet", subnet.as_str(), "--label", home_label];
         docker(&[&base[..], args, &[name]].concat()).await.map(drop)
     })
@@ -401,7 +401,7 @@ impl Docker {
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
         let home_label = format!("{HOME_LABEL}={}", scratch.parent().unwrap_or(&scratch).display());
-        let networks = super::subnets::default_pool();
+        let networks = super::subnets::NETWORKS;
         Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)), networks, home_label }
     }
 

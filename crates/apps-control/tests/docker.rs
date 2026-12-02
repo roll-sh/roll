@@ -410,7 +410,7 @@ async fn a_static_site_builds_and_its_cold_starts_are_measured() {
     // Its environment's network is a /24 of roll apps' own range, never one of Docker's pools.
     let net = apps_control::network_name(&project, "production");
     let subnet = apps_control::runtime::docker::docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await.unwrap();
-    assert!(subnet.ends_with("/24") && apps_control::runtime::subnets::default_pool().holds(&subnet), "{net}: {subnet}");
+    assert!(subnet.starts_with("10.252.") && subnet.ends_with("/24"), "{net}: {subnet}");
     let (st, _) = delete_for_good(&api, &id).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &net]).await;
