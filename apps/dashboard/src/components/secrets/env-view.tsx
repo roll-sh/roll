@@ -553,7 +553,8 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
           />
           {key && !keyOk && <span className="mt-1 block text-[11px] text-danger">A letter or _ then letters, digits and _.</span>}
           {keyOk && key !== key.toUpperCase() && !keys.has(key) && (
-            <button type="button" onClick={() => setKey(key.toUpperCase())} className="mt-1 block text-[11px] text-muted transition-colors hover:text-fg">
+            // Out of the tab order: Tab from the key goes to the value.
+            <button type="button" tabIndex={-1} onClick={() => setKey(key.toUpperCase())} className="mt-1 block text-[11px] text-muted transition-colors hover:text-fg">
               Use <span className="font-mono text-accent">{key.toUpperCase()}</span>?
             </button>
           )}
@@ -772,20 +773,7 @@ function SecretRow({
           )}
         </div>
         <div role="cell" className="flex items-center justify-end gap-0.5">
-          {rotating ? (
-            <span className="fade-in flex flex-wrap items-center justify-end gap-1" role="alertdialog" aria-label={`Rotate ${s.key}`}>
-              <span className="text-[11px] text-muted">
-                {credential.length > 1 ? `Rotates ${credential.join(" and ")}.` : `Rotates ${s.key}.`}{" "}
-                {s.link?.mode === "managed" ? `The old credential works for ${grace} more minutes.` : "The resource's old password stops working now."}
-              </span>
-              <button onClick={rotate} className={dangerButton}>
-                Rotate
-              </button>
-              <button onClick={() => setRotating(false)} className={ghost}>
-                Keep
-              </button>
-            </span>
-          ) : confirming ? (
+          {confirming ? (
             <span className="fade-in flex items-center gap-1">
               <button onClick={del} className={dangerButton}>
                 Delete {personal ? "override" : s.key.length > 16 ? "" : s.key}
@@ -866,6 +854,21 @@ function SecretRow({
           )}
         </div>
       </div>
+      {rotating && (
+        <div className="fade-in mx-2 mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-line-2 bg-panel px-3 py-2 text-[12px] inset-shadow-highlight" role="alertdialog" aria-label={`Rotate ${s.key}`}>
+          <RotateCw className="size-3.5 shrink-0 text-muted" />
+          <span className="min-w-0 flex-1 text-muted">
+            {credential.length > 1 ? `Rotates ${credential.join(" and ")}: they share one credential.` : `Rotates ${s.key}.`}{" "}
+            {s.link?.mode === "managed" ? `The old credential keeps working for ${grace} minutes, so running services can read the new one.` : "The resource's old password stops working now."}
+          </span>
+          <button onClick={() => setRotating(false)} className={ghost}>
+            Keep
+          </button>
+          <button autoFocus onClick={rotate} className={dangerButton}>
+            Rotate
+          </button>
+        </div>
+      )}
       {editing && (
         <Editor
           secret={s}
