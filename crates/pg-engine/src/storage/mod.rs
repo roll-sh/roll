@@ -5680,7 +5680,9 @@ impl Scan {
             None => false,
         };
         if ok {
-            if !rows.is_empty() {
+            let first = batch.len();
+            let mut key = std::mem::take(&mut self.keyed);
+            if !rows.is_empty() && !b.push_cols(&rows, pos, lazy.buf_of(batch, b), batch, lazy, &mut key) {
                 let buf = lazy.buf_of(batch, b);
                 for &r in &rows {
                     // (The row after the last one taken: a step, not a restart's walk.)
@@ -5692,7 +5694,24 @@ impl Scan {
                     b.push_col(pos, user_key(pos.key()), buf, batch, lazy);
                 }
             }
-            lazy.pass((b.len() - from - rows.len()) as u64);
+            self.keyed = key;
+            match lazy.placed() {
+                false => lazy.pass((b.len() - from - rows.len()) as u64),
+                // (Each run of rows passed noted before the wanted row after it, the last one
+                // after the batch's last row.)
+                true => {
+                    let mut prev = from;
+                    for (j, &r) in rows.iter().enumerate() {
+                        if r as usize > prev {
+                            lazy.gap(first + j, r as usize - prev);
+                        }
+                        prev = r as usize + 1;
+                    }
+                    if b.len() > prev {
+                        lazy.gap(batch.len(), b.len() - prev);
+                    }
+                }
+            }
             // (As after a run to the block's end: its last key decided, so another version of
             // it at the next block's head is passed.)
             let d = self.decided.get_or_insert_with(Vec::new);
@@ -5702,7 +5721,37 @@ impl Scan {
             b.at_col(b.len(), pos);
         }
         lazy.found = rows;
+        // (Past the block, where the next wanted key lies beyond the block after it and the
+        // reader counts no row it doesn't take (`LazyRows::want_skipping`): the source seeks to
+        // it by the file's index, the blocks between never read, as format 4's keyed fill does
+        // (`fill_keyed_in`). One source of rows alone, as there.)
+        if ok
+            && self.merge.rank.len() == 1
+            && self.dead.is_none()
+            && let Some(mut key) = self.wanted_past(i, lazy)
+        {
+            key.extend_from_slice(&(!self.ts).to_be_bytes());
+            self.merge.sources[i].seek(&key);
+        }
         ok
+    }
+
+    /// After `pass_keys` passed source `i`'s block: the next key its reader wants (`Want::at`,
+    /// past the block's keys), where it lies beyond the block after this one in the file
+    /// (None: it doesn't, or no key is left, or the keys aren't of a form a key is made from,
+    /// or the reader counts the rows passed over: `Want::skip`).
+    fn wanted_past(&self, i: usize, lazy: &mut batch::LazyRows) -> Option<Vec<u8>> {
+        let w = lazy.want_mut().filter(|w| w.skip)?;
+        let (prefix, len) = w.keys.form();
+        let word = *w.keys.words().get(w.at)?;
+        let nb = len.checked_sub(8).filter(|n| *n <= 16)?;
+        let mut key = Vec::with_capacity(len + 8);
+        key.extend_from_slice(&prefix.to_ne_bytes());
+        key.extend_from_slice(&word.to_be_bytes()[..nb]);
+        let Cursor::Level { ssts, file, block_idx, .. } = &self.merge.sources[i] else { return None };
+        let f = ssts.get(*file)?;
+        let next_holds = *block_idx + 1 < f.block_count() && user_key(f.block_last_key(*block_idx + 1)) >= key.as_slice();
+        (!next_holds).then_some(key)
     }
 
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
@@ -8671,6 +8720,8 @@ mod tests {
     /// scan reads. With the table's column blocks alone, with newer versions and deletions in
     /// the memtable and in an L0 file over them, at a snapshot before those, and with several
     /// versions of a key kept in the blocks (a pinned snapshot: those blocks go the runs' way).
+    /// A reader that counts no row it doesn't take (`LazyRows::want_skipping`) gets the same
+    /// rows, the blocks without a wanted key sought past and not counted.
     #[test]
     fn column_blocks_pass_rows_by_wanted_keys() {
         use crate::types::Value;
@@ -8716,14 +8767,19 @@ mod tests {
         ];
         // The rows a plain scan reads at `ts`, by key.
         let plain = |ts: u64| -> Vec<(Vec<u8>, Bytes)> { s.scan(&key(0), &key(n), ts).map(|e| e.unwrap()).collect() };
-        let mut passed_some = false;
+        // (`skip`: a reader that counts no row it doesn't take, `LazyRows::want_skipping`: past
+        // a block passed, the scan may seek to the next wanted key, the blocks between unread.)
+        let (mut passed_some, mut skipped_some) = (false, false);
         let mut check = |what: &str, ts: u64| {
             let all = plain(ts);
-            for (name, want) in &sets {
+            for ((name, want), skip) in sets.iter().flat_map(|x| [(x, false), (x, true)]) {
                 let keys = Arc::new(Keys(prefix, want.iter().map(|&x| (x as u128) << 64).collect()));
                 let mut sc = s.scan(&key(0), &key(n), ts);
                 let (mut b, mut lazy) = (batch::RowBatch::default(), batch::LazyRows::default());
-                lazy.want(keys);
+                match skip {
+                    false => lazy.want(keys),
+                    true => lazy.want_skipping(keys),
+                }
                 let (mut got, mut passed): (Vec<(Vec<u8>, Vec<u8>)>, u64) = (Vec::new(), 0);
                 loop {
                     b.clear();
@@ -8750,8 +8806,12 @@ mod tests {
                     k.extend_from_slice(&x.to_be_bytes());
                     assert_eq!(at(&k).is_some(), got.binary_search_by(|(g, _)| g.as_slice().cmp(&k)).is_ok(), "{what}, {name}: wanted key {x}");
                 }
-                assert_eq!(got.len() as u64 + passed, all.len() as u64, "{what}, {name}: rows out and rows passed over");
+                match skip {
+                    false => assert_eq!(got.len() as u64 + passed, all.len() as u64, "{what}, {name}: rows out and rows passed over"),
+                    true => assert!(got.len() as u64 + passed <= all.len() as u64, "{what}, {name}: rows out and rows passed over, skipping"),
+                }
                 passed_some |= passed > 0;
+                skipped_some |= got.len() as u64 + passed < all.len() as u64;
                 if what == "column blocks alone" && *name == "sparse" {
                     assert_eq!(got.len(), want.len(), "only the wanted rows come out of column blocks");
                 }
@@ -8776,6 +8836,7 @@ mod tests {
         s.compact().unwrap();
         check("compacted again", s.visible_ts());
         assert!(passed_some, "rows were passed over by key columns");
+        assert!(skipped_some, "blocks without a wanted key were sought past");
     }
 
     /// A store made with column blocks (format 5) reads every row as a store without them
