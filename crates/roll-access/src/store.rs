@@ -18,6 +18,8 @@ mod machine;
 mod bootstrap;
 mod reach;
 mod exchange;
+mod quota;
+pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
 use exchange::revoke_children;
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
@@ -1250,6 +1252,8 @@ impl Store {
             }
         }
         // A person's yes to one destination of a marked grant, for the guard's hour.
+        // Daily quotas' counts (store/quota.rs).
+        db.ensure_schema(quota::SCHEMA)?;
         db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
@@ -2508,6 +2512,7 @@ impl Store {
     /// grant names any more.
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
+        self.prune_quotas(now)?;
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
         // lock (every grant, approval and audit write) for as long as it runs. A chained row goes
         // only where retention cut the chain, at a signed digest (`sweep_audit_chain`); rows from

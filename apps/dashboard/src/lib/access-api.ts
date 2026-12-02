@@ -51,8 +51,13 @@ export interface Rule {
   keys?: string[];
   /** Only during this window: outside it the rule doesn't match and the token's other rules decide. */
   hours?: Hours;
+  /** At most this many requests a day of each action (UTC days); past it the rule asks a person. Only on actions it allows. */
+  quota?: Quota;
   actions: Partial<Record<Action, Effect>>;
 }
+
+/** A rule's daily quota (docs/permissions.md, "Quotas"): requests a day per action it allows. */
+export type Quota = Partial<Record<Action, number>>;
 
 /** A rule's time window (docs/permissions.md, "Time windows"): `from` until `to` (HH:MM, `to` not included) on `days` (every day when left out), in the IANA zone `tz`. `from` after `to` crosses midnight. */
 export interface Hours {
@@ -463,7 +468,8 @@ export type DecidedBy =
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
   | { kind: "ask_otherwise" }
-  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy };
+  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy }
+  | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
 export function decidedByText(d: DecidedBy): string {
@@ -478,6 +484,8 @@ export function decidedByText(d: DecidedBy): string {
       return "No rule: the token asks for anything else";
     case "never":
       return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
+    case "over_quota":
+      return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${decidedByText(d.rule)}`;
   }
 }
 
@@ -1183,6 +1191,7 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
   if (r.paths?.length) parts.push(r.paths.join(", "));
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
   if (r.hours) parts.push(`only ${describeHours(r.hours)}`);
+  if (r.quota) parts.push(`at most ${Object.entries(r.quota).map(([a, n]) => `${n} ${a}`).join(", ")} a day`);
   return parts.join(" · ");
 }
 
@@ -1489,6 +1498,8 @@ export interface Draft {
   keys?: string[];
   /** Every rule only during this window. */
   hours?: Hours;
+  /** Each rule's daily quota, on the actions it allows. */
+  quota?: Quota;
 }
 
 export const emptyDraft = (): Draft => ({ matrix: {}, project: null, environments: [], ids: {} });
@@ -1510,6 +1521,14 @@ export function draftOf(rules: Rule[]): Draft | null {
   if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length)) return null;
   d.environments = rules[0].environments ?? [];
   if (rules[0].hours) d.hours = rules[0].hours;
+  // One count per action, the same on every rule that allows it.
+  for (const r of rules) {
+    for (const [a, n] of Object.entries(r.quota ?? {}) as [Action, number][]) {
+      if (d.quota?.[a] !== undefined && d.quota[a] !== n) return null;
+      d.quota = { ...d.quota, [a]: n };
+    }
+  }
+  if (d.quota && rules.some((r) => JSON.stringify(r.quota ?? {}) !== JSON.stringify(quotaOn(d.quota, r.actions) ?? {}))) return null;
   const placed = rules.filter((r) => onlyIds(r) === null);
   if (new Set(placed.map((r) => JSON.stringify(r.resources))).size > 1) return null;
   const res = placed[0]?.resources;
@@ -1543,8 +1562,16 @@ export function rulesOf(d: Draft): Rule[] {
       if (d.environments.length) r.environments = d.environments;
       if (product === "secrets" && d.keys?.length) r.keys = d.keys;
       if (d.hours) r.hours = d.hours;
+      const quota = quotaOn(d.quota, r.actions);
+      if (quota) r.quota = quota;
       return r;
     });
+}
+
+/** A draft's quota on the actions a rule allows (in their order), or nothing. */
+function quotaOn(quota: Quota | undefined, actions: Rule["actions"]): Quota | undefined {
+  const on = ACTIONS.filter((a) => actions[a] === "allow" && quota?.[a] !== undefined).map((a) => [a, quota?.[a]]);
+  return on.length ? Object.fromEntries(on) : undefined;
 }
 
 /** A matrix cell's next state: off → allow → ask → off. */

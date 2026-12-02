@@ -520,7 +520,9 @@ function BranchSettings({
   const [max, setMax] = useState(ep?.max_cu ?? 2);
   const [suspend, setSuspend] = useState(ep?.suspend_timeout_s ?? 300);
   const dirty = ep && (min !== ep.min_cu || max !== ep.max_cu || suspend !== ep.suspend_timeout_s);
-  const uri = branch.connection_uri ?? "";
+  // Where the project's superuser doesn't sign in from outside (roll's hosted fleet), the branch's own role's.
+  const own = project.tenant_superuser === false;
+  const uri = (own ? branch.app_connection_uri : branch.connection_uri) ?? "";
   const suspendOptions = SUSPEND_OPTIONS.some((o) => o.value === suspend)
     ? SUSPEND_OPTIONS
     : [...SUSPEND_OPTIONS, { label: `${suspend}s`, value: suspend }];
@@ -536,17 +538,27 @@ function BranchSettings({
 
       <div className="space-y-2 px-5 py-4">
         <p className="text-[12px] text-subtle">Connection string</p>
-        <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-          <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
-          <button onClick={() => setReveal((r) => !r)} className="p-1 text-subtle hover:text-fg" title="Reveal">
-            {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-          </button>
-          <button onClick={() => copy("uri", uri)} className="p-1 text-subtle hover:text-fg" title="Copy">
-            {copied === "uri" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
-          </button>
-        </div>
+        {own && !uri ? (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-bg px-2.5 py-2">
+            <span className="text-[11px] text-subtle">Code connects as the branch's own role.</span>
+            <button disabled={busy !== null} onClick={() => run("app-role", () => api.appRole(project.id, branch.id))} className={btn}>
+              Make its role
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
+            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{reveal ? uri : maskUri(uri)}</code>
+            <button onClick={() => setReveal((r) => !r)} className="p-1 text-subtle hover:text-fg" title="Reveal">
+              {reveal ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+            </button>
+            <button onClick={() => copy("uri", uri)} className="p-1 text-subtle hover:text-fg" title="Copy">
+              {copied === "uri" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+            </button>
+          </div>
+        )}
         <p className="text-[11px] text-subtle">
           Works with psql, any driver or ORM. The compute wakes on connect.
+          {own ? " It signs in as the branch's own role: it owns the database, but isn't the superuser." : ""}
         </p>
       </div>
 
@@ -737,6 +749,12 @@ function SqlConsole({ branch }: { branch: Branch }) {
             <p className="px-5 py-2 text-[11px] text-subtle">
               {out.results.map((r) => `${r.affected} row${r.affected === 1 ? "" : "s"}`).join(" · ") || "ok"} ·{" "}
               {out.took_ms} ms
+              {out.ran_as ? (
+                <>
+                  {" "}
+                  · as <span className="font-mono">{out.ran_as}</span>, the branch's own role
+                </>
+              ) : null}
             </p>
           </div>
         )}

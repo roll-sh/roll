@@ -53,7 +53,8 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}", get(get_endpoint).patch(update_endpoint).delete(delete_endpoint))
         .route("/v1/endpoints/{id}/start", post(start_endpoint))
         .route("/v1/endpoints/{id}/suspend", post(suspend_endpoint))
-        .route("/v1/endpoints/{id}/query", post(query));
+        .route("/v1/endpoints/{id}/query", post(query))
+        .route("/v1/endpoints/{id}/extensions", post(create_extension));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
 }
 
@@ -104,6 +105,10 @@ struct ProjectView {
     #[serde(flatten)]
     project: Project,
     branches: Vec<BranchView>,
+    /// Whether the project's superuser signs in from outside (`Config::tenant_superuser`); `false`
+    /// on roll's hosted fleet, where `connection_uri` names no role or password and code
+    /// connects with a branch's `app_connection_uri`.
+    tenant_superuser: bool,
 }
 
 fn endpoint_view(c: &Control, project: &Project, e: Endpoint) -> EndpointView {
@@ -135,7 +140,7 @@ fn project_view(c: &Control, project: Project) -> Result<ProjectView, ControlErr
             }
         })
         .collect();
-    Ok(ProjectView { project, branches })
+    Ok(ProjectView { project, branches, tenant_superuser: c.config.tenant_superuser })
 }
 
 fn latest_storage(c: &Control, project_id: &str) -> Result<HashMap<(String, String), i64>, ControlError> {
@@ -161,8 +166,11 @@ async fn create_project(State(c): State<AppState>, Json(body): Json<CreateProjec
     let project = c.create_project(&body.name, body.pg_version).await?;
     let password = project.password.clone();
     let mut view = serde_json::to_value(project_view(&c, project)?).map_err(anyhow::Error::from)?;
-    // Shown once on creation, like a managed database would.
-    view["password"] = json!(password);
+    // Shown once on creation, like a managed database would; never where tenants don't hold the
+    // superuser.
+    if c.config.tenant_superuser {
+        view["password"] = json!(password);
+    }
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
@@ -441,7 +449,9 @@ async fn query(
 ) -> ApiResult<Value> {
     let started = std::time::Instant::now();
     // The superuser only for the operator (no grant) or a grant the gate found may `admin` the
-    // endpoint; any other grant's SQL runs as the writer role (docs/mcp.md, decision 6).
+    // endpoint, and only where tenants may hold it; any other grant's SQL runs as the writer role
+    // (docs/mcp.md, decision 6). On roll's hosted fleet the operator's and an `admin` grant's
+    // run as the branch's own role instead.
     use roll_auth::scope::Action;
     let may = |a: Action| grant.is_none() || capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
     let as_ = if body.app_role {
@@ -456,7 +466,7 @@ async fn query(
     } else if body.read_only {
         crate::control::SqlAs::ReadOnly
     } else if may(Action::Admin) {
-        crate::control::SqlAs::Owner
+        if c.config.tenant_superuser { crate::control::SqlAs::Owner } else { crate::control::SqlAs::AppOwner }
     } else {
         // Dropping objects needs `delete` on the endpoint (an event trigger refuses it otherwise).
         crate::control::SqlAs::Writer { may_drop: may(Action::Delete) }
@@ -475,7 +485,22 @@ async fn query(
     if !out.notices.is_empty() {
         answer["notices"] = json!(out.notices);
     }
+    // Where the superuser isn't the tenants': the role it ran as (the branch's own).
+    if let Some(role) = out.ran_as {
+        answer["ran_as"] = json!(role);
+    }
     Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+struct ExtensionBody {
+    name: String,
+}
+
+/// Make an extension only a superuser may make, from roll's short list (`roles::ROLL_MADE_EXTENSIONS`).
+async fn create_extension(State(c): State<AppState>, Path(id): Path<String>, Json(body): Json<ExtensionBody>) -> ApiResult<Value> {
+    let created = c.create_extension(&id, &body.name).await?;
+    Ok(Json(json!({ "extension": body.name, "created": created })))
 }
 
 #[derive(Deserialize)]
