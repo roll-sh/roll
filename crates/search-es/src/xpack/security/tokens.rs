@@ -83,6 +83,7 @@ fn principal_from_user(u: &Value) -> Principal {
         realm_name,
         realm_type,
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::Realm,
     }
 }
@@ -330,6 +331,7 @@ fn authenticate_service_token(cluster: &Cluster, value: &str) -> EsResult<Princi
         realm_name: std::borrow::Cow::Borrowed("_service_account"),
         realm_type: "_service_account",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ServiceAccount { token: name.to_string(), file },
     })
 }
@@ -669,6 +671,7 @@ pub fn has_privileges_profile(ctx: &Ctx) -> EsResult<Reply> {
             realm_name: std::borrow::Cow::Borrowed("default_native"),
             realm_type: "native",
             authenticating: None,
+            mapped_from: None,
             kind: AuthKind::Realm,
         };
         let (all, ..) = super::users::check_privileges(&file, &st, &principal, &privs)?;

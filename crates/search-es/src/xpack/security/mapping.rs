@@ -203,7 +203,9 @@ pub fn roles(cluster: &Cluster, user: &User<'_>) -> EsResult<Vec<String>> {
     let mut model = None;
     let matcher = Matcher::default();
     for (_, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
-        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !m.get("rules").is_some_and(|r| eval_with(r, user, &matcher)) {
+        // A mapping stored before rules were checked, holding one that doesn't parse or a
+        // pattern that doesn't compile, maps nothing: it never fails open inside `except`.
+        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !m.get("rules").is_some_and(|r| validate(r).is_ok() && eval_with(r, user, &matcher)) {
             continue;
         }
         if let Some(Value::Arr(roles)) = m.get("roles") {

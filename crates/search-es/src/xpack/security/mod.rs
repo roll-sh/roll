@@ -120,6 +120,18 @@ pub struct Principal {
     /// ([`RUN_AS_HEADER`]): its realm is the `authentication_realm`, this one's the
     /// `lookup_realm`.
     pub authenticating: Option<Box<Principal>>,
+    /// What a configured realm (`jwt`) mapped the roles from, kept with a background job so each
+    /// of its runs maps them again ([`crate::xpack::internal::principal_problem`]).
+    pub mapped_from: Option<Box<MappedFrom>>,
+}
+
+/// A configured realm's user as role mappings saw it ([`mapping::User`]), without its username
+/// and realm (the principal's own).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MappedFrom {
+    pub groups: Vec<String>,
+    pub dn: Option<String>,
+    pub metadata: Value,
 }
 
 impl Principal {
@@ -134,6 +146,7 @@ impl Principal {
             realm_name: std::borrow::Cow::Borrowed("reserved"),
             realm_type: "reserved",
             authenticating: None,
+            mapped_from: None,
             kind: AuthKind::Realm,
         }
     }

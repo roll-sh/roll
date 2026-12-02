@@ -78,6 +78,7 @@ pub(super) fn principal_of(id: &str, k: &Value) -> Principal {
         realm_name: std::borrow::Cow::Borrowed("_es_api_key"),
         realm_type: "_es_api_key",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ApiKey(Box::new(super::ApiKeyAuth {
             id: id.to_string(),
             name: k.get("name").cloned().unwrap_or(Value::Null),
@@ -132,6 +133,7 @@ pub fn authenticate_link(cluster: &Cluster, value: &str, access: &str) -> EsResu
         realm_name: std::borrow::Cow::Borrowed("_es_api_key"),
         realm_type: "_es_api_key",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ApiKey(Box::new(super::ApiKeyAuth {
             id: id.to_string(),
             name: k.get("name").cloned().unwrap_or(Value::Null),

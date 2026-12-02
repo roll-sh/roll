@@ -142,6 +142,16 @@ pub async fn put(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     // Checked as authentication reads it: a realm that's stored works.
     let cfg = jwt::Config::parse(&name, order, enabled, &settings, &secrets)?;
+    // The key-set URL as its fetch will take it: https and a public address, unless the node's
+    // operator lets realms reach private ones (local development).
+    if let jwt::Jwks::Url(url) = &cfg.jwks {
+        let egress = crate::egress::Egress::of_cluster(cluster, jwt::ALLOW_PRIVATE);
+        let u = reqwest::Url::parse(url).map_err(|_| EsError::illegal_argument(format!("realm [{name}]: [pkc_jwkset_path] isn't a URL")))?;
+        if u.scheme() != "https" && !egress.allow_private() {
+            return Err(EsError::illegal_argument(format!("realm [{name}]: [pkc_jwkset_path] must be an https URL")));
+        }
+        egress.check_url(&u).map_err(|e| EsError::illegal_argument(format!("realm [{name}]: [pkc_jwkset_path]: {e}")))?;
+    }
     if let Some(sealed) = &cfg.hmac_key {
         let need = cfg.algs.iter().filter(|a| a.is_hmac()).map(|a| a.min_hmac_key()).max().unwrap_or(32);
         if crate::seal::open(cluster, &secret_kind(cluster, &name, "hmac_key"), sealed).is_ok_and(|k| k.len() < need) {

@@ -90,6 +90,7 @@ fn principal_of(user: &Value, realm_name: &'static str, realm_type: &'static str
         realm_name: realm_name.into(),
         realm_type,
         authenticating: None,
+        mapped_from: None,
         kind: super::AuthKind::Realm,
     }
 }

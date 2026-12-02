@@ -68,8 +68,13 @@ pub fn bulk_index_only() -> Option<String> {
 /// The user a background job (a watch, a rollup job) runs as ([`as_principal`]), kept with
 /// it: `None` for a superuser (the job runs with the cluster's authority). Only the user and
 /// its roles (an API key's role descriptors), never credentials.
+///
+/// A configured realm's user (`jwt`) is kept even as a superuser, with what its roles were
+/// mapped from: its realm and mappings are asked again before each run ([`principal_problem`]),
+/// so deleting or disabling the realm, or a mapping no longer giving a role, stops its jobs.
 pub fn stored_user(p: &crate::xpack::security::Principal) -> Option<Value> {
-    if p.is_superuser() {
+    let configured = p.realm_type == crate::xpack::security::jwt::TYPE;
+    if p.is_superuser() && !configured {
         return None;
     }
     let mut m = Map::new();
@@ -77,6 +82,10 @@ pub fn stored_user(p: &crate::xpack::security::Principal) -> Option<Value> {
     m.insert("roles".into(), Value::Arr(p.roles.iter().map(Value::from).collect()));
     m.insert("realm_name".into(), (&*p.realm_name).into());
     m.insert("realm_type".into(), p.realm_type.into());
+    if let Some(f) = p.mapped_from.as_deref().filter(|_| configured) {
+        let dn = f.dn.as_deref().map(Value::from).unwrap_or(Value::Null);
+        m.insert("mapped_from".into(), crate::obj! { "groups" => Value::Arr(f.groups.iter().map(|g| Value::from(g.as_str())).collect()), "dn" => dn, "metadata" => f.metadata.clone() });
+    }
     if let crate::xpack::security::AuthKind::ApiKey(a) = &p.kind {
         let mut k = crate::obj! { "id" => a.id.clone(), "name" => a.name.clone(), "role_descriptors" => a.role_descriptors.clone(), "limited_by" => a.limited_by.clone(), "cross_cluster" => a.cross_cluster };
         // A derived key's narrowing stays with it (browser keys start no jobs; kept regardless).
@@ -126,6 +135,13 @@ pub fn principal_of(u: &Value) -> Option<crate::xpack::security::Principal> {
         (Some(name), Some(crate::xpack::security::jwt::TYPE)) if !name.is_empty() => {
             p.realm_name = name.to_string().into();
             p.realm_type = crate::xpack::security::jwt::TYPE;
+            p.mapped_from = u.get("mapped_from").map(|f| {
+                Box::new(crate::xpack::security::MappedFrom {
+                    groups: f.get("groups").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+                    dn: f.get("dn").and_then(Value::as_str).map(str::to_string),
+                    metadata: f.get("metadata").cloned().unwrap_or_else(Value::object),
+                })
+            });
         }
         (name, ty) => {
             p.realm_name = known(name, "default_native").into();
@@ -149,7 +165,8 @@ pub fn principal_now(cluster: &Cluster, u: &Value) -> Option<crate::xpack::secur
 /// Why the principal a job stored ([`principal_of`]) may no longer act, checked before each of
 /// its runs with the lookups authentication makes: its API key is gone, invalidated or expired;
 /// its file, native or reserved user (an OpenSearch internal user, on that dialect) is gone or
-/// disabled. `None`: it may act. Service accounts, other realms and roll's index scopes
+/// disabled; its `jwt` realm is gone or disabled, or no longer maps it to a role it had
+/// ([`jwt_problem`]). `None`: it may act. Service accounts, other realms and roll's index scopes
 /// ([`INDEX_SCOPE_KEY`](crate::xpack::security::INDEX_SCOPE_KEY)) pass: nothing in the cluster
 /// revokes them. The reason names the user or key, never a credential.
 pub fn principal_problem(cluster: &Cluster, p: &crate::xpack::security::Principal) -> Option<String> {
@@ -184,9 +201,26 @@ pub fn principal_problem(cluster: &Cluster, p: &crate::xpack::security::Principa
     let gone = match (cluster.dialect, p.realm_type) {
         (crate::cluster::Dialect::OpenSearch, _) => opensearch::lookup_user(cluster, &p.username).is_none(),
         (_, "native" | "file" | "reserved") => users::lookup_user(cluster, &p.username).is_none(),
+        (_, crate::xpack::security::jwt::TYPE) => return jwt_problem(cluster, p),
         _ => false,
     };
     gone.then(|| format!("user [{}], which this job runs as, no longer exists or is disabled", p.username))
+}
+
+/// Why a `jwt` realm's user may no longer run a job (the maker's rights now): its realm is gone,
+/// disabled or no longer a `jwt` realm, or the cluster's role mappings, asked again with what the
+/// roles were mapped from, no longer give it one of the roles it had.
+fn jwt_problem(cluster: &Cluster, p: &crate::xpack::security::Principal) -> Option<String> {
+    use crate::xpack::security::{jwt, mapping};
+    if !jwt::realms(cluster).iter().any(|r| r.name == *p.realm_name) {
+        return Some(format!("realm [{}] of user [{}], which this job runs as, no longer exists or is disabled", p.realm_name, p.username));
+    }
+    let Some(from) = p.mapped_from.as_deref() else {
+        return Some(format!("user [{}] of realm [{}], which this job runs as, was stored without its role mapping", p.username, p.realm_name));
+    };
+    let user = mapping::User { username: &p.username, dn: from.dn.as_deref(), groups: &from.groups, realm: &p.realm_name, metadata: &from.metadata };
+    let now = mapping::roles(cluster, &user).unwrap_or_default();
+    p.roles.iter().find(|r| !now.contains(r)).map(|r| format!("user [{}] of realm [{}], which this job runs as, is no longer mapped to role [{r}]", p.username, p.realm_name))
 }
 
 /// The error a job's run fails with when [`principal_problem`] finds its principal can no longer

@@ -76,13 +76,21 @@ directly, and a cluster fetches asynchronously through its egress rules. The sha
 is roll-oidc's `open_to_others`: a realm whose `allowed_issuer` signs for everyone (GitHub
 Actions, GitLab, Google, Entra, Azure DevOps…) must name one of that issuer's tenants in
 `allowed_subjects` or `allowed_subject_patterns`, or anyone's token would sign in. It is never
-optional.
+optional. It also knows every spelling of such an issuer: a trailing `/`, and Google's
+scheme-less `accounts.google.com`.
+
+A realm matches `iss` **byte for byte**, as Elasticsearch's `allowed_issuer` does, and it refuses
+an `allowed_issuer` with spaces in it. Workload identities keep roll-oidc's tolerance of a
+trailing `/` (`Policy::exact_issuer` off), because Entra v1 tokens carry one.
 
 ### Where keys come from
 
 - `pkc_jwkset_path`: an `https` URL (Elasticsearch also takes a file in its config directory;
   roll takes the file's content as `pkc_jwkset`).
-- `pkc_jwkset`: the JWKS itself, at most 256 KiB.
+- `pkc_jwkset`: the JWKS itself, at most 256 KiB, holding **public keys only**. A key with
+  `kty: oct` or a private member (`k`, `d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) is refused: the
+  document is a plain setting, shown by `GET` and kept in audit entries. Symmetric keys go in the
+  sealed `hmac_key`.
 - `hmac_key`: sealed, for the HS algorithms.
 
 A URL is a tenant's choice. Only `jwt::prepare` fetches it, before authentication, and
@@ -124,6 +132,27 @@ applies to the next request.
 
 A JWT user's access tokens, API keys and background jobs (watches, transforms) keep the realm's
 name and type. They never turn into the native user of the same name.
+
+**Background jobs follow the maker's rights now.** A job a JWT user sets up keeps what its roles
+were mapped from (groups, DN, the `jwt_claim_*` metadata), even when the user is a superuser. Before
+each run, `internal::principal_problem` asks two things again:
+
+- is the realm still there, enabled and a `jwt` realm?
+- do the role mappings still give the user every role it had?
+
+If either answer is no, the job stops as it does for a deleted native user. So deleting or
+disabling the realm, or changing a mapping, stops what its users left behind.
+
+The token itself can't be checked again, since the job doesn't hold it. An IdP that stops issuing
+a service's tokens therefore stops its requests but not its jobs; delete or disable the realm, or
+change the mapping, to stop those.
+
+API keys a JWT user made keep working after the realm is gone, as on Elasticsearch: invalidate
+them.
+
+**Role mappings stored before rules were checked** never fail open. A mapping whose rules don't
+parse, or that holds a pattern that doesn't compile, maps nothing (`mapping::roles` validates
+each mapping before it evaluates it), so it can't grant inside `except`.
 
 ## Realm order and fallback
 
@@ -240,4 +269,7 @@ backend roles.
 - Secrets by reference (above).
 - `authorization_realms` (delegated authorization), `claim_patterns.*` and
   `client_authentication.rotation_grace_period`.
+- API keys granted with a JWT: `POST _security/api_key/grant` with `grant_type: access_token`, a
+  JWT and its `client_authentication`. roll sends a grant's access token only to the token
+  service, so a JWT gets "invalid token"; it should go through `jwt::authenticate`.
 - Slices 2 to 4.

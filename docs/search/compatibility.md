@@ -661,7 +661,8 @@ transform still wrote its next checkpoint and a watch still indexed every second
 on purpose, so that revoking a
 leaked key or deleting a user stops everything they left behind. The check fails when an API key
 is gone, invalidated or expired, or when a file, native or reserved user (an internal user, on
-the OpenSearch dialect) is gone or disabled. Service accounts pass, and so do roll's index
+the OpenSearch dialect) is gone or disabled. It also fails for a `jwt` realm's user when the
+realm is gone or disabled, or when the role mappings no longer give it one of its roles (sso.md). Service accounts pass, and so do roll's index
 scopes. Then the job runs nothing and fails as its type does. The reason names the user or key,
 never a secret:
 - a transform goes to `failed` at once, also when it is `unattended`, with "task encountered

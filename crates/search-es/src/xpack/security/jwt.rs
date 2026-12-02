@@ -168,6 +168,10 @@ impl Config {
         let get = |k: &str| settings.get(k);
         let text = |k: &str| get(k).map(Value::to_es_string).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let issuer = text("allowed_issuer").ok_or_else(|| bad(format!("realm [{name}]: [allowed_issuer] is required")))?;
+        // Matched byte for byte, as Elasticsearch does: kept exactly as a token carries it.
+        if get("allowed_issuer").and_then(Value::as_str) != Some(issuer.as_str()) || issuer.chars().any(char::is_whitespace) {
+            return Err(bad(format!("realm [{name}]: [allowed_issuer] is the issuer exactly as its tokens' iss carries it, without spaces")));
+        }
         let audiences = get("allowed_audiences").map(list).unwrap_or_default();
         if audiences.is_empty() {
             return Err(bad(format!("realm [{name}]: [allowed_audiences] is required")));
@@ -192,6 +196,7 @@ impl Config {
                 Jwks::Url(url)
             }
             (None, Some(doc)) => {
+                public_only(&doc).map_err(|e| bad(format!("realm [{name}]: [pkc_jwkset]: {e}")))?;
                 let set = KeySet::parse(doc.as_bytes()).map_err(|e| bad(format!("realm [{name}]: [pkc_jwkset]: {e}")))?;
                 if set.is_empty() {
                     return Err(bad(format!("realm [{name}]: [pkc_jwkset] has no key roll can verify with")));
@@ -287,6 +292,21 @@ impl Config {
             populate_metadata,
         })
     }
+}
+
+/// Members of a JWK that hold secret or private key material.
+const PRIVATE_MEMBERS: [&str; 8] = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"];
+
+/// Refuses a public JWKS that holds anything secret: it's stored as a setting, shown by `GET`
+/// and in audit entries. Symmetric keys go in `hmac_key`, sealed.
+fn public_only(doc: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| format!("the JWKS isn't JSON: {e}"))?;
+    for k in v.get("keys").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        if k.get("kty").and_then(serde_json::Value::as_str) == Some("oct") || PRIVATE_MEMBERS.iter().any(|m| k.get(m).is_some()) {
+            return Err("it holds a symmetric or private key: give public keys only (an HMAC key goes in [hmac_key], sealed)".into());
+        }
+    }
+    Ok(())
 }
 
 /// Whether a Bearer value is shaped like a JWS (three base64url parts, a JSON header): only those
@@ -397,13 +417,13 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
         return;
     }
     let Ok(jwt) = Jwt::parse(token) else { return };
-    let iss = jwt.str("iss").map(|i| i.trim_end_matches('/').to_string());
+    let iss = jwt.str("iss").map(str::to_string);
     let kid = jwt.kid().map(str::to_string);
     let cache = &cluster.xpack.jwks;
     let due: Vec<(String, String)> = realms
         .iter()
         .filter_map(|realm| match &realm.jwks {
-            Jwks::Url(url) if iss.as_deref() == Some(realm.issuer.trim_end_matches('/')) && realm.algs.contains(&jwt.alg()) && !jwt.alg().is_hmac() => Some((realm.name.clone(), url.clone())),
+            Jwks::Url(url) if iss.as_deref() == Some(realm.issuer.as_str()) && realm.algs.contains(&jwt.alg()) && !jwt.alg().is_hmac() => Some((realm.name.clone(), url.clone())),
             _ => None,
         })
         .filter(|(name, url)| cache.due(name, url, kid.as_deref()))
@@ -548,7 +568,7 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
         _ => "aud",
     };
     let audiences: Vec<&str> = realm.audiences.iter().map(String::as_str).collect();
-    let policy = Policy { issuer: &realm.issuer, audiences: &audiences, algs: &realm.algs, leeway_s: realm.skew_s, max_lifetime_s: None, require_iat: true, audience_claim };
+    let policy = Policy { issuer: &realm.issuer, exact_issuer: true, audiences: &audiences, algs: &realm.algs, leeway_s: realm.skew_s, max_lifetime_s: None, require_iat: true, audience_claim };
     let secret;
     let keys;
     let keyring = if jwt.alg().is_hmac() {
@@ -624,11 +644,12 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
         roles,
         full_name: text(opt(&realm.name_claim)),
         email: text(opt(&realm.mail_claim)),
-        metadata,
+        metadata: metadata.clone(),
         realm_name: realm.name.clone().into(),
         realm_type: TYPE,
         kind: AuthKind::Realm,
         authenticating: None,
+        mapped_from: Some(Box::new(super::MappedFrom { groups, dn, metadata })),
     })
 }
 
@@ -645,5 +666,70 @@ mod tests {
         assert!(!looks_like_jwt(&format!("eyJ{}.a.b", "x".repeat(roll_oidc::MAX_JWT_BYTES))));
         assert_eq!(seconds(&Value::from("2m")), Some(120));
         assert_eq!(seconds(&Value::from("1500ms")), Some(1));
+    }
+
+    async fn put(c: &Cluster, uri: &str, body: serde_json::Value) -> u16 {
+        crate::handle(c, crate::EsRequest::json("PUT", uri, body.to_string())).await.status
+    }
+
+    fn hs256(claims: serde_json::Value) -> String {
+        use base64::Engine;
+        use hmac::Mac;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let si = format!("{}.{}", b64(br#"{"alg":"HS256","typ":"JWT"}"#), b64(claims.to_string().as_bytes()));
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        mac.update(si.as_bytes());
+        format!("{si}.{}", b64(&mac.finalize().into_bytes()))
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A realm is refused when saved if its tokens couldn't be checked as it says: another
+    /// spelling of a shared issuer (no subjects), padding, secret material in its public keys,
+    /// a key-set URL that isn't https or is private. And a JWT user's background job runs only
+    /// while its realm is there and the mappings still give it its roles (the maker's rights now).
+    #[tokio::test]
+    async fn realms_are_checked_when_saved_and_their_users_jobs_follow_them() {
+        use crate::xpack::internal::{principal_of, principal_problem, stored_user};
+        let mut cfg = crate::ClusterConfig::new("t");
+        cfg.unsealed_secrets = true;
+        let c = Cluster::open(cfg, Arc::new(crate::MemoryStore::new())).await.unwrap();
+        let realm = |extra: serde_json::Value| {
+            let mut r = serde_json::json!({ "type": "jwt", "order": 1, "allowed_issuer": "https://idp.test", "allowed_audiences": ["svc"], "allowed_signature_algorithms": ["HS256"], "hmac_key": KEY, "claims.groups": "groups", "client_authentication.type": "none" });
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let es256 = serde_json::json!({ "allowed_signature_algorithms": ["ES256"], "hmac_key": serde_json::Value::Null });
+        let with = |a: &serde_json::Value, b: serde_json::Value| { let mut a = a.clone(); a.as_object_mut().unwrap().extend(b.as_object().unwrap().clone()); a.as_object_mut().unwrap().retain(|_, v| !v.is_null()); a };
+        for (why, extra) in [
+            ("GitHub's issuer with a slash", serde_json::json!({ "allowed_issuer": "https://token.actions.githubusercontent.com/" })),
+            ("Google's scheme-less issuer", serde_json::json!({ "allowed_issuer": "accounts.google.com" })),
+            ("a padded issuer", serde_json::json!({ "allowed_issuer": " https://idp.test" })),
+            ("an oct key in the public keys", with(&es256, serde_json::json!({ "pkc_jwkset": r#"{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}"# }))),
+            ("a key-set URL over http", with(&es256, serde_json::json!({ "pkc_jwkset_path": "http://idp.test/jwks" }))),
+            ("a private key-set URL", with(&es256, serde_json::json!({ "pkc_jwkset_path": "https://169.254.169.254/jwks" }))),
+        ] {
+            let mut r = realm(extra);
+            r.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            assert_eq!(put(&c, "/_roll/security/realm/idp", r).await, 400, "{why}");
+        }
+        assert_eq!(put(&c, "/_roll/security/realm/idp", realm(serde_json::json!({}))).await, 200);
+        assert_eq!(put(&c, "/_security/role/r1", serde_json::json!({ "cluster": ["monitor"] })).await, 200);
+        let mapping = |group: &str| serde_json::json!({ "enabled": true, "roles": ["r1"], "rules": { "field": { "groups": group } } });
+        assert_eq!(put(&c, "/_security/role_mapping/m", mapping("ops")).await, 200);
+        let now = crate::time::now_millis() / 1000;
+        let claims = |iss: &str| serde_json::json!({ "iss": iss, "aud": "svc", "sub": "ci", "groups": ["ops"], "iat": now, "exp": now + 600 });
+        assert!(authenticate(&c, &hs256(claims("https://idp.test/")), None, "").unwrap().is_err(), "iss is matched exactly");
+        let p = authenticate(&c, &hs256(claims("https://idp.test")), None, "").unwrap().unwrap();
+        assert_eq!(p.roles, vec!["r1".to_string()]);
+        let job = principal_of(&stored_user(&p).unwrap()).unwrap();
+        assert_eq!(principal_problem(&c, &job), None);
+        assert_eq!(put(&c, "/_security/role_mapping/m", mapping("other")).await, 200);
+        assert!(principal_problem(&c, &job).is_some_and(|w| w.contains("no longer mapped to role [r1]")));
+        assert_eq!(put(&c, "/_security/role_mapping/m", mapping("ops")).await, 200);
+        assert_eq!(principal_problem(&c, &job), None);
+        let r = crate::handle(&c, crate::EsRequest::new("DELETE", "/_roll/security/realm/idp")).await;
+        assert_eq!(r.status, 200);
+        assert!(principal_problem(&c, &job).is_some_and(|w| w.contains("no longer exists or is disabled")));
     }
 }

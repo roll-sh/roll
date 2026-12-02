@@ -192,6 +192,7 @@ fn principal_of(st: &ClusterState, name: &str, user: &Value, owner: bool) -> Pri
         realm_name: std::borrow::Cow::Borrowed("internal"),
         realm_type: "internal",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::OpenSearch(Box::new(Identity {
             backend_roles,
             attributes: user.get("attributes").and_then(Value::as_object).cloned().unwrap_or_default(),
@@ -288,6 +289,7 @@ pub fn authenticate_link(cluster: &Cluster, user: &str, password: &str, access: 
         realm_name: std::borrow::Cow::Borrowed("internal"),
         realm_type: "internal",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::OpenSearch(Box::new(Identity { backend_roles, attributes, owner: false, reserved: false, link: Some(Box::new(Linked { ceiling, owner })) })),
     })
 }
