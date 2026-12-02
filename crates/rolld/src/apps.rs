@@ -1279,6 +1279,33 @@ impl AppsNode {
 }
 
 /// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.
+/// roll apps for the MCP gateway's stdio servers (docs/mcp.md, "stdio servers"): apps' own routes
+/// in process as the operator (the gate decided who may register the upstream in its project),
+/// and its waking proxy, which reaches a closed instance through apps' ingress.
+pub struct ForMcp {
+    apps: Arc<Apps>,
+    api: axum::Router,
+}
+
+impl ForMcp {
+    pub fn new(apps: Arc<Apps>) -> ForMcp {
+        ForMcp { api: apps_control::api::router(apps.clone()), apps }
+    }
+}
+
+impl roll_mcp::gateway::stdio::Apps for ForMcp {
+    fn route(&self, mut req: axum::extract::Request) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        use tower::ServiceExt;
+        req.extensions_mut().insert(roll_auth::Operator);
+        let api = self.api.clone();
+        Box::pin(async move { api.oneshot(req).await.unwrap_or_else(|e| match e {}) })
+    }
+
+    fn serve(&self, service: String, env: String, req: axum::extract::Request) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
+    }
+}
+
 pub struct AccountsMail(pub Arc<roll_accounts::Accounts>);
 
 #[async_trait::async_trait]

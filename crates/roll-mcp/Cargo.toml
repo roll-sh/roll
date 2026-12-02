@@ -7,25 +7,30 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+apps-build.workspace = true
 axum.workspace = true
 base64.workspace = true
 futures.workspace = true
+http-body-util.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 roll-access.workspace = true
 roll-auth.workspace = true
+roll-fetch.workspace = true
+roll-mcp-bridge.workspace = true
 roll-net.workspace = true
 roll-secrets-ref.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+apps-control.workspace = true
 code-sql.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-http-body-util.workspace = true
 roll-workspace.workspace = true
-tempfile.workspace = true
+roll-cluster.workspace = true
