@@ -3791,7 +3791,11 @@ copy as above, then the target keeps taking the source's changes until a cutover
   publication. A follow into 16 or 17 is refused the same way: copy once instead. The target's compute has no route out (docs/cloud/README.md,
   "Postgres computes' networks"): it dials the source through a relay roll Postgres makes for this
   subscription alone, which forwards to the address the copy checked (`hostaddr`, the same SSRF
-  guard) and nowhere else, and goes when the subscription does. A source named by a host name
+  guard) and nowhere else, and goes when the subscription does. While the subscription's worker
+  isn't running, the minute's pass opens its relay again (made anew if it's gone) and, if it came
+  back at another address (Docker gives a restarted container another one), points the
+  subscription at it (`ALTER SUBSCRIPTION … CONNECTION`, as quietly as it was made), saying so in
+  the environment's log. A source named by a host name
   over TLS is checked and named as that host, `verify-ca` and `verify-full` against the server's
   own roots (`sslrootcert=system`). A source on the host's loopback can't be followed (local
   development: use an address a container reaches).

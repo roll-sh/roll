@@ -163,6 +163,24 @@ pub fn enable_sql(name: &str) -> Result<String, String> {
     Ok(format!("{NO_TRIGGERS} ALTER SUBSCRIPTION {name} ENABLE"))
 }
 
+/// The subscription `name` dialing with `conninfo` ([`conninfo`]) where it dials with anything
+/// else (its relay out came back at another address): one row, whether it changed. Runs after
+/// [`QUIET`], as [`create_sql`] does (it names the password). Nothing when it isn't there.
+pub fn redial_sql(name: &str, conninfo: &str) -> Result<String, String> {
+    if !plain_name(name) {
+        return Err("a subscription's name is lowercase letters, digits and _".into());
+    }
+    let (to, ours) = (literal(conninfo), format!("FROM pg_catalog.pg_subscription s JOIN pg_catalog.pg_database d ON d.oid = s.subdbid AND d.datname = pg_catalog.current_database() WHERE s.subname = '{name}'"));
+    Ok(format!(
+        "{NO_TRIGGERS} SELECT (s.subconninfo IS DISTINCT FROM {to})::text {ours}; \
+         DO $roll$ BEGIN \
+           IF EXISTS (SELECT 1 {ours} AND s.subconninfo IS DISTINCT FROM {to}) THEN \
+             EXECUTE pg_catalog.format('ALTER SUBSCRIPTION {name} CONNECTION %L', {to}); \
+           END IF; \
+         END $roll$;"
+    ))
+}
+
 /// The subscription `name` dropped without touching the source (its slot is the source's to
 /// drop, which the target may no longer reach): disabled, its slot let go, dropped. Nothing when
 /// it isn't there, so it runs any number of times.
@@ -250,7 +268,7 @@ mod tests {
             assert!(!e.contains("passwd") && !e.contains("a\0b"), "{e}");
         }
         for name in ["", "Roll", "pg_x", "1x", "a;drop", &"x".repeat(64)] {
-            assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err() && refused_sql(name).is_err() && enable_sql(name).is_err(), "{name:?}");
+            assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err() && refused_sql(name).is_err() && enable_sql(name).is_err() && redial_sql(name, "").is_err(), "{name:?}");
         }
     }
 

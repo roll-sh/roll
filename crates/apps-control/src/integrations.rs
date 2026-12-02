@@ -784,6 +784,12 @@ pub trait Resources: Send + Sync {
     async fn copy_subscribe(&self, kind: LinkKind, _ref: &str, _name: &str, _publication: &str, _source: &FollowSource) -> anyhow::Result<()> {
         anyhow::bail!("{} follows no source", kind.as_str())
     }
+    /// The relay the subscription `name` dials `source` through opened again, and the
+    /// subscription pointed at it again if its address moved (a restarted container's): the
+    /// minute's pass asks while its worker isn't running. Whether its connection changed.
+    async fn copy_redial(&self, _kind: LinkKind, _ref: &str, _name: &str, _source: &FollowSource) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// The subscription [`Resources::copy_subscribe`] made, dropped without the source (its slot
     /// is the copy's to drop there). One that isn't there, or a database that's gone, is done.
     async fn copy_unsubscribe(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<()> {

@@ -344,6 +344,15 @@ impl Apps {
     }
 
     /// The source as a container reaches it, from what the follow kept.
+    /// How the follow's subscription dials the source (not the container's view: the address the
+    /// copy checked, or the URL's own host where it reached one of roll's own or a private one).
+    fn dial_source(&self, kept: &Kept) -> Result<FollowSource> {
+        let url = url::Url::parse(&kept.url).map_err(|_| Error::Internal("the source's URL doesn't parse".into()))?;
+        let mut c = Conn::parse(&url, "the source")?;
+        c.hostaddr = kept.hostaddr.clone();
+        Ok(FollowSource { allow_private: self.cfg.allow_private, ..c.follow_source() })
+    }
+
     fn container_conn(&self, kept: &Kept) -> Result<Conn> {
         let url = url::Url::parse(&kept.url).map_err(|_| Error::Internal("the source's URL doesn't parse".into()))?;
         if kept.reach {
@@ -890,6 +899,21 @@ impl Apps {
     async fn note_lag(self: &Arc<Self>, f: &CopyFollow, now: i64, log: &crate::logs::LogSink) {
         let Ok(lag) = self.deps.resources.copy_subscription(LinkKind::Postgres, &f.target_ref, &f.name).await else { return };
         let running = lag.as_ref().is_some_and(|l| l.worker && l.enabled);
+        // Its relay out may have come back at another address (a Docker restart): dialed again.
+        if lag.is_some() && !running {
+            let i = f.id.clone();
+            let kept: Option<Kept> = self.db(move |s| s.copy_follow_source(&i)).await.ok().and_then(|k| serde_json::from_str(&k).ok());
+            let redialed = match kept.map(|k| self.dial_source(&k)) {
+                Some(Ok(dial)) => self.deps.resources.copy_redial(LinkKind::Postgres, &f.target_ref, &f.name, &dial).await,
+                Some(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                None => Err(anyhow::anyhow!("the source's URL couldn't be read")),
+            };
+            match redialed {
+                Ok(true) => log.line(format!("data copy {}: postgres {}'s relay out to the source moved; its subscription dials the new address", f.id, f.target_ref)),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(copy = %f.id, error = %format!("{e:#}"), "dialing a followed copy's source again"),
+            }
+        }
         let (down, hourly) = (format!("down:{}", f.id), format!("lag:{}", f.id));
         let was_down = self.follow_retry_at.lock().contains_key(&down);
         if !running && !was_down {

@@ -555,37 +555,63 @@ struct Provided {
     issued: Vec<String>,
 }
 
+/// The connection a followed copy's subscription dials its source with, through `relay`
+/// (`RollResources::copy_subscribe`): always TLS (pg-control's `subscriptions::sslmode`). A
+/// source named by a host name is dialed as that name at the relay's address, so TLS checks (and
+/// SNI names) the real server; one named by an address, by the relay's name.
+fn follow_conninfo(source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<String> {
+    let named = source.host.trim_start_matches('[').trim_end_matches(']');
+    // `prefer` would fall back to plain text across the internet.
+    let sslmode = pg_control::subscriptions::sslmode(&source.sslmode).map_err(|e| anyhow::anyhow!(e))?;
+    let addr = relay.addr.to_string();
+    let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", sslmode), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
+    if named.parse::<std::net::IpAddr>().is_err() {
+        parts.extend([("host", named), ("hostaddr", addr.as_str())]);
+    } else {
+        parts.push(("host", relay.host.as_str()));
+    }
+    if !source.options.is_empty() {
+        parts.push(("options", source.options.as_str()));
+    }
+    // Verified against the server's own roots: there's no file of the tenant's on it.
+    if matches!(sslmode, "verify-ca" | "verify-full") {
+        parts.push(("sslrootcert", "system"));
+    }
+    pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// A roll tasks tenant's API under rolld's (the default tenant's is rolld's own `/v1/tasks`).
 fn tasks_prefix(tenant: &str) -> String {
     if tenant == "default" { String::new() } else { format!("/t/{}", urlencoding::encode(tenant)) }
 }
 
 impl RollResources {
+    /// The relay out the subscription `name` on `endpoint` (`ref`'s) dials `source` through,
+    /// running (`Control::open_egress`): it forwards to the address the copy checked, else (one
+    /// of roll's own, or private addresses allowed) the host's name resolved here. pg-control
+    /// checks it again.
+    async fn follow_relay(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<pg_control::Egress> {
+        let named = source.host.trim_start_matches('[').trim_end_matches(']');
+        let ip = match (source.hostaddr.parse::<std::net::IpAddr>(), named.parse::<std::net::IpAddr>()) {
+            (Ok(ip), _) | (_, Ok(ip)) => ip,
+            _ => {
+                let mut found: Vec<SocketAddr> = tokio::net::lookup_host((named, source.port)).await.map_err(|_| anyhow::anyhow!("the source's host didn't resolve"))?.collect();
+                found.sort_by_key(|a| !a.is_ipv4());
+                found.first().map(|a| a.ip()).ok_or_else(|| anyhow::anyhow!("the source's host didn't resolve"))?
+            }
+        };
+        let (c2, e) = (c.clone(), endpoint.to_string());
+        let project = blocking(move || Ok(c2.endpoint_or_404(&e)?.project_id)).await?;
+        c.open_egress(&project, name, SocketAddr::new(ip, source.port), source.allow_private).await.map_err(|e| anyhow::anyhow!("the source can't be followed from postgres {ref}: {e}"))
+    }
+
     /// The subscription `name` made on `endpoint` (`ref`'s), dialing the source through `relay`
     /// ([`Resources::copy_subscribe`]): disabled, its tables checked, then enabled.
     #[allow(clippy::too_many_arguments)]
     async fn subscribe_through(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<()> {
         let endpoint = endpoint.to_string();
-        let named = source.host.trim_start_matches('[').trim_end_matches(']');
-        // Always TLS: `prefer` would fall back to plain text across the internet.
-        let sslmode = pg_control::subscriptions::sslmode(&source.sslmode).map_err(|e| anyhow::anyhow!(e))?;
-        let host_is_name = named.parse::<std::net::IpAddr>().is_err();
-        let addr = relay.addr.to_string();
-        let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", sslmode), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
-        match host_is_name {
-            // TLS checks (and SNI names) the real server: its name, dialed at the relay.
-            true => parts.extend([("host", named), ("hostaddr", addr.as_str())]),
-            false => parts.push(("host", relay.host.as_str())),
-        }
-        if !source.options.is_empty() {
-            parts.push(("options", source.options.as_str()));
-        }
-        // Verified against the server's own roots: there's no file of the tenant's on it.
-        if matches!(sslmode, "verify-ca" | "verify-full") {
-            parts.push(("sslrootcert", "system"));
-        }
+        let conninfo = follow_conninfo(source, relay)?;
         let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
-        let conninfo = pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))?;
         let make = pg_control::subscriptions::create_sql(name, publication, &conninfo).map_err(|e| anyhow::anyhow!(e))?;
         // One a try before this left goes first: a subscription's name is the database's once.
         let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
@@ -901,20 +927,7 @@ impl Resources for RollResources {
             version >= 18,
             "postgres {ref} runs Postgres {version}, and a copy follows its source only into Postgres 18 or later (before 18 a source could have the subscription write the system catalogs): copy once instead (without --follow), with the old app in maintenance"
         );
-        // Where the relay forwards: the address the copy checked, else (one of roll's own, or
-        // private addresses allowed) the host's name resolved here. pg-control checks it again.
-        let named = source.host.trim_start_matches('[').trim_end_matches(']');
-        let ip = match (source.hostaddr.parse::<std::net::IpAddr>(), named.parse::<std::net::IpAddr>()) {
-            (Ok(ip), _) | (_, Ok(ip)) => ip,
-            _ => {
-                let mut found: Vec<SocketAddr> = tokio::net::lookup_host((named, source.port)).await.map_err(|_| anyhow::anyhow!("the source's host didn't resolve"))?.collect();
-                found.sort_by_key(|a| !a.is_ipv4());
-                found.first().map(|a| a.ip()).ok_or_else(|| anyhow::anyhow!("the source's host didn't resolve"))?
-            }
-        };
-        let (c2, e) = (c.clone(), endpoint.clone());
-        let project = blocking(move || Ok(c2.endpoint_or_404(&e)?.project_id)).await?;
-        let relay = c.open_egress(&project, name, SocketAddr::new(ip, source.port), source.allow_private).await.map_err(|e| anyhow::anyhow!("the source can't be followed from postgres {ref}: {e}"))?;
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
         let made = self.subscribe_through(&c, &endpoint, r#ref, name, publication, source, &relay).await;
         if made.is_err()
             && let Err(e) = c.close_egress(name).await
@@ -922,6 +935,22 @@ impl Resources for RollResources {
             warn!(subscription = name, error = %e, "removing a relay out");
         }
         made
+    }
+
+    /// The relay out the subscription `name` dials through, opened again (made if it's gone), and
+    /// the subscription pointed at it again where its address moved (Docker gives a restarted
+    /// container another one): `ALTER SUBSCRIPTION … CONNECTION`, after the same QUIET batch as
+    /// at create time. Whether the connection changed.
+    async fn copy_redial(&self, kind: LinkKind, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<bool> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(false);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(false) };
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
+        let sql = pg_control::subscriptions::redial_sql(name, &follow_conninfo(source, &relay)?).map_err(|e| anyhow::anyhow!(e))?;
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let results = c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &sql).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        Ok(results.into_iter().flat_map(|r| r.rows).any(|r| r.len() == 1 && r[0].as_deref() == Some("true")))
     }
 
     async fn copy_unsubscribe(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {
