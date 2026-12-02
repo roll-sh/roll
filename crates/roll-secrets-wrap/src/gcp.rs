@@ -112,7 +112,7 @@ impl GcpKms {
     async fn call(&self, key: &str, verb: &str, body: Json, what: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         let failed = |e: String| format!("Google Cloud KMS couldn't {what} the deployment key: {e}");
         let token = self.token().await.map_err(failed)?;
-        let resp = self.http.post(format!("{}/v1/{key}:{verb}", self.at.kms)).bearer_auth(token.as_str()).json(&body).send().await.map_err(|e| failed(no_answer(&e)))?;
+        let resp = self.http.post(format!("{}/v1/{key}:{verb}", self.at.kms)).bearer_auth(token.as_str()).json(&body).send().await.map_err(|e| failed(no_answer(&e).to_string()))?;
         let status = resp.status();
         let body = read_bounded(resp, MAX_ANSWER).await.map_err(failed)?;
         if !status.is_success() {
@@ -212,11 +212,13 @@ fn code(body: &[u8]) -> String {
     c.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(64).collect()
 }
 
-fn no_answer(e: &reqwest::Error) -> String {
-    match () {
-        _ if e.is_timeout() => "no answer (timed out)".into(),
-        _ if e.is_connect() => "no answer (couldn't connect)".into(),
-        _ => "no answer".into(),
+fn no_answer(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "no answer (timed out)"
+    } else if e.is_connect() {
+        "no answer (couldn't connect)"
+    } else {
+        "no answer"
     }
 }
 
