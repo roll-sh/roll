@@ -315,7 +315,7 @@ function ViewsBar({ env, view, loading, onShortcuts }: { env: string | null; vie
             <MenuTrigger className={tab(s.items.some((i) => i.view === view))} title={s.items.map((i) => i.label).join(", ")}>
               <s.Icon className="size-3.5" />
               {s.items.find((i) => i.view === view)?.label ?? s.group}
-              <ChevronDown className="size-3 text-muted" />
+              <ChevronDown className="size-3.5 text-muted" />
             </MenuTrigger>
             <MenuPopup align="end" className="w-52">
               {s.items.map((i) => (
