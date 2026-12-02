@@ -423,6 +423,7 @@ impl Store {
         let cache = Cache::open(dir.join("seg"), dir.join("tmp"), cfg.cache_bytes, objects.clone(), cfg.verify.clone())?;
         cache.set_fetch_part(cfg.fetch_part_bytes);
         let wal = Wal::open(&cfg.node, wal_objects, dir.join("wal"), cfg.wal.clone()).await?;
+        let windows = (cfg.manifest_retain_ms, cfg.history_max_ms.max(cfg.manifest_retain_ms));
         Ok(Store {
             inner: Arc::new(Inner {
                 objects,
@@ -437,7 +438,7 @@ impl Store {
                 tenures: Mutex::new(HashMap::new()),
                 gc: Mutex::new(gc::Memo::default()),
                 windows: Mutex::new(HashMap::new()),
-                node_windows: Mutex::new((cfg.manifest_retain_ms, cfg.history_max_ms.max(cfg.manifest_retain_ms))),
+                node_windows: Mutex::new(windows),
                 kept_memo: Mutex::new(HashMap::new()),
                 counters: StoreCounters::default(),
                 _lock: lock,
