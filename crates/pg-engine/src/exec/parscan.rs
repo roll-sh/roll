@@ -2149,7 +2149,7 @@ impl IndexChunk {
                     // columns only (`mask`), so an unmade row's length isn't asked for but to
                     // size its buffer: 1 stands for it.)
                     Ok(None) if L && mask.is_some() && lazy.is_some() => {
-                        let lazy = lazy.as_deref_mut().expect("lazy rows");
+                        let lazy = lazy.take().expect("lazy rows");
                         let got = store.point_reader(*ts, false).get_sorted_found(&keys).inspect_err(|_| *done = true)?;
                         for (e, d) in ds.iter().enumerate() {
                             if let Ok(j) = place(e, d) {
