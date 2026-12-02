@@ -253,9 +253,9 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(there.then(|| apps_control::integrations::Subscription { enabled: true, worker: true, received_lsn: Some("0/16B3F48".into()), applied_lsn: Some("0/16B3F00".into()), behind_bytes: Some(72), last_message_at: Some(1), apply_errors: 0 }))
     }
 
-    async fn copy_sequences(&self, _kind: apps_control::model::LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<u64> {
+    async fn copy_sequences(&self, _kind: apps_control::model::LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<apps_control::integrations::SequencesSet> {
         FOLLOWS.lock().push(format!("sequences {ref} {}", values.iter().map(|(s, n, v)| format!("{s}.{n}={v}")).collect::<Vec<_>>().join(",")));
-        Ok(values.len() as u64)
+        Ok(apps_control::integrations::SequencesSet { set: values.len() as u64, ..Default::default() })
     }
 
     /// roll's own databases answer at `db.roll.test`, by name.

@@ -177,18 +177,25 @@ pub fn state_sql(name: &str) -> Result<String, String> {
 }
 
 /// Each sequence in `values` (schema, name, the source's `last_value`) set to that value, as
-/// called, where the database has a sequence of that name; one row: how many were set. The names
-/// are the source server's words, so they reach the SQL only as [`literal`]s.
+/// called, where the database has a sequence of that name that no superuser owns (one that a
+/// superuser owns, or no role, is left as it is). One row: how many were set, how many were left,
+/// and up to three of those left (`schema.name`, `, ` between). The names are the source
+/// server's words, so they reach the SQL only as [`literal`]s.
 pub fn setval_sql(values: &[(String, String, i64)]) -> String {
     if values.is_empty() {
-        return format!("{NO_TRIGGERS} SELECT '0'");
+        return format!("{NO_TRIGGERS} SELECT '0', '0', ''");
     }
     let rows: Vec<String> = values.iter().map(|(s, n, v)| format!("({}, {}, {v}::bigint)", literal(s), literal(n))).collect();
     format!(
-        "{NO_TRIGGERS} SELECT count(pg_catalog.setval(c.oid, v.last, true))::text \
-         FROM (VALUES {}) AS v(s, n, last) \
-         JOIN pg_catalog.pg_namespace ns ON ns.nspname = v.s \
-         JOIN pg_catalog.pg_class c ON c.relnamespace = ns.oid AND c.relname = v.n AND c.relkind = 'S'",
+        "{NO_TRIGGERS} WITH s AS ( \
+           SELECT c.oid, v.last, ns.nspname, c.relname, coalesce(o.rolsuper, true) AS su \
+           FROM (VALUES {}) AS v(s, n, last) \
+           JOIN pg_catalog.pg_namespace ns ON ns.nspname = v.s \
+           JOIN pg_catalog.pg_class c ON c.relnamespace = ns.oid AND c.relname = v.n AND c.relkind = 'S' \
+           LEFT JOIN pg_catalog.pg_roles o ON o.oid = c.relowner) \
+         SELECT (SELECT count(pg_catalog.setval(oid, last, true)) FROM s WHERE NOT su)::text, \
+           (SELECT count(*) FROM s WHERE su)::text, \
+           coalesce((SELECT pg_catalog.string_agg(x, ', ') FROM (SELECT nspname || '.' || relname AS x FROM s WHERE su ORDER BY 1 LIMIT 3) l), '')",
         rows.join(", ")
     )
 }
@@ -241,6 +248,8 @@ mod tests {
     fn sequences_are_named_by_hex_literals() {
         let sql = setval_sql(&[("public".into(), "o'rders_id_seq\"; drop".into(), 42)]);
         assert!(sql.contains(&format!("pg_catalog.decode('{}', 'hex')", hex(b"o'rders_id_seq\"; drop"))) && sql.contains("42::bigint") && !sql.contains("drop'"), "{sql}");
-        assert!(setval_sql(&[]).ends_with("SELECT '0'"));
+        // Only sequences no superuser owns are set.
+        assert!(sql.contains("FROM s WHERE NOT su") && sql.contains("coalesce(o.rolsuper, true)"), "{sql}");
+        assert!(setval_sql(&[]).ends_with("SELECT '0', '0', ''"));
     }
 }
