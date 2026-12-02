@@ -107,6 +107,25 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   command. A multi-stage Dockerfile whose last stage isn't what runs is built at its stage with
   `build.target` (`--target`, a stage's name and never a flag; the tree's own Dockerfile only;
   Fly's `build.target`, Render's Docker target; `docker.rs::generated_node_python_and_go_images_build_and_answer`).
+- **Base images** (`apps_build::check_base`): every image a build pulls (a Dockerfile's `FROM`s,
+  `COPY --from=<image>`, `RUN --mount=…,from=<image>` and its `# syntax=` frontend, plus
+  `builder_image` and `run_image`) comes from a public registry, as `source.image` does: never one
+  at a private or loopback address (the daemon fetches it and says what answered), and never one
+  of roll apps' own images (`roll-apps-…`, another service's build, which a build without
+  `--pull` takes from the daemon's local tags). A setting is refused with a 400; a Dockerfile's
+  fails the build before it runs. A name made of a build argument (`FROM $BASE`) is only known
+  as the build runs, so it gets past this check. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
+- **Fetched by the build** (`apps_build::check_fetches`): BuildKit fetches an `ADD <url>` itself,
+  from the build server's network rather than the build's, so it could reach the host's loopback,
+  private addresses and the cloud's metadata service, outside the environment's egress rules. Every
+  Dockerfile roll builds (the tree's own, generated ones and buildpacks', on every builder) fails
+  before it runs when an `ADD` (or `ONBUILD ADD`) has a URL source (`http://`, `https://`, `git://`,
+  `ssh://`, `git@host:repo`, anything with `://`, with `--checksum` or in the JSON form) or a source
+  made of a variable (a build argument can make it a URL). Download it in a `RUN` step instead
+  (`RUN curl -fsSLo <file> <url>`), which runs on the build's own network under the environment's
+  egress rules, and `COPY` a file of the tree. `ADD` of the tree's files and archives and of a
+  heredoc stays. A custom frontend (`# syntax=` other than `docker/dockerfile`) can fetch anything
+  the same way, so it's refused too. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
 - **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
   `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
   the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
@@ -1197,6 +1216,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     `/__roll/pass` sends only to the preview's own hosts and sets nothing for a grant that doesn't
     hold: a link's or share link's token goes on to the next host, a ticket back. A visitor's link
     and share tokens come off the URL before the app sees it.
+    A grant in a URL (`/__roll/pass`, `/__roll/visit`, `?roll_access=`, `?roll_share=`) becomes a
+    cookie only on a top-level navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest:
+    document`): any other page can put such a URL in an `<img>` and plant its owner's link in a
+    reviewer's browser. Anything else is a 403 (`no-store`, `no-referrer`) that sets nothing and
+    leaves a ticket unused. Browsers send Fetch Metadata over HTTPS, so there a request without it
+    is refused too; on plain HTTP (local development) one without any goes on. roll previews'
+    gate takes the same rule.
     A ticket is bound to no browser, as on roll previews' runtime (#1451): a member who reads their
     own ticket off the redirect can plant their identity in another browser within its minute (login
     CSRF).
@@ -1755,7 +1781,8 @@ sign-in, `?roll_share=<token>` is asked of previews, and a live link sets a host
 `roll_share_<env>` cookie that lasts as long as the link, then sends the visitor on without the
 token. Every later request asks previews again, so a revoked link stops at once; the cookie is
 taken out before the app sees it, and the guest is no visitor session (`…/visitors` and its
-sign-out stay about people). A link that takes notes gets its guest the button, posting from the
+sign-out stay about people). A person signed in to the environment stays themselves: their session
+is read before a share link's cookie, which then goes nowhere. A link that takes notes gets its guest the button, posting from the
 page (`POST /__roll/notes`: JSON from the environment's own origin, 64 KiB at most) and listing
 only that link's notes; the guest's script isn't told where roll is.
 
@@ -3259,10 +3286,20 @@ to the repository is not necessarily someone who manages the environment.
   environment's allow, and a limit in the file never lets in what the environment denies.
 - Headers are added after the environment's and never over a header the environment set.
 - The rate limit is the lower of the two, and so is the burst.
+- On a private environment (a fork's preview) the file never reaches its grants. Its firewall
+  rules never judge `/__roll/…` and never see the link's, a share link's, a ticket's or a
+  webhook's query parameter, roll's cookies or `x-roll-*`. Its headers never go on an answer
+  roll gives itself (the gate's redirects, 401s and pages, `/__roll/…`), which carry
+  `Referrer-Policy: no-referrer`. No answer of a private environment's carries `NEL`,
+  `Report-To` or a `Reporting-Endpoints` other than roll's. On any environment, roll's own
+  answers never take the file's `Refresh`, `Referrer-Policy`, `Location`, reporting headers or
+  `Content-Security-Policy`.
 
 The environment's settings stay its own (Settings, `roll apps env`, the API).
 `api.rs::a_trees_edge_settings_only_tighten_its_environment` covers a deny past an allow, the
-environment's header winning, the lower limit holding, and an `allow` refused.
+environment's header winning, the lower limit holding, and an `allow` refused;
+`api.rs::a_forks_tree_cant_read_a_private_previews_grants` covers a fork's file on a private
+preview.
 
 ## Comparing two environments
 
@@ -4016,8 +4053,8 @@ The plan's `otel` says which agent was added. It starts only while the environme
 on: `NODE_OPTIONS=--require …/register.js`, the agent's `sitecustomize` directory first on
 `PYTHONPATH`, or `JAVA_TOOL_OPTIONS=-javaagent:…`, each joined to the app's own value. Off, the
 image just carries the agent. Java, Scala and Clojure get OpenTelemetry's Java agent (2.33.1),
-which the Dockerfile fetches from Maven Central with `ADD --checksum=sha256:…` (checked in a real build: BuildKit refuses
-any other bytes) into the image that runs. .NET 8 and later get OpenTelemetry's .NET automatic
+which a stage of its own downloads from Maven Central with `curl` and checks against its
+SHA-256 (never `ADD <url>`: see "Fetched by the build"), and the image that runs copies it. .NET 8 and later get OpenTelemetry's .NET automatic
 instrumentation (1.19.1): a stage of its own downloads the release's glibc zip for the build's
 architecture, checks it against its SHA-256 and unpacks it, and the image that runs copies it to
 `/opt/roll-otel/dotnet` (16 MB once the debug symbols are dropped). While traces are on it
@@ -5532,6 +5569,12 @@ and a host firewall can drop every packet from a container to the host (ai-serve
   32 MiB and 64 processes, and it restarts with the daemon.
 - **Narrower than before.** A container reaches only the ports its project's links name, not
   the rest of the host. Removing the network removes its relays.
+- **Only roll's own ports.** Only URLs roll writes are rewritten this way (links, roll's own
+  listener URLs, roll secrets' links), never a variable a tenant set. A port is served only when
+  one of rolld's listeners answers it on loopback (`Docker::with_link_ports`); anything else is
+  refused with a warning naming the port. A relay is made only for a port that is served, so a
+  variable naming `roll-link-22:22` makes none. `api.rs::a_data_copy_runs_postgres_tools_…`
+  checks a copy leaves no socket for a loopback port a variable names.
 - **Where it's off.** With a remote Docker daemon, on macOS (Docker Desktop's
   `host.docker.internal` reaches the host's loopback itself), or with
   `ROLL_APPS_LINK_RELAY=0`, URLs are rewritten to `host.docker.internal` as before. Deployments

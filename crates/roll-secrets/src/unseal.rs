@@ -9,9 +9,12 @@
 //! - A share of another split resets the progress, and so does a combination that fails (shares
 //!   that don't belong together, or a key that isn't the store's): holders start over.
 //! - The combined key must be the one `ROLL_SECRET_KEY_SEALED` names ([`Sealed::check`]), and the
-//!   store's: [`check_key`] compares it with the key id recorded the last time roll secrets
-//!   opened ([`record_key`]), else with the projects' data keys. A new store has nothing to
-//!   compare with, so there the name is the only check, and a setting without one unseals nothing.
+//!   store's: [`check_key`] compares its 128-bit check with the one recorded the last time roll
+//!   secrets opened ([`record_key`]), else opens a project's data key with it. A 48-bit key id
+//!   alone (a store that hasn't opened since checks were recorded, or customer-wrapped data keys)
+//!   proves nothing: shares can be forged for another key with the same id. A store with nothing
+//!   else to compare with takes only the setting's check, and a setting without one unseals nothing
+//!   there.
 
 use crate::crypto::Keyring;
 use crate::{Result, kms};
@@ -34,6 +37,7 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS deployment_key (
     id INTEGER PRIMARY KEY,
     kek_id TEXT NOT NULL,
+    key_check TEXT,
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS unseal_failures (
@@ -42,6 +46,13 @@ CREATE TABLE IF NOT EXISTS unseal_failures (
 );
 CREATE INDEX IF NOT EXISTS unseal_failures_set ON unseal_failures (set_id, at);
 ";
+
+/// The tables, and the key's check on a store from before it was recorded.
+pub(crate) fn ensure_schema(db: &Db) -> Result<()> {
+    db.ensure_schema(SCHEMA)?;
+    db.add_column("deployment_key", "key_check", "TEXT")?;
+    Ok(())
+}
 
 /// How long a share given waits for the rest.
 pub const SHARE_TTL: Duration = Duration::from_secs(600);
@@ -104,35 +115,46 @@ impl Sealed {
 /// What the store says of a deployment key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyCheck {
-    /// It's the key recorded, or it opens a project's data key.
+    /// It's the key recorded (by its 128-bit check), or it opens a project's data key.
     Matches,
+    /// Only a 48-bit id matches (the one recorded before checks were, or a customer-wrapped data
+    /// key's), and nothing here opens with it: another key with that id can be found.
+    IdOnly,
     /// Nothing to compare with yet (a new store).
     Unknown,
     Wrong,
 }
 
-/// Whether `keys` is this store's deployment key: the id recorded by [`record_key`] (the current
-/// key's, or the previous one's during a rotation), else a project's data key opening with it.
+/// Whether `keys` is this store's deployment key: the check recorded by [`record_key`] (the
+/// current key's, or the previous one's during a rotation), else a project's data key opening
+/// with it. Ids only say [`KeyCheck::IdOnly`].
 pub fn check_key(db: &Db, keys: &Keyring) -> Result<KeyCheck> {
-    let recorded: Option<String> = db.read(|c| c.query_row("SELECT kek_id FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional())?;
-    if recorded.as_deref().is_some_and(|r| r == keys.current_id() || Some(r) == keys.previous_id()) {
+    let ours = |x: &str, current: &str, previous: Option<&str>| x == current || Some(x) == previous;
+    let recorded: Option<(String, Option<String>)> = db.read(|c| c.query_row("SELECT kek_id, key_check FROM deployment_key WHERE id = 1", (), |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+    let recorded_check = recorded.as_ref().and_then(|(_, check)| check.as_deref());
+    if recorded_check.is_some_and(|c| ours(c, keys.current_check(), keys.previous_check())) {
         return Ok(KeyCheck::Matches);
     }
-    let rows = db.read(|c| c.query("SELECT project_id, dek FROM projects LIMIT 100", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
-    let opens = |(p, d): &(String, String)| match kms::sealed_by(d) {
-        Some(id) => id == keys.current_id() || Some(id.as_str()) == keys.previous_id(),
-        None => keys.open_dek(p, d).is_ok(),
-    };
-    Ok(match (rows.iter().any(opens), recorded.is_none() && rows.is_empty()) {
-        (true, _) => KeyCheck::Matches,
-        (false, true) => KeyCheck::Unknown,
-        (false, false) => KeyCheck::Wrong,
-    })
+    let sealed = db.read(|c| c.query("SELECT project_id, dek FROM projects WHERE dek LIKE 'v1:%' LIMIT 100", (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
+    if sealed.iter().any(|(p, d)| keys.open_dek(p, d).is_ok()) {
+        return Ok(KeyCheck::Matches);
+    }
+    if recorded_check.is_some() || !sealed.is_empty() {
+        return Ok(KeyCheck::Wrong);
+    }
+    // Only ids are left: the one recorded, and the one customer-wrapped data keys carry.
+    let wrapped = db.read(|c| c.query("SELECT dek FROM projects WHERE dek NOT LIKE 'v1:%' LIMIT 100", (), |r| r.get::<_, String>(0)))?;
+    let mut ids = recorded.map(|(id, _)| id).into_iter().chain(wrapped.iter().filter_map(|d| kms::sealed_by(d))).peekable();
+    if ids.peek().is_none() {
+        return Ok(KeyCheck::Unknown);
+    }
+    Ok(if ids.any(|id| ours(&id, keys.current_id(), keys.previous_id())) { KeyCheck::IdOnly } else { KeyCheck::Wrong })
 }
 
-/// Record the deployment key's id when it's the store's (or the store is new), so a sealed start
-/// can tell the right key from a wrong one before anything opens. A key that opens nothing here
-/// isn't recorded over the store's.
+/// Record the deployment key's id and check when it's the store's (or the store is new), so a
+/// sealed start can tell the right key from a wrong one before anything opens. A key that opens
+/// nothing here isn't recorded over the store's. One whose id alone matches is: it was given
+/// directly, or by a sealed start whose setting names it.
 pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<()> {
     if check_key(db, keys)? == KeyCheck::Wrong {
         tracing::warn!(key = keys.current_id(), "roll secrets: this deployment key opens none of the store's data keys (a wrong ROLL_SECRET_KEY?)");
@@ -141,8 +163,9 @@ pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<()> {
     let now = db.now_ms()?;
     db.write(|c| {
         c.execute(
-            "INSERT INTO deployment_key (id, kek_id, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET kek_id = excluded.kek_id, updated_at = excluded.updated_at WHERE deployment_key.kek_id <> excluded.kek_id",
-            code_sql::params![keys.current_id(), now],
+            "INSERT INTO deployment_key (id, kek_id, key_check, updated_at) VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET kek_id = excluded.kek_id, key_check = excluded.key_check, updated_at = excluded.updated_at
+             WHERE deployment_key.kek_id <> excluded.kek_id OR deployment_key.key_check IS NULL OR deployment_key.key_check <> excluded.key_check",
+            code_sql::params![keys.current_id(), keys.current_check(), now],
         )
     })?;
     Ok(())
@@ -187,7 +210,7 @@ impl Unsealer {
     /// key arrives.
     pub fn new(sealed: Sealed, db: Db) -> Result<(Arc<Unsealer>, tokio::sync::oneshot::Receiver<Zeroizing<String>>)> {
         db.ensure_schema(crate::SCHEMA)?;
-        db.ensure_schema(SCHEMA)?;
+        ensure_schema(&db)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         Ok((Arc::new(Unsealer { sealed, db, progress: Mutex::default(), key: Mutex::new(Some(tx)) }), rx))
     }
@@ -339,7 +362,14 @@ impl Unsealer {
                 self.reset("a new store, and ROLL_SECRET_KEY_SEALED doesn't name the key");
                 return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::CONFLICT, "this store has nothing to check the key against yet, and ROLL_SECRET_KEY_SEALED doesn't name it: start this node with the `<set id>:<threshold>:<key check>` that roll secrets key split prints. Every share was dropped".into());
             }
+            // Only a 48-bit id says it's the store's, and nothing here opens with it: shares for
+            // another key with that id can be made. Not counted, as above.
+            Ok(KeyCheck::IdOnly) if self.sealed.check.is_none() => {
+                self.reset("the store recorded only its key's id, and ROLL_SECRET_KEY_SEALED doesn't name the key");
+                return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::CONFLICT, "this store recorded only its deployment key's id, which shares forged for another key can match, and has no data key to open with it, so ROLL_SECRET_KEY_SEALED must name the key: start this node with `<set id>:<threshold>:<key check>` (roll secrets key combine | roll secrets key split prints it, on a machine where the holders combine the key), or once with ROLL_SECRET_KEY, which records the key's check. Every share was dropped".into());
+            }
             Ok(KeyCheck::Unknown) => tracing::info!("roll secrets: unsealed with the key ROLL_SECRET_KEY_SEALED names (a new store)"),
+            Ok(KeyCheck::IdOnly) => tracing::info!("roll secrets: unsealed with the key ROLL_SECRET_KEY_SEALED names (the store recorded only its id)"),
             Ok(KeyCheck::Matches) if self.sealed.check.is_none() => {
                 let named = format!("{}:{}:{check}", Sealed::set_hex(&self.sealed.set), self.sealed.threshold);
                 tracing::warn!(roll_secret_key_sealed = %named, "roll secrets: unsealed; ROLL_SECRET_KEY_SEALED doesn't name the key: set it to this value, which does (it reveals nothing of the key)");
@@ -474,7 +504,10 @@ mod tests {
 
     /// A new store has nothing to check a key against: shares forged for another key are refused
     /// for not being the key ROLL_SECRET_KEY_SEALED names, and without the key named (its form from
-    /// before splits printed it) no key unseals it; the named key's own shares do.
+    /// before splits printed it) no key unseals it; the named key's own shares do. A store that has
+    /// opened recorded its key's check: shares forged for a key with the store's 48-bit id don't
+    /// unseal it, whatever the setting's form, and with only that id recorded (and nothing to
+    /// open) the unnamed setting unseals nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forged_split_doesnt_choose_a_new_stores_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -490,12 +523,31 @@ mod tests {
         assert_eq!((status, &body["sealed"], &body["have"]), (409, &json!(true), &json!(0)), "{body}");
 
         let named = Sealed::parse(&format!("{}:2:{}", Sealed::set_hex(&unnamed.set), roll_keyshares::deployment_key_check(KEY))).unwrap();
-        let (u, key) = Unsealer::new(named, db).unwrap();
+        let (u, key) = Unsealer::new(named, db.clone()).unwrap();
         post(&u, [10, 0, 3, 2], &forged[0]).await;
         let (status, body) = post(&u, [10, 0, 3, 2], &forged[1]).await;
         assert_eq!((status, &body["sealed"], &body["have"]), (400, &json!(true), &json!(0)), "{body}");
         post(&u, [10, 0, 3, 2], &mine[1]).await;
         assert_eq!(post(&u, [10, 0, 3, 2], &mine[0]).await, (200, json!({ "sealed": false, "have": 2, "need": 2 })));
+        assert_eq!(key.await.unwrap().as_str(), KEY);
+
+        // The forged key's id recorded as the store's: a 48-bit collision, which can be searched for.
+        let colliding = Keyring::new(OTHER, None).unwrap().current_id().to_string();
+        let record = |check: Option<String>| {
+            db.write(|c| c.execute("INSERT INTO deployment_key (id, kek_id, key_check, updated_at) VALUES (1, ?, ?, 0) ON CONFLICT (id) DO UPDATE SET kek_id = excluded.kek_id, key_check = excluded.key_check", code_sql::params![colliding, check])).unwrap();
+        };
+        record(None);
+        let (u, _) = Unsealer::new(unnamed, db.clone()).unwrap();
+        post(&u, [10, 0, 3, 3], &forged[0]).await;
+        let (status, body) = post(&u, [10, 0, 3, 3], &forged[1]).await;
+        assert_eq!((status, &body["sealed"]), (409, &json!(true)), "only an id recorded: {body}");
+        record(Some(roll_keyshares::deployment_key_check(KEY)));
+        let (u, key) = Unsealer::new(unnamed, db).unwrap();
+        post(&u, [10, 0, 3, 4], &forged[0]).await;
+        let (status, body) = post(&u, [10, 0, 3, 4], &forged[1]).await;
+        assert_eq!((status, &body["sealed"]), (400, &json!(true)), "the recorded check: {body}");
+        post(&u, [10, 0, 3, 4], &mine[2]).await;
+        assert_eq!(post(&u, [10, 0, 3, 4], &mine[0]).await.1["sealed"], false);
         assert_eq!(key.await.unwrap().as_str(), KEY);
     }
 }

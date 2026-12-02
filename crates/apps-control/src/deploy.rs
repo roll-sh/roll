@@ -2032,8 +2032,17 @@ impl Apps {
             log.line(format!("the repo expects variables this environment doesn't set: {} (its example file names them)", unset.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
         }
         // The images it builds on, to watch for their fixes (`watch_bases`).
-        let base_text = if plan.provider == apps_build::Provider::Dockerfile { std::fs::read_to_string(context.join(&dockerfile)).unwrap_or_default() } else { plan.dockerfile.clone() };
+        // The text the builder reads (a Dockerfile that isn't UTF-8 is still read, never skipped).
+        let base_text = if plan.provider == apps_build::Provider::Dockerfile { String::from_utf8_lossy(&std::fs::read(context.join(&dockerfile))?).into_owned() } else { plan.dockerfile.clone() };
         let bases = apps_build::base_images(&base_text);
+        // Every image it pulls, from a public registry and never another service's build: a
+        // build without `--pull` takes a local tag first. (`FROM $ARG` is only known as it runs.)
+        for image in apps_build::build_images(&base_text) {
+            apps_build::check_base("the build's base image", &image).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        // Nothing BuildKit would fetch itself, from the build server's network: an `ADD <url>`, a
+        // custom frontend. On every builder.
+        apps_build::check_fetches(&base_text).map_err(|e| anyhow::anyhow!("{e}"))?;
         if plan.provider == apps_build::Provider::Dockerfile {
             build_env.extend(commit);
         }
