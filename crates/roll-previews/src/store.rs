@@ -457,6 +457,16 @@ CREATE TABLE IF NOT EXISTS own_notes (
 -- A note's draft from a team reviewer's page (`POST /__roll/draft`): what they wrote and where,
 -- sealed, kept under a token for roll's window to read and post. The note it became claims it
 -- (`note_id`), which empties `sealed`: the row then only says it was posted, until it ends.
+-- What a preview's pages sent roll to keep for a note (`/__roll/screen`, `/__roll/recording`,
+-- `/__roll/requests`, `/__roll/draft`), each counted against who sent it (`counted`: `share:<id>`
+-- for a share link's guests, all of them; `visit:<hash>` for one visit of the team's): at most
+-- `notes::UPLOADS_PER_HOUR` an hour each, taken before it's read.
+CREATE TABLE IF NOT EXISTS page_uploads (
+    preview_id TEXT NOT NULL,
+    counted TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS page_uploads_counted ON page_uploads (preview_id, counted, at);
 CREATE TABLE IF NOT EXISTS note_drafts (
     preview_id TEXT NOT NULL,
     token TEXT NOT NULL,
@@ -1185,6 +1195,14 @@ impl Store {
         // isn't a PNG.
         if !db.has_column("note_crops", "own")? {
             db.add_column("note_crops", "own", "TEXT")?;
+        }
+        // Whose visit's page sent what waits for a note (`visit:<hash>`: [`Store::take_upload`]'s
+        // key, never anything of the person): the waiting rows are capped per visitor, so nobody
+        // pushes out another reviewer's before their note claims it. A row from before has none.
+        for table in ["own_screens", "note_requests", "note_recordings", "note_drafts"] {
+            if !db.has_column(table, "visitor")? {
+                db.add_column(table, "visitor", "TEXT NOT NULL DEFAULT ''")?;
+            }
         }
         if !db.has_column("note_crops", "mime")? {
             db.add_column("note_crops", "mime", "TEXT")?;
@@ -1931,7 +1949,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "own_notes", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -4127,18 +4145,18 @@ impl Store {
     // ── own_screens: a reviewer's picture of their own tab, waiting for its note ──
 
     /// Keep a picture a reviewer took (checked: [`crate::notes::screen_ok`]) until their note
-    /// claims it, at most [`SCREEN_WAITS_MS`], at most [`SCREENS_WAITING`] per owner. Its token.
-    pub fn keep_screen(&self, id: &str, owner: &str, image: &[u8], mime: &str) -> Result<String> {
+    /// claims it, at most [`SCREEN_WAITS_MS`], at most [`SCREENS_WAITING`] per visitor. Its token.
+    pub fn keep_screen(&self, id: &str, owner: &str, visitor: &str, image: &[u8], mime: &str) -> Result<String> {
         use base64::Engine as _;
         let now = self.now_ms()?;
         let token = format!("rsc_{}", new_token());
         let b64 = base64::engine::general_purpose::STANDARD.encode(image);
         self.db.write(|c| {
             c.execute("DELETE FROM own_screens WHERE at <= ?", [now - SCREEN_WAITS_MS])?;
-            c.execute("INSERT INTO own_screens (preview_id, token, owner, image, mime, at) VALUES (?, ?, ?, ?, ?, ?)", params![id, token, owner, b64, mime, now])?;
+            c.execute("INSERT INTO own_screens (preview_id, token, owner, visitor, image, mime, at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, visitor, b64, mime, now])?;
             c.execute(
-                "DELETE FROM own_screens WHERE preview_id = ? AND owner = ? AND token NOT IN (SELECT token FROM own_screens WHERE preview_id = ? AND owner = ? ORDER BY at DESC, token LIMIT ?)",
-                params![id, owner, id, owner, SCREENS_WAITING as i64],
+                "DELETE FROM own_screens WHERE preview_id = ? AND visitor = ? AND token NOT IN (SELECT token FROM own_screens WHERE preview_id = ? AND visitor = ? ORDER BY at DESC, token LIMIT ?)",
+                params![id, visitor, id, visitor, SCREENS_WAITING as i64],
             )?;
             Ok::<_, Error>(())
         })?;
@@ -4161,17 +4179,17 @@ impl Store {
 
     /// Keep a visitor's own request lines (masked already) until their note claims them, as
     /// long as a picture waits ([`SCREEN_WAITS_MS`]), at most [`SCREENS_WAITING`] waiting per
-    /// owner. Their token.
-    pub fn keep_requests(&self, id: &str, owner: &str, lines: &[crate::RequestLine]) -> Result<String> {
+    /// visitor. Their token.
+    pub fn keep_requests(&self, id: &str, owner: &str, visitor: &str, lines: &[crate::RequestLine]) -> Result<String> {
         let now = self.now_ms()?;
         let token = format!("rrq_{}", new_token());
         let json = serde_json::to_string(lines).map_err(|e| Error::Internal(e.to_string()))?;
         self.db.write(|c| {
             c.execute("DELETE FROM note_requests WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
-            c.execute("INSERT INTO note_requests (preview_id, token, owner, lines, at) VALUES (?, ?, ?, ?, ?)", params![id, token, owner, json, now])?;
+            c.execute("INSERT INTO note_requests (preview_id, token, owner, visitor, lines, at) VALUES (?, ?, ?, ?, ?, ?)", params![id, token, owner, visitor, json, now])?;
             c.execute(
-                "DELETE FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
-                params![id, owner, id, owner, SCREENS_WAITING as i64],
+                "DELETE FROM note_requests WHERE preview_id = ? AND visitor = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_requests WHERE preview_id = ? AND visitor = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, visitor, id, visitor, SCREENS_WAITING as i64],
             )?;
             Ok::<_, Error>(())
         })?;
@@ -4218,19 +4236,19 @@ impl Store {
     /// Keep a recording (cleaned: [`crate::recording::clean`]) a visitor's page sent through
     /// `service`, sealed with the deployment key and bound to its preview and row, until their
     /// note claims it: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
-    /// [`crate::recording::WAITING`] waiting per owner. Its token, or `None` without the key
+    /// [`crate::recording::WAITING`] waiting per visitor. Its token, or `None` without the key
     /// (nothing is kept in the clear).
-    pub fn keep_recording(&self, id: &str, owner: &str, service: &str, json: &str) -> Result<Option<String>> {
+    pub fn keep_recording(&self, id: &str, owner: &str, visitor: &str, service: &str, json: &str) -> Result<Option<String>> {
         let Some(sealer) = self.sealer.get() else { return Ok(None) };
         let now = self.now_ms()?;
         let token = format!("rrc_{}", new_token());
         let sealed = sealer.seal(&recording_aad(id, &token), &crate::recording::pack(json));
         self.db.write(|c| {
             c.execute("DELETE FROM note_recordings WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
-            c.execute("INSERT INTO note_recordings (preview_id, token, owner, service, size, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, service, json.len() as i64, sealed, now])?;
+            c.execute("INSERT INTO note_recordings (preview_id, token, owner, visitor, service, size, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, visitor, service, json.len() as i64, sealed, now])?;
             c.execute(
-                "DELETE FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
-                params![id, owner, id, owner, crate::recording::WAITING as i64],
+                "DELETE FROM note_recordings WHERE preview_id = ? AND visitor = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ? AND visitor = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, visitor, id, visitor, crate::recording::WAITING as i64],
             )?;
             Ok::<_, Error>(())
         })?;
@@ -4280,9 +4298,9 @@ impl Store {
     /// Keep a note's draft (bounded: [`crate::notes::Draft::read`]) a team reviewer's page sent,
     /// sealed with the deployment key and bound to its preview and row, for roll's window to
     /// read and post: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
-    /// [`crate::notes::DRAFTS_WAITING`] waiting per preview. Its token, or `None` without the
+    /// [`crate::notes::DRAFTS_WAITING`] waiting per visitor. Its token, or `None` without the
     /// key (nothing is kept in the clear).
-    pub fn keep_draft(&self, id: &str, draft: &crate::notes::Draft) -> Result<Option<String>> {
+    pub fn keep_draft(&self, id: &str, visitor: &str, draft: &crate::notes::Draft) -> Result<Option<String>> {
         let Some(sealer) = self.sealer.get() else { return Ok(None) };
         let now = self.now_ms()?;
         let token = format!("rdr_{}", new_token());
@@ -4290,10 +4308,10 @@ impl Store {
         let sealed = sealer.seal(&draft_aad(id, &token), &json);
         self.db.write(|c| {
             c.execute("DELETE FROM note_drafts WHERE at <= ?", [now - SCREEN_WAITS_MS])?;
-            c.execute("INSERT INTO note_drafts (preview_id, token, sealed, at) VALUES (?, ?, ?, ?)", params![id, token, sealed, now])?;
+            c.execute("INSERT INTO note_drafts (preview_id, token, visitor, sealed, at) VALUES (?, ?, ?, ?, ?)", params![id, token, visitor, sealed, now])?;
             c.execute(
-                "DELETE FROM note_drafts WHERE preview_id = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_drafts WHERE preview_id = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
-                params![id, id, crate::notes::DRAFTS_WAITING as i64],
+                "DELETE FROM note_drafts WHERE preview_id = ? AND visitor = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_drafts WHERE preview_id = ? AND visitor = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, visitor, id, visitor, crate::notes::DRAFTS_WAITING as i64],
             )?;
             Ok::<_, Error>(())
         })?;
@@ -4663,6 +4681,22 @@ impl Store {
 
     /// A place in share link `share`'s hour of guest notes (at most `per_hour`), counted and taken
     /// in one write: its id until the note's review is known ([`Store::fill_guest_slot`]).
+    /// One of `counted`'s uploads from a page of `id` ([`crate::notes::UPLOADS_PER_HOUR`] an hour:
+    /// `share:<id>` for a share link's guests, `visit:<hash>` for a visit), counted and kept in one
+    /// write, so two at once can't both take the last. Whether it may go on.
+    pub fn take_upload(&self, id: &str, counted: &str, per_hour: usize) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            c.execute("DELETE FROM page_uploads WHERE at <= ?", [now - 3_600_000])?;
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM page_uploads WHERE preview_id = ? AND counted = ? AND at > ?", params![id, counted, now - 3_600_000], |r| r.get(0))?;
+            if n as usize >= per_hour {
+                return Ok::<_, Error>(false);
+            }
+            c.execute("INSERT INTO page_uploads (preview_id, counted, at) VALUES (?, ?, ?)", params![id, counted, now])?;
+            Ok(true)
+        })
+    }
+
     pub fn take_guest_slot(&self, id: &str, share: &str, per_hour: usize) -> Result<Option<String>> {
         let now = self.now_ms()?;
         let slot = format!("slot_{}", &new_token()[..12]);
