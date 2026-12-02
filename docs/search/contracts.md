@@ -1819,6 +1819,7 @@ pub fn cluster::rest_router(Arc<Control>) -> axum::Router;   // the ES REST API 
 pub fn cluster::internal_router(Arc<Control>, Arc<Cluster>) -> axum::Router;   // /internal/search/rest/…, signed hops only (require_signed: 401 otherwise)
 pub async fn cluster::serve_front(TcpListener, Arc<Control>, &ListenOptions, Shutdown) -> anyhow::Result<()>;   // a fleet node's REST port on
                                        // http::serve_with (the node listener's limits; HTTP/2 carries gRPC only): PROXY header
+                                       // bodies <= 4 MiB kept to resend come out of cluster::REPLAY_BUDGET (16 MiB a node), else streamed once;
                                        // and trusted header decide ConnectInfo, which a forward carries signed (x-roll-code-client)
 pub fn cluster::origin_of(&Extensions) -> Origin;   // Forwarded.client (INTERNAL_CLIENT: roll's own), else ConnectInfo, else Unknown
 // /v1/search/clusters/{id}/… runs on the cluster's owner (cluster::on_owner); idle leases of unloaded clusters are given up.
