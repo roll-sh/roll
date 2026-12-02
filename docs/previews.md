@@ -1281,7 +1281,10 @@ thirty-fourth review found them in the clear.
     under which a forced row security policy could hide rows from both the rewrite and its count.
     A database that sets a role for every session is refused outright, the setting named: the
     `VACUUM FULL` after the rewrite runs in a session of its own (it can't follow a `SET ROLE` in
-    one statement), as that role, and skips a table the role doesn't own. Only tables are masked:
+    one statement), as that role, and skips a table the role doesn't own. Every other statement
+    previews sends as the superuser (masking's own, and its reads of the parent's columns, its
+    schema and a branch's locks) starts with pg-control's `roles::NO_TRIGGERS`, the same guard
+    for the session (and pg-control's take-back resets such a setting). Only tables are masked:
     a view named in a table's place (the `UPDATE` would reach the table under it, triggers on),
     a materialized view, or a foreign table among a masked table's partitions is refused, named.
     And a table whose CHECK, exclusion constraint, index expression or predicate, partition key,

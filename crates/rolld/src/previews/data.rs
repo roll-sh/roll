@@ -1,6 +1,7 @@
 //! One branch adapter per data product, over this node's API.
 
 use super::*;
+use pg_control::roles::NO_TRIGGERS;
 use async_trait::async_trait;
 use reqwest::Method;
 use roll_previews::Kind;
@@ -89,7 +90,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": LOCKS_SQL })).await?;
+        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("{NO_TRIGGERS}{LOCKS_SQL}") })).await?;
         let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
         Ok(rows.iter().filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string()))).take(200).collect())
     }
@@ -201,9 +202,14 @@ impl Brancher for Postgres {
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
         let query = format!("/v1/endpoints/{}/query", seg(&ep));
-        self.0.post(&query, json!({ "sql": plan.update })).await?;
+        // Each statement as the superuser ([`NO_TRIGGERS`]), but for `VACUUM`, which can't follow
+        // another statement in one query (the plan refuses a database that sets a role, so it too
+        // runs as the superuser). The plan keeps its own guard, and switches
+        // `session_replication_role` for its transaction (`SET LOCAL`, over this session's).
+        self.0.post(&query, json!({ "sql": format!("{NO_TRIGGERS}{}", plan.update) })).await?;
         for v in &plan.after {
-            self.0.post(&query, json!({ "sql": v })).await?;
+            let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
+            self.0.post(&query, json!({ "sql": sql })).await?;
         }
         Ok(())
     }
@@ -305,10 +311,10 @@ impl Brancher for Postgres {
 /// What a Postgres branch's `kept` says: it has a role of its own (pg-control's `app_role`).
 const APP_ROLE: &str = r#"{"app_role":true}"#;
 
-/// [`COLUMNS_SQL`] for at most `max` columns, with only the catalog's names in reach and a 10 s
-/// statement timeout.
+/// [`COLUMNS_SQL`] for at most `max` columns, as the superuser ([`NO_TRIGGERS`]: only the
+/// catalog's names in reach, whatever role the database sets) and with a 10 s statement timeout.
 fn columns_sql(max: usize) -> String {
-    format!("SET search_path = pg_catalog, pg_temp; SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
+    format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
 }
 
 /// One row of [`COLUMNS_SQL`].
@@ -393,7 +399,7 @@ SELECT line FROM (
 ) x ORDER BY line";
 
 /// The granted locks other sessions hold on user tables, `(schema.table, mode)`.
-const LOCKS_SQL: &str = r"SET search_path = pg_catalog, pg_temp; SELECT format('%I.%I', n.nspname, c.relname), l.mode
+const LOCKS_SQL: &str = r"SELECT format('%I.%I', n.nspname, c.relname), l.mode
   FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE l.granted AND l.pid <> pg_backend_pid() AND c.relkind IN ('r', 'p', 'm')
     AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'";
@@ -1113,10 +1119,13 @@ fn branch_read_sql(sql: &str) -> String {
 
 /// One endpoint's schema lines (`SCHEMA_SQL`, which only deparses the catalog), with only the
 /// catalog's names in reach: logged in as its branch's own role when `own` (pg-control's
-/// `app_role`), else as the superuser.
+/// `app_role`), else as the superuser ([`NO_TRIGGERS`]).
 async fn pg_schema_lines(api: &Api, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
     let ep = ep.ok_or_else(|| anyhow::anyhow!("a Postgres branch without an endpoint"))?;
-    let sql = format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}");
+    let sql = match own {
+        true => format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"),
+        false => format!("{NO_TRIGGERS}{SCHEMA_SQL}"),
+    };
     let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql, "app_role": own })).await?;
     let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
     Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
@@ -2466,6 +2475,9 @@ mod tests {
         server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
         let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.expect_err("a role set for every session is refused"));
         assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
+        // Previews' superuser reads go back to the superuser too, and still answer.
+        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.hidden.email"));
+        pg.locks("proj", "br_planted").await.unwrap();
         assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
         su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
         pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.unwrap();
