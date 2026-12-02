@@ -201,6 +201,11 @@ pub struct Runtime {
     egress_making: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// What tells a preview's interception (rolld, from roll secrets), set once.
     intercepts: OnceLock<Arc<dyn crate::ports::Intercepts>>,
+    /// How `bypass_issuers`' keys are fetched (rolld's guarded client), set once; none: no token
+    /// opens anything.
+    oidc: OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
+    /// Their issuers' keys, cached by roll-oidc's rules. A token's verdict is never kept.
+    oidc_keys: Arc<roll_oidc::Keys>,
     /// Each preview's interception socket being served here: what it covers, and its listener.
     intercepting: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
     /// The latest requests to each preview's services through this node (newest last), at most
@@ -371,6 +376,8 @@ impl Runtime {
             browsers_building: tokio::sync::Mutex::new(()),
             egress_making: Mutex::new(HashMap::new()),
             intercepts: OnceLock::new(),
+            oidc: OnceLock::new(),
+            oidc_keys: Arc::default(),
             intercepting: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
             swaps: Mutex::new(HashMap::new()),
@@ -396,6 +403,12 @@ impl Runtime {
     /// What tells each preview's interception (docs/previews.md, "Keys a preview never holds").
     pub fn set_intercepts(&self, i: Arc<dyn crate::ports::Intercepts>) {
         let _ = self.intercepts.set(i);
+    }
+
+    /// How `bypass_issuers`' keys are fetched: rolld's guarded client (public addresses, no
+    /// redirects, bounded reads), as roll secrets' identities fetch theirs.
+    pub fn set_oidc_fetch(&self, f: Arc<dyn roll_oidc::Fetch + Send + Sync>) {
+        let _ = self.oidc.set(f);
     }
 
     /// Serve preview hosts on their preview's holder, and stop a preview's containers here when
@@ -1022,9 +1035,8 @@ impl Runtime {
             Ok(a) => a,
             Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
         };
-        let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if !self.bypassed(access.as_ref(), given).await {
-            return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass").into_response();
+        if !self.automation(preview, access.as_ref(), req.headers()).await {
+            return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass, or CI's OIDC token in x-roll-preview-oidc").into_response();
         }
         let query = req.uri().query().unwrap_or("").to_string();
         let param = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_decode(v));
@@ -1050,6 +1062,46 @@ impl Runtime {
             Err(_) => Vec::new(),
         };
         ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")], axum::Json(here)).into_response()
+    }
+
+    /// Whether a request is the project's automation: the bypass secret in [`BYPASS_HEADER`], or
+    /// CI's OIDC token in [`OIDC_HEADER`] that one of `bypass_issuers` takes. Never on a fork's
+    /// preview.
+    async fn automation(&self, preview: &str, access: Option<&crate::store::Access>, headers: &axum::http::HeaderMap) -> bool {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        if self.bypassed(access, header(BYPASS_HEADER)).await {
+            return true;
+        }
+        match (access, header(OIDC_HEADER)) {
+            (Some(access), Some(token)) => self.oidc_bypassed(preview, &access.project, token).await,
+            _ => false,
+        }
+    }
+
+    /// Whether `token` verifies through roll-oidc for one of `project`'s `bypass_issuers`, on
+    /// a trusted preview of it. Checked at every request: only issuers' keys are cached.
+    async fn oidc_bypassed(&self, preview: &str, project: &str, token: &str) -> bool {
+        let Some(fetch) = self.oidc.get().cloned() else { return false };
+        // Only an issuer the project names is ever fetched from, never one a token names.
+        let Some(iss) = roll_oidc::Jwt::parse(token).ok().and_then(|j| j.str("iss").map(|i| i.trim_end_matches('/').to_string())) else { return false };
+        let Ok(settings) = self.store.settings(project) else { return false };
+        let rules: Vec<_> = settings.bypass_issuers.into_iter().filter(|b| b.issuer == iss).collect();
+        if rules.is_empty() {
+            return false;
+        }
+        // A fork's code would get what's sent to it, as the bypass secret's rule has it.
+        let Ok(row) = self.store.row(preview) else { return false };
+        if !row.trusted || row.project_id != project {
+            return false;
+        }
+        let github = match (rules.iter().any(|b| b.subject.is_none()), self.engine()) {
+            (true, Ok(e)) => e.github_repo(&row.repo).await,
+            _ => None,
+        };
+        let Ok(now) = self.store.now_ms() else { return false };
+        let (keys, token) = (self.oidc_keys.clone(), token.to_string());
+        // A key fetch is blocking I/O (bounded by the guarded client).
+        tokio::task::spawn_blocking(move || crate::visit::oidc_admits(&rules, &keys, &*fetch, &token, github.as_deref(), now / 1000)).await.unwrap_or(false)
     }
 
     /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has
@@ -1084,10 +1136,9 @@ impl Runtime {
         if req.headers().get("service-worker").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"script")) && !self.store.row(preview).is_ok_and(|r| r.trusted) {
             return Some((StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")], "a private preview of code from outside the repo registers no service worker").into_response());
         }
-        // Automation (end-to-end tests in CI): the project's bypass secret in a header, for every
-        // request (no cookie, no redirect).
-        let given = req.headers().get(BYPASS_HEADER).and_then(|v| v.to_str().ok());
-        if self.bypassed(Some(&access), given).await {
+        // Automation (end-to-end tests in CI): the project's bypass secret, or CI's own OIDC
+        // token, in a header, for every request (no cookie, no redirect).
+        if self.automation(preview, Some(&access), req.headers()).await {
             return None;
         }
         // One of the preview's own services calling another (a page rendered on the server asking
@@ -1729,8 +1780,9 @@ impl Runtime {
         *req.uri_mut() = uri;
         *req.version_mut() = axum::http::Version::HTTP_11;
         strip_hop_by_hop(req.headers_mut(), upgrade);
-        // The service never sees the project's secret.
+        // The service never sees the project's secret, nor CI's token.
         req.headers_mut().remove(BYPASS_HEADER);
+        req.headers_mut().remove(OIDC_HEADER);
         req.headers_mut().remove(KEY_HEADER);
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
@@ -1800,6 +1852,7 @@ impl Runtime {
         strip_hop_by_hop(req.headers_mut(), false);
         req.headers_mut().remove(header::HOST);
         req.headers_mut().remove(BYPASS_HEADER);
+        req.headers_mut().remove(OIDC_HEADER);
         req.headers_mut().remove(KEY_HEADER);
         if let Some(h) = host {
             req.headers_mut().insert(HeaderName::from_static("x-forwarded-host"), h);
@@ -2314,6 +2367,11 @@ const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::settings::MAX_PAGES + 2
 
 /// The header automation sends a project's bypass secret in (docs/previews.md, "Safety").
 pub const BYPASS_HEADER: &str = "x-roll-preview-bypass";
+
+/// The header CI sends its own OIDC token in, for a project's `bypass_issuers`. Not
+/// `Authorization`: that one is the app's (a test signs in to it), and the gate takes its own
+/// header off every request before the app sees it.
+pub const OIDC_HEADER: &str = "x-roll-preview-oidc";
 
 /// The header a preview's own services send its key in (`ROLL_PREVIEW_KEY`) to reach each other
 /// through its gate (docs/previews.md, "Safety").

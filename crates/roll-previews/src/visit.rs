@@ -127,6 +127,28 @@ pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&En
     false
 }
 
+/// Whether CI's OIDC `token` is one of `rules` (a project's `bypass_issuers`) takes, on a
+/// preview whose repo mirrors `github` on GitHub: roll-oidc's one verifier (the signature against
+/// the issuer's keys, `iss` exactly, `aud`, `exp` and `nbf`), its shared-issuer rule asked again
+/// at every use (a rule never opens to every tenant of GitHub's), then the subject's pattern and
+/// the claim rules. Blocking: a key fetch goes through `fetch`.
+pub(crate) fn oidc_admits(rules: &[crate::settings::BypassIssuer], keys: &roll_oidc::Keys, fetch: &dyn roll_oidc::Fetch, token: &str, github: Option<&str>, now_s: i64) -> bool {
+    let Ok(jwt) = roll_oidc::Jwt::parse(token) else { return false };
+    rules.iter().any(|rule| {
+        let Some(subject) = rule.subject_for(github) else { return false };
+        if roll_oidc::check_identity(&rule.issuer, &subject, &rule.claims).is_err() {
+            return false;
+        }
+        if let Err(e) = keys.verify(Some(fetch), None, &jwt, &rule.issuer, &rule.audience, now_s) {
+            if !matches!(e, roll_oidc::Error::Invalid(_)) {
+                tracing::warn!(issuer = %rule.issuer, "a preview's bypass issuer's keys couldn't be had: {e}");
+            }
+            return false;
+        }
+        jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+    })
+}
+
 /// Share link `token` of `preview` was followed: who did isn't known (nobody signed in), only
 /// that it was, once a day.
 pub(crate) fn share_followed(store: &crate::store::Store, preview: &str, token: &str) {
@@ -275,6 +297,10 @@ mod tests {
         async fn forget(&self, _: &Preview, _: Option<&str>) {}
         fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
             None
+        }
+        /// acme/web mirrors GitHub's acme/web.
+        async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
+            Ok((repo == "acme/web").then(|| "acme/web".to_string()))
         }
     }
 
@@ -1033,5 +1059,143 @@ mod tests {
         let (status, r) = review(elsewhere, "/pricing", Some(other_s)).await;
         assert_eq!((status, r["pages"].clone()), (200, serde_json::json!([])), "{r}");
         assert_eq!(get(elsewhere, before, Some(other_s)).await.0, 404);
+    }
+
+    /// GitHub's issuer, served by a local JWKS server: what the guarded client would fetch, and
+    /// how often.
+    struct LocalIssuer {
+        addr: std::net::SocketAddr,
+        fetched: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl roll_oidc::Fetch for LocalIssuer {
+        fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            use std::io::{Read, Write};
+            self.fetched.lock().unwrap().push(url.to_string());
+            let path = url.strip_prefix(crate::settings::GITHUB_ACTIONS).ok_or_else(|| format!("{url} isn't an issuer this test serves"))?;
+            let mut s = std::net::TcpStream::connect(self.addr)?;
+            s.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())?;
+            let mut out = Vec::new();
+            s.take(limit as u64 + 4096).read_to_end(&mut out)?;
+            let at = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no answer")?;
+            Ok(out.split_off(at + 4))
+        }
+    }
+
+    /// CI opens a private preview with its own OIDC token (`bypass_issuers`): a token from the
+    /// configured issuer for the preview's own repo (the rule names none: the repo's GitHub
+    /// mirror) gets in, and the app never sees it; one for another repo, from another issuer,
+    /// signed by another key, expired, or on a fork's preview, gets the gate's 401. The
+    /// issuer's keys are fetched once (cached), the token checked every time; a rule open to
+    /// every repo of GitHub's isn't taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ci_opens_a_private_preview_with_its_oidc_token() {
+        use base64::Engine as _;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let gh = crate::settings::GITHUB_ACTIONS;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let rng = ring::rand::SystemRandom::new();
+        let key = || {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap()
+        };
+        let (github_key, other_key) = (key(), key());
+        let point = github_key.public_key().as_ref().to_vec();
+        let jwks = serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "gh", "use": "sig", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+        let discovery = serde_json::json!({ "issuer": gh, "jwks_uri": format!("{gh}/.well-known/jwks") }).to_string();
+        // The local JWKS server.
+        let served = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = Arc::new(LocalIssuer { addr: served.local_addr().unwrap(), fetched: Default::default() });
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in served.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = match head.split_whitespace().nth(1) {
+                    Some("/.well-known/openid-configuration") => &discovery,
+                    Some("/.well-known/jwks") => &jwks,
+                    _ => "{}",
+                };
+                let _ = s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let token = |signer: &EcdsaKeyPair, iss: &str, sub: &str, exp: i64| {
+            let head = b64(serde_json::json!({ "alg": "ES256", "kid": "gh", "typ": "JWT" }).to_string().as_bytes());
+            let claims = serde_json::json!({ "iss": iss, "aud": "roll-previews", "sub": sub, "repository": "acme/web", "iat": now - 10, "nbf": now - 10, "exp": exp });
+            let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
+            let sig = signer.sign(&rng, signed.as_bytes()).unwrap();
+            format!("{signed}.{}", b64(sig.as_ref()))
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+        let project = ws.create("usr_ada", "shop", "", None).unwrap().id;
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: project.clone(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: true,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        // GitHub's issuer, with no subject: the preview's own repo's jobs. One open to every
+        // repo of GitHub's isn't a rule roll takes.
+        let rule = |subject: Option<&str>| crate::settings::BypassIssuer { issuer: gh.into(), audience: "roll-previews".into(), subject: subject.map(String::from), claims: Default::default() };
+        assert!(Settings { bypass_issuers: vec![rule(Some("repo:*"))], ..Default::default() }.check().is_err());
+        store.put_settings(&project, &Settings { bypass_issuers: vec![rule(None)], ..Default::default() }).unwrap();
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        rt.attach(&engine);
+        rt.set_oidc_fetch(issuer.clone());
+        // The app: says whether it saw CI's token.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&row.id, "web", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let saw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase().contains(crate::runtime::OIDC_HEADER);
+                    let body = format!("service saw the token: {saw}");
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
+        let open = |token: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::get("/hello").header(header::HOST, "web-pr1-shop.preview.test").header(crate::runtime::OIDC_HEADER, token).body(axum::body::Body::empty()).unwrap();
+                let r = app.oneshot(req).await.unwrap();
+                let status = r.status().as_u16();
+                (status, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).to_string())
+            }
+        };
+        let ours = "repo:acme/web:environment:preview/pr-1";
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await, (200, "service saw the token: false".to_string()));
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 200, "again: the keys are cached, the token checked");
+        assert_eq!(open(token(&github_key, gh, "repo:acme/webshop:ref:refs/heads/main", now + 300)).await.0, 401, "another repo");
+        assert_eq!(open(token(&other_key, "https://gitlab.com", "project_path:acme/web:ref_type:branch:ref:main", now + 300)).await.0, 401, "another issuer");
+        assert_eq!(open(token(&other_key, gh, ours, now + 300)).await.0, 401, "another key");
+        assert_eq!(open(token(&github_key, gh, ours, now - 120)).await.0, 401, "expired");
+        assert_eq!(issuer.fetched.lock().unwrap().iter().filter(|u| u.ends_with("openid-configuration")).count(), 1, "{:?}", issuer.fetched.lock().unwrap());
+        // A fork's preview never opens to it, as it never does to the bypass secret.
+        store.update(&row.id, |r| r.trusted = false).unwrap();
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a fork's preview");
     }
 }

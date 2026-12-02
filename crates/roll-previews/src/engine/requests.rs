@@ -1268,6 +1268,11 @@ impl Engine {
         }
     }
 
+    /// The GitHub repository a preview's repo mirrors (`owner/name`), if it does.
+    pub async fn github_repo(&self, repo: &str) -> Option<String> {
+        self.source.github_repo(repo).await.ok().flatten()
+    }
+
     /// The notes on `path` a guest of share link `share` sees: only those left through it.
     pub async fn guest_notes_of(&self, id: &str, share: &str, path: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let mine = self.store.guest_note_ids(id, share)?;
