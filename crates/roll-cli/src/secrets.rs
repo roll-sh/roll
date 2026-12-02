@@ -782,8 +782,8 @@ pub enum Secrets {
         dry_run: bool,
     },
     /// Split the deployment key (`ROLL_SECRET_KEY`) or a backup's secret key into shares, any
-    /// threshold of which give it back, and combine them again. On this machine only: nothing
-    /// goes to roll.
+    /// threshold of which give it back, and combine them again; or wrap the deployment key with a
+    /// cloud KMS key. On this machine only: nothing goes to roll.
     #[command(subcommand)]
     Key(KeyCmd),
     /// Give a sealed node (`ROLL_SECRET_KEY_SEALED`) your share of the deployment key: read
@@ -2076,6 +2076,19 @@ pub enum KeyCmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Wrap the deployment key with a Google Cloud KMS key, bound to `roll=secrets`, and print
+    /// the value of `ROLL_SECRET_KEY_GCP_KMS` (no gcloud needed). Google's credentials as rolld
+    /// takes them: `GOOGLE_APPLICATION_CREDENTIALS` (a service account's key file), else the
+    /// metadata server on GCE/GKE. The key is read from `--file`, else stdin (asked for without
+    /// echo on a terminal).
+    Wrap {
+        /// The key: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>.
+        #[arg(long, value_name = "KEY_NAME")]
+        gcp: String,
+        /// A file holding the deployment key (`<home>/secrets.key`).
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2672,7 +2685,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
     }
     // So is a key's split.
     if let Secrets::Key(cmd) = cmd {
-        return key_shares(cmd);
+        return key_shares(cmd).await;
     }
     // A sealed node has no projects yet.
     if let Secrets::Unseal { status, nodes } = cmd {
@@ -5742,28 +5755,45 @@ fn random_value(n: usize) -> anyhow::Result<String> {
 }
 
 /// Write `text` to a new file only its owner can read (never over an existing one).
-/// `roll secrets key split` and `combine` (docs/secrets.md, "Splitting the deployment key"). A
-/// share or the key goes only to stdout or a 0600 file, never to stderr or roll.
-fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
+/// A key from `file`, else stdin (asked for without echo on a terminal).
+fn read_key(file: Option<&std::path::Path>, terminal: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let key = zeroize::Zeroizing::new(match file {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        None if terminal => read_hidden("Key: ")?,
+        None => {
+            let mut k = String::new();
+            std::io::stdin().read_to_string(&mut k)?;
+            k
+        }
+    });
+    // As rolld reads it: surrounding whitespace isn't part of the key.
+    let key = zeroize::Zeroizing::new(key.trim().to_string());
+    if key.len() < 32 {
+        bail!("the key is shorter than 32 characters: not a deployment key (ROLL_SECRET_KEY) or a backup's secret key");
+    }
+    Ok(key)
+}
+
+/// `roll secrets key split` and `combine` (docs/secrets.md, "Splitting the deployment key"), and
+/// `wrap` ("The deployment key from Google Cloud KMS"). A share or the key goes only to stdout or a
+/// 0600 file, never to stderr or roll.
+async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
     use roll_keyshares as keyshares;
     use std::io::IsTerminal as _;
     let terminal = std::io::stdin().is_terminal();
     match cmd {
+        KeyCmd::Wrap { gcp, file } => {
+            use roll_secrets_wrap::Wrapper as _;
+            roll_secrets_wrap::gcp::check_key_name(gcp.trim()).map_err(anyhow::Error::msg)?;
+            let key = read_key(file.as_deref(), terminal)?;
+            let wrapper = roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?;
+            let setting = wrapper.wrap(gcp.trim(), &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
+            println!("{setting}");
+            eprintln!("Set it as ROLL_SECRET_KEY_GCP_KMS (ROLL_SECRET_KEY_GCP_KMS_PREVIOUS for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"The deployment key from Google Cloud KMS\").");
+        }
         KeyCmd::Split { shares, threshold, file, out_dir } => {
-            let key = zeroize::Zeroizing::new(match &file {
-                Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-                None if terminal => read_hidden("Key: ")?,
-                None => {
-                    let mut k = String::new();
-                    std::io::stdin().read_to_string(&mut k)?;
-                    k
-                }
-            });
-            // As rolld reads it: surrounding whitespace isn't part of the key.
-            let key = key.trim();
-            if key.len() < 32 {
-                bail!("the key is shorter than 32 characters: not a deployment key (ROLL_SECRET_KEY) or a backup's secret key");
-            }
+            let key = read_key(file.as_deref(), terminal)?;
+            let key = key.as_str();
             let parts = keyshares::split(key.as_bytes(), shares, threshold)?;
             match out_dir {
                 Some(dir) => {

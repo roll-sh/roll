@@ -378,6 +378,9 @@ pub enum KeySource {
     Env,
     /// `ROLL_SECRET_KEY_KMS`: decrypted by AWS KMS at startup.
     Kms,
+    /// `ROLL_SECRET_KEY_GCP_KMS`: decrypted by Google Cloud KMS at startup.
+    #[serde(rename = "gcp-kms")]
+    GcpKms,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,
