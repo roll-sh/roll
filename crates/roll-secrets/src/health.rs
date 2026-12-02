@@ -67,6 +67,11 @@ pub enum Issue {
     /// required): a trusted reader's placeholder may ride in any header, one the host might echo,
     /// and an untrusted consumer's doesn't swap.
     Unplaced,
+    /// A Kubernetes cluster registered before namespace allowlists: any folder admin's link to it
+    /// may name any namespace, and make cluster-wide roles. Setting its namespaces (`PATCH
+    /// …/kubernetes/{id}`, a project admin's) ends it. `key` is the cluster's name, `environment`
+    /// and `path` empty.
+    KubernetesUnscoped,
     /// A sync or a workload identity whose maker is the operator account: made from an admin's
     /// session before makers were people, so it would act after they're demoted or can't sign
     /// in. Re-saving it from a person's session binds it to them. `key` is the sync's or the
@@ -251,6 +256,10 @@ impl Secrets {
         let floors = self.floors()?;
         out.extend(self.off_policy(project, caller, &floors, &envs)?);
         out.extend(self.public_repos_unrotated(project, caller, &floors)?);
+        for name in self.kubernetes_unscoped(project)? {
+            let detail = "registered before namespace allowlists: a link to it may name any namespace and make cluster-wide roles; set the namespaces it allows".to_string();
+            out.push(Finding { issue: Issue::KubernetesUnscoped, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None });
+        }
         let mut have: HashSet<(String, String, String)> = HashSet::new();
         for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public) in &rows {
             let Some(e) = slug.get(env_id.as_str()) else { continue };
