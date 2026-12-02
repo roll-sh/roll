@@ -105,6 +105,10 @@ impl roll_auth::Authorizer for Evaluator {
     fn witness(&self, req: Request, next: Next, refused: Option<Response>) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
         Box::pin(crate::audit::witness(self.0.clone(), req, next, refused))
     }
+
+    fn handle_admin(&self, req: Request, next: Next) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
+        Box::pin(crate::guardrails::admin(self.0.clone(), req, next))
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> crate::Result<T> + Send + 'static) -> crate::Result<T> {
@@ -737,6 +741,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     let policy = access.policy_now();
+    // An agent (a call through roll's MCP server) is held by what the policy says of agents (a
+    // session is a person, never an agent). roll's unattended work for the grant (a webhook
+    // delivery, a completion, `roll_find`'s lookups) is held too; a quiet probe whose answer
+    // reaches nobody (the credential guard's scan) isn't.
+    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    // The guardrails (the policy's `never`): everyone's, admins' tokens too unless they're exempt.
+    let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && person.as_ref().is_some_and(|p| p.admin));
     let now = code_sql::now_ms();
     let (scope, temporary) = ctx.grant.effective(now, |r| policy.asks_again(r));
     let scope = Arc::new(scope);
@@ -878,6 +889,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // Which rule decided the request's own action (its index in `scope`): its audit row names it.
     let (mut outcome, mut action, own_rule) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0], None) } else { weakest(&needs, &scope, &target) };
+    for need in &needs {
+        guard.check(&target, *need);
+    }
     if unpinned && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
@@ -940,7 +954,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut seconds: Vec<(&'static str, Action, Option<String>, Option<usize>)> = Vec::new();
     let mut asked_env: Option<String> = None;
     let mut asked_path: Option<String> = None;
-    if let Some((copied, from, from_path, copy_rule)) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope).await {
+    if let Some((copied, from, from_path, copy_rule)) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope, Some(&guard)).await {
         seconds.push((row.product, Action::Reveal, own.1.clone(), copy_rule));
         if rank(copied) < rank(outcome) {
             (outcome, action, rule) = (copied, Action::Reveal, copy_rule);
@@ -959,7 +973,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut lent_also: Option<String> = None;
     let mut lent_also_rule: Option<roll_auth::scope::Rule> = None;
     let mut lent_rules: Vec<roll_auth::scope::Rule> = Vec::new();
-    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user).await {
+    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, Some(&guard)).await {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
@@ -1012,7 +1026,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // reach too. One it doesn't answers as missing, as a stranger's resource does.
     if let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true).await
+        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, None).await
         && l.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(l.action), Some(l.id.clone()), "deny", None, StatusCode::NOT_FOUND);
@@ -1043,12 +1057,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let resource = lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target));
     let about = lent.as_ref().map_or(row.product, |(p, _)| p);
     ctx.about = lent.as_ref().map(|(p, _)| *p);
-    // An agent (a call through roll's MCP server) asks a person first for what the policy says
-    // agents always ask about, whatever its token allows (a session is a person, never an agent).
-    // roll's unattended work for the grant (a webhook delivery, a completion, `roll_find`'s lookups)
-    // is held too, and refused rather than asked; a quiet probe whose answer reaches nobody (the
-    // credential guard's scan) isn't.
-    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    // An agent asks a person first for what the policy says agents always ask about, whatever its
+    // token allows; roll's unattended work for the grant is refused rather than asked.
     if outcome == Outcome::Allow && agent {
         let env = match &target {
             Target::One(r) => r.environment.clone(),
@@ -1063,6 +1073,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         Some(i) => ctx.grant.decided(&scope, &temporary, i),
         None => asks_otherwise.then_some(crate::decided::Decided::AskOtherwise),
     };
+    // A guardrail refuses what the grant allowed or would ask about, and what it refused anyway:
+    // no approval, remembered or not, gets past it (docs/permissions.md, "Guardrails").
+    if let Some((index, n)) = guard.hit() {
+        let allowed_by = if outcome == Outcome::Deny { None } else { decided(rule) };
+        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by)));
+        return crate::guardrails::refusal(index, n);
+    }
     let mut approved: Option<roll_auth::Approved> = None;
     match outcome {
         Outcome::Deny => {
@@ -1285,12 +1302,15 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Target::One(r) = &target
         && r.id.is_some()
     {
-        let (r, s, w, p, product) = (r.clone(), scope.clone(), within_scope.clone(), policy.clone(), row.product);
+        let (r, s, w, p, product, g) = (r.clone(), scope.clone(), within_scope.clone(), policy.clone(), row.product, guard.clone());
         parts.extensions.insert(roll_auth::OtherIndex(Arc::new(move |index: &str, act: Action| {
             if agent && p.agent_asks(product, act, r.environment.as_deref(), Some(now)) {
                 return false;
             }
             let t = Target::One(roll_auth::scope::Resource { index: Some(index.to_string()), ..r.clone() });
+            if !g.keeps(&t, act) {
+                return false;
+            }
             s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
         })));
     }
@@ -1304,7 +1324,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             Tgt::List { kind, .. } => kind.unwrap_or(own_kind),
             _ => own_kind,
         };
-        let (a, s, w, product) = (access.clone(), scope.clone(), within_scope, row.product);
+        let (a, s, w, product, g) = (access.clone(), scope.clone(), within_scope, row.product, guard.clone());
         // The route's own resource as the gate decided it, its indices included: the gate let the
         // request do what it needs there (allowed or approved), so the product sees it, and any
         // other action on it is decided on the same indices. A token limited to some indices of a
@@ -1322,7 +1342,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 None => a.resource_with(true, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
             };
             let t = Target::One(r);
-            s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
+            g.keeps(&t, act) && s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
         })));
     }
     // A create in a project: the one the gate decided it by, for the product (never the header
@@ -1331,14 +1351,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         parts.extensions.insert(roll_auth::InProject(p.clone()));
     }
     // A list filtered, an answer's credentials redacted, a create placed: the answer is read.
-    let filter_list = matches!(row.target, Tgt::List { .. }) && narrowed(&scope, row.product, action);
-    let redact_fields = !row.reveals.is_empty() && scope.outcome(&target, Action::Reveal) != Outcome::Allow;
+    // A guardrail about the product takes its items out of a list, and its credentials out of an
+    // answer, as a narrower rule would.
+    let filter_list = matches!(row.target, Tgt::List { .. }) && (narrowed(&scope, row.product, action) || guard.about(row.product, action));
+    let redact_fields = !row.reveals.is_empty() && (scope.outcome(&target, Action::Reveal) != Outcome::Allow || !guard.keeps(&target, Action::Reveal));
     // A list's items are each their own resource: a token that may reveal some of them, not all of
     // the product's, sees credentials in only those (redact_fields can't tell, it judges the list).
     let redact_items = !redact_fields
         && !row.reveals.is_empty()
         && matches!(row.target, Tgt::List { .. })
-        && scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow;
+        && (scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow || guard.about(row.product, Action::Reveal));
     let place = match (&row.target, &target) {
         (Tgt::Create { place: Some(kind), id_field, .. }, Target::Create { project: Some(p), .. }) => Some((*kind, *id_field, p.clone())),
         _ => None,
@@ -1350,7 +1372,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
-        post_process(&ctx, row, action, &scope, resp, filter_list, redact_fields, redact_items, place).await
+        post_process(&ctx, row, action, &scope, &guard, resp, filter_list, redact_fields, redact_items, place).await
     } else {
         resp
     };
@@ -1420,6 +1442,7 @@ pub(crate) async fn copy_outcome(
     target: &Target,
     (body, query): (Option<&Value>, Option<&str>),
     scope: &Scope,
+    guard: Option<&crate::guardrails::Guard>,
 ) -> Option<(Outcome, String, Option<String>, Option<usize>)> {
     let (Some(from), Target::One(r), Tgt::Param(names, _)) = (row.copies_from, target, row.target) else { return None };
     let sources: catalog::Sources = match from {
@@ -1446,6 +1469,9 @@ pub(crate) async fn copy_outcome(
                 None => return Some((Outcome::Deny, env, Some(p), None)),
             }
         }
+        if let Some(g) = guard {
+            g.check(&Target::One(from.clone()), Action::Reveal);
+        }
         let (outcome, rule) = scope.decide(&Target::One(from.clone()), Action::Reveal);
         if weakest.as_ref().is_none_or(|(w, ..)| rank(outcome) < rank(*w)) {
             weakest = Some((outcome, env, from.path, rule));
@@ -1457,7 +1483,8 @@ pub(crate) async fn copy_outcome(
 /// What handing other resources' credentials to this one needs ([`catalog::Lend`]): `reveal` on
 /// each, as a rule places it. The weakest decides; a kind roll doesn't know is refused.
 #[allow(clippy::type_complexity)]
-pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool) -> Option<Lending> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params: &[(String, String)], body: Option<&Value>, target: &Target, scope: &Scope, person: bool, guard: Option<&crate::guardrails::Guard>) -> Option<Lending> {
     let param = |n: &str| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     let lent: Vec<catalog::Lent> = match row.lends? {
         // A route that names them otherwise than its row is refused, never let through.
@@ -1502,8 +1529,11 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
             let Ok(res) = resolved else { return Some(Lending { outcome: Outcome::Deny, product: "secrets", action: l.action, id: l.r#ref, all, folder: Some((env, path)), key: l.key.clone(), grants: Vec::new(), reads: Vec::new(), rule: None }) };
             // The lent action on its one key, when the request names it: a rule for that key (`keys`)
             // reaches it, and the rule handed over is for that key only.
-            let keyed = roll_auth::scope::Resource { key: l.key.clone(), ..res.clone() };
-            let (outcome, rule) = scope.decide(&Target::One(keyed), l.action);
+            let keyed = Target::One(roll_auth::scope::Resource { key: l.key.clone(), ..res.clone() });
+            if let Some(g) = guard {
+                g.check(&keyed, l.action);
+            }
+            let (outcome, rule) = scope.decide(&keyed, l.action);
             let id = res.id.clone().unwrap_or_default();
             let named = format!("{id}:{env}:{path}");
             if outcome != Outcome::Allow {
@@ -1550,6 +1580,9 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                 match tokio::task::spawn_blocking(move || a.resource_as(person, product, rkind, &r2)).await {
                     // Named as rules name it (a database by name is its id).
                     Ok(res) => {
+                        if let Some(g) = guard {
+                            g.check(&Target::One(res.clone()), l.action);
+                        }
                         let (o, rule) = scope.decide(&Target::One(res.clone()), l.action);
                         ((o, product, l.action, res.id.unwrap_or(l.r#ref)), rule)
                     }
@@ -1865,6 +1898,7 @@ async fn post_process(
     row: &Row,
     action: Action,
     scope: &Arc<Scope>,
+    guard: &crate::guardrails::Guard,
     resp: Response,
     filter_list: bool,
     redact_fields: bool,
@@ -1898,7 +1932,7 @@ async fn post_process(
         }
     }
     if (filter_list || redact_items) && let Tgt::List { items, id_field, kind } = row.target {
-        let (a, s, product, prefix, fields, person, filters_index) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index);
+        let (a, s, product, prefix, fields, person, filters_index, g) = (ctx.access.clone(), scope.clone(), row.product, ctx.list_prefix.clone(), row.reveals, ctx.person, row.filters_index, guard.clone());
         let kind = kind.unwrap_or(product);
         v = tokio::task::spawn_blocking(move || {
             // Each item is its own resource: the token keeps the ones it may `action`, and sees
@@ -1910,12 +1944,12 @@ async fn post_process(
                 let id = named.as_deref().unwrap_or(id);
                 Some(if product == "workspace" { Resource { project: Some(id.into()), ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
             };
-            let may = |item: &Value, act: Action| resource(item).is_some_and(|r| s.outcome(&Target::One(r), act) == Outcome::Allow);
+            let may = |item: &Value, act: Action| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), act) && s.outcome(&Target::One(r), act) == Outcome::Allow);
             if filter_list {
                 // Where the product answers only what the grant reaches of each item (an upstream's
                 // tools), a rule about some of an item keeps it; its credentials are never shown
                 // for that (`may` asks about the item as a whole).
-                let keeps = |item: &Value| resource(item).is_some_and(|r| s.outcome(&Target::One(Resource { filters_index, ..r }), action) == Outcome::Allow);
+                let keeps = |item: &Value| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), action) && s.outcome(&Target::One(Resource { filters_index, ..r }), action) == Outcome::Allow);
                 for list in item_lists(&mut v, items, id_field) {
                     list.retain(|item| keeps(item));
                 }
