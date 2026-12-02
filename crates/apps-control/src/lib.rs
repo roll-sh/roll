@@ -44,6 +44,7 @@ pub mod registry;
 pub mod config;
 pub mod cron;
 pub mod data_copy;
+pub mod redis_copy;
 pub mod ci_hosts;
 pub mod deploy;
 pub mod dns;
