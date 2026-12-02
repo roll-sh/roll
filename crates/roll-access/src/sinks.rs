@@ -7,10 +7,15 @@
 //! send one batch, and a failed batch is sent again 5 minutes later. Rows hold no secrets (their
 //! arguments are redacted when they're written).
 //!
+//! Each row carries its place in the audit chain (`seq`, `hash`), and the hourly digests are rows
+//! too (`source: "audit"`, with `digest`: crate::audit_chain), so a sink holds roll's signatures
+//! outside the database.
+//!
 //! roll-access has no HTTP client and no key: rolld's [`SinkTransport`] checks URLs, posts through
 //! roll-net's `PublicOnly` client and seals each sink's secret with `ROLL_SECRET_KEY`.
 
-use crate::store::{AUDIT_COLUMNS, AuditEvent, audit_row};
+use crate::audit_chain::{CHAIN_COLUMNS, ChainRow, chain_row};
+use crate::store::AUDIT_COLUMNS;
 use crate::{Access, Error, Result, new_id, new_secret};
 use code_sql::params;
 use futures::future::BoxFuture;
@@ -199,12 +204,12 @@ impl Access {
             let hold = now + HOLD_MS;
             // Its batch, and a claim on it: a node that claimed it first (or moved its cursor) wins.
             let (me, id2, last2) = (self.clone(), id.clone(), last.clone());
-            let batch: Option<Vec<AuditEvent>> = blocking(move || {
+            let batch: Option<Vec<ChainRow>> = blocking(move || {
                 let rows = me.store.db.read(|c| {
                     c.query(
-                        &format!("SELECT {AUDIT_COLUMNS} FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND at <= ? ORDER BY at, id LIMIT ?"),
+                        &format!("SELECT {AUDIT_COLUMNS}, {CHAIN_COLUMNS} FROM audit WHERE (at > ? OR (at = ? AND id > ?)) AND at <= ? ORDER BY at, id LIMIT ?"),
                         params![at, at, last2, settled, BATCH],
-                        audit_row,
+                        chain_row,
                     )
                 })?;
                 if rows.is_empty() {
@@ -221,7 +226,8 @@ impl Access {
             .await?;
             let Some(rows) = batch else { continue };
             let full = rows.len() as i64 == BATCH;
-            let (end_at, end_id) = rows.last().map(|r| (r.at, r.id.clone())).unwrap_or((at, last));
+            let (end_at, end_id) = rows.last().map(|r| (r.event.at, r.event.id.clone())).unwrap_or((at, last));
+            let rows: Vec<serde_json::Value> = rows.iter().map(ChainRow::to_json).collect();
             let sent = async {
                 let secret = t.open(&id, &sealed)?;
                 let body = serde_json::to_vec(&json!({ "sink": id, "source": "access", "events": rows })).map_err(|e| e.to_string())?;

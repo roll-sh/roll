@@ -54,12 +54,13 @@ export function Suggestions({ onLinked }: { onLinked: () => void }) {
           const id = `${s.kind}:${s.ref}`;
           return (
             // The resource, then what it would give (its keys, and where it isn't linked yet) taking the
-            // room, then its actions: always on the row's right, however many keys there are.
+            // room, then its actions: always on the row's right, however many keys there are. On a
+            // phone what it would give is a line of its own under the resource and its actions.
             <div key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 md:flex-nowrap">
-              <span className="shrink-0">
+              <span className="min-w-0 shrink-0">
                 <LinkChip link={{ kind: s.kind, ref: s.ref, field: s.links[0]?.field ?? "", mode: s.links[0]?.mode ?? "live" }} name={s.name ?? s.ref} />
               </span>
-              <span className="min-w-0 flex-1">
+              <span className="min-w-0 flex-1 max-md:order-last max-md:basis-full">
                 <span className="flex flex-wrap gap-1">
                   {s.links.map((l) => (
                     <span key={l.key} className="rounded border border-line-2 px-1 font-mono text-[11px] text-muted" title={`${l.field}, ${l.mode}`}>

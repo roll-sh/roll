@@ -239,24 +239,26 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
                   <p className={`text-[12px] ${d.tls === "failed" ? "text-danger" : "text-subtle"}`}>{d.tls_error}</p>
                 )}
                 {d.status !== "active" && (
-                  <div className="overflow-x-auto rounded-lg border border-line bg-bg">
-                    <table className="w-full font-mono text-[11.5px]">
-                      <thead className="text-left text-subtle">
-                        <tr>
-                          {["type", "name", "value", ""].map((h) => (
-                            <th key={h} className="border-b border-line px-3 py-1.5 font-normal">
-                              {h}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
-                        {d.record !== "cname" && d.token && (
-                          <Record type="TXT" name={challengeName(d.hostname)} value={d.token} copied={copied} copy={copy} />
-                        )}
-                      </tbody>
-                    </table>
+                  <div className="overflow-hidden rounded-lg border border-line bg-bg">
+                    <div className="scroll-fade-x overflow-x-auto">
+                      <table className="w-full font-mono text-[11.5px]">
+                        <thead className="text-left text-subtle">
+                          <tr>
+                            {["type", "name", "value", ""].map((h) => (
+                              <th key={h} className="border-b border-line px-3 py-1.5 font-normal">
+                                {h}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
+                          {d.record !== "cname" && d.token && (
+                            <Record type="TXT" name={challengeName(d.hostname)} value={d.token} copied={copied} copy={copy} />
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
                 {d.status !== "active" && (

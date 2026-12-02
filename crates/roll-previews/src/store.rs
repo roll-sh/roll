@@ -4739,13 +4739,15 @@ impl Store {
     /// in one write: its id until the note's review is known ([`Store::fill_guest_slot`]).
     /// One of `counted`'s uploads from a page of `id` ([`crate::notes::UPLOADS_PER_HOUR`] an hour:
     /// `share:<id>` for a share link's guests, `visit:<hash>` for a visit), counted and kept in one
-    /// write, so two at once can't both take the last. Whether it may go on.
-    pub fn take_upload(&self, id: &str, counted: &str, per_hour: usize) -> Result<bool> {
+    /// write, so two at once can't both take the last, and at most `preview_per_hour` an hour from
+    /// all of `id`'s pages together ([`crate::notes::PREVIEW_UPLOADS_PER_HOUR`]). Whether it may go on.
+    pub fn take_upload(&self, id: &str, counted: &str, per_hour: usize, preview_per_hour: usize) -> Result<bool> {
         let now = self.now_ms()?;
         self.db.write(|c| {
             c.execute("DELETE FROM page_uploads WHERE at <= ?", [now - 3_600_000])?;
             let n: i64 = c.query_row("SELECT COUNT(*) FROM page_uploads WHERE preview_id = ? AND counted = ? AND at > ?", params![id, counted, now - 3_600_000], |r| r.get(0))?;
-            if n as usize >= per_hour {
+            let all: i64 = c.query_row("SELECT COUNT(*) FROM page_uploads WHERE preview_id = ? AND at > ?", params![id, now - 3_600_000], |r| r.get(0))?;
+            if n as usize >= per_hour || all as usize >= preview_per_hour {
                 return Ok::<_, Error>(false);
             }
             c.execute("INSERT INTO page_uploads (preview_id, counted, at) VALUES (?, ?, ?)", params![id, counted, now])?;
