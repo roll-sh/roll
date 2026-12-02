@@ -47,6 +47,9 @@ const PER_PERSON: usize = 10;
 const PER_NODE: usize = 1024;
 /// Sessions (shells, commands, sftp) one connection keeps open at once (OpenSSH's MaxSessions).
 const PER_CONNECTION: usize = 10;
+/// Keys a connection may offer that are refused (OpenSSH's MaxAuthTries): russh doesn't count
+/// offers without a signature toward its own `max_auth_attempts`.
+const REFUSALS: u32 = 6;
 /// How long a connection has to sign in.
 const SIGN_IN: Duration = Duration::from_secs(30);
 /// The longest a connection stays, however busy.
@@ -155,7 +158,7 @@ impl Apps {
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
                 let signed_in = Arc::new(AtomicBool::new(false));
-                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: false, _place: place };
+                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, _place: place };
                 let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -256,16 +259,17 @@ struct Conn {
     waiting: HashMap<ChannelId, Waiting>,
     /// Session channels opened so far that haven't closed.
     sessions: usize,
-    /// Whether a key or username was refused: a connection that then ends without signing in
-    /// counts once against the address (on drop), so a client offering every key in its agent
-    /// counts as one try, and one whose second key signs in counts as none.
-    refused: bool,
+    /// Keys or usernames refused so far (past [`REFUSALS`] it ends). A connection that refused any and
+    /// then ends without signing in counts once against the address (on drop), so a client
+    /// offering every key in its agent counts as one try, and one whose second key signs in counts
+    /// as none.
+    refused: u32,
     _place: Place,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if self.refused && self.person.is_none()
+        if self.refused > 0 && self.person.is_none()
             && let Some(keys) = self.apps.ssh_keys()
         {
             let ip = self.ip;
@@ -287,8 +291,18 @@ impl Conn {
             Some(d) => keys.person(&fingerprint, used).await.ok().flatten().map(|p| (p, d)),
             None => None,
         };
-        self.refused |= found.is_none();
+        self.refused += u32::from(found.is_none());
         found
+    }
+
+    /// Accept, or refuse; past [`REFUSALS`] the connection ends (probing keys one by one costs a
+    /// connection each six).
+    fn refuse_or(&self, accept: bool) -> std::result::Result<Auth, russh::Error> {
+        match (accept, self.refused > REFUSALS) {
+            (true, _) => Ok(Auth::Accept),
+            (false, true) => Err(russh::Error::Disconnect),
+            (false, false) => Ok(Auth::reject()),
+        }
     }
 
     /// Start a session channel: `command` (none: a login shell) through the gated exec route,
@@ -312,11 +326,12 @@ impl russh::server::Handler for Conn {
     }
 
     async fn auth_publickey_offered(&mut self, user: &str, offer: russh::server::PublicKeyOffer<'_>) -> std::result::Result<Auth, Self::Error> {
-        Ok(if self.who(user, offer.public_key, false).await.is_some() { Auth::Accept } else { Auth::reject() })
+        let found = self.who(user, offer.public_key, false).await.is_some();
+        self.refuse_or(found)
     }
 
     async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
-        let Some((person, dest)) = self.who(user, key.public_key, true).await else { return Ok(Auth::reject()) };
+        let Some((person, dest)) = self.who(user, key.public_key, true).await else { return self.refuse_or(false) };
         // Their other connections count here only: it isn't a failed sign-in.
         let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
         self.person = Some((person, place));
