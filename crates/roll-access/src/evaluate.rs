@@ -770,7 +770,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
     // The guardrails (the policy's `never`): everyone's, admins' tokens too unless they're exempt.
     let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && person.as_ref().is_some_and(|p| p.admin));
-    let (scope, temporary) = ctx.grant.effective(code_sql::now_ms(), |r| policy.asks_again(r));
+    let now = code_sql::now_ms();
+    let (scope, temporary) = ctx.grant.effective(now, |r| policy.asks_again(r));
     let scope = Arc::new(scope);
     let (mut parts, body) = req.into_parts();
     let params: Vec<(String, String)> = match found.params {
@@ -1017,6 +1018,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     paths: None,
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(own.0, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 }),
                 _ => None,
@@ -1085,7 +1087,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             Target::One(r) => r.environment.clone(),
             _ => None,
         };
-        if policy.agent_asks(about, action, env.as_deref()) {
+        if policy.agent_asks(about, action, env.as_deref(), Some(now)) {
             outcome = Outcome::Ask;
         }
     }
@@ -1203,6 +1205,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     paths: None,
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 };
                 let mut wider = (*scope).clone();
@@ -1374,7 +1377,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     {
         let (r, s, w, p, product, g) = (r.clone(), scope.clone(), within_scope.clone(), policy.clone(), row.product, guard.clone());
         parts.extensions.insert(roll_auth::OtherIndex(Arc::new(move |index: &str, act: Action| {
-            if agent && p.agent_asks(product, act, r.environment.as_deref()) {
+            if agent && p.agent_asks(product, act, r.environment.as_deref(), Some(now)) {
                 return false;
             }
             let t = Target::One(roll_auth::scope::Resource { index: Some(index.to_string()), ..r.clone() });
@@ -1621,6 +1624,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     paths: res.path.clone().map(|p| vec![p]),
                     unprotected: false,
                     keys: l.key.clone().map(|k| vec![k]),
+                    hours: None,
                     actions: [(l.action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1635,6 +1639,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     paths: res.path.clone().map(|p| vec![p]),
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1962,13 +1967,13 @@ async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&Decid
 /// is named.
 async fn remembered(access: &Arc<Access>, grant: &Grant, scope: &Scope, target: &Target, action: Action) -> Option<roll_auth::Approved> {
     let now = code_sql::now_ms();
-    if grant.temporary.is_empty() || scope.0.len() == grant.rules.0.len() || grant.rules.outcome(target, action) == Outcome::Allow {
+    if grant.temporary.is_empty() || scope.0.len() == grant.rules.0.len() || grant.rules.at(now).outcome(target, action) == Outcome::Allow {
         return None;
     }
     let t = grant
         .temporary
         .iter()
-        .filter(|t| t.until > now && t.approval.is_some() && (t.gated || !access.policy_now().asks_again(&t.rule)) && Scope(vec![t.rule.clone()]).outcome(target, action) == Outcome::Allow)
+        .filter(|t| t.until > now && t.approval.is_some() && (t.gated || !access.policy_now().asks_again(&t.rule)) && Scope(vec![t.rule.clone()]).at(now).outcome(target, action) == Outcome::Allow)
         .max_by_key(|t| t.until)?;
     let (id, until) = (t.approval.clone()?, t.until);
     let (a, id2) = (access.clone(), id.clone());
