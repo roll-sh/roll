@@ -251,7 +251,7 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
         <ChevronDown aria-hidden className="pointer-events-none absolute right-2 size-3.5 text-muted" />
       </label>
     </div>
-    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-line px-2 [scrollbar-width:none] max-md:hidden" aria-label="Secrets views">
+    <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto scroll-fade-x border-b border-line px-2 [scrollbar-width:none] max-md:hidden" aria-label="Secrets views">
       <Link href={secretsHref(project.id, { path })} className={tab(view === "overview")}>
         Overview
       </Link>

@@ -2079,9 +2079,9 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
     assert!(jpeg.len() < 1024, "a few hundred bytes");
     let refused = [b"<svg onload=alert(1)>".to_vec(), encode(1601, 1, image::ImageFormat::Png), [&jpeg[..jpeg.len() / 2], &[0; 16]].concat(), [&jpeg[..], &vec![0; roll_previews::notes::SCREEN_MAX][..]].concat()];
     for bad in refused {
-        assert!(matches!(e.engine.keep_screen(&p.id, None, bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
+        assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
     }
-    let token = e.engine.keep_screen(&p.id, None, jpeg.clone()).await.unwrap();
+    let token = e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await.unwrap();
     let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
     e.code.feedback.lock().insert("chg_os".into(), vec![note]);
     let ada = ["ada".to_string()];
@@ -2106,13 +2106,13 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
     e.engine.store.put_settings(&e.project, &settings).unwrap();
     let (_, url) = e.engine.share(&p.id, 2, "ada", None, "", true).unwrap();
     let share = e.engine.store.share_live(&p.id, url.split("roll_share=").nth(1).unwrap()).unwrap().unwrap();
-    let screen = e.engine.keep_screen(&p.id, Some(&share), jpeg.clone()).await.unwrap();
+    let screen = e.engine.keep_screen(&p.id, Some(&share), "v2", jpeg.clone()).await.unwrap();
     let guest = roll_previews::notes::GuestNote { name: "Ada".into(), path: "/cart".into(), note: "Here".into(), screen, ..Default::default() };
     let review = e.engine.guest_note(&p.id, &share, &guest).await.unwrap();
     assert_eq!(e.engine.store.note_crop(&p.id, &review).unwrap().and_then(|c| c.own).as_deref(), Some("guest"));
     // A fork's preview takes none: the page that would take it is the fork's code.
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
-    assert!(matches!(e.engine.keep_screen(&p.id, None, jpeg.clone()).await, Err(roll_previews::Error::Forbidden(_))), "an untrusted preview refuses the upload");
+    assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await, Err(roll_previews::Error::Forbidden(_))), "an untrusted preview refuses the upload");
 }
 
 /// A note made a work item on its change's repo (Marker.io's notes to a tracker; roll code's
@@ -2155,7 +2155,7 @@ async fn a_note_becomes_a_work_item_once() {
     // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
     // resolves it the same way, once, and is told back so it isn't read again.
     let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
-    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent);
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent.clone());
     let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
     for _ in 0..2 {
         *e.code.tracked.lock() = vec![done.clone()];
@@ -2165,11 +2165,18 @@ async fn a_note_becomes_a_work_item_once() {
     }
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by Jira's word");
     assert_eq!(e.code.said.lock()[1..], [("chg_nw".to_string(), "**Reply on the preview** · `rv_n2`\n\nResolved by roll: Jira issue PROJ-7 done.".to_string())], "said once, by roll");
-    // A token that may write previews but not the repo's code makes none: it's roll code's.
+    // A token that may write previews but not the repo's code makes none: it's roll code's. Nor
+    // does it resolve a note, which says so on the change as it.
     use tower::ServiceExt;
-    let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
-    assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403);
+    let open = roll_previews::notes::Note { id: "rv_n3".into(), note: "Still open".into(), ..sent };
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(open);
+    for then in ["work", "resolve"] {
+        let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n3/{then}", p.id)).body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
+        assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403, "{then}");
+    }
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "still open, and nothing said");
+    assert_eq!(e.code.said.lock().len(), 2);
 }
 
 /// A project's open notes across its previews (`GET /v1/previews/projects/{project}/notes`):
@@ -2302,7 +2309,7 @@ async fn a_branch_previews_notes_are_its_own() {
     let on_page = |method: &str, path: &str, cookie: bool, body: &str| {
         let mut req = axum::http::Request::builder().method(method).uri(path).header("host", host.as_str()).header("origin", format!("http://{host}")).header("content-type", "application/json");
         if cookie {
-            req = req.header("cookie", format!("roll_access_{}={token}", p.id));
+            req = req.header("cookie", format!("roll_access_{}={token}; roll_own_{}=abcdefghijklmnopqrstuvwx", p.id, p.id));
         }
         let req = req.body(axum::body::Body::from(body.to_string())).unwrap();
         let page = page.clone();

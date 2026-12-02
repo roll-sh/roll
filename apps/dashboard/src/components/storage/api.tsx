@@ -160,7 +160,7 @@ function QuickstartPanel({ view, className }: { view: StorageApiView; className?
     <Panel title="Quickstart" className={className}>
       <div className="p-4">
         <div className="overflow-hidden rounded-lg border border-line bg-bg">
-          <div className="flex items-center gap-1 overflow-x-auto border-b border-line px-2 py-1.5">
+          <div className="flex items-center gap-1 overflow-x-auto scroll-fade-x border-b border-line px-2 py-1.5">
             {DEV_API_CLIENTS.map((c) => (
               <button
                 key={c}

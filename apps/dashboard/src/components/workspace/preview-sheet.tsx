@@ -415,7 +415,7 @@ export function PreviewSheet({
                           className="mt-0.5 font-mono text-[10.5px] text-subtle"
                           items={[
                             KIND_NAME[r.kind],
-                            r.mode === "schema" ? "schema only" : "branch",
+                            r.mode === "schema" ? "schema only" : r.mode === "subset" ? "subset" : "branch",
                             formatBytes(r.bytes),
                             !!masked?.get(id) && `masked (${masked.get(id)})`,
                             r.data === "real" && (

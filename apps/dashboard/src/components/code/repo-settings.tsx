@@ -64,7 +64,7 @@ export function SettingsTab({
 
   return (
     <div className="grid items-start gap-x-8 gap-y-5 lg:grid-cols-[12rem_minmax(0,1fr)]">
-      <nav aria-label="Settings" className="-mx-1 flex gap-0.5 overflow-x-auto px-1 [scrollbar-width:none] lg:sticky lg:top-16 lg:mx-0 lg:flex-col lg:px-0">
+      <nav aria-label="Settings" className="-mx-1 flex gap-0.5 overflow-x-auto scroll-fade-x px-1 [scrollbar-width:none] lg:sticky lg:top-16 lg:mx-0 lg:flex-col lg:px-0">
         {sections.map((s) => {
           const on = s.id === open.id;
           return (

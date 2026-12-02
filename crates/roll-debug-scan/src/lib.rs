@@ -321,11 +321,12 @@ mod tests {
     /// (clap's flags, Cloudflare's and AWS's keys, gates' passwords, GitHub's installation tokens,
     /// model providers' keys, the CLI's logins and connection strings): each crate's sources
     /// against the list next to them. roll-secrets runs
-    /// [`super::check`] itself, beside its canary test.
+    /// [`super::check`] itself, beside its canary test. One thread a crate: one after another,
+    /// unoptimised, they were the merge gate's slowest test.
     #[test]
     fn beyond_roll_secrets() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for (name, list) in [
+        std::thread::scope(|s| for (name, list) in [
             ("rolld", include_str!("../../rolld/src/debug-no-credential.txt")),
             ("roll-edge", include_str!("../../roll-edge/src/debug-no-credential.txt")),
             ("apps-control", include_str!("../../apps-control/src/debug-no-credential.txt")),
@@ -333,8 +334,8 @@ mod tests {
             ("code-review", include_str!("../../code-review/src/debug-no-credential.txt")),
             ("roll-cli", include_str!("../../roll-cli/src/debug-no-credential.txt")),
         ] {
-            super::check(&crates.join(name).join("src"), &format!("{name}/src/debug-no-credential.txt"), list, "");
-        }
+            s.spawn(move || super::check(&crates.join(name).join("src"), &format!("{name}/src/debug-no-credential.txt"), list, ""));
+        });
     }
 
     /// Each shape the scan reads, and what it leaves alone.

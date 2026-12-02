@@ -187,7 +187,7 @@ function Snippets({ db }: { db: NosqlDb }) {
         </div>
       }
     >
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2" role="tablist" aria-label="Driver">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2" role="tablist" aria-label="Driver">
         {DRIVERS.map((d) => (
           <button
             key={d}
