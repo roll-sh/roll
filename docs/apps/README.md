@@ -312,11 +312,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     (`roll-apps-build-<project>`), so a fork's code never shares a cache or a network with
     trusted builds. Both builders go, with their caches, when the project's last service does.
     The node's network stays.
-  - **What it costs** (ai-server, load around 30): a warm build of a 176 MB image (python:3.13-slim
-    and one `RUN`) takes 1.7 s against 1.1 s on the daemon's BuildKit. The image is loaded into
-    the daemon, about 0.6 s here, more for a bigger image. A project's first build starts its
-    builder and pulls its base images into its own cache: 7.1 s against 4.4 s. An idle builder
-    holds about 12 MiB. Base images are no longer shared between projects' caches.
+  - **What it costs** (ai-server, load 45–50, 2026-12-02): a warm build of python:3.13-slim with
+    one `RUN pip install` (its download through the proxy) takes 5.4–6.4 s against 4.7–5.7 s on
+    the daemon's BuildKit, about 0.75 s more in each of three interleaved rounds. Most of that is
+    loading the image into the daemon, which grows with the image. A project's first build
+    starts its builder and pulls its base images into its own cache: 13.0 s against 6.2 s. An
+    idle builder holds about 12 MiB. Base images are no longer shared between projects' caches.
   - **Limits**:
     - Other projects' builders are on the same network. Nothing listens on a builder's address,
       except a step of a build running there that listens itself. The daemon's default bridge
