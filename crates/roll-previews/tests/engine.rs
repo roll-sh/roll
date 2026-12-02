@@ -183,7 +183,7 @@ async fn open_notes_hold_a_change_until_they_are_resolved() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
     code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
-    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
 
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
