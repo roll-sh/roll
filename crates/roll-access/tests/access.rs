@@ -4421,6 +4421,8 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let token = t["token"].as_str().unwrap().to_string();
     let (s, seen) = d.call(&token, Method::GET, &reveal, None).await;
     assert_eq!((s, &seen["approved"]["id"]), (StatusCode::OK, &json!(apr)), "{seen}");
+    // A change under it is audited naming the elevation's rule.
+    assert_eq!(d.as_user("usr_bob", Method::PUT, &format!("/v1/secrets/projects/{id}/environments/production/secrets/STRIPE"), Some(json!({ "value": "x" }))).await.0, StatusCode::OK);
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
@@ -4451,6 +4453,7 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let log = d.audit_until("/v1/access/audit?user=usr_bob&product=secrets", |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["rule"]["kind"] == "elevation"))).await;
     let row = log.as_array().unwrap().iter().find(|e| e["rule"]["kind"] == "elevation").unwrap_or_else(|| panic!("{log}"));
     assert_eq!((row["approval"].as_str(), row["rule"]["approval"].as_str()), (Some(apr.as_str()), Some(apr.as_str())), "{row}");
+    assert!(log.as_array().unwrap().iter().any(|e| e["grant_name"] == "cli" && e["approval"] == apr.as_str()), "his token's reveal names it: {log}");
 }
 
 /// docs/members-v1-1.md, "Deciding": the requester never counts; two approvals need two people,
