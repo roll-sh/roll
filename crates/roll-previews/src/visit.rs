@@ -924,8 +924,9 @@ mod tests {
         assert_eq!(read(&id, "rev_2").await.0, 404, "a note that isn't the change's");
         // What a page sends is counted per visit and waits per visitor: one visit's uploads,
         // however many, never push out another's replay before its note takes it, and past
-        // `UPLOADS_PER_HOUR` an hour they're refused before they're read. A page with no visit
-        // sends none.
+        // `UPLOADS_PER_HOUR` an hour they're refused before they're read; a new visit id on each
+        // upload gets no more than `PREVIEW_UPLOADS_PER_HOUR` for the whole preview. A page with
+        // no visit sends none.
         let token_of = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["recording"].as_str().unwrap_or_else(|| panic!("{body}")).to_string();
         let theirs = token_of(&upload_as("bbbbbbbbbbbbbbbbbbbbbbbb", &own, recording.clone()).await.2);
         for n in 0..crate::notes::UPLOADS_PER_HOUR {
@@ -941,8 +942,18 @@ mod tests {
         engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
         assert_eq!(read(&id, "rev_1").await.0, 404);
         assert!(store.recorded_notes(&id).unwrap().is_empty());
-        let (_, _, body) = upload(&own, recording).await;
+        let (_, _, body) = upload(&own, recording.clone()).await;
         let waiting = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
+        // A new visit id on each upload still runs into the preview's own hour.
+        let mut refused = None;
+        for n in 0..crate::notes::PREVIEW_UPLOADS_PER_HOUR {
+            let (status, _, body) = upload_as(&format!("{n:024}"), &own, recording.clone()).await;
+            if status != 201 {
+                refused = Some((status, body));
+                break;
+            }
+        }
+        assert!(matches!(&refused, Some((429, _))), "{refused:?}");
         store.remove(&id).unwrap();
         assert!(!store.claim_recording(&id, &waiting, "team", "rev_1").unwrap(), "gone with the preview");
     }
