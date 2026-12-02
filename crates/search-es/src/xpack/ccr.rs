@@ -1116,9 +1116,7 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     storage.restarted(&idx.uuid);
     // Following from here: the first look's failure (a read, a stuck operation) is the stats'
     // and `_ccr/info`'s to show, and a retry of the resume would only meet "already following".
-    if let Err(e) = storage.settle(ctx.cluster, Some(&idx.uuid)).await {
-        tracing::debug!(index = %idx.name, error = %e.reason(), "a resumed follower's first look failed; the follow task tries again");
-    }
+    let _ = storage.settle(ctx.cluster, Some(&idx.uuid)).await;
     Reply::ok(obj! { "acknowledged" => true })
 }
 
