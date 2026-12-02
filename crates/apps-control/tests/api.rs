@@ -1981,10 +1981,11 @@ async fn a_worker_goes_live_after_its_leaders_release() {
     let migration = move || w.fake.instances(web_id).into_iter().find(|(n, _, st)| n.contains("-pre-") && *st == FakeState::Running).map(|(n, ..)| n);
     let push = move |sha: &'static str| async move {
         w.code.push(sha, sha, &[("server.js", sha)]);
-        // (Landings are read every 2 s.)
+        // (Landings are read every 2 s. A list reads the deployments, then their waits: its status
+        // is ready once both are read after it began waiting.)
         let mut wd = Value::Null;
         for _ in 0..1000 {
-            if let Some(d) = of(&call(&w.api, "GET", &deploys(worker_id), None).await.1, sha).filter(|d| d["release"]["state"] == "waiting") {
+            if let Some(d) = of(&call(&w.api, "GET", &deploys(worker_id), None).await.1, sha).filter(|d| d["status"] == "ready" && d["release"]["state"] == "waiting") {
                 wd = d;
                 break;
             }
