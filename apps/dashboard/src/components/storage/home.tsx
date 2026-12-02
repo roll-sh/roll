@@ -294,8 +294,10 @@ function CreateBucket({
         if (!err) onCreate(name, isPublic, recover);
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New bucket</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          aria-label="Bucket name"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value.toLowerCase())}

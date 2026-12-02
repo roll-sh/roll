@@ -224,6 +224,7 @@ handlers! { ctx;
     XpackUsage => misc::xpack_usage(ctx),
     SslCertificates => misc::ssl_certificates(ctx),
     LicenseGet => misc::license(ctx),
+    MonitoringBulk => misc::monitoring_bulk(ctx),
 
     MlInfo => ml::info(ctx),
     MlGetMemoryStats => ml::memory_stats(ctx),

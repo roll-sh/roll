@@ -1006,7 +1006,9 @@ pub fn get_privileges(ctx: &Ctx) -> EsResult<Reply> {
     }
     let empty = by_app.is_empty();
     let out: Map = by_app.into_iter().map(|(a, m)| (a, Value::Obj(crate::json::java_hash_map(m, 16)))).collect();
-    Ok(Reply::Body(if empty && (app.is_some() || names.is_some()) { 404 } else { 200 }, Value::Obj(out)))
+    // 404 only when named privileges were asked for: an application with none is `{}` (Kibana
+    // reads its own so before registering them).
+    Ok(Reply::Body(if empty && names.is_some() { 404 } else { 200 }, Value::Obj(out)))
 }
 
 pub async fn delete_privileges(ctx: &Ctx<'_>) -> EsResult<Reply> {

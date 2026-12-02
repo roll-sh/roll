@@ -1652,61 +1652,55 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-30, after the product review against Elastic Cloud, OpenSearch Service,
-Algolia, Typesense and Meilisearch: ~/.local/share/roll-review/search/product-review-2026-11-30.md
-on the watchdog's machine; its gaps are folded in below). Work in review or fixing first:
-- item 34's slice 1a (#1475, first round: a stop that applies every trusted operation before it
-  flushes and covers what the follower served, the drain guarded by the look that found the
-  leader gone, the mapping never older than the operations, `held_at` only on progress; by-query
-  deletes refused on a follower, the follower user's `remote_indices` enforced, the grant written
-  under the leader's lock, a follow checked as index creation is, and idle polling backed off and
-  capped).
+Working order (2026-12-01; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
+on the watchdog's machine, are folded in). Work in review or fixing first:
+- **an undo in place and backups by default** (gap 3; #1559, round 2: `at` bounded by the history
+  actually kept, a crashed reset's copy swept, the source's allowlist deciding a reset, a restored
+  undo copy kept, `--search-history-max` defaulting to the node's window);
+- **the tools teams already have** (gap 4; #1576, round 2: a view list authorized name by name,
+  so `,*` and `,_all` reach only what the role covers). The matrix itself runs Kibana 9.5.5,
+  OpenSearch Dashboards 3.9, Grafana, Filebeat, Logstash, Fluent Bit and Vector against roll.
 
 In progress:
-- **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
-  (delete, allowlist, credentials, keys, branch, reset) in that cluster's audit log with the
-  person, their address and the route; console requests through the control plane carry their
-  origin and obey the cluster's IP allowlist. roll-access's half (a session's writes as audit rows,
-  sinks for products' events) is the access thread's;
-- item 18's OTLP over gRPC (stock Collectors export over gRPC on 4317 by default; the same
-  decoders, keys and bounds as the HTTP intake).
+- item 34's slice 1b (resume, stats, metadata sync, notification in place of 1a's polling);
+- **cost that follows use** (gap 1): CPU metered per request, usage across a person's clusters,
+  an opt-in spend cap and current comparisons. The price itself is the user's call;
+- **email, Slack and PagerDuty actions** (gap 7): a watch or alert with one of them fails on every
+  run today.
 
 Then:
-- **an undo in place and backups by default** (gap 3): restore a cluster to an earlier moment under
-  its own name (item 32's manifest swap, `reset` taking `at`), a history window per cluster
-  rather than one node flag, and a daily snapshot policy on `found-snapshots` for every new
-  cluster;
-- **cost that follows use** (gap 1): CPU time metered per request (as `embed.rs` measures jobs)
-  rather than a flat price per million, usage across a person's clusters, a hard spend cap, and
-  the comparison bars brought up to date (OpenSearch Serverless's NextGen collections scale to
-  zero; Elastic Serverless is missing). The price itself is the user's call;
-- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"): Kibana 9.5.5,
-  OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
-  Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
-  fixing what it finds;
-- item 34's slice 1b (resume, stats, metadata sync, and notification in place of slice 1a's
-  polling);
-- **the size ceiling, measured** (gap 5's measuring half, above item 6): one cluster's largest
-  index, ingest rate and query load on one node, published in docs/benchmarks/search.md;
-- item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
-  its body index);
-- item 16 (cold start at size): the lazy-sections build on `feature/search-cold-start-at-size` is
-  rerun under one load before deciding;
-- item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
-  (iTerm2, by its source) deletes U+2060;
-- single sign-on on the data plane (gap 6, [sso.md](sso.md)): slice 1 is built (the `jwt` realm
-  through `_roll/security/realm`, role mappings' rules and templates as Elasticsearch checks
-  them, keys fetched under egress rules, roll-oidc's one verifier); next the `oidc` realm for
-  Kibana, then the realm panel and its control-plane route, `saml`, and OpenSearch's authc domains;
-- the review's other gaps, in its order: email, Slack and PagerDuty actions for watches and alerts (7); app search without a
-  designed mapping (8); a live tail and export in Discover, and an app's logs one click from the
-  app (9); dashboard component tests and a search coverage map (10); a path from roll streams
-  into search (11); region, uptime and a status page (12); a version policy, with Elasticsearch
-  9.6 out (13); a cluster's metrics, slow logs and audit to the outside (14); the cluster page's
-  sixteen tabs (15);
-- the review LOWs left open: #1299's L-3 and L-8, #1354's H2, and a pattern in
-  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote.
+- **single sign-on on the data plane** (gap 6, [sso.md](sso.md)): slice 1 is built (the `jwt`
+  realm through `_roll/security/realm`, role mappings' rules and templates as Elasticsearch
+  checks them, keys fetched under egress rules, roll-oidc's one verifier); next the `oidc` realm
+  for Kibana, then the realm panel and its control-plane route, `saml`, and OpenSearch's authc
+  domains;
+- **the size ceiling, measured** (gap 5's measuring half, above item 6), with short runs;
+- ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
+  multitenancy;
+- the fleet front's HTTP/2 limits (#1514's LOW-1: on a fleet the REST port is axum's server);
+- the audit follow-ups in item 36 (refused reads coalesced, rolld's in-process calls attributed,
+  a failed forward recorded);
+- item 15: judgment-list routes classified by the list's index;
+- item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
+- item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
+- the review's other gaps, in its order: app search without a designed mapping (8); a live tail
+  and export in Discover, and an app's logs one click from the app (9); dashboard component tests
+  and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
+  status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
+  logs and audit to the outside (14); the cluster page's sixteen tabs (15);
+- the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
+  LOW-5 (a drop recorded in the index's metadata).
 
+Landed 2026-11-30 and 12-01: cross-cluster replication slice 1a (#1475, item 34, after three
+reviews: follow, pause, info and unfollow in one store; the follower trusts only the leader's
+tenure, keeps what it applied when it stops, and refuses DLS/FLS-limited follows) and its exits
+(#1551: a stuck follower pauses, answers 409s, and unfollows only by an explicit
+`drop_held_operations=true`); OTLP over gRPC on the REST port (#1514, item 18); who did what
+(#1539, gap 2: every control-plane action in the cluster's audit log and roll-access's, console
+requests and branching under the IP allowlist; #1571); a webhook secret that's a `roll://`
+reference refused (#1469); restore and `_mount` settings as Elasticsearch takes them (#1470);
+two tests that timing broke (#1492, #1504).
 Landed 2026-11-29 (night) and 30: read security on main closed (#1354: a role query on a field
 its own `field_security` hides, runtime-only fields and composite sub-fields fail closed;
 `_cat/count` counts a query, #1481); OpenSearch Alerting (#1299, item 18, after six reviews:

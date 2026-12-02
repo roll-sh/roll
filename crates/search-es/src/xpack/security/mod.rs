@@ -1127,6 +1127,17 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             crate::search::check_pit_without_indices(ctx, true)?;
             authorize_pit(ctx, p, &eff, &action, &pit_of(ctx).unwrap_or_default())
         }
+        // ES|QL views: a role must grant the action on some view; then each concrete name is
+        // checked as given, and the handler narrows wildcards to the caller's views
+        // (`esql::requested_views`), as Elasticsearch resolves them.
+        Scope::Index if VIEW_APIS.contains(&ctx.api.name()) => {
+            let exprs = target_expressions(ctx);
+            if !eff.allows_index_action(&action) {
+                return Err(denied(p, &action, Some(&exprs)));
+            }
+            let denied_on: Vec<String> = crate::xpack::esql::view_names(&exprs).filter(|n| !eff.allows_index(&action, n)).map(str::to_string).collect();
+            if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
+        }
         Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
         // Composite requests: their items are authorized as they run (`authorize_writes`,
         // `authorize_gets`, each search of an msearch).
@@ -1984,6 +1995,15 @@ pub fn allows_indices(ctx: &Ctx, action: &str, indices: &[String]) -> bool {
 }
 
 /// [`allows_indices`] for principal `p`.
+/// Whether the caller may act with `action` on each name asked about, its roles read once: how a
+/// handler narrows a wildcard it expands itself (ES|QL views) to what the caller may use.
+pub fn index_filter(ctx: &Ctx, action: &str) -> impl Fn(&str) -> bool {
+    let p = principal(ctx);
+    let eff = (!p.is_superuser()).then(|| effective(&file_roles(ctx.cluster), &ctx.state(), p));
+    let action = action.to_string();
+    move |name| eff.as_ref().is_none_or(|e| e.allows_index(&action, name))
+}
+
 pub fn allows_indices_of(cluster: &crate::Cluster, p: &Principal, action: &str, indices: &[String]) -> bool {
     if p.is_superuser() {
         return true;
@@ -2030,6 +2050,9 @@ fn request_indices(ctx: &Ctx) -> Vec<String> {
     let st = ctx.state();
     let mut exprs: Vec<String> = target_expressions(ctx);
     let api = ctx.api.name();
+    if VIEW_APIS.contains(&api) {
+        return exprs;
+    }
     // A search application is authorized as an index of its name.
     if api == "search_application.search" {
         exprs.extend(ctx.path_param("name").map(str::to_string));
@@ -2087,10 +2110,15 @@ fn target_expressions(ctx: &Ctx) -> Vec<String> {
     match ctx.api.name() {
         api if DATA_STREAM_APIS.contains(&api) => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         "indices.rollover" => ctx.path_param("alias").map(|a| vec![a.to_string()]).unwrap_or_default(),
+        // An ES|QL view is named by itself, never resolved as an index.
+        api if VIEW_APIS.contains(&api) => crate::xpack::esql::view_expressions(ctx),
         "indices.resolve_index" => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         _ => crate::api::index_expressions(ctx),
     }
 }
+
+/// The ES|QL view APIs: their `{name}` list names views ([`crate::xpack::esql::view_expressions`]).
+const VIEW_APIS: &[&str] = &["esql.put_view", "esql.get_view", "esql.delete_view"];
 
 /// Data stream APIs whose `{name}` is the data streams they act on.
 const DATA_STREAM_APIS: &[&str] = &[
