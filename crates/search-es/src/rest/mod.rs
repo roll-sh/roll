@@ -885,6 +885,18 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// `tokio::spawn` for work a request hands to a task of its own and doesn't wait for (a by-query
+/// run in the background, a snapshot restore, a relevance experiment): the task's CPU, on every
+/// thread it runs on, is charged to the request's cluster as the request's own is
+/// (`search_index::cpu`; metered as request CPU).
+pub(crate) fn spawn_charged<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(search_index::cpu::Charged::new(search_index::cpu::current(), fut))
+}
+
 /// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
 /// cluster of `dialect`: what a read that only lists or describes doesn't do.
 pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {

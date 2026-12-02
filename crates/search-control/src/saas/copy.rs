@@ -220,7 +220,8 @@ impl Copy {
                 req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
                 req.body = body.clone();
                 let resp = me.call(c, req).await;
-                if resp.status != 429 || attempt >= BULK_RETRIES || live.cancelled() {
+                // The cluster's spend cap is no busy moment: it lasts until the cap goes up.
+                if resp.status != 429 || attempt >= BULK_RETRIES || live.cancelled() || search_server::node::is_spend_cap(&resp) {
                     break resp;
                 }
                 live.pause(std::time::Duration::from_millis(500 + 10 * (((0.8 * f64::from(attempt)).exp() as u64).saturating_sub(1)))).await;

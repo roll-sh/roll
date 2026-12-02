@@ -415,16 +415,6 @@ impl std::fmt::Debug for EmbedPool {
     }
 }
 
-/// The calling thread's CPU time.
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `clock_gettime` only writes the timespec we own.
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
-        return Duration::ZERO;
-    }
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
-
 /// Pins the calling thread to `cpus` (each below `CPU_SETSIZE`: [`parse_cpus`]). Linux only:
 /// elsewhere the thread isn't pinned.
 #[cfg(target_os = "linux")]
@@ -722,7 +712,7 @@ fn work(shared: &Shared, idle: Duration) {
                 shared.work.wait_for(&mut st, wait);
             }
         };
-        let before = thread_cpu();
+        let before = search_index::cpu::thread_cpu();
         let result = match catch_unwind(AssertUnwindSafe(|| model.embed(job.kind.prefix(), &job.texts))) {
             Ok(r) => r,
             Err(_) => {
@@ -730,7 +720,7 @@ fn work(shared: &Shared, idle: Duration) {
                 Err(PANICKED.to_string())
             }
         };
-        let cpu = thread_cpu().saturating_sub(before);
+        let cpu = search_index::cpu::thread_cpu().saturating_sub(before);
         *shared.cpu.lock().entry(job.cluster.to_string()).or_default() += cpu;
         {
             let mut st = shared.state.lock();

@@ -2491,17 +2491,32 @@ impl Control {
         self.me.get()?.upgrade()
     }
 
-    pub(crate) async fn call(&self, c: &SearchCluster, mut req: EsRequest) -> EsResponse {
+    /// Billable work at the cluster's spend cap (a search, a write that isn't a delete) is refused
+    /// with 429 by the node, before it wakes, as a client's request is (`crate::spend`); what only
+    /// manages the cluster goes through [`Control::call_unbilled`] instead.
+    pub(crate) async fn call(&self, c: &SearchCluster, req: EsRequest) -> EsResponse {
+        self.call_any(c, req, false).await
+    }
+
+    pub(crate) async fn call_any(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         // Who wrote a repository's references is said only by `put_repository`, never by a
         // request relayed here (the console's headers are the caller's).
         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
-        self.call_as_roll(c, req).await
+        self.call_as_roll(c, req, unbilled).await
     }
 
-    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest) -> EsResponse {
+    /// `unbilled`: the request only manages the cluster, and runs past its spend cap
+    /// ([`search_server::node::UNBILLED_HEADER`], never taken from what a person sent).
+    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         req.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
+                && !k.eq_ignore_ascii_case(search_server::node::UNBILLED_HEADER)
         });
+        if unbilled {
+            req.headers.push((search_server::node::UNBILLED_HEADER.into(), "true".into()));
+        }
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", c.name, c.password));
         req.headers.push(("Authorization".into(), format!("Basic {token}")));
         self.on_owner(&c.name, req).await
@@ -2561,7 +2576,7 @@ impl Control {
         if let Some(m) = maker {
             req.headers.push((search_es::secret_refs::MAKER_HEADER.into(), m));
         }
-        let resp = self.call_as_roll(&c, req).await;
+        let resp = self.call_as_roll(&c, req, true).await;
         let ct = resp.header("content-type").unwrap_or("application/json").to_string();
         Ok((resp.status, ct, resp.body))
     }
@@ -2581,7 +2596,7 @@ impl Control {
             req.headers.push(("Content-Type".into(), ct.to_string()));
         }
         req.body = body;
-        let resp = self.call_billed(&c, req).await;
+        let resp = self.call(&c, req).await;
         let ct = resp.header("content-type").unwrap_or("application/json").to_string();
         Ok((resp.status, ct, resp.body))
     }
@@ -2601,7 +2616,7 @@ impl Control {
             return self.mint_os_link(&c, &url).await;
         }
         let body = serde_json::to_vec(&json!({ "name": format!("link {owner}"), "role_descriptors": { "roll_link": link_role(None) } })).unwrap_or_default();
-        let resp = self.call(&c, EsRequest::json("POST", "/_security/api_key", body)).await;
+        let resp = self.call_unbilled(&c, EsRequest::json("POST", "/_security/api_key", body)).await;
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let (200, Some(key_id), Some(key)) = (resp.status, v["id"].as_str(), v["api_key"].as_str()) else {
             return Err(ControlError::Internal(anyhow::anyhow!("making a link key of cluster {} failed ({})", c.name, resp.status)));
@@ -2635,7 +2650,7 @@ impl Control {
         let api = "/_plugins/_security/api";
         let data = role.is_some();
         if let Some(role) = role {
-            let role = self.call(c, EsRequest::json("PUT", &format!("{api}/roles/{name}"), serde_json::to_vec(&role).unwrap_or_default())).await;
+            let role = self.call_unbilled(c, EsRequest::json("PUT", &format!("{api}/roles/{name}"), serde_json::to_vec(&role).unwrap_or_default())).await;
             if role.status >= 300 {
                 return Err(ControlError::Internal(anyhow::anyhow!("making a role of cluster {} failed ({})", c.name, role.status)));
             }
@@ -2651,10 +2666,10 @@ impl Control {
         if !attrs.is_empty() {
             user["attributes"] = Value::Object(attrs);
         }
-        let resp = self.call(c, EsRequest::json("PUT", &format!("{api}/internalusers/{name}"), serde_json::to_vec(&user).unwrap_or_default())).await;
+        let resp = self.call_unbilled(c, EsRequest::json("PUT", &format!("{api}/internalusers/{name}"), serde_json::to_vec(&user).unwrap_or_default())).await;
         if resp.status >= 300 {
             if data {
-                let _ = self.call(c, EsRequest::new("DELETE", &format!("{api}/roles/{name}"))).await;
+                let _ = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/roles/{name}"))).await;
             }
             return Err(ControlError::Internal(anyhow::anyhow!("making a user of cluster {} failed ({})", c.name, resp.status)));
         }
@@ -2745,7 +2760,7 @@ impl Control {
             Some(("osuser", name)) => {
                 let api = "/_plugins/_security/api";
                 for path in [format!("{api}/internalusers/{name}"), format!("{api}/roles/{name}")] {
-                    let r = self.call(c, EsRequest::new("DELETE", &path)).await;
+                    let r = self.call_unbilled(c, EsRequest::new("DELETE", &path)).await;
                     if r.status >= 300 && r.status != 404 {
                         return Err(ControlError::Internal(anyhow::anyhow!("removing link user {name} of cluster {} failed ({})", c.name, r.status)));
                     }
@@ -2753,7 +2768,7 @@ impl Control {
                 Ok(())
             }
             Some(("user", user)) => {
-                let r = self.call(c, EsRequest::new("DELETE", &format!("/_security/user/{}", urlencoding::encode(user)))).await;
+                let r = self.call_unbilled(c, EsRequest::new("DELETE", &format!("/_security/user/{}", urlencoding::encode(user)))).await;
                 if r.status < 300 || r.status == 404 { Ok(()) } else { Err(ControlError::Internal(anyhow::anyhow!("removing link user {user} of cluster {} failed ({})", c.name, r.status))) }
             }
             _ => Err(ControlError::Invalid(format!("not a link credential: {kept:?}"))),
@@ -2806,7 +2821,7 @@ impl Control {
         if let Some(s) = expires_in_s {
             body["expiration"] = json!(format!("{s}s"));
         }
-        let resp = self.call(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
+        let resp = self.call_unbilled(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         if resp.status != 200 {
             return Err(ControlError::Internal(anyhow::anyhow!("creating an API key of cluster {} failed ({}): {v}", c.name, resp.status)));
@@ -2859,7 +2874,7 @@ impl Control {
         let os_key = search_es::xpack::security::opensearch::KEY_USER_PREFIXES.iter().any(|p| key_id.starts_with(p));
         if c.flavor == "opensearch" && !os_key {
             // An Elasticsearch key from before the switch: invalidated, no user touched.
-            let r = self.call_as_roll(c, dormant(EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id))))).await;
+            let r = self.call_as_roll(c, dormant(EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))), true).await;
             return match r.status {
                 s if s < 300 => Ok(()),
                 404 => Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name))),
@@ -2871,8 +2886,8 @@ impl Control {
             if !key_id.starts_with(OS_KEY_PREFIX) {
                 return Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name)));
             }
-            let r = self.call(c, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
-            let _ = self.call(c, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
+            let r = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
+            let _ = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
             return match r.status {
                 s if s < 300 => Ok(()),
                 404 => Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name))),
@@ -2882,7 +2897,7 @@ impl Control {
         let body = serde_json::to_vec(&json!({ "ids": [key_id] })).unwrap_or_default();
         let req = EsRequest::json("DELETE", "/_security/api_key", body);
         // An OpenSearch key from before the switch: its user and role go.
-        let resp = if os_key { self.call_as_roll(c, dormant(req)).await } else { self.call(c, req).await };
+        let resp = if os_key { self.call_as_roll(c, dormant(req), true).await } else { self.call_unbilled(c, req).await };
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let revoked = v["invalidated_api_keys"].as_array().is_some_and(|a| a.iter().any(|k| k.as_str() == Some(key_id)));
         match (resp.status, revoked) {
@@ -2975,7 +2990,7 @@ impl Control {
         }
         req.body = body;
         let started = std::time::Instant::now();
-        let resp = self.call_billed(&c, req).await;
+        let resp = self.call(&c, req).await;
         if let Some(body) = resp.stream.clone() {
             return Ok(ConsoleAnswer::Stream { status: resp.status, headers: resp.headers, body });
         }
@@ -2999,17 +3014,20 @@ impl Control {
     // --- metering ---------------------------------------------------------------------------
 
     pub async fn usage(&self, id: &str, days: i64) -> Result<Usage> {
-        self.usage_of(&self.get(id).await?, days).await
+        let c = self.get(id).await?;
+        self.usage_by(&c.id, c.created_at, c.stored_bytes, days).await
     }
 
-    pub(crate) async fn usage_of(&self, c: &SearchCluster, days: i64) -> Result<Usage> {
+    /// Cluster `id`'s usage over the last `days` (it was made at `created_at` and stores
+    /// `stored_bytes` now), with its month so far: also a deleted or purged cluster's.
+    pub(crate) async fn usage_by(&self, id: &str, created_at: i64, stored_bytes: i64, days: i64) -> Result<Usage> {
         let now = now();
         let since = now - days * 86_400;
-        let totals = self.store.usage_since(&c.id, since, now).await?;
-        let hours = (now_ms() as f64 / 1000.0 - since.max(c.created_at) as f64).max(0.0) / 3600.0;
-        let cost = self.cfg.pricing.cost(&totals, hours, c.stored_bytes);
-        let month_usd = self.month_cost(c, now).await?;
-        Ok(Usage { cluster_id: c.id.clone(), days, hours, totals, stored_bytes: c.stored_bytes, cost, month_usd })
+        let totals = self.store.usage_since(id, since, now).await?;
+        let hours = (now_ms() as f64 / 1000.0 - since.max(created_at) as f64).max(0.0) / 3600.0;
+        let cost = self.cfg.pricing.cost(&totals, hours, stored_bytes);
+        let month_usd = self.month_cost(id, now).await?;
+        Ok(Usage { cluster_id: id.to_string(), days, hours, totals, stored_bytes, cost, month_usd })
     }
 
     fn start_metering(self: &Arc<Self>) {

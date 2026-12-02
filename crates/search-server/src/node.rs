@@ -336,13 +336,15 @@ impl Loaded {
     /// Requests not reported yet (each is reported once, by whoever swaps `metered` past it).
     fn unmetered(&self) -> u64 {
         let now = self.requests.load(Ordering::SeqCst);
-        now.saturating_sub(self.metered.swap(now, Ordering::SeqCst))
+        // `fetch_max`: of two reporters that raced, the one that read less reports nothing, and
+        // the mark never moves back (a `swap` could store the smaller value and report again).
+        now.saturating_sub(self.metered.fetch_max(now, Ordering::SeqCst))
     }
 
     /// CPU nanoseconds of its requests not reported yet (as [`Loaded::unmetered`]).
     fn unmetered_cpu(&self) -> u64 {
         let now = self.cpu.load(Ordering::SeqCst);
-        now.saturating_sub(self.cpu_metered.swap(now, Ordering::SeqCst))
+        now.saturating_sub(self.cpu_metered.fetch_max(now, Ordering::SeqCst))
     }
 
     /// The lease epoch the cluster is written under (0: no leases).
@@ -776,7 +778,7 @@ impl Lease {
     /// [`Lease::run_charged`], its CPU charged to the cluster's requests on every thread it
     /// runs on ([`Node::take_request_cpu`]).
     async fn run(&self, req: EsRequest) -> EsResponse {
-        search_index::cpu::Charged::new(self.loaded.cpu.clone(), self.run_charged(req)).await
+        search_index::cpu::Charged::new(Some(self.loaded.cpu.clone()), self.run_charged(req)).await
     }
 
     async fn run_charged(&self, req: EsRequest) -> EsResponse {
@@ -1169,16 +1171,44 @@ fn authenticated_user(c: &auth::Claim) -> Arc<str> {
     Arc::from(c.user.as_deref().unwrap_or("elastic"))
 }
 
-/// A cluster at its spend cap takes no billable work: every request from its clients, and from
-/// clusters linked to it, is refused with 429 and why ([`ClusterSpec::spend_capped`]). roll's
-/// own in-process requests (the control plane's reads; its console checks the cap itself) run.
-fn spend_cap(spec: &ClusterSpec, origin: Origin, linked: bool) -> Result<(), Refused> {
-    match &spec.spend_capped {
-        Some(why) if linked || !matches!(origin, Origin::Internal) => {
-            Err(Rejected { error: EsError::too_many_requests(why.clone()).with_meta("reason_code", "spend_cap"), dialect: spec.dialect }.into())
-        }
-        _ => Ok(()),
+/// Marks an in-process request of roll's control plane that only manages a cluster (its keys,
+/// roles, users, settings, remotes): it runs past the cluster's spend cap. Honoured only from
+/// [`Origin::Internal`] and never from a linked cluster; the control plane strips it from what a
+/// person sends.
+pub const UNBILLED_HEADER: &str = "X-Roll-Search-Unbilled";
+
+/// Whether `resp` is a refusal of [`spend_cap`] (the cap lasts: sending it again won't help).
+pub fn is_spend_cap(resp: &EsResponse) -> bool {
+    resp.status == 429 && names_spend_cap(&resp.body)
+}
+
+fn names_spend_cap(body: &[u8]) -> bool {
+    body.windows(b"\"spend_cap\"".len()).any(|w| w == b"\"spend_cap\"")
+}
+
+/// Whether a request is billable work refused at a spend cap when roll itself sends it: anything
+/// but a read that doesn't search, or a delete (which only lowers what the cluster stores).
+pub fn billable(dialect: Dialect, method: &str, uri: &str) -> bool {
+    let m = method.to_ascii_uppercase();
+    let free = (matches!(m.as_str(), "GET" | "HEAD") && !search_es::rest::searches(dialect, method, uri)) || m == "DELETE";
+    !free
+}
+
+/// A cluster at its spend cap takes no billable work ([`ClusterSpec::spend_capped`]), checked
+/// before it wakes: every request of its clients and of clusters linked to it is refused with 429
+/// and why, and roll's own in-process requests are refused when [`billable`] unless they only
+/// manage it ([`UNBILLED_HEADER`]). `verified`: the request's credentials were checked; one whose
+/// weren't (a key a sleeping cluster would check once loaded) is refused as for a cluster that
+/// doesn't exist, so nobody learns of a cluster, its cap or its id without its secret.
+fn spend_cap(spec: &ClusterSpec, req: &EsRequest, origin: Origin, linked: bool, verified: bool, failed: impl FnOnce() -> Rejected) -> Result<(), Refused> {
+    let Some(why) = &spec.spend_capped else { return Ok(()) };
+    if matches!(origin, Origin::Internal) && !linked && (req.header(UNBILLED_HEADER).is_some() || !billable(spec.dialect, &req.method, &req.uri)) {
+        return Ok(());
     }
+    if !verified {
+        return Err(failed().into());
+    }
+    Err(Rejected { error: EsError::too_many_requests(why.clone()).with_meta("reason_code", "spend_cap"), dialect: spec.dialect }.into())
 }
 
 fn unauthorized(reason: String) -> EsError {
@@ -2549,7 +2579,7 @@ impl Node {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(Rejected { error: EsError::new(503, "node_closed_exception", "node is shutting down"), dialect: spec.dialect }.into());
             }
-            spend_cap(&spec, origin, link.is_some())?;
+            spend_cap(&spec, req, origin, link.is_some(), true, failed)?;
             // Otherwise it is being unloaded: wake it again below.
             if let Ok(mut lease) = self.pin(loaded, spec.dialect) {
                 lease.own_address = own_address;
@@ -2582,8 +2612,9 @@ impl Node {
             }
             via_native = true;
         }
-        // Never woken past its cap: a refused request costs nothing.
-        spend_cap(&spec, origin, link.is_some())?;
+        // Never woken past its cap: a refused request costs nothing. Credentials only a loaded
+        // cluster checks are unverified here.
+        spend_cap(&spec, req, origin, link.is_some(), !via_native, failed)?;
         let dialect = spec.dialect;
         loop {
             let loaded = self.open(spec.clone()).await.map_err(|e| {

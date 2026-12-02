@@ -707,9 +707,9 @@ impl Control {
                     continue;
                 }
                 let value = match r.metric {
-                    Metric::MonthCostUsd => Some(self.month_cost(&c, now_s).await?),
+                    Metric::MonthCostUsd => Some(self.month_cost(&c.id, now_s).await?),
                     Metric::SpendCapPct => match c.spend_cap_usd {
-                        Some(cap) => Some(self.month_cost(&c, now_s).await? * 100.0 / cap),
+                        Some(cap) => Some(self.month_cost(&c.id, now_s).await? * 100.0 / cap),
                         None => None,
                     },
                     m => {
@@ -774,11 +774,13 @@ impl Control {
     }
 
     /// This UTC month's cost of `c` so far, as `GET …/usage` prices it.
-    pub(crate) async fn month_cost(&self, c: &SearchCluster, now_s: i64) -> anyhow::Result<f64> {
-        let start = month_start(now_s);
-        let totals = self.store.usage_since(&c.id, start, now_s).await?;
-        let hours = (now_s - start.max(c.created_at)).max(0) as f64 / 3600.0;
-        Ok(self.cfg.pricing.cost(&totals, hours, c.stored_bytes).total_usd)
+    /// From the monthly rollup ([`crate::store::Store::month_totals`]): one row and the storage
+    /// changes, however busy the month was.
+    pub(crate) async fn month_cost(&self, id: &str, now_s: i64) -> anyhow::Result<f64> {
+        let start = crate::store::month_start(now_s);
+        let totals = self.store.month_totals(id, start, now_s).await?;
+        // The comparisons' hours and size don't enter roll's own cost.
+        Ok(self.cfg.pricing.cost(&totals, 0.0, 0).total_usd)
     }
 
     /// Starts this node's worker unless it runs already (after a metering pass, a test send):
@@ -957,18 +959,6 @@ fn wait_ms(base: Duration, tries: i64) -> i64 {
 }
 
 /// The first second of `now_s`'s UTC month.
-fn month_start(now_s: i64) -> i64 {
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
-    let days = now_s.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5;
-    (days - day) * 86_400
-}
 
 /// What a delivery carries. `seq` is the rule's state version (its changes count up): a
 /// receiver that got deliveries out of order keeps the newest.
@@ -1161,8 +1151,8 @@ mod tests {
     fn windows_months_and_waits() {
         assert_eq!((parse_window("5m"), parse_window("2h"), parse_window("24h"), parse_window("0m"), parse_window("25h"), parse_window("5s")), (Some(300), Some(7200), Some(86_400), None, None, None));
         // 2026-11-27T04:00:00Z is in the month that began 2026-11-01T00:00:00Z.
-        assert_eq!(month_start(1_795_752_000), 1_793_491_200);
-        assert_eq!(month_start(1_793_491_200), 1_793_491_200);
+        assert_eq!(crate::store::month_start(1_795_752_000), 1_793_491_200);
+        assert_eq!(crate::store::month_start(1_793_491_200), 1_793_491_200);
         let base = Duration::from_secs(30);
         assert_eq!((wait_ms(base, 1), wait_ms(base, 2), wait_ms(base, 20)), (30_000, 90_000, MAX_WAIT_MS));
         // The format roll code's receivers check.

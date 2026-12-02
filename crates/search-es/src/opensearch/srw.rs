@@ -869,7 +869,7 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     };
     match ctx.cluster.handle() {
         Some(cluster) => {
-            tokio::spawn(async move {
+            crate::rest::spawn_charged(async move {
                 let mut doc = doc;
                 finish(&cluster, run, &mut doc).await;
             });

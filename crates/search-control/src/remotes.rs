@@ -351,7 +351,7 @@ impl Control {
             None => {
                 let access = access.unwrap_or_else(|| json!({ "search": [{ "names": ["*"] }] }));
                 let body = json!({ "name": format!("roll remote {} as {alias}", c.name), "access": access, "metadata": { "roll_remote": { "cluster": c.id, "alias": alias } } });
-                let r = self.call(&t, EsRequest::json("POST", "/_security/cross_cluster/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
+                let r = self.call_unbilled(&t, EsRequest::json("POST", "/_security/cross_cluster/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
                 let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
                 match (r.status, v["id"].as_str(), v["encoded"].as_str()) {
                     (200, Some(i), Some(e)) => (i.to_string(), e.to_string(), true),
@@ -377,7 +377,7 @@ impl Control {
         if let Some(s) = skip_unavailable {
             settings.insert(format!("{prefix}.skip_unavailable"), json!(s.to_string()));
         }
-        let r = self.call(&c, EsRequest::json("PUT", "/_cluster/settings", serde_json::to_vec(&json!({ "persistent": settings })).unwrap_or_default())).await;
+        let r = self.call_unbilled(&c, EsRequest::json("PUT", "/_cluster/settings", serde_json::to_vec(&json!({ "persistent": settings })).unwrap_or_default())).await;
         if r.status != 200 {
             // Leave nothing behind: the old credentials back, the new key gone.
             match &replaced {
@@ -418,7 +418,7 @@ impl Control {
         for k in ["mode", "proxy_address", "seeds", "skip_unavailable", "server_name", "proxy_socket_connections", "node_connections", "transport.ping_schedule", "transport.compress"] {
             settings.insert(format!("cluster.remote.{alias}.{k}"), Value::Null);
         }
-        let r = self.call(&c, EsRequest::json("PUT", "/_cluster/settings", serde_json::to_vec(&json!({ "persistent": settings, "transient": settings })).unwrap_or_default())).await;
+        let r = self.call_unbilled(&c, EsRequest::json("PUT", "/_cluster/settings", serde_json::to_vec(&json!({ "persistent": settings, "transient": settings })).unwrap_or_default())).await;
         if r.status != 200 {
             return Err(ControlError::Internal(anyhow::anyhow!("removing remote {alias} of cluster {} failed ({})", c.name, r.status)));
         }
@@ -452,15 +452,15 @@ impl Control {
             let api = "/_plugins/_security/api";
             // The user, then its one role (gone already counts, so a retry finishes the job).
             let gone = |status: u16| status < 300 || status == 404;
-            let r = self.call(&t, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
+            let r = self.call_unbilled(&t, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
             if !gone(r.status) {
                 return Err(ControlError::Internal(anyhow::anyhow!("removing remote link user {key_id} of cluster {} failed ({})", t.name, r.status)));
             }
-            let r = self.call(&t, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
+            let r = self.call_unbilled(&t, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
             return if gone(r.status) { Ok(()) } else { Err(ControlError::Internal(anyhow::anyhow!("removing remote link role {key_id} of cluster {} failed ({})", t.name, r.status))) };
         }
         let body = serde_json::to_vec(&json!({ "ids": [key_id] })).unwrap_or_default();
-        let r = self.call(&t, EsRequest::json("DELETE", "/_security/api_key", body)).await;
+        let r = self.call_unbilled(&t, EsRequest::json("DELETE", "/_security/api_key", body)).await;
         if r.status < 300 || r.status == 404 { Ok(()) } else { Err(ControlError::Internal(anyhow::anyhow!("revoking remote key {key_id} of cluster {} failed ({})", t.name, r.status))) }
     }
 }

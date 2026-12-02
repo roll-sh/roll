@@ -329,6 +329,54 @@ pub struct UsageTotals {
     pub output_tokens: i64,
 }
 
+/// A purged cluster whose usage stays ([`Store::finish_purge`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct Purged {
+    pub id: String,
+    pub name: String,
+    pub owner: Option<String>,
+    pub made_by: Option<String>,
+    pub project_id: Option<String>,
+    pub created_at: i64,
+    pub deleted_at: Option<i64>,
+    pub purged_at: i64,
+}
+
+/// The start of the UTC month `now_s` (Unix seconds) is in.
+pub fn month_start(now_s: i64) -> i64 {
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
+    let days = now_s.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5;
+    (days - day) * 86_400
+}
+
+/// Fills the monthly rollup from `search_usage` when it's empty (the first start with it): this
+/// month's rows, so caps and alerts see the month whole. Nodes starting at once write it once
+/// (`ON CONFLICT DO NOTHING`; a node that already rolls up makes it non-empty).
+fn backfill_usage_months(db: &Db) -> code_sql::Result<()> {
+    let any: Option<i64> = db.read(|x| x.query_row("SELECT 1 FROM search_usage_months LIMIT 1", params![], |r| r.get(0)).optional())?;
+    if any.is_some() {
+        return Ok(());
+    }
+    let month = month_start(db.now_ms()? / 1000);
+    db.write(|x| {
+        x.execute(
+            "INSERT INTO search_usage_months (cluster_id, month, seconds, byte_seconds, requests, inference_ms, request_cpu_ms, input_tokens, output_tokens, peak_loaded_bytes)
+             SELECT cluster_id, ?1, SUM(seconds), SUM(CAST(seconds AS REAL) * loaded_bytes), SUM(requests), SUM(inference_ms), SUM(request_cpu_ms), SUM(input_tokens),
+                    SUM(output_tokens), MAX(loaded_bytes)
+             FROM search_usage WHERE at >= ?1 GROUP BY cluster_id ON CONFLICT (cluster_id, month) DO NOTHING",
+            params![month],
+        )
+        .map(drop)
+    })
+}
+
 /// A deleted cluster kept for restoring until `purge_at`.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeletedCluster {
@@ -679,6 +727,20 @@ impl Store {
         db.add_column("search_clusters", "spend_capped_at", "INTEGER")?;
         // Intervals before request CPU was metered had none: their requests were billed flat.
         db.add_column("search_usage", "request_cpu_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        // Each cluster's usage by UTC month, kept with every interval ([`Store::record_usage`]):
+        // what a month's cost (spend caps, `month_cost_usd` alerts) reads in one row.
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_usage_months (cluster_id TEXT NOT NULL, month INTEGER NOT NULL, seconds INTEGER NOT NULL DEFAULT 0, byte_seconds REAL NOT NULL DEFAULT 0,
+             requests INTEGER NOT NULL DEFAULT 0, inference_ms INTEGER NOT NULL DEFAULT 0, request_cpu_ms INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0, peak_loaded_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (cluster_id, month))",
+        )?;
+        // Purged clusters whose usage stays (`GET /v1/search/usage` counts what they cost, for whom).
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_purged (cluster_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, made_by TEXT, project_id TEXT, created_at INTEGER NOT NULL,
+             deleted_at INTEGER, purged_at INTEGER NOT NULL)",
+        )?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_owner ON search_purged (owner)")?;
+        backfill_usage_months(&db)?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -1069,12 +1131,55 @@ impl Store {
     }
 
     /// Sets when cluster `id` reached its spend cap (`None`: it's under it), only if it still says
-    /// `was`: two nodes judging the same month write the same thing once. Whether it changed.
-    pub async fn set_spend_capped(&self, id: &str, was: Option<i64>, to: Option<i64>) -> anyhow::Result<bool> {
-        Ok(self.db.write(|x| match was {
-            Some(w) => x.execute("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND spend_capped_at = ?3", params![id, to, w]),
-            None => x.execute("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND spend_capped_at IS NULL", params![id, to]),
+    /// `was` and its cap is still `cap`, the one it was judged against: two passes judging the same
+    /// month write it once, and a pass that read a cap since changed writes nothing (the next
+    /// judges the new one). Whether it changed.
+    pub async fn set_spend_capped(&self, id: &str, cap: Option<f64>, was: Option<i64>, to: Option<i64>) -> anyhow::Result<bool> {
+        let cap_is = if cap.is_some() { "spend_cap_usd = ?4" } else { "spend_cap_usd IS NULL" };
+        let was_is = if was.is_some() { "spend_capped_at = ?3" } else { "spend_capped_at IS NULL" };
+        let sql = format!("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND {was_is} AND {cap_is}");
+        Ok(self.db.write(|x| match (was, cap) {
+            (Some(w), Some(c)) => x.execute(&sql, params![id, to, w, c]),
+            (Some(w), None) => x.execute(&sql, params![id, to, w]),
+            (None, Some(c)) => x.execute(&sql, params![id, to, Option::<i64>::None, c]),
+            (None, None) => x.execute(&sql, params![id, to]),
         })? == 1)
+    }
+
+    /// Totals of the UTC month that starts at `month` (Unix seconds, [`month_start`]) up to `now`,
+    /// from the monthly rollup: one row and the storage changes, however busy the month was.
+    pub async fn month_totals(&self, id: &str, month: i64, now: i64) -> anyhow::Result<UsageTotals> {
+        type Row = (i64, f64, i64, i64, i64, i64, i64, i64);
+        let r: Option<Row> = self.db.read(|x| {
+            x.query_row(
+                "SELECT seconds, byte_seconds, requests, peak_loaded_bytes, inference_ms, request_cpu_ms, input_tokens, output_tokens FROM search_usage_months WHERE cluster_id = ?1 AND month = ?2",
+                params![id, month],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()
+        })?;
+        let (seconds, byte_seconds, requests, peak, inference_ms, request_cpu_ms, input_tokens, output_tokens) = r.unwrap_or_default();
+        Ok(UsageTotals {
+            loaded_seconds: seconds,
+            loaded_gib_hours: byte_seconds / GIB / 3600.0,
+            requests,
+            peak_loaded_bytes: peak,
+            inference_cpu_seconds: inference_ms as f64 / 1000.0,
+            request_cpu_seconds: request_cpu_ms as f64 / 1000.0,
+            input_tokens,
+            output_tokens,
+            stored_gib_months: self.storage_byte_seconds(id, month, now).await? / GIB / MONTH_SECONDS,
+        })
+    }
+
+    /// Purged clusters (their usage kept), `owner`'s only when given.
+    pub async fn purged(&self, owner: Option<&str>) -> anyhow::Result<Vec<Purged>> {
+        let sql = format!("SELECT cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at FROM search_purged {} ORDER BY purged_at", if owner.is_some() { "WHERE owner = ?1" } else { "" });
+        let row = |r: &Row| Ok(Purged { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)?, made_by: r.get(3)?, project_id: r.get(4)?, created_at: r.get(5)?, deleted_at: r.get(6)?, purged_at: r.get(7)? });
+        Ok(self.db.read(|x| match owner {
+            Some(o) => x.query(&sql, params![o], row),
+            None => x.query(&sql, params![], row),
+        })?)
     }
 
     /// Clusters branched from `id`.
@@ -1244,14 +1349,22 @@ impl Store {
         })?)
     }
 
-    /// Removes a purged cluster's rows, if `claim` still holds it; `false` otherwise.
+    /// Removes a purged cluster's rows, if `claim` still holds it; `false` otherwise. Its usage
+    /// stays (`search_usage`, `search_storage` ending at 0 bytes now, the monthly rollup) with
+    /// who it was for (`search_purged`): what it cost is still counted for them.
     pub async fn finish_purge(&self, id: &str, claim: &str) -> anyhow::Result<bool> {
+        let now = self.db.now_ms()? / 1000;
         Ok(self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_purged (cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at)
+                 SELECT id, COALESCE(deleted_name, name), owner, made_by, project_id, created_at, deleted_at, ?3 FROM search_clusters
+                 WHERE id = ?1 AND claim = ?2 AND deleted_at IS NOT NULL ON CONFLICT (cluster_id) DO NOTHING",
+                params![id, claim, now],
+            )?;
             if x.execute("DELETE FROM search_clusters WHERE id = ?1 AND claim = ?2 AND deleted_at IS NOT NULL", params![id, claim])? == 0 {
                 return Ok::<_, code_sql::Error>(false);
             }
-            x.execute("DELETE FROM search_usage WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
+            x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
@@ -1452,20 +1565,26 @@ impl Store {
         })?)
     }
 
-    /// Deletes a cluster's rows.
+    /// Deletes a cluster's rows, keeping its usage as [`Store::finish_purge`] does.
     pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        let now = self.db.now_ms()? / 1000;
         self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_purged (cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at)
+                 SELECT id, COALESCE(deleted_name, name), owner, made_by, project_id, created_at, COALESCE(deleted_at, ?2), ?2 FROM search_clusters WHERE id = ?1
+                 ON CONFLICT (cluster_id) DO NOTHING",
+                params![id, now],
+            )?;
             x.execute("DELETE FROM search_clusters WHERE id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_usage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_browser_usage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_slowlog WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_analytics WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_experiments WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_suggestions WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
+            x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_crawler_sites WHERE cluster_id = ?1", params![id])?;
@@ -1823,6 +1942,18 @@ impl Store {
             x.execute(
                 "INSERT INTO search_usage (cluster_id, at, seconds, loaded_bytes, requests, inference_ms, input_tokens, output_tokens, request_cpu_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![id, u.at, u.seconds, u.loaded_bytes, u.requests, u.inference_ms, u.input_tokens, u.output_tokens, u.request_cpu_ms],
+            )?;
+            // The same interval in its month's rollup, in the same transaction.
+            x.execute(
+                "INSERT INTO search_usage_months (cluster_id, month, seconds, byte_seconds, requests, inference_ms, request_cpu_ms, input_tokens, output_tokens, peak_loaded_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (cluster_id, month) DO UPDATE SET seconds = search_usage_months.seconds + excluded.seconds,
+                   byte_seconds = search_usage_months.byte_seconds + excluded.byte_seconds, requests = search_usage_months.requests + excluded.requests,
+                   inference_ms = search_usage_months.inference_ms + excluded.inference_ms, request_cpu_ms = search_usage_months.request_cpu_ms + excluded.request_cpu_ms,
+                   input_tokens = search_usage_months.input_tokens + excluded.input_tokens, output_tokens = search_usage_months.output_tokens + excluded.output_tokens,
+                   peak_loaded_bytes = CASE WHEN excluded.peak_loaded_bytes > search_usage_months.peak_loaded_bytes THEN excluded.peak_loaded_bytes
+                     ELSE search_usage_months.peak_loaded_bytes END",
+                params![id, month_start(u.at), u.seconds, u.seconds as f64 * u.loaded_bytes as f64, u.requests, u.inference_ms, u.request_cpu_ms, u.input_tokens, u.output_tokens, u.loaded_bytes],
             )
         })?;
         Ok(())

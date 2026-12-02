@@ -84,14 +84,16 @@ pub fn charge<R>(sink: Option<Sink>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// A future whose every poll is charged to `sink` ([`charge`]).
+/// A future whose every poll is charged to `sink` ([`charge`]; nothing without one). Work a
+/// request hands to a task of its own and doesn't wait for (a by-query run in the background)
+/// wraps that task with the request's [`current`] sink.
 pub struct Charged<F> {
-    sink: Sink,
+    sink: Option<Sink>,
     fut: F,
 }
 
 impl<F> Charged<F> {
-    pub fn new(sink: Sink, fut: F) -> Charged<F> {
+    pub fn new(sink: Option<Sink>, fut: F) -> Charged<F> {
         Charged { sink, fut }
     }
 }
@@ -105,7 +107,7 @@ impl<F: Future> Future for Charged<F> {
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: as above, `fut` stays where the pinned `self` holds it.
         let fut = unsafe { std::pin::Pin::new_unchecked(&mut this.fut) };
-        charge(Some(this.sink.clone()), || fut.poll(cx))
+        charge(this.sink.clone(), || fut.poll(cx))
     }
 }
 

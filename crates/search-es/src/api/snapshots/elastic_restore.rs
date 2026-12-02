@@ -538,7 +538,7 @@ pub(super) async fn restore(ctx: &Ctx<'_>, req: Request, r: Arc<Repository>) -> 
         Some(cluster) => {
             let id = guard.detach();
             std::mem::forget(busy);
-            let run = tokio::spawn(async move {
+            let run = crate::rest::spawn_charged(async move {
                 let guard = cluster.tasks.adopt(id);
                 let busy = Busy(&cluster.snapshot_data.elastic);
                 // A failure is recorded in each index's recovery source (`set_state`).

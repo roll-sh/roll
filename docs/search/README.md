@@ -1529,8 +1529,12 @@ every thread it runs on to its cluster (`search_index::cpu`): each poll of its f
 to its answer being durable (a search's `block_in_place` included), the blocking thread a search
 runs on, the search pool's segment slices, and a refresh's buffer writes. Regions nest without
 counting a nanosecond twice, so a request that calls another cluster in process charges each its
-own share. Not counted: background merges and flushes, the embedding pool (billed as inference),
-a streamed answer's body after the first byte, a script's compile thread. The meter keeps a
+own share; so does work a request hands to a task of its own and doesn't wait for (a by-query
+run with `wait_for_completion=false`, a snapshot restore, a relevance experiment), and the thread
+that deeply nested input continues on. Not counted: background merges and flushes, scheduled
+jobs (watches, transforms, ILM, connector syncs), the embedding pool (billed as inference), a
+streamed answer's body after the first byte, a script's compile thread, and gzip of a request or an
+answer (bounded by the body limit, `max_body_mb`, and the answer's size). The meter keeps a
 counter per cluster instance (one `Arc<AtomicU64>`) and nothing per request; the cost is two reads
 of the thread clock per poll or pool job. A small flat part per request remains,
 `usd_per_million_requests`, for what the measurement doesn't see (TLS, reading and parsing the
@@ -1557,38 +1561,64 @@ search: inside each side's own spread, on a server under other builds' load.
 **Usage across clusters.** `GET /v1/search/usage?days=30` (`roll search usage`, the MCP tool
 `search_usage_all`, the Search page's usage panel) sums the clusters the caller reaches (a person's own and their projects' as
 roll-access decides; every cluster for the operator) and lists each one's usage, cost, this month
-so far (`month_usd`) and spend cap.
+so far (`month_usd`) and spend cap. Deleted clusters count for as long as their usage is in the
+window (`deleted_at`; `purged` once their storage is gone): a cluster's usage is never dropped
+when it's deleted or purged, and who it was for is kept (`search_purged`). A scoped token's answer
+has no `total` (the gate narrows `clusters` to what it reaches after the answer is built, so the
+sums would count what it may not see): sum the rows.
 
 **Spend cap** (`crates/search-control/src/spend.rs`; off by default). `PATCH …/{id}
 {"spend_cap_usd": 25}` sets the most a cluster's UTC month may cost (`null` removes it; `roll search
-clusters set app --spend-cap 25`, the Usage tab). Every metering pass compares each capped
-cluster's month so far with its cap, after recording the pass's usage. At the cap:
+clusters set app --spend-cap 25`, the Usage tab); each change is a `spend_cap.set` event in roll's
+audit log, with who made it and the cap before and after. The metering pass of the node that owns a
+capped cluster (it's loaded there, or asleep and placed there) compares its month so far with its
+cap after recording the pass's usage: one row of a monthly rollup (`search_usage_months`, kept
+with every interval) and its storage changes, not a month of minutes. At the cap:
 
-- its endpoint answers every client and linked cluster 429 `es_rejected_execution_exception`,
-  `reason_code: spend_cap`, with a reason naming the cap and how to raise it, before waking it or
-  checking further credentials (a request that names the cluster learns it's capped);
-- the console and the control plane's routes that search or write for a person answer the same;
-  its reads that don't search (the cluster, its indices, mappings, settings, usage, metrics) keep
-  answering, and so does changing the cap;
-- an always-on cluster is unloaded, and no cluster is woken for its background jobs (they wait,
-  still due);
-- storage is kept and keeps accruing: nothing is deleted.
+- **Refused** with 429 `es_rejected_execution_exception`, `reason_code: spend_cap`, a reason
+  naming the cap and how to raise it, by the node before the cluster wakes: every request of its
+  clients and of linked clusters, and every request of roll's own that is billable work (a search,
+  or a write that isn't a delete): the console and the per-index routes, migrations and copies
+  (refused before they start; one under way stops at its next write), query suggestions (neither
+  built nor woken for), judgment lists built from clicks.
+- **Exempt**: the control plane's reads that don't search (the cluster, its indices, mappings,
+  settings, usage, metrics; one may wake it, billed as memory until it sleeps again), deletes
+  (they only lower what it stores), and managing it (keys, roles, users, settings, remotes,
+  repositories), the cap included.
+- **Stopped**: its running tasks (a by-query run or a restore in the background) are cancelled and
+  it unloads, always-on or not, so its own scheduled jobs (watches, transforms, ILM, connector
+  syncs) stop with it; nothing wakes it for its jobs, or loads it as always-on, until the cap lifts.
+- Someone without its secret (a key or user only a loaded cluster could check) is answered as for a
+  cluster that doesn't exist (401): no cap, id or amount.
+- Storage is kept and keeps accruing: nothing is deleted.
 
 Raising or removing the cap lifts it at once (the `PATCH` compares the new cap with the month so
 far); a new month lifts it at the first pass. A month can pass its cap by what one metering
-interval (60 s) used before the pass saw it, and storage after. This is Vercel's pause and
-Supabase's spend cap, per cluster and opt-in; alert rules on `spend_cap_pct` (this month's cost as
-a percentage of the cap, "Health alerts") warn at 50, 80 and 100%.
+interval (60 s) used before the pass saw it, and storage after; reaching and lifting it in a pass
+is logged, not an audit event (no request makes it). A branch of a capped cluster starts with the
+cap and a month of its own, so whoever may branch it can keep working on a copy: the cap is per
+cluster (a person's across their clusters is still to come). The same shape as [Vercel's spend
+management](https://vercel.com/docs/spend-management) with "pause production deployments" (checked
+every few minutes, storage still billed) and [Supabase's spend
+cap](https://supabase.com/docs/guides/platform/cost-control) (usage past it disallowed until the
+next cycle), per cluster and opt-in; alert rules on `spend_cap_pct` (this month's cost as a
+percentage of the cap, "Health alerts") warn at 50, 80 and 100%.
+
+Requests the control plane makes for a cluster's own pages (the Indices tab's `_cat/indices`,
+key management, suggestions) run through the node like a client's, so their CPU and count are on
+the cluster's bill: they're work done for its owner.
 
 **The comparisons** (`Pricing`, each number with its source and the date it was read): Elastic
 Cloud Hosted from $99 a month per 120 GB, which is two zones where roll serves a cluster from one
-owner node; Elastic Cloud Serverless as its own published examples ($24 a month for a 2 GB dev
-project, $190 for 20 GB; VCU-hours from $0.09 for search to $0.14 for ingest, with search always
-provisioned), and no bar past 20 GB; an Amazon OpenSearch Service m7g.medium.search domain with gp3
-storage; and OpenSearch Serverless's NextGen collections (GA 2026-05-28), which have no minimum and
-scale to zero after 10 idle minutes: 1 OCU at $0.24 an OCU-hour for the hours roll had the cluster
-loaded (roll's own idle unload ends sooner, so this favours NextGen), plus hot storage at $0.30 a
-GB-month. The older always-on comparison (one OCU around the clock) is gone. The always-on
+owner node; Elastic Cloud Serverless as its own published examples at its On-demand Search Power
+($24 a month for a 2 GB dev project, $190 for 20 GB; its default, Performant, is $27 and $210;
+VCU-hours from $0.09 for search to $0.14 for ingest, with search always provisioned), and no bar
+past 20 GB; an Amazon OpenSearch Service m7g.medium.search domain with gp3 storage; and OpenSearch
+Serverless's NextGen collections, which have no minimum and scale to zero after 10 idle minutes:
+1 OCU for the hours roll had the cluster loaded (roll's own idle unload ends sooner, so this
+favours NextGen), at $0.24 an OCU-hour, plus hot storage at $0.30 a GB-month. AWS's page gives
+both NextGen prices only through its Example 10's arithmetic (608 search OCU-hours for $145.92,
+100 GB-months for $30.00). The older always-on comparison (one OCU around the clock) is gone. The always-on
 alternatives bill the hours the cluster existed.
 
 ## Tests

@@ -337,6 +337,7 @@ export interface SearchUsage {
 /** `GET /v1/search/usage`: the sums over the clusters the caller reaches, and each one's. */
 export interface SearchUsageAll {
   days: number;
+  /** null for a scoped token (the gate narrowed `clusters` after the sums): sum the rows. */
   total: {
     requests: number;
     request_cpu_seconds: number;
@@ -346,11 +347,14 @@ export interface SearchUsageAll {
     stored_bytes: number;
     cost_usd: number;
     month_usd: number;
-  };
+  } | null;
   clusters: (Omit<SearchUsage, "days" | "hours"> & {
     name: string;
     spend_cap_usd: number | null;
     spend_capped_at: number | null;
+    /** A deleted cluster whose usage still counts (kept for restoring, or `purged`). */
+    deleted_at?: number;
+    purged?: boolean;
   })[];
 }
 

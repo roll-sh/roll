@@ -149,13 +149,19 @@ function UsageAcross() {
   }, []);
   if (err) return <p className="mt-6 text-[13px] text-danger">{err}</p>;
   if (!u) return null;
+  const total = u.total ?? {
+    requests: u.clusters.reduce((s, c) => s + c.requests, 0),
+    request_cpu_seconds: u.clusters.reduce((s, c) => s + c.request_cpu_seconds, 0),
+    cost_usd: u.clusters.reduce((s, c) => s + c.cost.total_usd, 0),
+    month_usd: u.clusters.reduce((s, c) => s + c.month_usd, 0),
+  };
   return (
     <section className={`${panel} mt-6 overflow-hidden`} aria-label="Usage across clusters">
       <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-line px-5 py-3">
         <h2 className="text-[13px] font-medium">Usage, last 30 days</h2>
         <span className="text-[12px] text-subtle">
-          AWS cost estimate {formatUsd(u.total.cost_usd)} · this month {formatUsd(u.total.month_usd)} · {formatCount(u.total.requests)} requests ·{" "}
-          {u.total.request_cpu_seconds.toFixed(1)} CPU-s
+          AWS cost estimate {formatUsd(total.cost_usd)} · this month {formatUsd(total.month_usd)} · {formatCount(total.requests)} requests ·{" "}
+          {total.request_cpu_seconds.toFixed(1)} CPU-s
         </span>
       </div>
       <table className="w-full text-[13px]">
@@ -173,9 +179,15 @@ function UsageAcross() {
           {u.clusters.map((c) => (
             <tr key={c.cluster_id} className="border-t border-line">
               <td className="px-5 py-2">
-                <Link href={`/dashboard/search/${c.cluster_id}`} className="hover:underline">
-                  {c.name}
-                </Link>
+                {c.deleted_at != null ? (
+                  <span className="text-muted">
+                    {c.name} <span className="text-[11px] text-subtle">{c.purged ? "purged" : "deleted"}</span>
+                  </span>
+                ) : (
+                  <Link href={`/dashboard/search/${c.cluster_id}`} className="hover:underline">
+                    {c.name}
+                  </Link>
+                )}
               </td>
               <td className="px-3 py-2 text-right font-mono tabular-nums">{formatCount(c.requests)}</td>
               <td className="px-3 py-2 text-right font-mono tabular-nums">{c.request_cpu_seconds.toFixed(1)} s</td>

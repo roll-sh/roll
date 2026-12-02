@@ -519,8 +519,21 @@ async fn show(State(c): State<AppState>, caller: Caller, Path(id): Path<String>)
     Ok(Json(view(&c, &caller, d, false).await?))
 }
 
-async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, Json(o): Json<ClusterOptions>) -> ApiResult<ClusterView> {
+async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, Json(o): Json<ClusterOptions>) -> ApiResult<ClusterView> {
+    let audit = roll_auth::Audit::on(&ext);
+    // The spend cap is money: who set it, from what to what, goes in roll's audit log.
+    let cap_was = match o.spend_cap_usd {
+        Some(_) => Some(c.get(&id).await?.spend_cap_usd),
+        None => None,
+    };
     let d = c.update(&id, o, caller.caps(&c)).await?;
+    if let Some(from) = cap_was {
+        audit.record(
+            roll_auth::ProductEvent::new("search", "spend_cap.set")
+                .resource(&d.id)
+                .detail(json!({ "from": from, "to": d.spend_cap_usd, "reached": d.spend_capped_at.is_some() })),
+        );
+    }
     Ok(Json(view(&c, &caller, d, false).await?))
 }
 
@@ -1593,13 +1606,24 @@ struct UsageQuery {
 /// `GET /v1/search/usage?days=N`: usage and cost summed over the clusters the caller sees (a
 /// person's own, and their projects' as roll-access decides; every cluster for the operator),
 /// with each cluster's own and its spend cap.
-async fn usage_across(State(c): State<AppState>, caller: Caller, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
-    let list = match &caller {
-        Caller::All => c.list().await?,
-        Caller::Person(u) => c.store.list_owned(u).await?,
-        Caller::Member(..) => caller.keep(c.list().await?, |c| c).await,
+///
+/// Deleted clusters count too, kept for restoring or purged, for as long as their usage is in
+/// the window. A scoped token's answer has no `total`: the gate narrows `clusters` to what it
+/// reaches after this, and sums of the rest would tell what it may not see.
+async fn usage_across(State(c): State<AppState>, caller: Caller, ext: Extensions, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
+    use crate::spend::Counted;
+    let counted = match &caller {
+        Caller::All => Counted { live: c.list().await?, deleted: c.store.list_deleted(None).await?, purged: c.store.purged(None).await? },
+        Caller::Person(u) => Counted { live: c.store.list_owned(u).await?, deleted: c.store.list_deleted(Some(u)).await?, purged: c.store.purged(Some(u)).await? },
+        Caller::Member(u, _) => Counted {
+            live: caller.keep(c.list().await?, |c| c).await,
+            deleted: caller.keep(c.store.list_deleted(None).await?, |d| &d.cluster).await,
+            // Gone from every project: a person's own only.
+            purged: c.store.purged(Some(u)).await?,
+        },
     };
-    Ok(Json(c.usage_across(list, q.days.unwrap_or(30).clamp(1, 366)).await?))
+    let narrowed = caller.is_all() && roll_auth::Grant::on(&ext).is_some();
+    Ok(Json(c.usage_across(counted, q.days.unwrap_or(30).clamp(1, 366), narrowed).await?))
 }
 
 async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<UsageQuery>) -> ApiResult<Usage> {

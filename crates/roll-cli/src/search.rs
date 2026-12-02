@@ -1012,7 +1012,18 @@ fn cap_text(c: &Value) -> String {
 /// `GET /v1/search/usage` as text: the sums, then a line per cluster.
 fn print_usage_across(u: &Value) {
     let f = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let t = &u["total"];
+    let rows = u["clusters"].as_array().cloned().unwrap_or_default();
+    // A scoped token's answer has no total (the gate narrowed the rows): the rows' sums.
+    let t = if u["total"].is_object() {
+        u["total"].clone()
+    } else {
+        let sum = |k: &str| rows.iter().map(|r| f(&r[k])).sum::<f64>();
+        json!({
+            "requests": sum("requests"), "request_cpu_seconds": sum("request_cpu_seconds"), "inference_cpu_seconds": sum("inference_cpu_seconds"),
+            "stored_bytes": sum("stored_bytes"), "cost_usd": rows.iter().map(|r| f(&r["cost"]["total_usd"])).sum::<f64>(), "month_usd": sum("month_usd"),
+        })
+    };
+    let t = &t;
     println!("all clusters — last {} days (AWS cost estimate)", s(&u["days"]));
     println!(
         "  requests {}   request CPU {:.1} s   inference CPU {:.1} s   stored {}   cost ${:.4}   this month ${:.4}",
@@ -1024,15 +1035,20 @@ fn print_usage_across(u: &Value) {
         f(&t["month_usd"])
     );
     println!("\n{:<24} {:>12} {:>12} {:>10} {:>12}  CAP", "CLUSTER", "REQUESTS", "CPU-S", "COST", "MONTH");
-    for c in u["clusters"].as_array().into_iter().flatten() {
+    for c in &rows {
         let cap = match c["spend_cap_usd"].as_f64() {
             Some(v) if c["spend_capped_at"].is_i64() => format!("${v:.2} reached"),
             Some(v) => format!("${v:.2}"),
             None => "-".into(),
         };
+        let name = match (c["purged"].as_bool(), c["deleted_at"].is_i64()) {
+            (Some(true), _) => format!("{} (purged)", s(&c["name"])),
+            (_, true) => format!("{} (deleted)", s(&c["name"])),
+            _ => s(&c["name"]),
+        };
         println!(
             "{:<24} {:>12} {:>12.1} {:>10} {:>12}  {cap}",
-            s(&c["name"]),
+            name,
             s(&c["requests"]),
             f(&c["request_cpu_seconds"]),
             format!("${:.4}", f(&c["cost"]["total_usd"])),

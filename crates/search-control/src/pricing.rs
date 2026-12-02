@@ -62,9 +62,10 @@ pub struct Pricing {
     /// Elastic Cloud Serverless (Elasticsearch projects) bills VCU-hours, "as low as" $0.09 for
     /// search and $0.14 for ingest, with "a baseline of search resources … always provisioned"
     /// (<https://www.elastic.co/pricing/serverless-search>). Its usage can't be derived from
-    /// roll's meters, so the comparison is the page's own examples, by searchable data size: a
-    /// dev project of 2 GB "with light ingest and search" is $24 a month, a production one of
-    /// 20 GB $190. Larger data has no published example: no comparison.
+    /// roll's meters, so the comparison is the page's own examples, by searchable data size, at
+    /// its On-demand Search Power: a dev project of 2 GB "with light ingest and search" is $24 a
+    /// month, a production one of 20 GB $190 (its default, Performant, is $27 and $210; read
+    /// 2026-12-02). Larger data has no published example: no comparison.
     #[serde(default = "default_elastic_serverless_examples")]
     pub elastic_serverless_examples: Vec<(f64, f64)>,
     #[serde(default = "default_elastic_serverless_vcu_hour")]
@@ -75,10 +76,10 @@ pub struct Pricing {
     pub opensearch_instance_usd_per_hour: f64,
     pub opensearch_gp3_usd_per_gb_month: f64,
     pub opensearch_min_storage_gb: f64,
-    /// OpenSearch Serverless NextGen collections (GA 2026-05-28): "no minimum OCU requirement",
-    /// indexing and search OCUs "scale to zero after 10 minutes of inactivity", billed per second
-    /// at $0.24 per OCU-hour; hot storage $0.30 per GB-month (same page: Example 10, 608
-    /// OCU-hours for $145.92 and 100 GB-month for $30.00). The page publishes no smallest active
+    /// OpenSearch Serverless NextGen collections: "no minimum OCU requirement", indexing and
+    /// search OCUs "scale to zero after 10 minutes of inactivity", billed per second. The page
+    /// gives both prices only through its Example 10's arithmetic: $0.24 per OCU-hour (608 search
+    /// OCU-hours for $145.92) and $0.30 per GB-month of hot storage (100 GB-months for $30.00). The page publishes no smallest active
     /// size, so the comparison takes `opensearch_serverless_active_ocu` (0.5 indexing + 0.5
     /// search, the smallest step OpenSearch Serverless documents) for the hours roll had the
     /// cluster loaded, which roll's own idle unload ends sooner than NextGen's 10 minutes.

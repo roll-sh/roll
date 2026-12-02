@@ -976,7 +976,7 @@ function UsageTab({ cluster, info, busy, run }: { cluster: SearchCluster; info: 
               rows={[
                 { label: "roll (AWS cost estimate)", usd: c?.total_usd ?? 0, accent: true },
                 { label: "Elastic Cloud Hosted (2 zones)", usd: c?.elastic_cloud_usd ?? 0 },
-                ...(c?.elastic_serverless_usd != null ? [{ label: "Elastic Cloud Serverless (published example)", usd: c.elastic_serverless_usd }] : []),
+                ...(c?.elastic_serverless_usd != null ? [{ label: "Elastic Cloud Serverless (published on-demand example)", usd: c.elastic_serverless_usd }] : []),
                 { label: "Amazon OpenSearch Service", usd: c?.opensearch_service_usd ?? 0 },
                 { label: "OpenSearch Serverless (NextGen)", usd: c?.opensearch_serverless_usd ?? 0 },
               ]}

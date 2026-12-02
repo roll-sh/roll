@@ -1,18 +1,32 @@
 //! Spend caps and usage across a person's clusters.
 //!
-//! A cluster's spend cap (`spend_cap_usd`, off by default) is the most its UTC month may cost
-//! as `GET …/usage` prices it. Every metering pass ([`Control::enforce_spend_caps`], after the
-//! pass recorded its usage) compares each capped cluster's month so far with its cap and records
-//! when it reached it (`spend_capped_at`); the cluster's description then carries why
-//! (`search_server::ClusterSpec::spend_capped`), and its data plane answers 429 with that reason
-//! to every client and linked cluster, without waking it. The control plane's reads keep working
-//! and so does changing the cap: raising or removing it (`PATCH …`) lifts it at once, and a new
-//! month lifts it at the first pass. Requests the control plane runs for a person (the console,
-//! searches, writes) are refused like clients' ([`Control::call_billed`]). An always-on
-//! cluster at its cap is unloaded, and no cluster at its cap is woken for its background jobs.
+//! A cluster's spend cap (`spend_cap_usd`, off by default) is the most its UTC month may cost as
+//! `GET …/usage` prices it. The metering pass of the node that owns a capped cluster (loaded there,
+//! or asleep and placed there: [`Control::enforce_spend_caps`]) compares its month so far (one
+//! rollup row, `search_usage_months`) with its cap after recording the pass's usage, and records
+//! when it reached it (`spend_capped_at`, a compare-and-swap on the cap it judged). Its description
+//! then carries why (`search_server::ClusterSpec::spend_capped`), and at the cap:
 //!
-//! What a cap can't stop: storage keeps accruing (nothing is deleted), and the month's cost can
-//! pass the cap by what one metering interval (60 s) used before the pass saw it.
+//! - **Refused** with 429 (`reason_code: spend_cap`), by the node before the cluster wakes: every
+//!   request of its clients and of linked clusters; and roll's own in-process requests that are
+//!   billable work (`search_server::node::billable`: searches, and writes that aren't deletes):
+//!   the console, the per-index routes, migrations and copies (refused up front too, and a copy
+//!   under way stops), query suggestions (not built, not woken for), judgment lists from clicks.
+//! - **Exempt**: the control plane's own reads that don't search (the cluster's page, indices,
+//!   mappings, settings, usage, metrics; such a read may wake it, billed as memory until it
+//!   sleeps again), deletes (they only lower what it stores), and managing it
+//!   ([`Control::call_unbilled`]: keys, roles, users, settings, remotes, repositories), changing
+//!   the cap included.
+//! - **Stopped**: what it's running (cancellable tasks: a by-query run in the background, a
+//!   restore) is cancelled and it unloads (always-on ones too), so its own scheduled jobs stop
+//!   with it; it isn't woken for its jobs, nor loaded as always-on, until the cap lifts.
+//! - Someone without its secret (a key only a loaded cluster could check) is answered as for a
+//!   cluster that doesn't exist: no cap, id or amount.
+//!
+//! Raising or removing the cap (`PATCH …`) lifts it at once; a new month lifts it at the first
+//! pass. What a cap can't stop: storage keeps accruing (nothing is deleted), and the month can
+//! pass the cap by what one metering interval (60 s) used before the pass saw it. A branch of a
+//! capped cluster starts with the cap and a month of its own.
 
 use crate::control::{Control, ControlError, Result, now};
 use crate::store::{SearchCluster, UsageTotals};
@@ -49,7 +63,8 @@ fn capped_at(c: &SearchCluster, cap: Option<f64>, month_usd: f64, now_s: i64) ->
     (month_usd >= cap).then(|| c.spend_capped_at.unwrap_or(now_s))
 }
 
-/// One cluster in [`Control::usage_across`].
+/// One cluster in [`Control::usage_across`]: a live one, or a deleted one (kept for restoring, or
+/// purged) that cost something in the window.
 #[derive(Serialize)]
 pub struct ClusterUsage {
     pub cluster_id: String,
@@ -62,13 +77,22 @@ pub struct ClusterUsage {
     pub month_usd: f64,
     pub spend_cap_usd: Option<f64>,
     pub spend_capped_at: Option<i64>,
+    /// When it was deleted (Unix seconds): its usage still counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    /// Its storage is gone for good (it can't be restored).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
 }
 
-/// `GET /v1/search/usage`: the sums, and each cluster's own.
+/// `GET /v1/search/usage`: each cluster's own, and their sums.
 #[derive(Serialize)]
 pub struct UsageAcross {
     pub days: i64,
-    pub total: Total,
+    /// The sums of `clusters`; `None` when the gate narrows `clusters` after this answer is
+    /// built (a scoped token's request: its sums would count clusters it may not see), so a
+    /// client sums the rows it gets.
+    pub total: Option<Total>,
     pub clusters: Vec<ClusterUsage>,
 }
 
@@ -84,20 +108,32 @@ pub struct Total {
     pub month_usd: f64,
 }
 
+/// What [`Control::usage_across`] counts: the clusters a caller sees, live, deleted and purged.
+#[derive(Default)]
+pub struct Counted {
+    pub live: Vec<SearchCluster>,
+    pub deleted: Vec<crate::store::DeletedCluster>,
+    pub purged: Vec<crate::store::Purged>,
+}
+
+/// The reason a refused request may read only once its claim is verified: anything less names no
+/// cluster, amount or id ([`search_server::ClusterSpec::spend_capped`]).
+pub const CAPPED_ANONYMOUS: &str = "this cluster isn't taking requests";
+
 impl Control {
-    /// Runs a person's request on `c` through the control plane (the console, and the routes
-    /// that search and write for them), refused with 429 as a client's would be when `c` is at
-    /// its spend cap and `req` is billable work: anything but a read that doesn't search (listing
-    /// indices, mappings and settings still answer).
-    pub(crate) async fn call_billed(&self, c: &SearchCluster, req: search_es::EsRequest) -> search_es::EsResponse {
-        if let Some(why) = capped_reason(c) {
-            let dialect = crate::control::dialect(&c.flavor).unwrap_or(search_es::Dialect::Elasticsearch);
-            let read = matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
-            if !read || search_es::rest::searches(dialect, &req.method, &req.uri) {
-                return search_es::rest::error_response(&search_es::EsError::too_many_requests(why).with_meta("reason_code", "spend_cap"), &req, dialect);
-            }
+    /// Runs a request on `c` that only manages it (keys, roles, users, settings, remotes,
+    /// repositories): it runs past the spend cap, as the owner's changes must (nothing it does is
+    /// billable work).
+    pub(crate) async fn call_unbilled(&self, c: &SearchCluster, req: search_es::EsRequest) -> search_es::EsResponse {
+        self.call_any(c, req, true).await
+    }
+
+    /// Refuses starting billable work on `c` (a migration, a copy) at its spend cap.
+    pub(crate) fn check_not_capped(&self, c: &SearchCluster) -> Result<()> {
+        match capped_reason(c) {
+            Some(why) => Err(ControlError::Busy(why)),
+            None => Ok(()),
         }
-        self.call(c, req).await
     }
 
     /// Compares `c`'s month so far with its cap now (a `PATCH` that set it: lifted at once by a
@@ -106,29 +142,44 @@ impl Control {
         Ok(self.judge_spend_cap(c, now()).await?)
     }
 
-    /// Every capped cluster's month against its cap (the metering pass's, after its usage is in
-    /// the catalog; every node of a fleet runs it, and their writes agree).
+    /// Every capped cluster this node judges against its cap (the metering pass's, after its usage
+    /// is in the catalog): the one loaded here, or asleep and placed here. Each is one rollup row
+    /// and its storage changes ([`crate::store::Store::month_totals`]); another node's clusters are
+    /// its own to judge. One that fails is logged and the rest go on.
     pub(crate) async fn enforce_spend_caps(&self) -> anyhow::Result<()> {
         let now_s = now();
         for c in self.store.spend_capped().await? {
-            self.judge_spend_cap(c, now_s).await?;
+            let here = self.node.get_loaded(&c.name).is_some() || (c.loaded_on.is_none() && self.wakes_here(&c.name));
+            if !here {
+                continue;
+            }
+            let name = c.name.clone();
+            if let Err(e) = self.judge_spend_cap(c, now_s).await {
+                tracing::warn!(cluster = name, error = %e, "judging a search cluster's spend cap failed");
+            }
         }
         Ok(())
     }
 
-    /// Records whether `c` is at its cap (a compare-and-swap on what it was: a settings change
-    /// never writes it, so none undoes this). A cluster that just reached it gets its new
-    /// description on this node and is unloaded if always on; one whose cap went up or whose month
-    /// ended is open again. What's loaded here follows the catalog, whichever node wrote it.
+    /// Records whether `c` is at its cap (a compare-and-swap on what it was and the cap it was
+    /// judged against: a settings change never writes it, so none undoes this). At the cap, what's
+    /// loaded here gets the new description, its running tasks (a by-query run in the
+    /// background, a restore) are cancelled and it unloads, so nothing it runs bills on; under it
+    /// again (a cap raised, a new month), an always-on one loads.
     async fn judge_spend_cap(&self, c: SearchCluster, now_s: i64) -> anyhow::Result<SearchCluster> {
-        let at = capped_at(&c, c.spend_cap_usd, self.month_cost(&c, now_s).await?, now_s);
-        let changed = at.is_some() != c.spend_capped_at.is_some() && self.store.set_spend_capped(&c.id, c.spend_capped_at, at).await?;
+        let at = capped_at(&c, c.spend_cap_usd, self.month_cost(&c.id, now_s).await?, now_s);
+        let changed = at.is_some() != c.spend_capped_at.is_some() && self.store.set_spend_capped(&c.id, c.spend_cap_usd, c.spend_capped_at, at).await?;
         let c = if changed { SearchCluster { spend_capped_at: at, ..c } } else { c };
         let loaded = self.node.get_loaded(&c.name);
         if changed || loaded.as_ref().is_some_and(|l| l.spec().spend_capped.is_some() != c.spend_capped_at.is_some()) {
             self.apply_spec_now(&c.name).await;
         }
-        if c.spend_capped_at.is_some() && loaded.is_some() && c.idle_timeout_s == 0 {
+        if c.spend_capped_at.is_some()
+            && let Some(l) = loaded
+        {
+            search_es::api::tasks::cancel_all(&l.cluster, "the cluster reached its monthly spend cap");
+            drop(l);
+            // Tasks end at their next check; a cluster that can't unload yet is tried next pass.
             self.node.unload(&c.name).await;
         }
         if changed {
@@ -140,35 +191,62 @@ impl Control {
         Ok(c)
     }
 
-    /// Usage over the last `days` of `clusters` (a person's, as the route narrows them), each with
-    /// its month so far and its cap, and their sums.
-    pub async fn usage_across(&self, clusters: Vec<SearchCluster>, days: i64) -> Result<UsageAcross> {
-        let now_s = now();
-        let mut out = UsageAcross { days, total: Total::default(), clusters: Vec::with_capacity(clusters.len()) };
-        for c in clusters {
-            let u = self.usage_of(&c, days).await?;
-            let month_usd = self.month_cost(&c, now_s).await?;
-            let t = &mut out.total;
-            t.requests = t.requests.saturating_add(u.totals.requests);
-            t.request_cpu_seconds += u.totals.request_cpu_seconds;
-            t.inference_cpu_seconds += u.totals.inference_cpu_seconds;
-            t.loaded_gib_hours += u.totals.loaded_gib_hours;
-            t.stored_gib_months += u.totals.stored_gib_months;
-            t.stored_bytes = t.stored_bytes.saturating_add(u.stored_bytes);
-            t.cost_usd += u.cost.total_usd;
-            t.month_usd += month_usd;
-            out.clusters.push(ClusterUsage {
-                cluster_id: c.id,
-                name: c.name,
-                totals: u.totals,
-                stored_bytes: u.stored_bytes,
-                cost: u.cost,
-                month_usd,
-                spend_cap_usd: c.spend_cap_usd,
-                spend_capped_at: c.spend_capped_at,
-            });
+    /// Usage over the last `days` of what `counted` holds, each with its month so far and its
+    /// cap: live clusters, and deleted or purged ones that cost something in the window. `total`
+    /// sums them, unless `narrowed` (the gate filters the rows after this).
+    pub async fn usage_across(&self, counted: Counted, days: i64, narrowed: bool) -> Result<UsageAcross> {
+        let mut rows = Vec::with_capacity(counted.live.len());
+        for c in counted.live {
+            let u = self.usage_by(&c.id, c.created_at, c.stored_bytes, days).await?;
+            rows.push(row(u, c.name, c.spend_cap_usd, c.spend_capped_at, None, false));
         }
-        Ok(out)
+        for d in counted.deleted {
+            let c = d.cluster;
+            let u = self.usage_by(&c.id, c.created_at, c.stored_bytes, days).await?;
+            if cost_anything(&u) {
+                rows.push(row(u, c.name, c.spend_cap_usd, c.spend_capped_at, Some(d.deleted_at), false));
+            }
+        }
+        for p in counted.purged {
+            let u = self.usage_by(&p.id, p.created_at, 0, days).await?;
+            if cost_anything(&u) {
+                rows.push(row(u, p.name, None, None, p.deleted_at.or(Some(p.purged_at)), true));
+            }
+        }
+        let total = (!narrowed).then(|| {
+            let mut t = Total::default();
+            for r in &rows {
+                t.requests = t.requests.saturating_add(r.totals.requests);
+                t.request_cpu_seconds += r.totals.request_cpu_seconds;
+                t.inference_cpu_seconds += r.totals.inference_cpu_seconds;
+                t.loaded_gib_hours += r.totals.loaded_gib_hours;
+                t.stored_gib_months += r.totals.stored_gib_months;
+                t.stored_bytes = t.stored_bytes.saturating_add(r.stored_bytes);
+                t.cost_usd += r.cost.total_usd;
+                t.month_usd += r.month_usd;
+            }
+            t
+        });
+        Ok(UsageAcross { days, total, clusters: rows })
+    }
+}
+
+fn cost_anything(u: &crate::control::Usage) -> bool {
+    u.cost.total_usd > 0.0 || u.month_usd > 0.0
+}
+
+fn row(u: crate::control::Usage, name: String, cap: Option<f64>, capped_at: Option<i64>, deleted_at: Option<i64>, purged: bool) -> ClusterUsage {
+    ClusterUsage {
+        cluster_id: u.cluster_id,
+        name,
+        totals: u.totals,
+        stored_bytes: u.stored_bytes,
+        cost: u.cost,
+        month_usd: u.month_usd,
+        spend_cap_usd: cap,
+        spend_capped_at: capped_at,
+        deleted_at,
+        purged,
     }
 }
 
