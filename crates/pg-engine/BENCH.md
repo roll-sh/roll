@@ -2789,6 +2789,72 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
+
+HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on
+origin's `cf831a2d92` (the first part's), **c2** = this change on it; **b1** = origin's `cf831a2d92`. Harness and
+lanes as the first part's; the machine at load 45-70, lane C at 4.5-7.5 foreign cores.
+
+### TPC-H SF1, the 22 (lane C, two passes each, c1 / c2 / c2 / c1; hashes equal in every pass)
+
+| | plain c1 -> c2 |
+|---|---|
+| q01 | 7.3954 -> 7.3953 (-0.00%) |
+| q02 | 1.9484 -> 1.8167 (-6.76%) |
+| q03 | 3.4633 -> 3.4630 (-0.01%) |
+| q04 | 0.9589 -> 0.9589 (+0.00%) |
+| q05 | 1.8954 -> 1.8938 (-0.08%) |
+| q06 | 2.9036 -> 2.9035 (-0.00%) |
+| q07 | 2.3663 -> 2.3640 (-0.10%) |
+| q08 | 1.1858 -> 1.1856 (-0.02%) |
+| q09 | 7.2062 -> 7.2054 (-0.01%) |
+| q10 | 4.5713 -> 4.5776 (+0.14%) |
+| q11 | 0.6325 -> 0.6337 (+0.20%) |
+| q12 | 5.9281 -> 5.9292 (+0.02%) |
+| q13 | 3.8574 -> 3.8640 (+0.17%) |
+| q14 | 1.3347 -> 1.3430 (+0.63%) |
+| q15 | 1.1221 -> 1.1221 (-0.00%) |
+| q16 | 2.1707 -> 2.1722 (+0.07%) |
+| q17 | 1.3687 -> 1.3693 (+0.04%) |
+| q18 | 14.9708 -> 14.9802 (+0.06%) |
+| q19 | 0.4592 -> 0.4592 (-0.01%) |
+| q20 | 0.8324 -> 0.8326 (+0.02%) |
+| q21 | 4.8421 -> 4.8421 (+0.00%) |
+| q22 | 0.5850 -> 0.5851 (+0.01%) |
+| the 22 | 71.998 -> 71.897 (-0.14%) |
+
+q14's +0.63%: its four c1 passes read 1.3313-1.3381 G, c2's two 1.3424 and 1.3437 (q14 has no hash join over a
+nested loop; its passes move by 0.5% across the evening).
+
+### q02 alternated, 5 runs a window (lane C at 7.3-7.4 foreign cores of 8; G a run)
+
+| | instructions | cycles |
+|---|---|---|
+| c1 then c2 | 1.9480 -> 1.8169 | 2.041 -> 1.888 |
+| c2 then c1 | 1.8168 / 1.9481 | 1.886 / 1.880 |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b1 against c2, which holds the first part too)
+
+q02, q11 and q20 at the default work_mem, `work_mem = '256kB'` and `'64kB'` (q02's Hash in 8, 64 and 64 batches):
+results, every pg_stat and pg_statio row of the queries' tables and indexes and the EXPLAIN ANALYZE output
+(Buckets, Batches, Memory Usage included) the same line for line, but the first part's one cold-cache block of
+`customer` in `pg_statio_user_tables`.
+
+### Point select and 100-row range read (`oltp.sh`, user instructions a read; lanes A and B at 6.3-7.4 foreign cores)
+
+| | c1 | c2 |
+|---|---|---|
+| point select, c1 then c2 | 38,325 (11,946 tps) | 41,991 (7,364 tps) |
+| point select, c2 then c1 | 37,177 (15,209 tps) | 35,854 (43,496 tps) |
+| 100 rows, c2 then c1 | 330,267 (13,902 tps) | 355,932 (4,125 tps) |
+| 100 rows, c1 then c2 | 327,397 (8,464 tps) | 335,801 (4,225 tps) |
+
+Level: the cells follow the tps the lane's load left them (a read's instructions include the server's polling
+between requests), the point select's two pairs cross, and the change is in no read's path (a hash join's build
+and batch files). The range read's pairs both have c2 the slower-run arm; not read as a change.
+
+`tools/crash-binary.py` on c2 (seed 1, 7 rounds): ok.
+
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23" has what it means. Plain dist builds (`tools/dist.sh`): **b1** = origin's

@@ -25182,6 +25182,52 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
+
+BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry
+six columns of supplier and nation (s_acctbal, s_name, n_name, s_address, s_phone, s_comment) beside partsupp's
+two, 80 rows a supplier, and with 4 MB of work_mem the Hash runs in 8 batches: seven rows of eight are written to
+a batch file and read back. 359's profile had 0.383 G of q02 there. On cand/a360's code, landed (`cand/a360-2`, on origin's `e99c3ae8a2`).
+
+**What changed** (`exec/hashjoin.rs`, `exec/workmem.rs`, `exec/nodes.rs`).
+
+- **`hashjoin::Lead`** (in `Files`, used by `Files::save` for inner rows). The leading values of the last inner
+  row written to a batch file are kept with their encoding; a row that has the same ones (`same_value`: the same
+  allocation of a string or a numeric, as a joined row's copies of its outer row's values are; equal integers and
+  dates; two NULLs) copies those bytes and encodes the rest. The values tracked settle by themselves: a place that
+  differs in two rows running ends the tracked values there (a nested loop's inner columns), a place that differs
+  once starts a new run (the next outer row). Rows that share nothing are written by `put_tagged_row` from the
+  third on, as before. The file's bytes are `put_tagged_row`'s for every row (unit test
+  `lead_rows_are_put_tagged_rows`): what PostgreSQL's file would hold is counted from the tuple length as before.
+- **`workmem::OrderLen`** (`HashJoinNode::build_hashed`). Every build row's MinimalTuple length is counted for
+  the table's memory (`minimal_tuple_len_order`: a numeric's digits, a char(n)'s padding, each row). The same
+  rule keeps the tuple's data bytes after each tracked leading column of the Hash's target list, and counts on
+  from there (`data_len_from`, `data_len`'s loop from an offset). The lengths are `minimal_tuple_len_order`'s for
+  every row (unit test `order_len_is_each_rows_minimal_tuple_len`), so Buckets, Batches and Memory Usage are
+  unchanged.
+
+**What was not done** (the brief's wording: supplier and nation columns kept out of the build rows, fetched for the
+500 matches only). The Hash's tuples are sized, batched and reported with those columns in them (PostgreSQL's
+plan has them in the Hash's target list: its Batches: 8 and Memory Usage follow from their width), so the rows the
+engine holds could leave them out only by keeping the lengths as if they were there and fetching them again
+after the probe, through a second read of supplier and nation that the plan doesn't have and the scan counts
+would have to hide. The cost that was there to take is the encoding and the sizing of the same six values 80
+times a supplier, and that is what the two caches take; the rows read back from a batch file are decoded as
+before.
+
+**Measured** (BENCH has the tables; plain dist c1 = cand/a360's code on `cf831a2d92`, c2 = this on it). The 22, two
+passes each: q02 1.9484 -> 1.8167 G (-6.76%), the others -0.10 to +0.20% but q14 +0.63% (its passes' spread, no
+hash join over a nested loop there), the 22 71.998 -> 71.897 G (-0.14%), hashes equal. q02 alternated on a lane at
+7.3 foreign cores of 8: instructions -6.73%, cycles -7.5% in one order and level in the other. q02's, q11's and q20's
+statistics rows and EXPLAIN ANALYZE as origin's at three work_mem settings. Point select and range read level
+within the lanes' load. `crash-binary.py` (seed 1, 7 rounds) ok. `quick-check.sh` with `QC_CHECKED=1` on the code rebased (`912e3a582e`, its tree the code
+here): all ok, 433 tests in 12 binaries in both builds, regress 51,148 / 51,150 with none newly differing, isolation
+1,647 / 1,648, pg_dump 14,609.
+
+**Left.** The rows read back from a batch file are decoded whole, the six shared values again for each row
+(`RowReader::read_tagged_row`); a reader that remembered the last row's leading bytes could share the values the
+way `Lead` shares their encoding. The merged-profile PGO pair.
+
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (agent 360)
 
 BENCH "Analytic CPU, round 23" has the tables. The brief: q02 (1.83x pgrust), q11 (1.67x PostgreSQL) and q20 (1.66x
