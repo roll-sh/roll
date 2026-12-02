@@ -653,7 +653,7 @@ export function SettingsTab({
                 {t("image", "docker.io/library/nginx:1.27")}
               </Field>
             )}
-            {form.sourceKind === "upload" && <p className="self-end text-[12px] text-subtle">Deploys come from `roll up`.</p>}
+            {form.sourceKind === "upload" && <p className="self-end text-[12px] text-subtle">Deploys come from <code className="font-mono text-muted">roll up</code>.</p>}
           </Grid>
           {service.source.kind === "image" && <RegistryLogin service={service} runner={runner} />}
           {service.source.kind === "git" && <GitLogin service={service} runner={runner} />}
@@ -1451,7 +1451,7 @@ function SectionNav({ sections, project }: { sections: [string, string][]; proje
   );
   return (
     // One row that scrolls sideways on a phone; a column beside the sections on a wide screen.
-    <nav aria-label="Settings sections" className="-mx-4 mb-6 flex gap-1 overflow-x-auto px-4 pb-1 lg:sticky lg:top-16 lg:mx-0 lg:mb-0 lg:block lg:self-start lg:overflow-visible lg:p-0">
+    <nav aria-label="Settings sections" className="scroll-fade-x -mx-4 mb-6 flex gap-1 overflow-x-auto px-4 pb-1 lg:sticky lg:top-16 lg:mx-0 lg:mb-0 lg:block lg:self-start lg:overflow-visible lg:p-0">
       <ul className="contents lg:flex lg:flex-col lg:gap-0.5">{sections.map(link)}</ul>
       <p className="mt-3 hidden px-2 text-[11px] text-subtle lg:block">The project</p>
       <ul className="contents lg:mt-0.5 lg:flex lg:flex-col lg:gap-0.5">{project.map(link)}</ul>
