@@ -6,10 +6,12 @@ use crate::control::{Control, ControlError, Result};
 use crate::ids::{new_id, now};
 use crate::store::{BaseImage, Branch, Endpoint, EndpointState, LocalState, Project};
 use bytes::Bytes;
+use hmac::{Hmac, Mac};
 use pg_storage::lsn::{Lsn, parse_segment_file};
 use pg_storage::objects::{base_key, branch_prefix, wal_key};
 use pg_storage::receiver::{self, Event, ReceiverArgs};
 use serde::Serialize;
+use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -183,9 +185,29 @@ impl Control {
 
     // ── restore ──
 
+    /// A compute's only way out: its project's fronts (`roll-wal`), which forward to this
+    /// daemon's WAL route ([`crate::compute::WalRoute`]), with a token for this branch alone.
     fn restore_command(&self, branch_id: &str) -> String {
-        let url = format!("{}/internal/wal/{branch_id}/%f?token={}", self.config.internal_url, self.config.internal_token);
+        let (host, port) = (crate::compute::WAL_HOST, crate::compute::WAL_PORT);
+        let url = format!("http://{host}:{port}/internal/wal/{branch_id}/%f?token={}", self.wal_token(branch_id));
         format!(r#"restore_command = 'wget -q -O "%p.part" "{url}" && mv "%p.part" "%p"'"#)
+    }
+
+    fn wal_mac(&self, branch_id: &str) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.config.internal_token.as_bytes()).expect("HMAC takes any key");
+        mac.update(b"roll-wal:");
+        mac.update(branch_id.as_bytes());
+        mac
+    }
+
+    /// The token a branch's `restore_command` presents: it fetches that branch's WAL and no
+    /// other's, so a project's superuser who reads it (`postgresql.auto.conf`) gets nothing more.
+    pub fn wal_token(&self, branch_id: &str) -> String {
+        hex::encode(self.wal_mac(branch_id).finalize().into_bytes())
+    }
+
+    pub(crate) fn wal_token_ok(&self, branch_id: &str, token: &str) -> bool {
+        hex::decode(token).is_ok_and(|t| self.wal_mac(branch_id).verify_slice(&t).is_ok())
     }
 
     /// Resolve a target to a WAL position on a branch's history.

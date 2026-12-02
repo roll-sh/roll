@@ -53,6 +53,7 @@ impl Never {
             paths: self.paths.clone(),
             unprotected: false,
             keys: self.keys.clone(),
+            hours: None,
             actions: self.actions.iter().map(|a| (*a, Effect::Allow)).collect(),
         }
     }

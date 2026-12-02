@@ -4,6 +4,15 @@
 //! object storage; waking an endpoint creates a fresh container over that directory, suspending
 //! stops it. Everything that touches PGDATA runs inside the Postgres image, so file ownership is
 //! right on any host. The same shape maps onto ECS/EC2 tasks.
+//!
+//! Computes are cut off from each other and from the host (docs/cloud/README.md, "Postgres
+//! computes' networks"). Each
+//! project has a network of its own ([`project_network`]): internal, with no address of the
+//! host's on it, so its computes reach only each other (replicas their primary, a branch copy its
+//! parent). Each compute has a front ([`front_name`], `socat`, roll's own code): on the project's
+//! network and on [`EDGE_NETWORK`], where Docker publishes its port on the host's loopback for the
+//! proxy and roll's own sessions; and, under the name [`WAL_HOST`], the one way out a compute has,
+//! to this daemon's WAL route ([`WalRoute`]) for `restore_command`.
 
 use anyhow::{Context, bail};
 use pg_storage::{Lsn, Objects};
@@ -15,7 +24,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tracing::{debug, warn};
 
-pub const NETWORK: &str = "roll";
+/// Where every compute's front publishes its port: containers on it can't reach each other.
+pub const EDGE_NETWORK: &str = "roll-edge";
+/// What a compute names to fetch WAL (`restore_command`): its project's fronts answer to it.
+pub const WAL_HOST: &str = "roll-wal";
+pub const WAL_PORT: u16 = 8080;
+/// Fronts: `socat` on Alpine, pinned (the same relay roll apps' links run).
+const FRONT_IMAGE: &str = "alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
+/// A front forwards Postgres to its compute and `roll-wal` to this daemon's WAL route.
+const FRONT_SCRIPT: &str = r#"socat TCP-LISTEN:5432,fork,reuseaddr "TCP:$ROLL_COMPUTE:5432" & exec socat TCP-LISTEN:8080,fork,reuseaddr "$ROLL_WAL""#;
 /// Same on every compute: standbys require these to be >= the primary's.
 const MAX_CONNECTIONS: u32 = 200;
 
@@ -28,6 +45,66 @@ fn pgoptions(pg_version: u32) -> String {
 
 pub fn container_name(endpoint_id: &str) -> String {
     format!("roll-{endpoint_id}")
+}
+
+/// A compute's front: where its port is published and its WAL comes from.
+pub fn front_name(endpoint_id: &str) -> String {
+    format!("roll-front-{endpoint_id}")
+}
+
+/// A project's network: its computes, their fronts and roll's helpers for it, nothing else.
+pub fn project_network(project_id: &str) -> String {
+    format!("roll-p-{project_id}")
+}
+
+/// Whether Postgres answers on `port` (a front's): it accepts a connection whether or not its
+/// compute runs, so ask for SSL and wait for Postgres' one-byte answer.
+pub async fn answers(port: u16) -> bool {
+    let ask = async {
+        let mut s = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        s.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await?;
+        let mut b = [0u8; 1];
+        s.read_exact(&mut b).await?;
+        Ok::<_, std::io::Error>(matches!(b[0], b'N' | b'S'))
+    };
+    matches!(tokio::time::timeout(Duration::from_millis(500), ask).await, Ok(Ok(true)))
+}
+
+/// Where fronts send a compute's WAL requests (`roll-wal:8080`).
+#[derive(Clone, Debug)]
+pub enum WalRoute {
+    /// This daemon's WAL socket (`wal.sock` in this directory, mounted into each front): no
+    /// address of the host's is involved, so no firewall sees it.
+    Socket(PathBuf),
+    /// `host:port` over TCP (Docker Desktop, which can't hand a host's socket to a container):
+    /// `host.docker.internal` reaches the host through `host-gateway`, on the front only.
+    Tcp(String),
+}
+
+impl WalRoute {
+    /// From [`crate::Config::internal_url`]: empty for the socket under `home`.
+    pub fn new(home: &Path, internal_url: &str) -> anyhow::Result<Self> {
+        if internal_url.is_empty() {
+            return Ok(WalRoute::Socket(home.join("run")));
+        }
+        let rest = internal_url.strip_prefix("http://").context("internal_url must be http://host:port")?;
+        let host_port = rest.split('/').next().unwrap_or_default();
+        let ok = host_port.rsplit_once(':').is_some_and(|(h, p)| {
+            !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-[]:".contains(&b)) && p.parse::<u16>().is_ok()
+        });
+        if !ok {
+            bail!("internal_url must be http://host:port, not {internal_url}");
+        }
+        Ok(WalRoute::Tcp(host_port.to_string()))
+    }
+
+    /// The socket this daemon serves WAL on, if it does.
+    pub fn socket(&self) -> Option<PathBuf> {
+        match self {
+            WalRoute::Socket(dir) => Some(dir.join("wal.sock")),
+            WalRoute::Tcp(_) => None,
+        }
+    }
 }
 
 /// Where the data directory is mounted, and where PGDATA lives inside it.
@@ -64,6 +141,8 @@ pub fn has_cluster(data_dir: &Path, pg_version: u32) -> bool {
 
 pub struct RunSpec<'a> {
     pub endpoint_id: &'a str,
+    /// Its network is the project's ([`project_network`]).
+    pub project_id: &'a str,
     pub image: String,
     pub pg_version: u32,
     pub data_dir: &'a Path,
@@ -94,8 +173,11 @@ pub struct SnapshotInfo {
 
 pub struct DockerDriver {
     init_dir: PathBuf,
-    /// `roll.home=<dir>` on every container, so one daemon's computes can be found (and cleaned up).
+    /// `roll.home=<dir>` on every container and project network, so one daemon's can be found
+    /// (and cleaned up).
     home_label: String,
+    home: String,
+    pub wal: WalRoute,
     /// `uid:gid` that owns the home directory. Computes and helpers run as this user so data
     /// directories stay readable and removable by the daemon (on Linux; Docker Desktop maps it).
     user: String,
@@ -121,7 +203,7 @@ fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
 }
 
 impl DockerDriver {
-    pub async fn new(home: &Path) -> anyhow::Result<Self> {
+    pub async fn new(home: &Path, wal: WalRoute) -> anyhow::Result<Self> {
         let init_dir = home.join("initdb.d");
         std::fs::create_dir_all(&init_dir)?;
         let script = init_dir.join("10-roll-replication.sh");
@@ -131,11 +213,15 @@ impl DockerDriver {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         }
-        if docker(&["network", "inspect", NETWORK]).await.is_err()
-            && let Err(e) = docker(&["network", "create", NETWORK]).await
+        // Shared by every daemon on the host (fronts only, roll's own code), so never removed.
+        if docker(&["network", "inspect", EDGE_NETWORK]).await.is_err()
+            && let Err(e) = docker(&["network", "create", "--label", "roll.network=edge", "-o", "com.docker.network.bridge.enable_icc=false", EDGE_NETWORK]).await
             && !e.to_string().contains("already exists")
         {
             return Err(e); // losing a creation race to another daemon is fine
+        }
+        if let WalRoute::Socket(dir) = &wal {
+            std::fs::create_dir_all(dir)?;
         }
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
@@ -143,17 +229,92 @@ impl DockerDriver {
             let meta = std::fs::metadata(home)?;
             format!("{}:{}", meta.uid(), meta.gid())
         };
-        Ok(Self { init_dir, home_label: format!("roll.home={}", home.display()), user, host_cpus })
+        Ok(Self { init_dir, home_label: format!("roll.home={}", home.display()), home: home.display().to_string(), user, host_cpus, wal })
     }
 
     fn cpus(&self, cu: f64) -> String {
         format!("{:.2}", cu.clamp(0.1, self.host_cpus))
     }
 
+    /// The project's network, made if it isn't there: internal, and on Docker 28 or later with no
+    /// address of the host's on it (an isolated gateway).
+    async fn ensure_network(&self, project_id: &str) -> anyhow::Result<String> {
+        let name = project_network(project_id);
+        if let Ok(internal) = docker(&["network", "inspect", "-f", "{{.Internal}}", &name]).await {
+            if internal != "true" {
+                bail!("network {name} has a route out; a project's computes never join one that does");
+            }
+            return Ok(name);
+        }
+        let project = format!("roll.project={project_id}");
+        let base = ["network", "create", "--internal", "--label", &self.home_label, "--label", &project];
+        let isolated = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
+        let made = match docker(&[&base[..], &isolated[..], &[&name]].concat()).await {
+            Err(e) if e.to_string().contains("gateway mode") || e.to_string().contains("gateway_mode") => {
+                warn!(network = %name, error = %e, "Docker can't leave the host off a network (needs 28 or later): the host's gateway address stays on it");
+                docker(&[&base[..], &[&name]].concat()).await
+            }
+            r => r,
+        };
+        match made {
+            Err(e) if !e.to_string().contains("already exists") => Err(e),
+            _ => Ok(name),
+        }
+    }
+
+    /// A compute's front, running ([`front_name`]): made unless one for this project runs.
+    async fn ensure_front(&self, endpoint_id: &str, network: &str, project_id: &str) -> anyhow::Result<()> {
+        let name = front_name(endpoint_id);
+        let want = format!("true {project_id}");
+        let state = docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"roll.project\"}}", &name]).await;
+        if state.is_ok_and(|s| s == want) {
+            return Ok(());
+        }
+        let _ = docker(&["rm", "-f", &name]).await;
+        let project = format!("roll.project={project_id}");
+        let front = format!("roll.front={endpoint_id}");
+        let inner = format!("name={network},alias={WAL_HOST}");
+        let compute = format!("ROLL_COMPUTE={}", container_name(endpoint_id));
+        let (wal, mount) = match &self.wal {
+            WalRoute::Socket(dir) => ("ROLL_WAL=UNIX-CONNECT:/run/roll/wal.sock".to_string(), Some(format!("{}:/run/roll:ro", dir.display()))),
+            WalRoute::Tcp(host_port) => (format!("ROLL_WAL=TCP:{host_port}"), None),
+        };
+        let mut args = vec![
+            "run", "-d", "--name", &name, "--user", &self.user, "--label", &front, "--label", &project, "--label", &self.home_label,
+            "--network", EDGE_NETWORK, "--network", &inner, "-p", "127.0.0.1::5432",
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", &compute, "-e", &wal,
+        ];
+        match &mount {
+            Some(m) => args.extend(["-v", m.as_str()]),
+            // Only the front, never the compute, has the host's name.
+            None => args.extend(["--add-host", "host.docker.internal:host-gateway"]),
+        }
+        args.extend(["--entrypoint", "sh", FRONT_IMAGE, "-c", FRONT_SCRIPT]);
+        docker(&args).await.context("starting the compute's front").map(drop)
+    }
+
+    /// Remove a project's network once nothing is on it, stopped containers included (one's
+    /// start would fail without it). Only ever this daemon's.
+    pub async fn drop_network(&self, project_id: &str) {
+        let name = project_network(project_id);
+        match docker(&["network", "inspect", "-f", "{{index .Labels \"roll.home\"}}", &name]).await {
+            Ok(home) if home == self.home => {}
+            _ => return,
+        }
+        let filter = format!("network={name}");
+        if docker(&["ps", "-aq", "--filter", &filter]).await.is_ok_and(|on| on.is_empty())
+            && let Err(e) = docker(&["network", "rm", &name]).await
+        {
+            debug!(network = %name, error = %e, "project network not removed");
+        }
+    }
+
     /// Start a compute and return the host port Postgres is published on, once it accepts queries.
     pub async fn run(&self, spec: &RunSpec<'_>, ready_timeout: Duration) -> anyhow::Result<u16> {
         let name = container_name(spec.endpoint_id);
         let _ = docker(&["rm", "-f", &name]).await;
+        let network = self.ensure_network(spec.project_id).await?;
+        self.ensure_front(spec.endpoint_id, &network, spec.project_id).await?;
         std::fs::create_dir_all(spec.data_dir)?;
 
         let (mount, pgdata) = mount_and_pgdata(spec.data_dir, spec.pg_version);
@@ -183,9 +344,8 @@ impl DockerDriver {
         let memory = format!("{}m", spec.mem_mb.max(64));
         let cpus = self.cpus(spec.cpus);
         let mut args = vec![
-            "run", "-d", "--user", &self.user, "--name", &name, "--network", NETWORK, "--label", "roll.endpoint", "--label", &self.home_label,
-            "--add-host", "host.docker.internal:host-gateway",
-            "-p", "127.0.0.1::5432", "--cpus", &cpus, "--memory", &memory, "--memory-swap", &memory,
+            "run", "-d", "--user", &self.user, "--name", &name, "--network", &network, "--label", "roll.endpoint", "--label", &self.home_label,
+            "--cpus", &cpus, "--memory", &memory, "--memory-swap", &memory,
             "--shm-size", "256m", "--stop-signal", "SIGINT", "--stop-timeout", "60", "-v", &volume, "-v", &init,
             "-e", "POSTGRES_USER=roll", "-e", "POSTGRES_DB=main", "-e", &password, "-e", &pgdata_env,
             &spec.image,
@@ -201,7 +361,7 @@ impl DockerDriver {
         loop {
             docker(&args).await?;
             match self.wait_ready(&name, ready_timeout).await {
-                Ok(()) => return self.port(&name).await,
+                Ok(()) => return self.port(spec.endpoint_id).await,
                 Err(e) if fresh && attempt < 3 && e.to_string().contains("has wrong ownership") => {
                     warn!(container = %name, attempt, "fresh cluster hit the ownership race; initialising again");
                     let _ = docker(&["rm", "-f", &name]).await;
@@ -243,8 +403,9 @@ impl DockerDriver {
         Ok(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
-    pub async fn port(&self, name: &str) -> anyhow::Result<u16> {
-        let out = docker(&["port", name, "5432/tcp"]).await?;
+    /// Where an endpoint's Postgres is published on the host's loopback (its front's port).
+    pub async fn port(&self, endpoint_id: &str) -> anyhow::Result<u16> {
+        let out = docker(&["port", &front_name(endpoint_id), "5432/tcp"]).await?;
         let line = out.lines().next().context("no published port")?;
         Ok(line.rsplit(':').next().context("bad port")?.parse()?)
     }
@@ -266,8 +427,10 @@ impl DockerDriver {
         }
     }
 
+    /// Remove an endpoint's compute and its front ([`Self::drop_network`] then takes the
+    /// project's network once it's the last).
     pub async fn remove(&self, endpoint_id: &str) -> anyhow::Result<()> {
-        let _ = docker(&["rm", "-f", &container_name(endpoint_id)]).await;
+        let _ = docker(&["rm", "-f", &container_name(endpoint_id), &front_name(endpoint_id)]).await;
         Ok(())
     }
 
@@ -291,7 +454,7 @@ impl DockerDriver {
     /// CPU use in cores for every running roll compute, keyed by endpoint id.
     pub async fn cpu_usage(&self) -> anyhow::Result<HashMap<String, f64>> {
         let filter = format!("label={}", self.home_label);
-        let ids = docker(&["ps", "-q", "--filter", &filter]).await?;
+        let ids = docker(&["ps", "-q", "--filter", &filter, "--filter", "label=roll.endpoint"]).await?;
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -312,6 +475,7 @@ impl DockerDriver {
     /// Consistent copy of a running compute's data into `dest` with `pg_basebackup` (branching).
     pub async fn basebackup(
         &self,
+        project_id: &str,
         source_endpoint: &str,
         image: &str,
         pg_version: u32,
@@ -323,8 +487,9 @@ impl DockerDriver {
         let volume = format!("{}:{mount}", dest.display());
         let pw = format!("PGPASSWORD={password}");
         let host = container_name(source_endpoint);
+        let network = project_network(project_id);
         docker(&[
-            "run", "--rm", "--user", &self.user, "--network", NETWORK, "-v", &volume, "-e", &pw, image,
+            "run", "--rm", "--user", &self.user, "--network", &network, "--label", &self.home_label, "-v", &volume, "-e", &pw, image,
             "pg_basebackup", "-h", &host, "-U", "roll", "-D", &pgdata, "-X", "stream", "-c", "fast",
         ])
         .await
@@ -558,7 +723,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         let env = format!("PGDATA={pgdata}");
         let script = r#"set -eo pipefail; pg_controldata -D "$PGDATA" >&2; cd "$PGDATA"; tar -cf - . | zstd -1 -q -T0"#;
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "--user", &self.user, "-v", &volume, "-e", &env, image, "sh", "-c", script])
+            .args(["run", "--rm", "--user", &self.user, "--network", "none", "--label", &self.home_label, "-v", &volume, "-e", &env, image, "sh", "-c", script])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -619,7 +784,7 @@ if [ -n "$ROLL_CONF" ]; then printf '\n# roll restore\n%s\n' "$ROLL_CONF" >> pos
 if [ -n "$ROLL_SIGNAL" ]; then touch "$ROLL_SIGNAL"; fi
 chmod 700 "$PGDATA""#;
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--user", &self.user, "-v", &volume, "-e", &env[0], "-e", &env[1], "-e", &env[2], image, "sh", "-c", script])
+            .args(["run", "--rm", "-i", "--user", &self.user, "--network", "none", "--label", &self.home_label, "-v", &volume, "-e", &env[0], "-e", &env[1], "-e", &env[2], image, "sh", "-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

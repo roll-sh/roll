@@ -72,6 +72,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="">Any decision</option>
             <option value="allow">Allowed</option>
             <option value="ask">Asked</option>
+            <option value="ask (flow guard)">Asked by the flow guard</option>
             <option value="deny">Denied</option>
           </select>
           <select value={filter.source ?? ""} onChange={set("source")} className={input}>
@@ -137,7 +138,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   );
 }
 
-const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-muted", ask: "text-accent", deny: "text-danger", revoke: "text-danger", revoke_client: "text-danger" };
+const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-muted", ask: "text-accent", "ask (flow guard)": "text-accent", deny: "text-danger", revoke: "text-danger", revoke_client: "text-danger" };
 
 function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (resource: string) => void; onConnection: (connection: string) => void }) {
   const [open, setOpen] = useState(false);

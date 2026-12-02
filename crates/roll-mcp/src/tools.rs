@@ -190,6 +190,19 @@ impl Tool {
         PREPARED.get(self.name).map_or_else(|| self.find_within(self.route().as_ref()), |p| p.within)
     }
 
+    /// It sends data where people or systems outside the caller's grant read it (docs/mcp.md,
+    /// "Flow guard"): it reaches outside roll (`openWorldHint`) and isn't read-only.
+    pub fn egress(&self) -> bool {
+        let a = &self.definition_ref()["annotations"];
+        a["openWorldHint"] == true && a["readOnlyHint"] != true
+    }
+
+    /// What it answers is data that isn't public (the flow guard's private mark): a product's data
+    /// ([`reads_data`]) or a revealed value.
+    pub fn private(&self) -> bool {
+        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+    }
+
     /// Its MCP definition, as `tools/list` shows it.
     pub fn definition(&self) -> Value {
         self.definition_ref().clone()
@@ -674,7 +687,7 @@ fn advisors() -> Value {
 const SHOWN_QUERY: &str = "CASE WHEN query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE left(query, {n}) END";
 
 /// The slowest statements by mean time (`pg_stat_statements`, which every compute preloads; the
-/// database needs `CREATE EXTENSION pg_stat_statements` once).
+/// database needs it made once: `postgres_create_extension`).
 fn slow_queries() -> Value {
     json!({ "read_only": true, "sql": format!("SELECT {} AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
 FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' \
@@ -787,7 +800,7 @@ static TOOLS: &[Tool] = &[
         "access",
         "POST",
         "/v1/access/check",
-        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL")],
+        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
     ),
     t(
         "access_request_access",
@@ -850,6 +863,7 @@ static TOOLS: &[Tool] = &[
             q("environment", Ty::Str, "The environment (secrets', apps')"),
             q("limit", Ty::Int, "At most this many (default 100, up to 500)"),
             q("after", Ty::Str, "The id next named: the page after it"),
+            q("at", Ty::Str, "Who could at this time (RFC 3339) instead of now: for rules with hours"),
         ],
     ),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
@@ -934,13 +948,14 @@ static TOOLS: &[Tool] = &[
     t("postgres_get_endpoint", "Get an endpoint", "An endpoint's compute: state (running, suspended), size limits and suspend timeout (connection strings need reveal).", "postgres", "GET", "/v1/endpoints/{endpoint}", &[ENDPOINT]),
     t("postgres_update_endpoint", "Resize an endpoint", "An endpoint's autoscaling limits and how long it idles before suspending.", "postgres", "PATCH", "/v1/endpoints/{endpoint}", &[ENDPOINT, b("min_cu", Ty::Num, "Smallest size (compute units)"), b("max_cu", Ty::Num, "Largest size"), b("suspend_timeout_s", Ty::Int, "Idle seconds before suspending")]),
     t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint: it runs in a read-only transaction, so writes fail. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
-    t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin, and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
+    t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin (and on roll's hosted fleet aren't available at all: there admin's SQL runs as the branch's own role), and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
     t("postgres_describe_schema", "Describe the schema", "Every table's columns and types on an endpoint (read-only).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(describe_schema),
     t("postgres_explain", "Explain a query", "A statement's plan as JSON (EXPLAIN, FORMAT JSON), without running it: which indexes it uses, its estimated cost and rows. For real timings, postgres_query with EXPLAIN ANALYZE.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "The statement")]).fixed(read_only).wraps(explain),
     t("postgres_activity", "What's running and blocking queries", "Every client session on an endpoint now: user, application (`roll tok_…` or `roll usr_…`: SQL that token or person sent through roll), state, what it waits on, which sessions block it (blocked_by), how long its transaction and query have run, and its query (300 characters). Blocked sessions first. Start here when queries hang or time out.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(activity),
     t("postgres_health_checks", "Database health checks", "A database's health in one read, each check ok or warn with what it means: cache and index hit rates, tables bloated with dead rows, the oldest open transaction, sessions idle in a transaction, connections against the limit, transaction ID age, and size.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(health_checks),
-    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, CREATE EXTENSION pg_stat_statements once with postgres_execute, which takes admin on the endpoint).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
+    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
     t("postgres_advisors", "Database advice", "What's worth fixing: unused indexes, foreign keys without an index, tables without a primary key, large tables read by sequential scans.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(advisors),
+    t("postgres_create_extension", "Make an extension roll vets", "Make an extension only a superuser may make, from roll's short list (pg_stat_statements, which postgres_slow_queries reads). Trusted extensions (pgcrypto, citext, pg_trgm, …) are made with CREATE EXTENSION through postgres_execute.", "postgres", "POST", "/v1/endpoints/{endpoint}/extensions", &[ENDPOINT, breq("name", Ty::Str, "Extension name (pg_stat_statements)")]),
     t("postgres_list_extensions", "Extensions", "Extensions installed and available, with versions.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(extensions),
     t("postgres_typescript_types", "TypeScript types", "TypeScript interfaces for every table on an endpoint (enums as unions, arrays, nullable columns as | null): to write typed code against the schema.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(typescript_types),
     t("postgres_start_endpoint", "Start (wake) a database's compute", "Wake a Postgres endpoint's compute now, before a client connects (one connecting wakes it too).", "postgres", "POST", "/v1/endpoints/{endpoint}/start", &[ENDPOINT]),
@@ -1578,7 +1593,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
     ]),
     t(
         "apps_deploy",
@@ -2028,7 +2043,7 @@ static TOOLS: &[Tool] = &[
             b("paths", Ty::Arr, "What a change must touch (gitignore-style; [] is anything)"),
             b("ignore_paths", Ty::Arr, "Touching only these doesn't count"),
             b("skip_authors", Ty::Arr, "Globs on who opened it (\"*[bot]\"): no preview unless asked"),
-            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema or skip"),
+            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema, subset (Postgres) or skip"),
             b("data", Ty::Str, "The default: branch (with data) or schema"),
             b("reset_every_hours", Ty::Int, "Reset to fresh data every so often (0: never)"),
             b("sleep_after_s", Ty::Int, "Sleep after this long idle"),

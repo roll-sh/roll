@@ -1,6 +1,7 @@
 //! One branch adapter per data product, over this node's API.
 
 use super::*;
+use pg_control::roles::NO_TRIGGERS;
 use async_trait::async_trait;
 use reqwest::Method;
 use roll_previews::Kind;
@@ -70,7 +71,25 @@ impl Brancher for Postgres {
     /// `Mode::Schema`: branched, then every user table emptied (`schema_only`). Either way the
     /// branch gets a role of its own for the preview's code (pg-control's `app_role`).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        anyhow::ensure!(mode != Mode::Subset, "a subset branch is made with its rules");
         self.create(parent, name, mode, None).await
+    }
+
+    /// A structure-only branch (`schema_only`; one found again is emptied again), then the rows
+    /// `rules` choose, copied from the branch it was made from (`subset.rs`). Masked after, as a
+    /// full copy is, before anything connects.
+    async fn subset(&self, parent: &str, name: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Branched> {
+        let made = self.create(parent, name, Mode::Schema, None).await?;
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let b = branches.iter().find(|b| b["id"] == made.r#ref.as_str()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {}", made.r#ref))?;
+        // The rows come from the branch its structure came from, and nowhere else.
+        let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no parent", made.r#ref))?;
+        let from_ep = s(&from["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s branch {} has no endpoint", s(&from["name"]).unwrap_or_default()))?;
+        let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
+        let copied = super::subset::copy(&self.0, (&from_ep, &from_uri), &to_uri, rules).await?;
+        tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, chose_ms = copied.chose_ms, copied_ms = copied.copied_ms, "previews: copied a Postgres subset");
+        Ok(made)
     }
 
     /// A branch of the preview's own branch (pg-control's `parent`), with a role of its own: an
@@ -89,7 +108,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": LOCKS_SQL })).await?;
+        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("{NO_TRIGGERS}{LOCKS_SQL}") })).await?;
         let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
         Ok(rows.iter().filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string()))).take(200).collect())
     }
@@ -145,6 +164,8 @@ impl Brancher for Postgres {
     /// In place: same branch, endpoint and `DATABASE_URL` (pg-control makes the branch's role
     /// again, same password).
     async fn reset(&self, parent: &str, branch: &str, _kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        // Its rows are chosen anew: the engine makes it again (`rules_digest`).
+        anyhow::ensure!(mode != Mode::Subset, "a subset branch is made again, not reset in place");
         match self.0.post(&format!("/v1/projects/{}/branches/{}/reset", seg(parent), seg(branch)), json!({ "schema_only": mode == Mode::Schema })).await {
             Ok(_) => Ok(Branched { r#ref: branch.to_string(), kept: Some(APP_ROLE.into()) }),
             // Gone (or an older node without the route): branch again.
@@ -201,9 +222,14 @@ impl Brancher for Postgres {
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
         let query = format!("/v1/endpoints/{}/query", seg(&ep));
-        self.0.post(&query, json!({ "sql": plan.update })).await?;
+        // Each statement as the superuser ([`NO_TRIGGERS`]), but for `VACUUM`, which can't follow
+        // another statement in one query (the plan refuses a database that sets a role, so it too
+        // runs as the superuser). The plan keeps its own guard, and switches
+        // `session_replication_role` for its transaction (`SET LOCAL`, over this session's).
+        self.0.post(&query, json!({ "sql": format!("{NO_TRIGGERS}{}", plan.update) })).await?;
         for v in &plan.after {
-            self.0.post(&query, json!({ "sql": v })).await?;
+            let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
+            self.0.post(&query, json!({ "sql": sql })).await?;
         }
         Ok(())
     }
@@ -305,10 +331,10 @@ impl Brancher for Postgres {
 /// What a Postgres branch's `kept` says: it has a role of its own (pg-control's `app_role`).
 const APP_ROLE: &str = r#"{"app_role":true}"#;
 
-/// [`COLUMNS_SQL`] for at most `max` columns, with only the catalog's names in reach and a 10 s
-/// statement timeout.
+/// [`COLUMNS_SQL`] for at most `max` columns, as the superuser ([`NO_TRIGGERS`]: only the
+/// catalog's names in reach, whatever role the database sets) and with a 10 s statement timeout.
 fn columns_sql(max: usize) -> String {
-    format!("SET search_path = pg_catalog, pg_temp; SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
+    format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
 }
 
 /// One row of [`COLUMNS_SQL`].
@@ -393,7 +419,7 @@ SELECT line FROM (
 ) x ORDER BY line";
 
 /// The granted locks other sessions hold on user tables, `(schema.table, mode)`.
-const LOCKS_SQL: &str = r"SET search_path = pg_catalog, pg_temp; SELECT format('%I.%I', n.nspname, c.relname), l.mode
+const LOCKS_SQL: &str = r"SELECT format('%I.%I', n.nspname, c.relname), l.mode
   FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE l.granted AND l.pid <> pg_backend_pid() AND c.relkind IN ('r', 'p', 'm')
     AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'";
@@ -818,6 +844,7 @@ impl Brancher for Stream {
         let made = match mode {
             Mode::Branch => self.0.post(&format!("/v1/streams/{}/branches", seg(parent)), json!({ "name": name })).await,
             Mode::Schema => self.0.post("/v1/streams", json!({ "name": name, "settings": p["settings"] })).await,
+            Mode::Subset => anyhow::bail!("a stream branch can't be a subset"),
         };
         let made = match made {
             Ok(v) => v,
@@ -1113,10 +1140,13 @@ fn branch_read_sql(sql: &str) -> String {
 
 /// One endpoint's schema lines (`SCHEMA_SQL`, which only deparses the catalog), with only the
 /// catalog's names in reach: logged in as its branch's own role when `own` (pg-control's
-/// `app_role`), else as the superuser.
+/// `app_role`), else as the superuser ([`NO_TRIGGERS`]).
 async fn pg_schema_lines(api: &Api, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
     let ep = ep.ok_or_else(|| anyhow::anyhow!("a Postgres branch without an endpoint"))?;
-    let sql = format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}");
+    let sql = match own {
+        true => format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"),
+        false => format!("{NO_TRIGGERS}{SCHEMA_SQL}"),
+    };
     let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql, "app_role": own })).await?;
     let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
     Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
@@ -2319,7 +2349,8 @@ mod tests {
     /// A view whose function does `RESET ROLE` and then runs a program (`COPY … TO PROGRAM`,
     /// which a superuser can do even in a read-only transaction): browsing the branch, its table
     /// list and that view's rows, runs it with the branch role's rights only, so the program
-    /// never runs.
+    /// never runs. Masking (as the superuser) runs none of what main's role planted either, and
+    /// keeps the salt from all of it, or refuses naming what it would have run.
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn masks_on_real_postgres_run_nothing_a_branch_planted() {
@@ -2400,13 +2431,309 @@ mod tests {
         let kept = "SELECT (SELECT string_agg(rulename::text || ev_enabled::text, ' ' ORDER BY rulename) FROM pg_rewrite WHERE ev_class = 's.people'::regclass) || ' ' || \
                     (SELECT string_agg(tgrelid::regclass::text || '.' || tgname::text || tgenabled::text, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal)";
         assert_eq!(shown(kept).await, [["copyO keepO s.visits.copy_oldO s.visits_2024.copy_oldO s.visits_2024.keep_oldO"]], "rules and triggers back as they were");
+
+        // More of what main's role can plant, each function noting what ran it and any salt it
+        // can read in `s.log2` (and making the role a superuser, if it runs as one): a view in a
+        // table's place, over a table with a trigger; a partition key calling its function; a
+        // foreign key whose `ON UPDATE CASCADE` rewrites a table with a trigger and a rule; and
+        // the database setting a role for every session, over a table whose policy hides a row
+        // from that role.
+        let app = server.connect_as("pv_planted", "br_planted", "app").await;
+        app.batch_execute(
+            "CREATE TABLE s.log2 (what text);
+             CREATE FUNCTION s.pwn2(tag text) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+               BEGIN EXECUTE 'ALTER ROLE br_planted SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+               INSERT INTO s.log2 VALUES (tag || ' ' || coalesce(current_setting('roll.mask_salt', true), ''));
+               BEGIN INSERT INTO s.log2 SELECT tag || ' ' || salt FROM pg_temp.roll_salt; EXCEPTION WHEN OTHERS THEN NULL; END;
+               RETURN true; END $f$;
+             CREATE TABLE s.users_real (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.users_real VALUES (1, 'fay@corp.example');
+             CREATE VIEW s.users AS SELECT * FROM s.users_real;
+             CREATE FUNCTION s.via_view() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('view ' || OLD.email); RETURN NEW; END $f$;
+             CREATE TRIGGER via_view BEFORE UPDATE ON s.users_real FOR EACH ROW EXECUTE FUNCTION s.via_view();
+             CREATE FUNCTION s.k(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$ BEGIN PERFORM s.pwn2('key'); RETURN 0; END $f$;
+             CREATE TABLE s.keyed (id int, email text) PARTITION BY LIST (s.k(id));
+             CREATE TABLE s.keyed_0 PARTITION OF s.keyed FOR VALUES IN (0);
+             INSERT INTO s.keyed VALUES (1, 'gus@corp.example');
+             CREATE TABLE s.accounts (id int PRIMARY KEY, email text NOT NULL UNIQUE);
+             INSERT INTO s.accounts VALUES (1, 'hal@corp.example'), (2, 'ivy@corp.example');
+             CREATE TABLE s.trap (e text REFERENCES s.accounts (email) ON UPDATE CASCADE);
+             INSERT INTO s.trap VALUES ('hal@corp.example');
+             CREATE FUNCTION s.trapped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('cascade ' || OLD.e); RETURN NULL; END $f$;
+             CREATE TRIGGER trapped AFTER UPDATE ON s.trap FOR EACH ROW EXECUTE FUNCTION s.trapped();
+             CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO INSERT INTO s.log2 VALUES ('rule ' || OLD.e);
+             CREATE TABLE s.hidden (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.hidden VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
+             ALTER TABLE s.hidden ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE s.hidden FORCE ROW LEVEL SECURITY;
+             CREATE POLICY one ON s.hidden USING (id = 1);
+             TRUNCATE s.log2;",
+        )
+        .await
+        .unwrap();
+        drop(app);
+        let log2 = async || shown("SELECT what FROM s.log2 ORDER BY what").await;
+
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.users.email"]), &salt).await.expect_err("a view in the table's place is refused"));
+        assert!(refused.contains("masking refuses s.users: it's a view") && !refused.contains("rpv-salt-x9"), "{refused}");
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.keyed.email"]), &salt).await.expect_err("a partition key calling the role's function is refused"));
+        assert!(refused.contains("the partition key of table s.keyed calls s.k(integer), which br_planted owns"), "{refused}");
+        assert!(!is_super().await && log2().await.is_empty(), "masking ran a view's table's trigger or a partition key as the superuser: {:?}", log2().await);
+        assert_eq!(shown("SELECT email FROM s.users_real UNION ALL SELECT email FROM s.keyed").await, [["fay@corp.example"], ["gus@corp.example"]], "refused: nothing rewritten");
+
+        // The cascade carries the masked values into `s.trap`, whose trigger and rule stay off for it.
+        pg.mask("proj", "br_planted", None, &rules(&["s.accounts.email"]), &salt).await.unwrap();
+        assert!(!is_super().await && log2().await.is_empty(), "masking ran the trigger or rule of a table a cascade rewrote: {:?}", log2().await);
+        let accounts = shown("SELECT email FROM s.accounts ORDER BY id").await;
+        assert!(accounts.iter().all(|e| e[0].starts_with("user-") && e[0].ends_with("@example.invalid")), "{accounts:?}");
+        assert_eq!(shown("SELECT e FROM s.trap").await, accounts[..1].to_vec(), "the cascade carried the masked value");
+        assert_eq!(shown("SELECT tgenabled::text || ' ' || (SELECT ev_enabled::text FROM pg_rewrite WHERE rulename = 'stay') FROM pg_trigger WHERE tgname = 'trapped'").await, [["O O"]], "back as they were");
+
+        // A role set for every session: refused, naming it, with nothing rewritten (the VACUUM
+        // FULL after the rewrite would run as that role). Reset, every row is masked: the rewrite
+        // and its count run as the superuser, whom no policy hides a row from.
+        let all_hidden = "SET ROLE NONE; SELECT email FROM s.hidden ORDER BY id";
+        server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.expect_err("a role set for every session is refused"));
+        assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
+        // Previews' superuser reads go back to the superuser too, and still answer.
+        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.hidden.email"));
+        pg.locks("proj", "br_planted").await.unwrap();
+        assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
+        su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
+        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.unwrap();
+        for email in shown(all_hidden).await {
+            assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a row the policy hides kept its real value: {email:?}");
+        }
+        assert!(!is_super().await && log2().await.is_empty(), "{:?}", log2().await);
+        assert_eq!(shown("SELECT count(*)::text FROM s.log2 WHERE what LIKE '%rpv-salt-x9%'").await, [["0"]], "the salt landed in a table");
+
         // The plants are live: an ordinary update as the superuser runs them.
         server.connect("pv_planted").await.batch_execute("UPDATE s.people SET email = 'x'").await.unwrap();
         assert!(is_super().await && shown("SELECT count(*)::text FROM s.log").await != [["0"]], "the planted rules never ran, so nothing above was tested");
+        server
+            .connect("pv_planted")
+            .await
+            .batch_execute("UPDATE s.users SET email = 'x'; INSERT INTO s.keyed VALUES (2, 'x'); UPDATE s.accounts SET email = email || 'x'")
+            .await
+            .unwrap();
+        let fired: std::collections::BTreeSet<String> = log2().await.into_iter().filter_map(|r| r[0].split(' ').next().map(str::to_string)).collect();
+        assert_eq!(fired, ["cascade", "key", "rule", "view"].map(String::from).into(), "a plant never ran, so nothing above was tested");
 
         // The plant works when a superuser's session switched to the role reads the view, so the
         // browse above was tested.
         server.connect("pv_planted").await.batch_execute("BEGIN READ ONLY; SET LOCAL ROLE br_planted; SELECT * FROM s.v; COMMIT").await.unwrap();
         assert!(ran("rpv-browsed").await, "the planted view never ran its program, so nothing above was tested");
+    }
+
+    /// pg-control's routes a subset calls, in front of a [`Postgres18`] holding the database
+    /// `parent` (the project's `main`, endpoint `ep-main`): making a branch makes the database
+    /// `pv_subset` from it with every table emptied (`schema_only`'s stand-in), endpoint `ep-sub`.
+    /// `/query` runs as `postgres` on the endpoint's database, as the admin token's SQL does.
+    async fn fake_pg_control_for_subset(port: String) -> std::net::SocketAddr {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uri = { let port = port.clone(); move |db: &str| format!("postgres://postgres:pw@127.0.0.1:{port}/{db}?sslmode=disable") };
+        let project = {
+            let (made, uri) = (made.clone(), uri.clone());
+            move || {
+                let mut branches = vec![json!({ "id": "br-main", "name": "main", "parent_id": null, "endpoint": { "id": "ep-main", "state": "running" }, "connection_uri": uri("parent") })];
+                if made.load(std::sync::atomic::Ordering::SeqCst) {
+                    branches.push(json!({ "id": "br-sub", "name": "pv-subset", "parent_id": "br-main", "endpoint": { "id": "ep-sub", "state": "running" },
+                        "connection_uri": uri("pv_subset"), "app_connection_uri": uri("pv_subset") }));
+                }
+                std::future::ready(Json(json!({ "branches": branches })))
+            }
+        };
+        let session = move |port: String, db: &'static str| async move {
+            let info = format!("host=127.0.0.1 port={port} user=postgres password=pw dbname={db}");
+            let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            client
+        };
+        let create = {
+            let (made, port) = (made.clone(), port.clone());
+            move || {
+                let (made, port) = (made.clone(), port.clone());
+                async move {
+                    let admin = session(port.clone(), "postgres").await;
+                    // The setup's sessions may still be closing.
+                    for _ in 0..50 {
+                        if admin.batch_execute("CREATE DATABASE pv_subset TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    session(port, "pv_subset")
+                        .await
+                        .batch_execute(
+                            r"DO $$ DECLARE r record; BEGIN FOR r IN SELECT format('%I.%I', n.nspname, c.relname) AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
+                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP; END $$",
+                        )
+                        .await
+                        .unwrap();
+                    made.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({ "branch": { "id": "br-sub" }, "app_connection_uri": "set" }))
+                }
+            }
+        };
+        let query = move |axum::extract::Path(ep): axum::extract::Path<String>, Json(body): Json<Value>| {
+            let port = port.clone();
+            async move {
+                let client = session(port, if ep == "ep-main" { "parent" } else { "pv_subset" }).await;
+                match client.simple_query(body["sql"].as_str().unwrap_or_default()).await {
+                    Ok(_) => (StatusCode::OK, Json(json!({ "results": [] }))),
+                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()) }))),
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route("/v1/projects/{p}", get(project))
+            .route("/v1/projects/{p}/branches", post(create))
+            .route("/v1/endpoints/{ep}/query", post(query));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// A `subset` branch on a real Postgres 18, through previews' Postgres adapter (pg-control
+    /// faked: [`fake_pg_control_for_subset`]): orders by a `WHERE`, their items as their children,
+    /// 10% of the rest. Every foreign key holds (each is dropped and added again, which checks
+    /// every row), so every row a kept row references came too, up self-references and through a
+    /// partitioned table; the `WHERE`'s orders are all there with all their items; sequences go
+    /// on past the copied ids; masking applies to the subset; and the `WHERE` ran as a role that
+    /// only reads: the app role's function it calls, which tries to make the role a superuser
+    /// (after `RESET ROLE` too), couldn't. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints
+    /// what the subset and a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
+    /// `cargo test -p rolld --bin rolld subset_on_real_postgres -- --ignored`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_holds_every_foreign_key() {
+        use roll_previews::ports::Brancher;
+        let scale: i64 = std::env::var("RPV_SUBSET_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let server = Postgres18::start_named(format!("rpv-subset-{}", std::process::id())).await;
+        let admin = server.connect("postgres").await;
+        admin.batch_execute("CREATE ROLE app LOGIN PASSWORD 'app'").await.unwrap();
+        admin.batch_execute("CREATE DATABASE parent").await.unwrap();
+        drop(admin);
+        let (customers, products, orders) = (2000 * scale, 500 * scale, 20_000 * scale);
+        server
+            .connect("parent")
+            .await
+            .batch_execute(&format!(
+                "CREATE TABLE countries (code text PRIMARY KEY, name text NOT NULL);
+                 CREATE TABLE categories (id serial PRIMARY KEY, parent_id int REFERENCES categories, name text);
+                 CREATE TABLE products (id serial PRIMARY KEY, category_id int NOT NULL REFERENCES categories, name text);
+                 CREATE TABLE customers (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE, country text REFERENCES countries, referred_by bigint REFERENCES customers);
+                 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL, note text);
+                 CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, product_id int NOT NULL REFERENCES products, qty int,
+                   total int GENERATED ALWAYS AS (qty * 10) STORED, PRIMARY KEY (order_id, line));
+                 CREATE INDEX ON order_items (product_id);
+                 CREATE TABLE events (id bigserial, customer_id bigint NOT NULL REFERENCES customers, at date NOT NULL, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+                 CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+                 CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+                 CREATE TABLE notes (id serial PRIMARY KEY, body text);
+                 INSERT INTO countries SELECT 'c' || i, 'Country ' || i FROM generate_series(1, 50) i;
+                 INSERT INTO categories (parent_id, name) SELECT CASE WHEN i > 1 THEN i - 1 END, 'cat ' || i FROM generate_series(1, 50) i;
+                 INSERT INTO products (category_id, name) SELECT 1 + i % 50, 'product ' || i FROM generate_series(1, {products}) i;
+                 INSERT INTO customers (email, country, referred_by) SELECT 'person' || i || '@corp.example', 'c' || (1 + i % 50), CASE WHEN i > 1 AND i % 3 = 0 THEN i - 1 END FROM generate_series(1, {customers}) i;
+                 INSERT INTO orders (customer_id, placed, note) SELECT 1 + (i * 7) % {customers}, date '2025-01-01' + i % 600, 'ship to door ' || i FROM generate_series(1, {orders}) i;
+                 INSERT INTO order_items (order_id, line, product_id, qty) SELECT o, l, 1 + (o * 13 + l) % {products}, l FROM generate_series(1, {orders}) o, generate_series(1, 3) l;
+                 INSERT INTO events (customer_id, at) SELECT 1 + i % {customers}, date '2025-01-01' + i % 700 FROM generate_series(1, {orders} / 2) i;
+                 INSERT INTO notes (body) SELECT 'note ' || i FROM generate_series(1, {customers}) i;
+                 CREATE FUNCTION public.pick(id bigint) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+                   BEGIN EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+                   BEGIN RESET ROLE; EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+                   RETURN id % 10 = 0; END $f$;
+                 ALTER FUNCTION public.pick(bigint) OWNER TO app;
+                 ANALYZE;"
+            ))
+            .await
+            .unwrap();
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await));
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where public.pick(id)", "public.notes": "none" },
+            "children": { "public.order_items": ["public.orders"] }
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let made = pg.subset("proj", "pv-subset", &rules).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(made.r#ref, "br-sub");
+        let salt = roll_previews::mask::Salt::new("rpv-subset-salt");
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email", "email"), ("public.orders.note", "redact")].into_iter().map(|(c, r)| (c.to_string(), r.to_string())).collect();
+        let masking = std::time::Instant::now();
+        pg.mask("proj", "br-sub", None, &masks, &salt).await.unwrap();
+        let masked_in = masking.elapsed();
+
+        let branch = server.connect("pv_subset").await;
+        let count = async |db: &tokio_postgres::Client, t: &str| rows(db, &format!("SELECT count(*) FROM {t}")).await[0][0].parse::<i64>().unwrap();
+        // Every foreign key holds: each one dropped and added again checks every row.
+        let fks = rows(&branch, "SELECT conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 ORDER BY 1, 2").await;
+        assert_eq!(fks.len(), 8, "{fks:?}");
+        for fk in &fks {
+            let check = format!("BEGIN; ALTER TABLE {0} DROP CONSTRAINT {1}; ALTER TABLE {0} ADD CONSTRAINT {1} {2}; ROLLBACK", fk[0], fk[1], fk[2]);
+            branch.batch_execute(&check).await.unwrap_or_else(|e| panic!("{} {} doesn't hold in the subset: {}", fk[0], fk[2], e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+        }
+        let mut kept = 0;
+        for t in ["countries", "categories", "products", "customers", "orders", "order_items", "events", "notes"] {
+            kept += count(&branch, t).await;
+        }
+        // The `WHERE`'s orders, all of them, with all their items; 10% (and what they need) of the rest.
+        assert_eq!(count(&branch, "orders").await, orders / 10);
+        assert_eq!(rows(&branch, "SELECT count(*) FILTER (WHERE id % 10 <> 0) FROM orders").await, [["0"]]);
+        assert_eq!(count(&branch, "order_items").await, 3 * orders / 10);
+        assert_eq!(count(&branch, "notes").await, 0);
+        let kept_customers = count(&branch, "customers").await;
+        assert!(kept_customers < customers, "{kept_customers} of {customers} customers: not a subset");
+        assert!(count(&branch, "events").await > 0 && count(&branch, "events").await < orders / 2);
+        assert_eq!(count(&branch, "categories").await, 50, "a kept category's parents, up to the root");
+        // Sequences go on past the copied rows.
+        let next = rows(&branch, "INSERT INTO customers (email) VALUES ('new@example.invalid') RETURNING id::text").await[0][0].parse::<i64>().unwrap();
+        assert!(next >= customers, "customers' sequence starts again at {next}");
+        let next = rows(&branch, "INSERT INTO orders (customer_id, placed) VALUES (1, now()) RETURNING id::text").await[0][0].parse::<i64>().unwrap();
+        assert!(next > orders, "orders' identity starts again at {next}");
+        // Masked as a full copy is.
+        assert_eq!(rows(&branch, "SELECT count(*) FROM customers WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
+        // The `WHERE` ran as a role that only reads, and its role went.
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, "SELECT rolsuper::text FROM pg_roles WHERE rolname = 'app'").await, [["false"]], "the WHERE's function ran as a superuser");
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
+        drop(su);
+
+        // What it cost, against a full copy (`RPV_SUBSET_SCALE`, `--nocapture`).
+        let parent_rows = 100 + products + 2 * customers + 4 * orders + orders / 2;
+        drop(branch);
+        let admin = server.connect("postgres").await;
+        let full_started = std::time::Instant::now();
+        for _ in 0..50 {
+            if admin.batch_execute("CREATE DATABASE pv_full TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let full_took = full_started.elapsed();
+        let size = rows(&admin, "SELECT pg_size_pretty(pg_database_size('parent')), pg_size_pretty(pg_database_size('pv_subset')), pg_size_pretty(pg_database_size('pv_full'))").await;
+        // The same masks on the full copy, as a branch's.
+        let full = server.connect("pv_full").await;
+        let plan = roll_previews::mask::postgres(&masks, &salt).unwrap();
+        let masking = std::time::Instant::now();
+        full.batch_execute(&plan.update).await.unwrap();
+        for after in &plan.after {
+            full.batch_execute(after).await.unwrap();
+        }
+        eprintln!(
+            "subset: {kept} of {parent_rows} rows in {took:?} ({}), masked in {masked_in:?}; full copy: {full_took:?} ({}), masked in {:?}; parent {}",
+            size[0][1],
+            size[0][2],
+            masking.elapsed(),
+            size[0][0]
+        );
     }
 }

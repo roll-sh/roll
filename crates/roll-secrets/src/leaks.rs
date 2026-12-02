@@ -8,7 +8,10 @@
 //! grace for the leaked credential), or a change request for its rotation where the environment
 //! needs approvals. A
 //! credential is claimed in `leak_rotations` before anything is issued, so one leak rotates it
-//! once, whichever node and however often the same text is checked. A key rotates for a leak at
+//! once, whichever node and however often the same text is checked. A live link's resource is
+//! queued there instead (`queued`), and the sweeper rotates it ([`Secrets::rotate_queued_leaks`]):
+//! its product may take minutes (roll apps redeploys), and whatever found the leak (a change's
+//! read, the merge queue, a land) never waits for it. A key rotates for a leak at
 //! most once an hour, whatever found it, and a caller's report (`leaked: true`) rotates only what
 //! the caller could rotate itself: reading a value is never the power to cut it.
 
@@ -512,7 +515,7 @@ impl Secrets {
             .collect();
         let found: Vec<Found> = matched.iter().map(|m| Found { index: m.index, leak: m.leak.clone() }).collect();
         let action = if guard { "secrets.guard" } else { "secrets.scan" };
-        let summary = format!("scanned {} candidates: {} matched", candidates.len(), found.len());
+        let summary = format!("scanned {} {}: {} matched", candidates.len(), if candidates.len() == 1 { "candidate" } else { "candidates" }, found.len());
         if found.is_empty() {
             self.audit_now(project, caller, action, None, None, &[], &summary);
             return Ok(found);
@@ -947,6 +950,9 @@ impl Secrets {
                             c.execute("UPDATE leak_rotations SET state = 'requested', request_id = ? WHERE env_id = ? AND credential = ?", params![id, e.id, cred])?;
                             requested.push(id);
                         } else {
+                            if cred.starts_with("live:") {
+                                c.execute("UPDATE leak_rotations SET state = 'queued' WHERE env_id = ? AND credential = ?", params![e.id, cred])?;
+                            }
                             now_rotating.push((e.id.clone(), cred.to_string(), key.to_string()));
                         }
                     }
@@ -997,22 +1003,14 @@ impl Secrets {
                 Ok::<_, Error>(now_rotating)
             });
             match res {
-                Ok(claimed) => rotate.extend(claimed.into_iter().map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred))),
+                // A live link's resource is the sweeper's (queued above).
+                Ok(claimed) => rotate.extend(claimed.into_iter().filter(|(_, cred, _)| !cred.starts_with("live:")).map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred))),
                 Err(e) => tracing::warn!(project = holder, "recording a leak failed: {e}"),
             }
         }
-        // Issuing and revoking: outside any write, each claimed above. A live link's resource is
-        // one credential however many environments link it: rotated once, each claim told so.
-        let mut live: HashMap<String, bool> = HashMap::new();
+        // Issuing and revoking: outside any write, each claimed above.
         for (holder, env, env_id, path, key, cred) in rotate {
-            let outcome = match live.get(&cred) {
-                Some(true) => Ok(()),
-                Some(false) => Err(Error::Link(format!("{key}'s resource didn't rotate for this leak"))),
-                None => self.rotate_leaked(&holder, &env, &path, &key, &leaks).map(|_| ()),
-            };
-            if cred.starts_with("live:") {
-                live.insert(cred.clone(), outcome.is_ok());
-            }
+            let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks).map(|_| ());
             let state = if outcome.is_ok() { "rotated" } else { "failed" };
             if let Err(e) = self.db.write(|c| c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])) {
                 tracing::warn!(project = %holder, env = %env, %key, "keeping a leak rotation's outcome failed: {e}");
@@ -1023,6 +1021,59 @@ impl Secrets {
             }
         }
         settings
+    }
+
+    /// Leaked live links' resources queued by [`Secrets::respond`], rotated (the sweeper's): each
+    /// claimed in a write first, so one node rotates it, once however many environments link it,
+    /// and every claim told how it went. How many rotated, and failed.
+    pub(crate) fn rotate_queued_leaks(&self) -> Result<(usize, usize)> {
+        let creds: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT credential FROM leak_rotations WHERE state = 'queued' LIMIT 20", (), |r| r.get(0)))?;
+        let leaks = Caller::consumer(LEAKS);
+        let (mut rotated, mut failed) = (0, 0);
+        for cred in creds {
+            // (project, environment's slug, folder, key, environment id): every claim taken here.
+            type Queued = (String, Option<String>, Option<String>, Option<String>, String);
+            let now = self.db.now_ms()?;
+            let claimed: Vec<Queued> = self.db.write(|c| {
+                let rows: Vec<Queued> = c.query(
+                    "SELECT l.project_id, e.slug, l.path, l.key, l.env_id FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.state = 'queued'",
+                    [&cred],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                let mut mine = vec![];
+                for row in rows {
+                    if c.execute("UPDATE leak_rotations SET state = 'claimed', at = ? WHERE env_id = ? AND credential = ? AND state = 'queued'", params![now, row.4, cred])? == 1 {
+                        mine.push(row);
+                    }
+                }
+                Ok::<_, Error>(mine)
+            })?;
+            if claimed.is_empty() {
+                continue;
+            }
+            let outcome = match claimed.iter().find_map(|(p, slug, path, key, _)| Some((p, slug.as_ref()?, path.as_ref()?, key.as_ref()?))) {
+                Some((project, slug, path, key)) => self.rotate_leaked(project, slug, path, key, &leaks).map(|_| ()),
+                None => Err(Error::NotFound("the leaked key's environment is gone".into())),
+            };
+            if let Err(e) = &outcome {
+                tracing::warn!(project = %claimed[0].0, "rotating a leaked live link's resource failed: {e}");
+                failed += 1;
+            } else {
+                rotated += 1;
+            }
+            let state = if outcome.is_ok() { "rotated" } else { "failed" };
+            let now = self.db.now_ms()?;
+            let kept = self.db.write(|c| {
+                for (.., env_id) in &claimed {
+                    c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])?;
+                }
+                Ok::<_, Error>(())
+            });
+            if let Err(e) = kept {
+                tracing::warn!(project = %claimed[0].0, "keeping a leak rotation's outcome failed: {e}");
+            }
+        }
+        Ok((rotated, failed))
     }
 
     /// The matches, among personal values only `owner`'s when one is given (a person,
@@ -1184,7 +1235,7 @@ fn rotated_lately(c: &Conn<'_>, env_id: &str, credential: &str, path: &str, key:
     for (p, k) in on {
         let hit: Option<i64> = c
             .query_row(
-                "SELECT 1 FROM leak_rotations WHERE env_id = ? AND path = ? AND key = ? AND credential <> ? AND state IN ('claimed', 'rotated') AND at > ? LIMIT 1",
+                "SELECT 1 FROM leak_rotations WHERE env_id = ? AND path = ? AND key = ? AND credential <> ? AND state IN ('queued', 'claimed', 'rotated') AND at > ? LIMIT 1",
                 params![env_id, p, k, credential, now - CAP_MS],
                 |r| r.get(0),
             )

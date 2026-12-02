@@ -616,6 +616,29 @@ impl Resources for RollResources {
         v["messages"].as_u64().ok_or_else(|| anyhow::anyhow!("the queue answered no message count"))
     }
 
+    /// A list's length or a sorted set's due members in a roll Redis, by roll Redis' own
+    /// `POST /v1/redis/databases/{id}/command` on rolld's API (forwarded to the database's owner
+    /// on a fleet). Only `LLEN` and `ZCOUNT` are ever sent; a key of another type is an error.
+    async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
+        use apps_control::model::RedisLength;
+        let (base, token, http) = &self.api;
+        let command = match what {
+            RedisLength::List(key) => serde_json::json!(["LLEN", key]),
+            RedisLength::Due(key) => serde_json::json!(["ZCOUNT", key, "-inf", (code_sql::now_ms() / 1000).to_string()]),
+        };
+        let mut req = http.post(format!("{base}/v1/redis/databases/{}/command", urlencoding::encode(redis))).json(&serde_json::json!({ "command": command }));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        anyhow::ensure!(resp.status().is_success(), "the Redis answered {}", resp.status());
+        let v: serde_json::Value = resp.json().await?;
+        if let Some(e) = v["error"].as_str() {
+            anyhow::bail!("{}", e.chars().take(200).collect::<String>());
+        }
+        v["result"].as_u64().ok_or_else(|| anyhow::anyhow!("the Redis answered no count"))
+    }
+
     /// A server-managed group's next records (`GET …/topics/{t}/records?group=`, committed only
     /// by `commit`), keys, values and headers as base64 so bytes come back as they were.
     async fn read_group(&self, stream: &str, topic: &str, group: &str, consumer: &str, wait_ms: u64, limit: usize) -> anyhow::Result<Vec<apps_control::integrations::StreamRecord>> {
@@ -1552,6 +1575,31 @@ mod tests {
         assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
 
+    /// A worker following a Redis queue reads a list's length, and Sidekiq's due jobs, from roll
+    /// Redis' own route; a key of another type is an error, never a length of 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redis_queues_length_is_read_from_roll_redis() {
+        use apps_control::integrations::Resources;
+        use apps_control::model::RedisLength;
+        let home = tempfile::tempdir().unwrap();
+        let control = redis_control::Control::new(redis_control::RedisConfig::local(home.path().to_path_buf()), redis_server::persist::test_objects("apps-scale")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, redis_control::api::router(control)).await.unwrap() });
+        let http = reqwest::Client::new();
+        let db: serde_json::Value = http.post(format!("{base}/v1/redis/databases")).json(&serde_json::json!({ "name": "jobs" })).send().await.unwrap().json().await.unwrap();
+        let id = db["id"].as_str().unwrap().to_string();
+        let run = |cmd: serde_json::Value| http.post(format!("{base}/v1/redis/databases/{id}/command")).json(&serde_json::json!({ "command": cmd })).send();
+        assert!(run(serde_json::json!(["RPUSH", "queue:default", "a", "b", "c"])).await.unwrap().status().is_success());
+        assert!(run(serde_json::json!(["ZADD", "retry", "1", "due", "99999999999", "later"])).await.unwrap().status().is_success());
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        assert_eq!(r.redis_length(&id, &RedisLength::List("queue:default".into())).await.unwrap(), 3);
+        assert_eq!(r.redis_length(&id, &RedisLength::List("queue:none".into())).await.unwrap(), 0, "an empty queue");
+        assert_eq!(r.redis_length(&id, &RedisLength::Due("retry".into())).await.unwrap(), 1, "only the job whose time has come");
+        assert!(r.redis_length(&id, &RedisLength::List("retry".into())).await.is_err(), "a sorted set isn't a list");
+        assert!(r.redis_length("rd_none", &RedisLength::List("q".into())).await.is_err(), "no such Redis");
+    }
+
     /// A roll tasks tenant's link gets an API key of its own (never the tenant's first), its URL
     /// as roll previews' tenant branch names it, and its signing keys read with that key (the
     /// tenant's routes take only its own keys); unlinking deletes the key.
@@ -1640,8 +1688,7 @@ pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::Sta
                 Err(e) => return asking(e),
             };
             if !held.is_empty() {
-                let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
-                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", b.name, envs.join(", ")));
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", apps_control::rotate::held_by_environments_refusal(&project, &b.name, &held));
             }
             // The root branch's role is what a service's link hands out.
             let services = match b.parent_id.is_none() {
@@ -1660,7 +1707,7 @@ pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::Sta
             match tokio::task::spawn_blocking(move || apps_control::rotate::runs_on(&cluster)).await {
                 Ok(Ok(false)) => {}
                 Ok(Ok(true)) => {
-                    return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {project}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)"));
+                    return refused(axum::http::StatusCode::CONFLICT, "conflict", apps_control::rotate::runs_elsewhere_refusal(&project));
                 }
                 Ok(Err(e)) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
                 Err(e) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),

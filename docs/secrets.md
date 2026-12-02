@@ -1127,7 +1127,9 @@ Deleting a folder deletes what is under it, as one change.
   values), a workload identity's login, a sync, a deploy or anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
   is a 400 that says to sign in (`roll login`, or the dashboard), and so is reading a personal
   history; `GET /v1/secrets/whoami` answers `personal: true` for a caller who can, which is what
-  the dashboard offers its personal toggle by. A connection is looked up on every request, so a
+  the dashboard offers its personal toggle by. Its owner's folder list shows both rows: the
+  shared one (`overridden: true`, its comment, tags and version, still editable) and their
+  override right after it, as Infisical shows an override under the secret it replaces. A connection is looked up on every request, so a
   revoked one reads and writes nothing, and what it set stays its person's. Nobody else sees a
   personal value's changes either ("Changes and versions"). Personal values written before this as the operator account (`owner` `operator`: every
   admin's session and the operator's token shared them) can't be told apart by person, so nobody
@@ -1606,21 +1608,29 @@ A link is `{kind, ref, field, mode, options}`:
     product's own route is called in process through rolld's gate as whoever asked (a person as
     their session is now, a token as its rules; the operator and roll's own work, a leak's
     rotation, as the operator), so roll-access decides it as their own request would be (reveal
-    on the database), and the product's audit names them. Who can't be asked as (a workload
-    identity's login, a sync) gets a 403.
+    on the database; `admin` on the project for a Postgres link's, since roll MCP's #1585), and
+    the product's audit names them. Who can't be asked as (a workload identity's login, a sync)
+    gets a 403. A leak's automatic rotation goes as the operator.
   - **Recorded when it may have changed.** A product that fails after it swapped the credential
     (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
     every reader on: the folders' digests move, the syncs that push it check theirs, and the
     `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
     error is the answer.
   - **One at a time, answered within a minute.** A rotation claims the resource
-    (`live_rotations`) before its product is asked; asking again while it runs answers that one
-    with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
-    most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
-    rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
-    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
-    answered by one already running (the leaked value may be the password it set): it fails with
-    a 409, and the leak's `rotation.failed` says so.
+    (`live_rotations`, with who asked and the key it was asked for) before its product is asked;
+    asking again while it runs answers that one with a 202 and
+    `pending: {kind, ref, started_at, key}`, and starts none. The request waits 50 s at most (the
+    edge cuts one at 100 s): past that it's a 202 with the same `pending`, whatever the link's mode
+    (a managed link's issue can be slow too), and the rotation goes on and records itself as it
+    ends. `roll secrets rotate` says it's still going. A leak's rotation is never answered by one
+    already running (the leaked value may be the password it set): it fails with a 409, and the
+    leak's `rotation.failed` says so.
+  - **Recorded when its node stopped.** A claim lapses after 20 minutes: its node stopped between
+    asking the product and recording the answer, so the credential may have changed. The
+    sweeper (every 5 s), or the next rotation that takes the claim over, records it in the write
+    that lets it go: a `secrets.rotate` row as whoever asked it, "the rotation started at … didn't
+    finish (its node stopped midway)", with `rotation.failed`, as for a product that failed after
+    the swap. Then every reader moves on, and the syncs that push it check theirs.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1788,7 +1798,7 @@ its network. Every credential of the link is one of two roles:
   (above), it's asked of the product as the caller:
   - **No roll apps service links the database** (or the link names a branch other than the
     root, whose role no service holds): roll Postgres' `POST …/app-role {"rotate": true}`
-    (`Control::rotate_app_role`; reveal on the project) sets a new one on the compute before
+    (`Control::rotate_app_role`; `admin` on the project since #1585) sets a new one on the compute before
     roll keeps it. Sessions the old one opened stay until they end, and the answer says that
     anything else holding the old URL (a `roll run`, a script, a value someone exported)
     connects again with the new one.
@@ -1805,8 +1815,10 @@ its network. Every credential of the link is one of two roles:
     redeploy: an environment with data of its own whose branch is the link's (roll apps rotates
     a service's link, never an environment's own branch), or roll apps running on other nodes
     of the deployment and not on the one that took the request (it can't ask which services
-    link the database: rotate it through a node that runs roll apps). A node with no roll apps
-    anywhere on its fleet goes straight to roll Postgres.
+    link the database: rotate it through a node that runs roll apps). roll apps counts as
+    running elsewhere while its notifier's lease is held: not expired, by a live member of the
+    cluster. So a fleet that turned roll apps off everywhere goes straight to roll Postgres once
+    that lease expires, and so does a node with no roll apps anywhere on its fleet.
 
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
@@ -3912,7 +3924,7 @@ numbers, tokens, notes) in its own database without holding a key.
 ### `roll secrets` and `roll run`
 
 ```
-roll secrets ls      [-p project] [-e env] [--path /]          # keys, masked
+roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
@@ -3936,7 +3948,7 @@ roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name
 roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
-roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
+roll secrets diff    --from development --to staging [--all] | --file .env   # two environments (--all: matching keys too; a sensitive key is "(sensitive)", never compared), or a local copy
 roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
@@ -4510,7 +4522,11 @@ webhook design do.
     once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
-    until it reads again.
+    until it reads again. A live link's resource is queued (`leak_rotations` state `queued`) and
+    rotated by the sweeper within seconds, each claimed in a write first: its product can take
+    minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
+    merge queue, a land, a push scan) never waits for it. Its `rotation.succeeded` or
+    `rotation.failed` follows the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
   `leaked: true`) rotates a key only where the reporter itself may rotate it, `write` at its
@@ -7314,6 +7330,21 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -7395,21 +7426,6 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
-
-**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
-docs/members-v1-1.md, with option (a) of each of its open decisions:
-- **D13, off by default:** a project admin enables an elevation policy per project.
-- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
-  requests count them.
-- **D15, admin accounts:** they may approve, as the operator anywhere.
-- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
-  accepts, `approve-run`, approvers, members, tokens, decoys).
-- **D17, length:** 8 hours by default, at most a day.
-
-Why: least privilege until someone asks for more, the same approval count as change requests, and
-no way for an elevation to approve its own escalations. These are Infisical's access requests',
-Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
-without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:
@@ -7821,7 +7837,7 @@ isn't in the workspace is 404.
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
-| `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values) |
+| `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values); a key the caller overrides answers twice, the shared row (`overridden: true`) just before their personal one |
 | `GET /environments/{env}/secrets/{key}?path=&type=` | | `Secret` |
 | `PUT /environments/{env}/secrets/{key}?path=` | `SetSecret` | `Written`; 409 `stale` when `if_version` isn't the key's version; without `value` (or `link`) it only changes a key already at that path and type, else a 400 "a new secret needs a value" (`""` is a value; a batch's sets too) |
 | `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=` | | `Written`; 409 `stale` when `if_version` isn't the key's version |
@@ -8067,7 +8083,7 @@ type Secret = {
   comment: string; tags: string[]; link: Link | null; fp: string; references: string[];
   updated_at: number; updated_by: string;
   source: { kind: "own" } | { kind: "import"; environment: string; path: string } | { kind: "base"; environment: string };
-  overridden: boolean; // a personal value of the caller replaces it
+  overridden: boolean; // a personal value of the caller replaces it: the list answers that personal row right after this one (Infisical's personal-override view)
   decoy?: Decoy; // only for the project's admins, signed in or the operator ("Decoys"); absent for everyone else, tokens too, as on any key
 };
 type Decoy = { kind: "rlt" | "postgres"; created_at: number; created_by: string; uses: number; used_at: number | null; used_ip: string | null; used_route: string | null; used_endpoint: string | null }; // the last use: when, its address, and the route pattern it called (rlt; never a path or query) or the endpoint it tried (postgres)

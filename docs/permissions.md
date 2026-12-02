@@ -177,9 +177,11 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
     federation): CI's own OIDC token, so nothing is stored or held anywhere.
     - **Making one:** `oidc: {issuer, audience?, subject, claims?, jwks?}` in place of a key or a
       secret. The audience defaults to roll's API. `subject` is the token's `sub` or a pattern with
-      `*`. A shared issuer (GitHub Actions, GitLab.com, Terraform Cloud, Buildkite, Google) must
-      name one tenant literally (`repo:acme/web:…`), or anyone's job could sign in, and that rule is
-      never optional. `claims` are up to ten others that must match (`repository_owner_id`, `ref`),
+      `*`. A shared issuer (GitHub Actions, an enterprise's own GitHub issuer, GitLab.com,
+      Terraform Cloud, Buildkite, Google, in any spelling whose tokens verify) must name one
+      tenant literally (`repo:acme/web:…`), or anyone's job could sign in, and that rule is never
+      optional: it's checked when the identity is saved and again at every sign-in, so one saved
+      before the rule knew a spelling stops working until it's saved again. `claims` are up to ten others that must match (`repository_owner_id`, `ref`),
       each a name or a JSON pointer to a nested or list claim (`/realm_access/roles`), with the
       same syntax as roll secrets' workload identities (docs/secrets.md, "Claims").
       `jwks` pins the issuer's keys for one roll can't reach.
@@ -378,7 +380,15 @@ type Rule = {
   environments?: string[];          // only resources in these environments
   paths?: string[];                 // only resources under these paths (secrets' folders)
   keys?: string[];                  // secrets only: only these keys of those folders (exact names)
+  hours?: Hours;                    // only during this window ("Time windows")
   actions: Partial<Record<Action, "allow" | "ask">>;
+};
+
+type Hours = {
+  days?: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[]; // every day when left out
+  from: string;                     // "09:00"
+  to: string;                       // "18:00", not included; before from: the window crosses midnight
+  tz: string;                       // an IANA zone: "Europe/Berlin", "UTC"
 };
 
 type Selector =
@@ -433,8 +443,49 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   (`roll_owner`'s); it can't make roles, run programs (`COPY … PROGRAM`) or read the server's
   files, however the SQL is written (dynamic SQL in a `DO` block too). The operator's SQL, and a
   grant's that may `admin` the endpoint (the gate's `roll_auth::Capable`, from the row's
-  `capable(Admin)`), runs as the superuser. On a read replica, write SQL from such a grant is
-  refused: send it `read_only`. Dropping objects (tables, indexes, columns, schemas, functions)
+  `capable(Admin)`), runs as the superuser on a self-hosted rolld. On a read replica, write SQL from
+  such a grant is refused: send it `read_only`.
+
+  **On roll's hosted fleet tenants never hold a project's superuser** (decided 2026-12-02): the
+  superuser is a shell in the compute container (`COPY … TO PROGRAM`, `pg_read_server_files`), and
+  the take-backs below only guard roll's own sessions. There the operator's SQL, an `admin`
+  grant's and the dashboard's SQL console run signed in as the endpoint's branch's own role
+  (pg-control's `SqlAs::AppOwner`; made on first use if the branch has none, the same role as
+  `app_connection_uri`'s), and the answer's `ran_as` names it. It owns the database and the app's
+  objects, so tables, migrations and trusted extensions work, but it isn't a superuser and holds
+  none of the roles that run programs or read the server's files; it can't `SET ROLE` or `SET
+  SESSION AUTHORIZATION` back to the superuser, since it never was one. What only a superuser
+  may do fails with Postgres's `42501` and a line saying why. Of that:
+  - `pg_stat_statements` (which `postgres_slow_queries` reads) roll makes itself:
+    `POST /v1/endpoints/{id}/extensions {"name": "pg_stat_statements"}` (`write`), as its own
+    SQL, from a short list of extensions whose scripts were read for what a database's owner
+    could plant (`roles::ROLL_MADE_EXTENSIONS`);
+  - roles, other untrusted extensions (`dblink`, `postgres_fdw`, `file_fdw`, …), `COPY … PROGRAM`,
+    the server's files, `ALTER SYSTEM` and `pg_stat_statements_reset` are refused.
+
+  The proxy refuses the superuser's own login there too (`28000`, naming the branch's role to use
+  instead; every `user` in the startup packet is checked), and the API never hands its password
+  out: a project's answers say `"tenant_superuser": false`, `POST /v1/projects` returns no
+  `password`, and `connection_uri` (a branch's, an endpoint's) names only where the endpoint is,
+  with no role or password. Code connects with the branch's `app_connection_uri`
+  (`POST /v1/projects/{id}/branches/{branch}/app-role` makes it; `roll db create`, `roll db url`,
+  `roll db branch`, `roll db replica` and the dashboard make it and show it). Write-only and read-only grants run as
+  above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
+  the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
+  the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)
+  checks both.
+
+  Decided 2026-12-02 with roll apps, and why. A self-hosted operator's SQL editor still fires the
+  triggers of the app's own tables, because the operator and the app's owner are the same party
+  there. Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
+  disables any whose function isn't a superuser's before the editor's SQL runs. On the hosted
+  fleet nothing a tenant plants runs as the superuser. Nothing grants a role handed to code
+  `pg_create_subscription`: a superuser's subscription writes whatever its source publishes,
+  `pg_catalog.pg_authid` included. A subscription roll makes for a tenant is made disabled, on
+  18 or later, only when every published table is the app's own and none is a system table, and
+  it dials its source only through a relay pinned to one checked public address.
+
+  Dropping objects (tables, indexes, columns, schemas, functions)
   needs `delete` on the endpoint: without it the writer is a member of `roll_no_drop`, and an event
   trigger the superuser owns refuses its drops. Deleting rows is a write. The trigger asks who the
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
@@ -924,6 +975,43 @@ Doppler grant one item or secret the same way; before, the smallest grant was a 
   wider. A remember written by such a node would drop the grant's rules; restart every node before
   making keyed tokens.
 
+### Time windows
+
+A rule can hold only at some hours of the week, as GCP IAM conditions on `request.time` do:
+`"hours": {"days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "18:00", "tz":
+"Europe/Berlin"}` allows production deploys only in working hours.
+
+- **Outside the window the rule doesn't match**: it isn't about the request at all, so the
+  token's other rules decide (another rule may still allow or ask; with none, `ask_otherwise`
+  asks, else it's refused). A rule without `hours` holds all the time.
+- **The window**: from `from` until `to` (`HH:MM`, `to` not included) on each of `days` (every
+  day when left out), in the IANA zone `tz`, daylight saving included. A window with `from` after
+  `to` crosses midnight and belongs to the day it starts: `fri` 22:00–06:00 holds into Saturday
+  morning, not on Friday morning.
+- **Refused at creation** (`Scope::problems`): a field `hours` doesn't have, a time that isn't
+  `HH:MM` (00:00 to 23:59), `from` equal to `to` (leave `hours` out for all day), an unknown zone,
+  and `days` that are empty or name anything but `mon` … `sun`.
+- **Where it's decided**: once per request, at the gate's clock, in the one matching path every
+  decision uses (`Scope::at(now)` decides each window before `Scope::decide`; a rule whose window
+  wasn't decided never matches, so nothing can skip it). Remembered approvals, `grant_reaches`
+  and "Who can do X" decide the same way.
+- **Asking at a time**: `POST /v1/access/check` takes `at` (RFC 3339) in its body, and
+  `GET /v1/access/reach` in its query (`&at=2026-12-07T08:30:00Z`), deciding every window for
+  then instead of now. What the token holds (its expiry, rules allowed for a while) is as now.
+  The `access_check` and `access_who_can` tools take `at` too.
+- **Covering** (making a token within another, remembering, tighten): a rule with hours covers
+  less than the same rule without them, so a token with a window never makes one without. One
+  window covers another only when, in the same zone, it holds at every minute of the week the
+  other does (09:00–20:00 covers 09:00–18:00 on weekdays); windows in different zones never
+  cover each other.
+- **Agents**: an `agents_ask` entry takes `hours` too, and asks only inside its window ("ask
+  before a deploy at night": `{"product": "apps", "actions": ["deploy"], "hours": {"from":
+  "18:00", "to": "08:00", "tz": "Europe/Berlin"}}`).
+- **Clients**: the builder's "Only between" puts one window on every rule it makes.
+- **Older nodes** refuse a rule field they don't know, so during a rolling restart a node from
+  before `hours` reads such a grant as no rules (as with `keys`): never wider. Restart every node
+  before making tokens with windows.
+
 ### Presets
 
 The builder starts from a preset and the user narrows or widens it (`GET /v1/access/catalog` has
@@ -1113,7 +1201,9 @@ was to audit every grant.
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every
   method, `Authorizer::handle_admin`) and their tokens. Only the operator's own token
   (`ROLL_ADMIN_TOKEN`) passes, as break-glass, and an open daemon (no operator token, loopback only)
-  with it. Decided 2026-12-01, reversible: `exempt_admins: true` lets admins pass too, one field.
+  with it. Decided 2026-12-01 and kept 2026-12-02 (safest): admins are bound too, because an admin's
+  session or token is the account an attacker most wants, and the operator's own token stays the
+  break-glass. `exempt_admins: true` lets admins pass too, one field, if a deployment wants it.
 - **Changing them.** The policy is the operator's (no grant changes it). An admin signed in, or
   whoever holds their session, may add guardrails but never take one away or change one, nor set
   `exempt_admins`: that's a 403 for anyone but the operator's own token. A compromised admin
@@ -1151,6 +1241,7 @@ type Approval = {
   state: "pending" | "approved" | "denied" | "expired" | "used";
   created_at: number; decided_at: number | null; decided_by: string | null;
   expires_at: number;    // pending: created_at + the policy's wait (10 minutes by default); decided: 10 minutes after
+  flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
 };
 ```
 
@@ -1178,6 +1269,11 @@ type Approval = {
   cover it). Once approved, it runs within 10 minutes, once.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
+- The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
+  data out, from a token that read outside text and private data in the last hour. Its approval
+  has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
+  `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
+  remembered as a rule (the rules allow it already).
 
 ### Ask for anything else
 
@@ -1630,8 +1726,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   most every 10 seconds, so a change reaches every node within that.
 - For agents, the policy also holds (Stripe asks a person before refunds whatever a key allows;
   PlanetScale sets MCP access org-wide): `agents_ask` lists requests an agent asks a person for
-  first, whatever its token allows (`[{product, actions?, environments?}]`, e.g. apps `deploy` in
-  `production`): only requests made through roll's MCP server, so CI and scripts calling the API
+  first, whatever its token allows (`[{product, actions?, environments?, hours?}]`, e.g. apps
+  `deploy` in `production`, or only at night: "Time windows"): only requests made through roll's MCP server, so CI and scripts calling the API
   aren't held; an approval already given still lets the call through. `mcp_lockdown` and
   `mcp_read_only` hold every token's and OAuth connection's MCP to lockdown or to reading,
   whatever its URL asks (the operator's own connection isn't held). `mcp_require_grant` takes agents only as
@@ -1644,7 +1740,9 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   `https://` URL, `localhost`, an app scheme (`cursor:`) or `device`; a registered client matches
   only when every redirect it registered does (docs/mcp.md, "Authorization"). One left out gets
   no consent, no token and no use of a connection it has, which isn't revoked: allowing it again
-  brings it back.
+  brings it back. `flow_guard` (`ask`, the default; `refuse`; `off`) is what an agent's call that
+  sends data out does once its token read outside text and private data in the last hour
+  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded.
 - The secret is shown once, at creation. The store keeps its SHA-256, and a scoped token's `hint`
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
   config or a leak report can be matched to its row; rotating changes it. The last six characters
@@ -2098,7 +2196,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows"): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |
@@ -2109,7 +2207,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
-| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
+| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |
 | `GET /v1/access/tokens/{id}/tighten` | access read | `?days=` (1-90, 30): `{since, days, used: [{product, action, resource, count, last_at}], rules, narrower}`: its rules narrowed to what it used ("Tighten to what it used") |
@@ -2131,7 +2229,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

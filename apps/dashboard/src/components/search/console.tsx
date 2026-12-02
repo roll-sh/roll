@@ -1,7 +1,7 @@
 import { Play, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { envPrefix, parseConsole, searchApi, type ConsoleResponse, type SearchCluster } from "@/lib/search-api";
-import { profileShards, redactSecrets, type ProfileShard } from "@/lib/search-console";
+import { envPrefix, searchApi, type ConsoleResponse, type SearchCluster } from "@/lib/search-api";
+import { parseConsole, profileShards, redactSecrets, type ProfileShard } from "@/lib/search-console";
 import { formatJson } from "@/lib/search-docs";
 import { useMarkState } from "../mark-state";
 import { Segmented } from "../redis/shared";

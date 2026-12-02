@@ -5,15 +5,13 @@ import { pageHead } from "@/lib/head";
 import { productBySlug } from "@/lib/marketing";
 
 export const Route = createFileRoute("/products/$product")({
-  loader: ({ params }) => {
-    const product = productBySlug(params.product);
-    if (!product) throw notFound();
-    return { slug: product.slug };
+  // The products' copy loads with the page, not in the entry every dashboard page downloads.
+  loader: async ({ params }) => {
+    const p = (await import("@/lib/marketing")).productBySlug(params.product);
+    if (!p) throw notFound();
+    return { slug: p.slug, title: p.name, description: `${p.tagline} ${p.blurb}` };
   },
-  head: ({ loaderData }) => {
-    const p = loaderData && productBySlug(loaderData.slug);
-    return p ? pageHead({ title: p.name, description: `${p.tagline} ${p.blurb}` }) : {};
-  },
+  head: ({ loaderData }) => (loaderData ? pageHead({ title: loaderData.title, description: loaderData.description }) : {}),
   component: ProductPage,
 });
 
