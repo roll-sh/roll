@@ -1517,7 +1517,8 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
 /// builder's phases as a step, the app on its run image) and the image deploys as any other; an
 /// image setting that isn't one `FROM` word is refused, and so is a base on a private address or
-/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515).
+/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515),
+/// and a Dockerfile's `ADD` of a URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let w = world().await;
@@ -1544,6 +1545,13 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("roll-apps-abc:dep_1 is one of roll apps' own images"), "{d}");
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("roll-apps-abc")), "never built");
+    // An `ADD` of a URL, which BuildKit would fetch from the build server's network: the same.
+    w.code.push("d1d1d1d1d1d1", "metadata", &[("Dockerfile", "FROM node:22\nADD http://169.254.169.254/x /x\n")]);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df2", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("RUN curl -fsSLo"), "{d}");
+    assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
