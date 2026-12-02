@@ -51,10 +51,14 @@ export function WhoCan() {
         <input aria-label="Environment" value={environment} onChange={(e) => setEnvironment(e.target.value)} placeholder="environment" className={`${input} w-32`} />
         <button type="submit" disabled={busy} className={primary}>
           <Search size={14} strokeWidth={1.5} />
-          Ask
+          {busy ? <span className="shimmer">Asking…</span> : "Ask"}
         </button>
       </form>
-      <ErrorNote error={error} />
+      {error && (
+        <div className="px-5 pb-3">
+          <ErrorNote error={error} />
+        </div>
+      )}
       {reach && (
         <>
           {reach.people && <p className="px-5 pb-2 text-[12px] text-muted">{reach.people}.</p>}
