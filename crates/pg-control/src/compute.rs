@@ -57,6 +57,77 @@ pub fn project_network(project_id: &str) -> String {
     format!("roll-p-{project_id}")
 }
 
+/// The size of a project's network: 62 addresses, a compute and its front for each endpoint.
+pub const PROJECT_PREFIX: u8 = 26;
+
+/// Where projects' networks take their addresses (`ROLL_PG_COMPUTE_NETWORKS`): a /26 each from a
+/// range of roll's own. Docker's default pools are shared by every network on the host and hold
+/// about 30, each a /16 or /20, so 25 projects' networks left nothing for anyone else (seen
+/// 2026-12-02). The range must be one the host doesn't route: the default, `10.251.0.0/16`,
+/// holds 1,024 projects and is clear of Docker's pools and roll's AWS VPC (`10.42.0.0/16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkPool {
+    base: u32,
+    prefix: u8,
+}
+
+impl Default for NetworkPool {
+    fn default() -> Self {
+        Self { base: u32::from_be_bytes([10, 251, 0, 0]), prefix: 16 }
+    }
+}
+
+impl std::fmt::Display for NetworkPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", std::net::Ipv4Addr::from(self.base), self.prefix)
+    }
+}
+
+impl std::str::FromStr for NetworkPool {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        let (start, len) = cidr(s.trim()).with_context(|| format!("{s:?} isn't an IPv4 range such as 10.251.0.0/16"))?;
+        if !(8..=PROJECT_PREFIX).contains(&len) {
+            bail!("{s}: a range from /8 to /{PROJECT_PREFIX} (each project takes a /{PROJECT_PREFIX})");
+        }
+        if start & !mask(len) != 0 {
+            bail!("{s} doesn't start its range ({}/{len} does)", std::net::Ipv4Addr::from(start & mask(len)));
+        }
+        Ok(Self { base: start, prefix: len })
+    }
+}
+
+impl NetworkPool {
+    fn slots(&self) -> u32 {
+        1 << (PROJECT_PREFIX - self.prefix)
+    }
+
+    /// The first free /26 for `project_id`, avoiding `used` (every network's subnet on the host).
+    /// The search starts where the project's id hashes to, so two daemons making one project's
+    /// network try the same subnet, and Docker lets only one of them have it.
+    fn free_for(&self, project_id: &str, used: &[(u32, u8)]) -> Option<String> {
+        let first = project_id.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % self.slots();
+        (0..self.slots()).map(|i| self.base + (((first + i) % self.slots()) << (32 - PROJECT_PREFIX))).find_map(|start| {
+            let free = used.iter().all(|&(u, len)| {
+                let m = mask(len.min(PROJECT_PREFIX));
+                start & m != u & m
+            });
+            free.then(|| format!("{}/{PROJECT_PREFIX}", std::net::Ipv4Addr::from(start)))
+        })
+    }
+}
+
+fn mask(len: u8) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len) }
+}
+
+/// `a.b.c.d/len` as its first address and length; anything else (IPv6) is `None`.
+fn cidr(s: &str) -> Option<(u32, u8)> {
+    let (ip, len) = s.split_once('/')?;
+    let len: u8 = len.parse().ok().filter(|l| *l <= 32)?;
+    Some((u32::from(ip.parse::<std::net::Ipv4Addr>().ok()?), len))
+}
+
 /// Whether Postgres answers on `port` (a front's): it accepts a connection whether or not its
 /// compute runs, so ask for SSL and wait for Postgres' one-byte answer.
 pub async fn answers(port: u16) -> bool {
@@ -176,6 +247,7 @@ pub struct DockerDriver {
     /// `roll.home=<dir>` on every container and project network, so one daemon's can be found
     /// (and cleaned up).
     home_label: String,
+    networks: NetworkPool,
     home: String,
     pub wal: WalRoute,
     /// `uid:gid` that owns the home directory. Computes and helpers run as this user so data
@@ -198,12 +270,23 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Every IPv4 subnet a Docker network on this host holds.
+async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let subnets = docker(&[&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"][..], &ids[..]].concat()).await?;
+    Ok(subnets.split_whitespace().filter_map(cidr).collect())
+}
+
 fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.split_once(label).map(|(_, v)| v.trim()))
 }
 
 impl DockerDriver {
-    pub async fn new(home: &Path, wal: WalRoute) -> anyhow::Result<Self> {
+    pub async fn new(home: &Path, wal: WalRoute, networks: NetworkPool) -> anyhow::Result<Self> {
         let init_dir = home.join("initdb.d");
         std::fs::create_dir_all(&init_dir)?;
         let script = init_dir.join("10-roll-replication.sh");
@@ -223,21 +306,31 @@ impl DockerDriver {
         if let WalRoute::Socket(dir) = &wal {
             std::fs::create_dir_all(dir)?;
         }
+        let home_label = format!("roll.home={}", home.display());
+        // Project networks this home left with nothing on them (a daemon stopped mid-way, as a
+        // test's is): made again when a compute needs one.
+        let mine = format!("label={home_label}");
+        for name in docker(&["network", "ls", "--filter", &mine, "--format", "{{.Name}}"]).await.unwrap_or_default().lines() {
+            let on = format!("network={name}");
+            if name.starts_with("roll-p-") && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
+                let _ = docker(&["network", "rm", name]).await;
+            }
+        }
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(home)?;
             format!("{}:{}", meta.uid(), meta.gid())
         };
-        Ok(Self { init_dir, home_label: format!("roll.home={}", home.display()), home: home.display().to_string(), user, host_cpus, wal })
+        Ok(Self { init_dir, home_label, networks, home: home.display().to_string(), user, host_cpus, wal })
     }
 
     fn cpus(&self, cu: f64) -> String {
         format!("{:.2}", cu.clamp(0.1, self.host_cpus))
     }
 
-    /// The project's network, made if it isn't there: internal, and on Docker 28 or later with no
-    /// address of the host's on it (an isolated gateway).
+    /// The project's network, made if it isn't there: internal, a /26 of [`NetworkPool`], and on
+    /// Docker 28 or later with no address of the host's on it (an isolated gateway).
     async fn ensure_network(&self, project_id: &str) -> anyhow::Result<String> {
         let name = project_network(project_id);
         if let Ok(internal) = docker(&["network", "inspect", "-f", "{{.Internal}}", &name]).await {
@@ -246,19 +339,28 @@ impl DockerDriver {
             }
             return Ok(name);
         }
+        // Another network (another daemon's) can take the subnet between the look and the create.
+        for _ in 0..3 {
+            let subnet = self.networks.free_for(project_id, &used_subnets().await?).with_context(|| format!("no /{PROJECT_PREFIX} left in the Postgres computes' range {} (ROLL_PG_COMPUTE_NETWORKS)", self.networks))?;
+            match self.create_network(&name, project_id, &subnet).await {
+                Err(e) if e.to_string().contains("overlaps") => debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
+                Err(e) if !e.to_string().contains("already exists") => return Err(e),
+                _ => return Ok(name),
+            }
+        }
+        bail!("couldn't find a free subnet for {name} in {}", self.networks)
+    }
+
+    async fn create_network(&self, name: &str, project_id: &str, subnet: &str) -> anyhow::Result<String> {
         let project = format!("roll.project={project_id}");
-        let base = ["network", "create", "--internal", "--label", &self.home_label, "--label", &project];
+        let base = ["network", "create", "--internal", "--subnet", subnet, "--label", &self.home_label, "--label", &project];
         let isolated = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
-        let made = match docker(&[&base[..], &isolated[..], &[&name]].concat()).await {
+        match docker(&[&base[..], &isolated[..], &[name]].concat()).await {
             Err(e) if e.to_string().contains("gateway mode") || e.to_string().contains("gateway_mode") => {
                 warn!(network = %name, error = %e, "Docker can't leave the host off a network (needs 28 or later): the host's gateway address stays on it");
-                docker(&[&base[..], &[&name]].concat()).await
+                docker(&[&base[..], &[name]].concat()).await
             }
             r => r,
-        };
-        match made {
-            Err(e) if !e.to_string().contains("already exists") => Err(e),
-            _ => Ok(name),
         }
     }
 
@@ -878,5 +980,34 @@ mod tests {
         assert_eq!(host_pgdata(&dir, 16), dir);
         assert!(has_cluster(&dir, 16));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod network_pool {
+    use super::*;
+
+    #[test]
+    fn projects_get_a_free_slash_26_of_roll_s_range() {
+        let pool: NetworkPool = "10.251.0.0/16".parse().unwrap();
+        assert_eq!(pool, NetworkPool::default());
+        assert_eq!(pool.slots(), 1024);
+        let first = pool.free_for("prj_a", &[]).unwrap();
+        assert!(first.starts_with("10.251.") && first.ends_with("/26"), "{first}");
+        assert_eq!(pool.free_for("prj_a", &[]).unwrap(), first, "the same start every time");
+        // Taken, by another /26 or by a wider network over it: the next one.
+        let taken = cidr(&first).unwrap();
+        let next = pool.free_for("prj_a", &[taken]).unwrap();
+        assert_ne!(next, first);
+        let over = (taken.0 & mask(20), 20);
+        let outside = cidr(&pool.free_for("prj_a", &[over]).unwrap()).unwrap();
+        assert_ne!(outside.0 & mask(20), over.0, "a wider network over the first choice is avoided too");
+        let wide = (u32::from_be_bytes([10, 251, 0, 0]), 16);
+        assert_eq!(pool.free_for("prj_a", &[wide]), None, "a network over the whole range leaves none");
+        // Docker's own pools never collide with it.
+        assert!(pool.free_for("prj_a", &[cidr("172.17.0.0/16").unwrap(), cidr("192.168.0.0/20").unwrap()]).is_some());
+        for bad in ["10.251.0.1/16", "10.251.0.0/27", "10.0.0.0/7", "fd00::/64", "10.251.0.0"] {
+            assert!(bad.parse::<NetworkPool>().is_err(), "{bad}");
+        }
     }
 }
