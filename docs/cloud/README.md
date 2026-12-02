@@ -459,6 +459,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ACCOUNTS_GOOGLE_CLIENT_ID`, `_SECRET` | `GoogleOAuthClientId`, the secret from Secrets Manager | sign-in with Google (OpenID Connect); off unless both are set |
 | `ROLL_DASHBOARD_ORIGIN` | `https://roll.sh` | the only origin CORS allows |
 | `ROLL_EDGE` | `1` | public listeners with TLS, SNI routing and PROXY protocol |
+| `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
 | `ROLL_EDGE_DOMAIN`, `ROLL_EDGE_SITE_DOMAIN`, `ROLL_EDGE_REGION` | `roll.sh`, `roll.site`, `us-east-1` | hostnames are built from these |
 | `ROLL_EDGE_PROXY_PROTOCOL` | `1` | expect PROXY protocol v2 from the NLB |
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |

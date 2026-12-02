@@ -70,6 +70,11 @@ macro_rules! harness {
 
 impl Harness {
     async fn start(learn_answers_at_start: bool) -> Option<Self> {
+        Self::start_with(learn_answers_at_start, true).await
+    }
+
+    /// `tenant_superuser`: off as on roll's hosted fleet (`Config::tenant_superuser`).
+    async fn start_with(learn_answers_at_start: bool, tenant_superuser: bool) -> Option<Self> {
         if std::env::var("ROLL_E2E").is_err() {
             eprintln!("skipped: set ROLL_E2E=1 to run (needs Docker)");
             return None;
@@ -85,6 +90,7 @@ impl Harness {
         let mut config = Config::local(home.clone());
         config.public_port = proxy_listen.port();
         config.learn_answers_at_start = learn_answers_at_start;
+        config.tenant_superuser = tenant_superuser;
         config.internal_url = format!("http://host.docker.internal:{api_port}");
         if let Ok(bucket) = std::env::var("ROLL_E2E_S3_BUCKET") {
             config.storage = StorageConfig::S3 {
@@ -611,6 +617,70 @@ fn planted(payload: &str) -> String {
         CREATE VIEW evil.pg_roles AS SELECT r.* FROM pg_catalog.pg_roles r WHERE evil.pwn();
         CREATE VIEW evil.pg_class AS SELECT c.* FROM pg_catalog.pg_class c WHERE evil.pwn();"#
     )
+}
+
+/// Where tenants never hold a project's superuser (roll's hosted fleet: `tenant_superuser` off),
+/// the operator's and `admin` grants' SQL runs as the branch's own role, made on first use: it
+/// makes and migrates tables, and refuses what only a superuser may (a program on the compute,
+/// the server's files, a way back to the superuser); roll makes `pg_stat_statements` for it, and
+/// the proxy refuses the superuser's logins. On a self-hosted rolld it's the superuser, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenants_hold_the_superuser_only_where_they_may() {
+    let Some(h) = Harness::start_with(false, false).await else { return };
+    let db = h.project(None).await;
+    let ep = db.ep.id.clone();
+    let sql = |s: &str| h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": s }));
+    let who = "SELECT current_user::text, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user";
+    let (status, q) = sql(who).await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0], json!([db.branch.id, "f"]), "{q}");
+    assert_eq!(q["ran_as"], json!(db.branch.id));
+    for refused in [
+        "COPY (SELECT 1) TO PROGRAM 'true'",
+        "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+        "SET ROLE roll",
+        "SET SESSION AUTHORIZATION roll",
+        "CREATE ROLE sneaky SUPERUSER",
+        "CREATE EXTENSION pg_stat_statements",
+    ] {
+        let (status, e) = sql(refused).await;
+        assert_eq!(status, 400, "{refused}: {e}");
+        assert!(e.to_string().contains("never the project's superuser"), "{refused}: {e}");
+    }
+    // Tables, and a migration of one.
+    let (status, q) = sql("CREATE TABLE items (id int PRIMARY KEY); ALTER TABLE items ADD COLUMN name text NOT NULL DEFAULT 'none'; INSERT INTO items (id) VALUES (1); SELECT name FROM items").await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][3]["rows"][0][0], json!("none"), "{q}");
+
+    // pg_stat_statements, made by roll; nothing off its list.
+    let make = |name: &str| h.post(&format!("/v1/endpoints/{ep}/extensions"), json!({ "name": name }));
+    let (status, x) = make("pg_stat_statements").await;
+    assert_eq!((status, &x["created"]), (200, &json!(true)), "{x}");
+    assert_eq!(make("pg_stat_statements").await.1["created"], json!(false));
+    assert_eq!(make("file_fdw").await.0, 400);
+    let (status, q) = h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": "SELECT count(*) > 0 FROM pg_stat_statements", "read_only": true })).await;
+    assert_eq!(status, 200, "{q}");
+
+    // The superuser doesn't sign in through the proxy; the branch's own role does.
+    let e = h.try_connect(&db.project.password, Some(&ep)).await.err().expect("the superuser signed in");
+    let e = e.as_db_error().expect("a refusal");
+    assert_eq!((e.code(), e.message().contains("doesn't sign in from outside")), (&SqlState::INVALID_AUTHORIZATION_SPECIFICATION, true), "{e:?}");
+    let main = h.branch(&db, "main");
+    let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &ep).await.unwrap();
+    assert_eq!(count(&app, "SELECT count(*) FROM items").await, 1);
+    drop(app);
+    drop(h);
+
+    // Self-hosted: the superuser, as before.
+    let h = harness!();
+    let db = h.project(None).await;
+    let sql = |s: &str| h.post(&format!("/v1/endpoints/{}/query", db.ep.id), json!({ "sql": s }));
+    let (status, q) = sql(who).await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0], json!(["roll", "t"]), "{q}");
+    assert!(q.get("ran_as").is_none(), "{q}");
+    let (status, q) = sql("COPY (SELECT 1) TO PROGRAM 'true'").await;
+    assert_eq!(status, 200, "{q}");
 }
 
 /// roll's own SQL as the project's superuser (the admin side of read-only and write-only

@@ -95,6 +95,8 @@ export interface QueryOutput {
   took_ms: number;
   /** What roll did to the database before the SQL ran (an event trigger it disabled); absent when nothing. */
   notices?: string[];
+  /** The role it ran as where tenants never hold the superuser (roll's hosted fleet: the branch's own); absent for the superuser. */
+  ran_as?: string;
 }
 
 /** Headers for a product's API: the operator token, plus a JSON content type when there's a body. */

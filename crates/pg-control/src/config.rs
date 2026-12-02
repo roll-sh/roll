@@ -46,6 +46,14 @@ pub struct Config {
     pub base_every_wal_bytes: u64,
     pub defaults: EndpointDefaults,
     pub pricing: Pricing,
+    /// Whether the people and tokens a project is for may hold its superuser: the SQL console's
+    /// and `admin` grants' SQL run as it ([`crate::SqlAs::Owner`]), and its connection string
+    /// logs in through the proxy. Off on roll's hosted fleet (rolld:
+    /// `ROLL_POSTGRES_TENANT_SUPERUSER`, off by default behind the edge), where the superuser is
+    /// a shell in the compute container (`COPY … TO PROGRAM`, the server's files): that SQL runs
+    /// as the branch's own role ([`crate::SqlAs::AppOwner`]), and the proxy refuses the
+    /// superuser's logins. roll's own SQL ([`crate::SqlAs::Internal`]) is unchanged.
+    pub tenant_superuser: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +100,7 @@ impl Config {
                 history_retention_s: 7 * 86_400,
             },
             pricing: Pricing { usd_per_cu_hour: 0.0408, usd_per_gb_month: 0.08, usd_per_gb_month_s3: 0.023 },
+            tenant_superuser: true,
         }
     }
 

@@ -737,6 +737,12 @@ function SqlConsole({ branch }: { branch: Branch }) {
             <p className="px-5 py-2 text-[11px] text-subtle">
               {out.results.map((r) => `${r.affected} row${r.affected === 1 ? "" : "s"}`).join(" · ") || "ok"} ·{" "}
               {out.took_ms} ms
+              {out.ran_as ? (
+                <>
+                  {" "}
+                  · as <span className="font-mono">{out.ran_as}</span>, the branch's own role
+                </>
+              ) : null}
             </p>
           </div>
         )}

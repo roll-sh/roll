@@ -457,6 +457,24 @@ pub fn catalog_only(pg_version: u32) -> &'static str {
     }
 }
 
+/// Extensions that only a superuser may make, which roll makes on a tenant's word
+/// ([`crate::Control::create_extension`]) where tenants never hold the superuser. Each is in every
+/// compute's image, and its script was read for what a database's owner could plant: it runs as
+/// the superuser with `search_path` its schema (`public`, the owner's to write), and every name it
+/// calls is the catalog's or one it makes itself (a function of the same signature there
+/// already makes it fail, never run the owner's). Nothing that reaches the network (`dblink`,
+/// `postgres_fdw`), the server's files (`file_fdw`, `adminpack`), WAL or raw pages
+/// (`pg_walinspect`, `pageinspect`).
+/// - `pg_stat_statements`: preloaded by every compute; `postgres_slow_queries` reads it.
+pub const ROLL_MADE_EXTENSIONS: &[&str] = &["pg_stat_statements"];
+
+/// Makes `name` (one of [`ROLL_MADE_EXTENSIONS`], so a plain identifier) in `public`, if it
+/// isn't there: after [`NO_TRIGGERS`], on a session of roll's own.
+pub fn extension_sql(name: &str) -> String {
+    assert!(ROLL_MADE_EXTENSIONS.contains(&name), "{name} isn't an extension roll makes");
+    format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public")
+}
+
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
 /// other branches) own here too. The role gets the password's [`scram_verifier`], never the
 /// password itself.
