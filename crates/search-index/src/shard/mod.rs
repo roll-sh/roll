@@ -2652,12 +2652,13 @@ fn merge_worker(weak: Weak<Inner>) {
             }
             (job, extra)
         };
-        if !shard.inner.closed.load(Ordering::Acquire) {
-            let _ = shard.run_merge(job, false);
-        } else {
+        let closed = shard.inner.closed.load(Ordering::Acquire);
+        if closed {
             for s in &job {
                 s.merging.store(false, Ordering::Release);
             }
+        } else {
+            let _ = shard.run_merge(job, false);
         }
         {
             let mut m = shard.inner.merges.lock();
@@ -2671,8 +2672,11 @@ fn merge_worker(weak: Weak<Inner>) {
                 }
             }
         }
-        // More work may have appeared (the merged segment can join a new tier).
-        let _ = shard.queue_more_merges();
+        // More work may have appeared (the merged segment can join a new tier); a closed shard
+        // only drains its queue.
+        if !closed {
+            let _ = shard.queue_more_merges();
+        }
         shard.inner.merge_done.notify_all();
     }
 }
