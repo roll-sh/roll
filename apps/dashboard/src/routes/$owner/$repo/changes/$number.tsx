@@ -9,7 +9,7 @@ import { BlockerList, ChangeStateBadge, CheckIcon, ChecksSummary, GitHubMark, Qu
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { changeHref, changesetHref } from "@/components/repo/paths";
-import { TableSkeleton } from "@/components/repo/sections";
+import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { shortId, type Change, type ReviewStatus } from "@/lib/code-api";
 import { checkRows, type CheckRow } from "@/lib/ci";
 import { repoHead } from "@/lib/code-meta";
