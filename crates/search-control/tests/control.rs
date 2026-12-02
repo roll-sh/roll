@@ -106,6 +106,10 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
         req.extensions_mut().insert(roll_auth::ClientIp(ip));
     }
+    // `x-test-operator`: the operator's own token (what rolld's gate marks it with).
+    if req.headers().contains_key("x-test-operator") {
+        req.extensions_mut().insert(roll_auth::Operator);
+    }
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -971,6 +975,10 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     // The operator, from inside: done.
     let (s, v) = reset(OFFICE, None).await;
     assert_eq!(s, 200, "{v}");
+    // rolld calling itself with the operator's token (roll previews' restore over loopback) is
+    // roll's own call, which no list filters.
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", "127.0.0.1").header("x-test-operator", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:

@@ -812,6 +812,21 @@ async fn ilm_rolls_an_index_over_on_its_own() {
     .expect("the first document rolls the index over");
 }
 
+/// A node still on a shorter history configuration keeps what another node's promises: every
+/// node keeps the largest window of the nodes recently seen, in its checks and in its store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_keeps_the_longest_window_the_fleet_promises() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("windows");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let two_days = Duration::from_secs(2 * 86_400);
+    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max) = (two_days, two_days)).await;
+    let b = node_with("b", &leases, &objects, &catalog, |_| {}).await;
+    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
+    assert_eq!((s, &c["history_window_s"]), (200, &json!(172_800)), "{c}");
+    assert_eq!(b.control.data.history_window("win"), 172_800_000);
+}
+
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
 /// out under its claim (the commit points are fenced writes): either front reads the copy's data.
 /// So does a reset to a moment, whose undo copy and point-in-time copy are made there too.

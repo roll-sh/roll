@@ -77,8 +77,13 @@ impl Via {
     /// token itself; the operator's token and an open daemon are the operator; a request with
     /// neither an identity nor an address is roll's own.
     pub fn of(ext: &Extensions, relayed: bool) -> Via {
-        let address = ext.get::<roll_auth::ClientIp>().map(|c| search_server::allow::canonical(c.0));
         let grant = roll_auth::Grant::on(ext);
+        let address = ext.get::<roll_auth::ClientIp>().map(|c| search_server::allow::canonical(c.0));
+        // The operator's own token from this machine (no grant, no person, a loopback peer) is
+        // rolld calling itself: roll previews restoring a preview's data, say. It's roll's own
+        // call, which no allowlist filters; the operator's token from anywhere else still is.
+        let own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
+        let address = address.filter(|_| !own);
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),
@@ -445,7 +450,8 @@ mod tests {
             assert!(!relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         // `/keysmith` isn't under `/keys`; a route nobody listed is the caller's request.
-        for p in ["/request", "/branches", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
+        // A reset puts a copy's data in the cluster: decided as a branch is.
+        for p in ["/request", "/branches", "/reset", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
             assert!(relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         assert_eq!(params("/v1/search/clusters/{id}/indices/{index}/docs/{doc}", "/v1/search/clusters/srch_1/indices/logs%2Da/docs/7"), Some(json!({"index": "logs-a", "doc": "7"})));
