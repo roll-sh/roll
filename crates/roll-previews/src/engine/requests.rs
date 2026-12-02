@@ -996,9 +996,9 @@ impl Engine {
     /// (`bytes`, through `service`), cleaned ([`crate::recording::clean`]: masked again, nothing
     /// active kept) and kept sealed until their note claims it (the token it answers). `None`
     /// where nothing can be kept sealed. A share link's guest's within their link's notes an
-    /// hour, as a picture is. A fork's preview's too: what's kept is read as untrusted data
-    /// wherever it's read.
-    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+    /// hour, as a picture is. `visitor`: whose visit sent it ([`Engine::take_upload`]). A fork's
+    /// preview's too: what's kept is read as untrusted data wherever it's read.
+    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         self.store.row(id)?;
         if !self.store.keeps_recordings() {
             return Ok(None);
@@ -1012,11 +1012,12 @@ impl Engine {
                 return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
             }
         }
+        self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        let (store, id, service) = (self.store.clone(), id.to_string(), service.to_string());
+        let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &service, &json)
+            store.keep_recording(&id, &owner, &visitor, &service, &json)
         })
         .await
         .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?
@@ -1058,13 +1059,25 @@ impl Engine {
     /// so the note itself never rides in that window's address. `None` where nothing can be
     /// kept sealed. A fork's preview's too: a draft is read as untrusted data wherever it's read,
     /// and posts nothing by itself.
-    pub fn keep_draft(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+    pub fn keep_draft(&self, id: &str, visitor: &str, bytes: &[u8]) -> Result<Option<String>> {
         self.store.row(id)?;
         if !self.store.keeps_drafts() {
             return Ok(None);
         }
+        self.take_upload(id, None, visitor)?;
         let draft = crate::notes::Draft::read(bytes).map_err(Error::BadRequest)?;
-        self.store.keep_draft(id, &draft)
+        self.store.keep_draft(id, visitor, &draft)
+    }
+
+    /// One upload from a page of preview `id`, before it's read: counted against a share link's
+    /// guests all together (`guest`), or the team visit that sent it (`visitor`: its hashed id),
+    /// [`crate::notes::UPLOADS_PER_HOUR`] an hour each. A [`Error::Conflict`] past that.
+    fn take_upload(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str) -> Result<()> {
+        let counted = guest.map_or_else(|| format!("visit:{visitor}"), |s| format!("share:{}", s.id));
+        if !self.store.take_upload(id, &counted, crate::notes::UPLOADS_PER_HOUR)? {
+            return Err(Error::Conflict(format!("{} uploads an hour from a preview's pages: try again later", crate::notes::UPLOADS_PER_HOUR)));
+        }
+        Ok(())
     }
 
     /// `GET …/drafts/{draft}`: a waiting draft, for roll's window to show and post.
@@ -1090,7 +1103,7 @@ impl Engine {
     /// answers), at most [`crate::notes::NOTE_REQUESTS`], their paths masked as the preview's
     /// request log is. `None` when there are none. A share link's guest's within their link's
     /// notes an hour, as a picture is.
-    pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
+    pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
         self.store.row(id)?;
         if let Some(share) = guest {
             if !share.notes {
@@ -1105,12 +1118,13 @@ impl Engine {
         if lines.is_empty() {
             return Ok(None);
         }
+        self.take_upload(id, guest, visitor)?;
         let paths = self.masked(id, lines.iter().map(|l| l.path.clone()).collect()).await?;
         for (l, p) in lines.iter_mut().zip(paths) {
             l.path = p;
         }
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        Ok(Some(self.store.keep_requests(id, &owner, &lines)?))
+        Ok(Some(self.store.keep_requests(id, &owner, visitor, &lines)?))
     }
 
     /// `POST …/notes/{note}/requests`: its reviewer's own requests through roll (their token, from
@@ -1161,7 +1175,7 @@ impl Engine {
     /// ([`crate::notes::screen_ok`]) and kept until their note claims it (the token it answers):
     /// a share link's guest's within their link's notes an hour, the team's for whoever posts
     /// the note in roll ([`Engine::attach_screen`]). Never a fork's preview's ([`OWN_SCREEN_FORK`]).
-    pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, image: Vec<u8>) -> Result<String> {
+    pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, image: Vec<u8>) -> Result<String> {
         if !self.store.row(id)?.trusted {
             return Err(Error::Forbidden(OWN_SCREEN_FORK.into()));
         }
@@ -1174,11 +1188,12 @@ impl Engine {
                 return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
             }
         }
+        self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        let (store, id) = (self.store.clone(), id.to_string());
+        let (store, id, visitor) = (self.store.clone(), id.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let mime = crate::notes::screen_ok(&image).map_err(Error::BadRequest)?;
-            store.keep_screen(&id, &owner, &image, mime)
+            store.keep_screen(&id, &owner, &visitor, &image, mime)
         })
         .await
         .map_err(|e| Error::Internal(format!("checking a picture: {e}")))?
