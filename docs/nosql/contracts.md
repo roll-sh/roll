@@ -221,7 +221,7 @@ POST   /v1/nosql/databases/{id}/restore           {at}    in place; the replaced
 GET    /v1/nosql/databases/{id}/diff              schema diff against the parent (CQL)
 POST   /v1/nosql/databases/{id}/imports           {from: "cql://…" | "s3://…" | "file:///…", keyspaces?, every?}
 GET    /v1/nosql/databases/{id}/imports
-POST   /v1/nosql/databases/{id}/password          rotate the initial superuser's password
+POST   /v1/nosql/databases/{id}/password          rotate the initial superuser's password (admin, and reveal for the answer)
 POST   /v1/nosql/databases/{id}/cql               {query, keyspace?, page_state?, page_size?, trace?}  console
 GET    /v1/nosql/databases/{id}/schema            keyspaces, tables, types, views, indexes, DESCRIBE text
 GET    /v1/nosql/databases/{id}/usage?days=       metering, cost and the memtable cap

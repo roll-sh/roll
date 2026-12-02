@@ -666,6 +666,11 @@ pub trait Source: Send + Sync {
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
     }
+    /// The GitHub repository `repo` mirrors (`owner/name`), if it does: whose Actions' OIDC
+    /// tokens a `bypass_issuers` rule with no subject lets into its previews.
+    async fn github_repo(&self, _repo: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// The git commit of a changeset.
     async fn git_commit(&self, _repo: &str, _revision: &str) -> anyhow::Result<Option<String>> {
         Ok(None)

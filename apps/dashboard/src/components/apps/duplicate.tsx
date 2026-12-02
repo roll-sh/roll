@@ -70,7 +70,7 @@ export function DuplicatePanel({ service, runner }: { service: Service; runner: 
     <Panel title="Duplicate">
       <div className="space-y-3 p-5">
         <p className="text-[13px] text-muted">
-          A new service in this project with the same source, build and run settings, links and production variables. {service.source.kind === "upload" ? "It deploys with `roll up`." : "It deploys at once."} Sealed variables, other environments, domains and a registry login stay here.
+          A new service in this project with the same source, build and run settings, links and production variables. {service.source.kind === "upload" ? <>It deploys with <code className="font-mono text-fg">roll up</code>.</> : "It deploys at once."} Sealed variables, other environments, domains and a registry login stay here.
         </p>
         {made ? (
           <div className="rise flex flex-wrap items-center gap-3 text-[13px]">
