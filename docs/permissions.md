@@ -942,6 +942,14 @@ them; `project` means the workspace project the user picks).
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
 
+Presets ask before they reveal (#354), with one exception: `developer` (`roll login`'s). A person's own
+CLI acts within their session, so it reveals without asking only where their role already does
+(docs/members.md, D3). Protected environments, production included, still ask, as do delete and
+deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
+screen says above **Allow** that the rules reveal without asking. Asking per reveal would make
+`roll run` ask again for every environment and key, as Doppler's and Infisical's CLIs don't.
+Decided 2026-12-02 with roll MCP (#1637).
+
 ## Evaluation
 
 One function, `roll_access::evaluate`, in front of every route rolld serves. On every request:
