@@ -23,7 +23,7 @@ import {
   type StepUp,
   waitsForAdmin,
 } from "@/lib/access-api";
-import { accountsApi } from "@/lib/accounts-api";
+import { accountsApi, refreshSession } from "@/lib/accounts-api";
 import { requestSignIn, subscribeToken } from "@/lib/code-token";
 import { SignIn } from "../code/sign-in";
 import { btn, Connecting, ErrorNote, input, primary } from "../ui";
@@ -192,9 +192,9 @@ function Ask({ req }: { req: AuthorizeRequest }) {
   if (loaded.state !== "ready") return <LoadState loaded={loaded} what="connect this client" />;
   const {
     me,
-    catalog,
     value: [client, proposal],
   } = loaded;
+  const catalog = client.first_party ? loaded.cli : loaded.catalog;
   if (!redirectRegistered(client.redirect_uris, req.redirect_uri)) return <Problem text="The redirect isn't one this client registered." />;
   if (client.not_allowed) return <Problem title={`${client.name} can't connect`} text={`${client.not_allowed}.`} next="" />;
   const back = new URL(req.redirect_uri);
@@ -252,7 +252,7 @@ function Ask({ req }: { req: AuthorizeRequest }) {
             </p>
             <p className="mt-2 flex flex-wrap items-center gap-1 font-mono text-[11px] text-subtle">
               <ExternalLink className="size-3.5" /> returns to {back.protocol}//{back.host}
-              {client.uri ? ` · ${client.uri}` : ""} · client {client.id}
+              {client.uri ? ` · ${client.uri}` : ""} · <span className="min-w-0 break-all">client {client.id}</span>
             </p>
           </div>
         </section>
@@ -321,7 +321,12 @@ export function StepUpConfirm({
   );
 }
 
-export type Loaded<T> = { state: "loading" } | { state: "signed-out" } | { state: "error"; error: string } | { state: "ready"; me: Me; catalog: Catalog; value: T };
+export type Loaded<T> =
+  | { state: "loading" }
+  | { state: "signed-out" }
+  | { state: "error"; error: string }
+  /** `cli`: the catalogue with roll's CLI's own presets, for its consent only. */
+  | { state: "ready"; me: Me; catalog: Catalog; cli: Catalog; value: T };
 
 /**
  * What a consent page needs, loaded as the signed-in person: who they are, the catalogue they
@@ -333,8 +338,10 @@ export function useSignedInLoad<T>(load: () => Promise<T>, deps: unknown[]): Loa
   useEffect(() => {
     const run = async () => {
       try {
-        const [me, catalog, value] = await Promise.all([accessApi.me(), accessApi.catalog(), load()]);
-        setLoaded({ state: "ready", me, catalog: catalogFor(catalog, me), value });
+        // The session too: its CSRF token goes with Allow. This page opens outside the app's
+        // shell (the CLI's or an MCP client's link), and nothing else here loads it.
+        const [me, catalog, value] = await Promise.all([accessApi.me(), accessApi.catalog(), load(), refreshSession()]);
+        setLoaded({ state: "ready", me, catalog: catalogFor(catalog, me), cli: catalogFor(catalog, me, true), value });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         if (/token|401|unauthori/i.test(msg)) {
@@ -475,6 +482,11 @@ export function AllowForm({
       {cap && (EXPIRIES[expiry].ms ?? Infinity) > cap.days * 86_400_000 && (
         <p className="text-[12px] text-muted">
           This connection ends in {cap.days} {cap.days === 1 ? "day" : "days"}: {cap.product.endsWith("s") ? `roll ${cap.product}' policy` : `roll ${cap.product}'s policy`}.
+        </p>
+      )}
+      {rules.some((r) => r.actions.reveal === "allow") && (
+        <p className="text-[12px] text-accent">
+          {clientName} can read values without asking you where these rules reveal. Allow it only if you started this yourself, from roll&apos;s CLI or an app you trust.
         </p>
       )}
       {waitsForAdmin(me, rules, askOtherwise) && (

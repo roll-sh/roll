@@ -630,7 +630,7 @@ function Documents({
           {applied ? "No documents match." : "No documents yet (or none refreshed: writes become searchable after a refresh)."}
         </p>
       ) : layout === "table" ? (
-        <div className={`overflow-x-auto ${loading ? "opacity-60 transition-opacity" : "transition-opacity"}`}>
+        <div className={`scroll-fade-x overflow-x-auto ${loading ? "opacity-60 transition-opacity" : "transition-opacity"}`}>
           <table className="w-full border-collapse font-mono text-[11px]">
             <thead>
               <tr className="border-b border-line text-left text-subtle">

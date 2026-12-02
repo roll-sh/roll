@@ -1741,6 +1741,71 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
     }
 }
 
+/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
+/// edited or deleted in the database shows, and retention's cut doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_is_a_chain_roll_signs() {
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let store = &d.access.store;
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    let now = code_sql::now_ms();
+    let row = |n: i64, at: i64| roll_access::store::AuditEvent {
+        id: format!("aud_{n:03}"),
+        at,
+        grant_id: Some("tok_1".into()),
+        grant_name: Some("ci".into()),
+        source: "mcp".into(),
+        tool: Some("postgres_query".into()),
+        method: "POST".into(),
+        route: "/v1/projects/{id}/query".into(),
+        product: Some("postgres".into()),
+        action: Some("read".into()),
+        resource: Some("prj_a".into()),
+        decision: "allow".into(),
+        approval: None,
+        status: 200,
+        args: Some(json!({ "sql": "select 1", "a": [1, 2.5] })),
+        ip: Some("192.0.2.1".into()),
+        duration_ms: 3,
+        client: None,
+        user: None,
+        connection: Some("conn_1".into()),
+        rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
+    };
+    // Three spells of rows, the sweeper signing after each (its clock moved): #1-3, digest #4,
+    // #5-7, digest #8, #9-11, digest #12.
+    for (i, at) in [now - 3 * hour, now - 3 * hour / 2, now].into_iter().enumerate() {
+        for n in 0..3 {
+            store.audit(&row(i as i64 * 10 + n, at + n));
+        }
+        assert!(store.sweep_audit_chain_at(at + 10, days90, days90).unwrap());
+    }
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 12 && v.digests == 3 && v.through == Some(11), "{v:?}");
+
+    // A row changed in the database: verify names it.
+    let db = test_db(d._dir.path().join("access.db"), "access");
+    let set = |resource: &str| db.write(|c| c.execute("UPDATE audit SET resource = ? WHERE seq = 6", [resource])).unwrap();
+    set("prj_b");
+    let v = store.verify_audit_chain().unwrap();
+    let broken = v.broken.unwrap();
+    assert_eq!((broken.reason.as_str(), broken.seq), ("edited", Some(6)), "{}", broken.detail);
+    set("prj_a");
+    assert!(store.verify_audit_chain().unwrap().ok);
+
+    // A row deleted: a gap.
+    db.write(|c| c.execute("DELETE FROM audit WHERE seq = 2", ())).unwrap();
+    let broken = store.verify_audit_chain().unwrap().broken.unwrap();
+    assert_eq!((broken.reason.as_str(), broken.seq), ("missing", Some(2)), "{}", broken.detail);
+
+    // Retention cuts at the newest digest older than the log's days (here two hours: digest #4),
+    // which is then where the log starts; what's before it goes, and the log verifies again.
+    assert!(store.sweep_audit_chain_at(now + 20, 2 * hour, days90).unwrap());
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.from == Some(4) && v.digests == 4, "{v:?}");
+    assert_eq!(db.read(|c| c.query_row("SELECT COUNT(*) FROM audit WHERE seq < 4", (), |r| r.get::<_, i64>(0))).unwrap(), 0);
+}
+
 /// A person's token that reaches what the policy has an admin approve waits for one (GitHub's
 /// organization approval of fine-grained tokens): it doesn't work, says why, and only an admin
 /// decides; widening an approved one waits again.

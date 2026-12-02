@@ -193,7 +193,9 @@ function Matrix({
     onChange({ ...draft, matrix: { ...draft.matrix, [product]: row } });
   };
   return (
-    <div className="overflow-x-auto rounded-lg border border-line">
+    <div className="overflow-hidden rounded-lg border border-line">
+      {/* The table scrolls sideways on a phone and fades where it runs off; its key stays put. */}
+      <div className="scroll-fade-x overflow-x-auto">
       <table className="w-full min-w-[560px] border-collapse text-[12px]">
         <thead>
           <tr className="border-b border-line text-subtle">
@@ -261,6 +263,7 @@ function Matrix({
           ))}
         </tbody>
       </table>
+      </div>
       <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
         <span className="flex items-center gap-1">
           <Check className="size-3.5" /> runs
