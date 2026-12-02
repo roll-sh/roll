@@ -1852,10 +1852,11 @@ Working order (2026-12-02; the product review's gaps, ~/.local/share/roll-review
 on the watchdog's machine, are folded in). Work in review or fixing first:
 - **the reset's follow-ups** (#1642, in round-1 review: the fleet's history window kept by every
   node, read before the config moves);
-- **cost that follows use** (gap 1; #1604, round-1 fixes: a by-query run with
-  `wait_for_completion=false` metered and capped, control-plane writes and jobs stopped at the cap,
-  usage narrowed for scoped tokens, cap changes audited, a deleted cluster's usage kept). The price
-  itself is the user's call;
+- **cost that follows use** (gap 1; #1604, round-1 fixes in, for round 2: background work
+  metered and stopped at the cap, the cap decided by the node for roll's own requests too, strangers
+  told nothing, owner-only judging on a monthly rollup, scoped tokens' totals left out, cap changes
+  audited, a deleted cluster's usage kept). Left after it: the price and any free tier (the user's
+  call), a cap per person across their clusters, background jobs metered as CPU;
 - **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
   from its own key, SMTP credentials sealed and never answered, a total deadline on every send);
 - item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
