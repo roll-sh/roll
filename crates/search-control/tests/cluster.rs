@@ -951,37 +951,3 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
     assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
 }
-
-/// TEMP PROBE 1642-P1.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn probe_1642_nodes_up_before_a_raise_keep_their_own_window() {
-    let leases = MemoryStore::new();
-    let objects = search_store::test_objects("windows-p1");
-    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
-    let fast = |c: &mut SearchConfig| {
-        c.purge_interval = Some(Duration::from_millis(300));
-        c.gc_interval = Some(Duration::from_millis(300));
-    };
-    let b = node_with("b", &leases, &objects, &catalog, fast).await;
-    let c = node_with("c", &leases, &objects, &catalog, fast).await;
-    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win2"}))).await;
-    assert_eq!(s, 200, "{v}");
-    let two_days = Duration::from_secs(2 * 86_400);
-    let a = node_with("a", &leases, &objects, &catalog, |c| {
-        fast(c);
-        (c.history_retention, c.history_max) = (two_days, two_days);
-    })
-    .await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    for (n, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
-        eprintln!(
-            "PROBE P1 node {name}: purge={} gc={} owns win2={} history_max_s={} store window(win2)={} store window(other)={}",
-            n.cluster.owns("singleton:search-purge"),
-            n.cluster.owns("singleton:search-gc"),
-            n.cluster.owns(&search_control::cluster::key("win2")),
-            n.control.history_max_s(),
-            n.control.data.history_window("win2"),
-            n.control.data.history_window("nothing-registered"),
-        );
-    }
-}
