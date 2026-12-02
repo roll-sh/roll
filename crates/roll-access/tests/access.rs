@@ -1741,6 +1741,71 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
     }
 }
 
+/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
+/// edited or deleted in the database shows, and retention's cut doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_is_a_chain_roll_signs() {
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let store = &d.access.store;
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    let now = code_sql::now_ms();
+    let row = |n: i64, at: i64| roll_access::store::AuditEvent {
+        id: format!("aud_{n:03}"),
+        at,
+        grant_id: Some("tok_1".into()),
+        grant_name: Some("ci".into()),
+        source: "mcp".into(),
+        tool: Some("postgres_query".into()),
+        method: "POST".into(),
+        route: "/v1/projects/{id}/query".into(),
+        product: Some("postgres".into()),
+        action: Some("read".into()),
+        resource: Some("prj_a".into()),
+        decision: "allow".into(),
+        approval: None,
+        status: 200,
+        args: Some(json!({ "sql": "select 1", "a": [1, 2.5] })),
+        ip: Some("192.0.2.1".into()),
+        duration_ms: 3,
+        client: None,
+        user: None,
+        connection: Some("conn_1".into()),
+        rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
+    };
+    // Three spells of rows, the sweeper signing after each (its clock moved): #1-3, digest #4,
+    // #5-7, digest #8, #9-11, digest #12.
+    for (i, at) in [now - 3 * hour, now - 3 * hour / 2, now].into_iter().enumerate() {
+        for n in 0..3 {
+            store.audit(&row(i as i64 * 10 + n, at + n));
+        }
+        assert!(store.sweep_audit_chain_at(at + 10, days90, days90).unwrap());
+    }
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 12 && v.digests == 3 && v.through == Some(11), "{v:?}");
+
+    // A row changed in the database: verify names it.
+    let db = test_db(d._dir.path().join("access.db"), "access");
+    let set = |resource: &str| db.write(|c| c.execute("UPDATE audit SET resource = ? WHERE seq = 6", [resource])).unwrap();
+    set("prj_b");
+    let v = store.verify_audit_chain().unwrap();
+    let broken = v.broken.unwrap();
+    assert_eq!((broken.reason.as_str(), broken.seq), ("edited", Some(6)), "{}", broken.detail);
+    set("prj_a");
+    assert!(store.verify_audit_chain().unwrap().ok);
+
+    // A row deleted: a gap.
+    db.write(|c| c.execute("DELETE FROM audit WHERE seq = 2", ())).unwrap();
+    let broken = store.verify_audit_chain().unwrap().broken.unwrap();
+    assert_eq!((broken.reason.as_str(), broken.seq), ("missing", Some(2)), "{}", broken.detail);
+
+    // Retention cuts at the newest digest older than the log's days (here two hours: digest #4),
+    // which is then where the log starts; what's before it goes, and the log verifies again.
+    assert!(store.sweep_audit_chain_at(now + 20, 2 * hour, days90).unwrap());
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.from == Some(4) && v.digests == 4, "{v:?}");
+    assert_eq!(db.read(|c| c.query_row("SELECT COUNT(*) FROM audit WHERE seq < 4", (), |r| r.get::<_, i64>(0))).unwrap(), 0);
+}
+
 /// A person's token that reaches what the policy has an admin approve waits for one (GitHub's
 /// organization approval of fine-grained tokens): it doesn't work, says why, and only an admin
 /// decides; widening an approved one waits again.
@@ -2703,6 +2768,15 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     ] {
         let (s, e) = sign_in(jwt).await;
         assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{why}: {e}");
+    }
+    // An identity stored before roll-oidc knew a spelling of a shared issuer (`…com/`, #1650) is
+    // checked again at every sign-in: another repository's run stays out.
+    if std::env::var(code_sql::TEST_DATABASE_ENV).map_or(true, |u| u.is_empty()) {
+        let db = code_sql::Db::open_sqlite(&d._dir.path().join("access.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        let stored = json!({ "issuer": format!("{gh}/"), "audience": aud, "subject": "repo:*", "jwks": jwks }).to_string();
+        db.write(|c| c.execute("UPDATE oauth_clients SET oidc = ? WHERE id = ?", code_sql::params![stored, id])).unwrap();
+        let (s, e) = sign_in(mint(&ci_key, claims("repo:evil/web:ref:refs/heads/main", &aud, now + 300))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "a stored open identity: {e}");
     }
 }
 
@@ -4398,4 +4472,40 @@ async fn a_rule_holds_only_during_its_hours() {
             assert_ne!(s, StatusCode::FORBIDDEN, "{hours}: {out}");
         }
     }
+}
+
+/// A daily quota (docs/permissions.md, "Quotas"): a token allowed two writes a day makes two, the
+/// third asks a person and runs once approved; reads aren't counted; `/check`, the token's answer
+/// and the ask's audit row name the quota; the next day starts again (asked through `/check`'s `at`).
+#[tokio::test]
+async fn a_quota_asks_once_its_count_is_spent() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "postgres", "resources": "*", "quota": { "write": 2 }, "actions": { "read": "allow", "write": "allow" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let path = "/v1/endpoints/ep_pa/query";
+    let (write, read) = (json!({ "sql": "insert into t values (1)" }), json!({ "sql": "select 1", "read_only": true }));
+    for _ in 0..2 {
+        assert_eq!(d.call(&token, Method::POST, path, Some(write.clone())).await.0, StatusCode::OK);
+        assert_eq!(d.call(&token, Method::POST, path, Some(read.clone())).await.0, StatusCode::OK);
+    }
+    let check = |at: Option<String>| d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": write, "at": at })));
+    let (_, c) = check(None).await;
+    assert_eq!((c["decision"].as_str(), c["quota"]["used"].as_u64(), c["rule"]["kind"].as_str()), (Some("ask"), Some(2), Some("over_quota")), "{c}");
+    assert!(c["why"].as_str().is_some_and(|w| w.contains("quota of 2 write requests today")), "{c}");
+    // The third asks; approved, it runs once. Reads go on.
+    let (s, out) = d.call(&token, Method::POST, path, Some(write.clone())).await;
+    assert_eq!((s, out["code"].as_str(), out["quota"]["quota"].as_u64()), (StatusCode::FORBIDDEN, Some("approval_pending"), Some(2)), "{out}");
+    assert_eq!(d.call(&token, Method::POST, path, Some(read.clone())).await.0, StatusCode::OK);
+    let id = out["approval"].as_str().unwrap().to_string();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
+    let (_, t) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!(t["quota_use"]["today"], json!([{ "rule": 0, "action": "write", "quota": 2, "used": 2 }]), "{t}");
+    let quota = |e: &Value| e["decision"] == "ask" && e["rule"]["kind"] == "over_quota";
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(quota))).await;
+    let asked = log.as_array().unwrap().iter().find(|e| quota(e)).unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&asked["rule"]["kind"], &asked["rule"]["quota"], &asked["rule"]["rule"]["index"]), (&json!("over_quota"), &json!(2), &json!(0)), "{log}");
+    let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let (_, c) = check(Some(tomorrow)).await;
+    assert_eq!((c["decision"].as_str(), c["rule"]["kind"].as_str()), (Some("allow"), Some("rule")), "{c}");
 }

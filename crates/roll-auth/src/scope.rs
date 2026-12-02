@@ -4,7 +4,7 @@
 //! (a secrets promote reading another environment) ask [`crate::Grant::allows`].
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Every route is exactly one action on one product. Actions don't imply each other.
@@ -438,7 +438,44 @@ pub struct Rule {
     /// and the grant's other rules decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<Hours>,
+    /// At most this many requests a day of each action it names that this rule allows ([`Quota`]):
+    /// past it, the rule asks a person instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Quota>,
     pub actions: BTreeMap<Action, Effect>,
+}
+
+/// The most a quota allows a day for one action.
+pub const QUOTA_MAX: u32 = 1_000_000;
+
+/// How many requests a day a rule allows of each action, at most (docs/permissions.md, "Quotas"):
+/// `{"write": 50}`. Counted by roll-access's gate per grant, rule and UTC day, only for requests
+/// the rule itself allowed. Past the count the rule asks for that action instead of allowing it,
+/// so a person can let the request go on.
+///
+/// What's spent is marked for one decision by [`Rule::spend`] (never stored or sent, as a window's
+/// `open` isn't): a scope that wasn't marked decides as if nothing were spent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Quota {
+    pub per_day: BTreeMap<Action, u32>,
+    #[serde(skip)]
+    spent: BTreeSet<Action>,
+}
+
+/// The same counts, whatever is spent.
+impl PartialEq for Quota {
+    fn eq(&self, o: &Quota) -> bool {
+        self.per_day == o.per_day
+    }
+}
+
+impl Eq for Quota {}
+
+impl Quota {
+    pub fn new(per_day: impl IntoIterator<Item = (Action, u32)>) -> Quota {
+        Quota { per_day: per_day.into_iter().collect(), spent: BTreeSet::new() }
+    }
 }
 
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -740,8 +777,32 @@ impl Rule {
             (Some(_), None) => false,
             (Some(mine), Some(theirs)) => mine.contains(theirs),
         };
+        // A quota narrows: for each action this rule limits, one the other allows must be limited
+        // as much or more (asking is never counted, so an ask needs none).
+        let quota = self.quota.as_ref().is_none_or(|mine| {
+            mine.per_day.iter().all(|(a, n)| other.actions.get(a) != Some(&Effect::Allow) || other.quota_for(*a).is_some_and(|m| m <= *n))
+        });
         let actions = other.actions.iter().all(|(a, e)| self.actions.get(a).is_some_and(|mine| mine >= e));
-        product && resources && environments && paths && unprotected && keys && hours && actions
+        product && resources && environments && paths && unprotected && keys && hours && quota && actions
+    }
+
+    /// Its quota for `action` (requests a day), if it has one.
+    pub fn quota_for(&self, action: Action) -> Option<u32> {
+        self.quota.as_ref().and_then(|q| q.per_day.get(&action).copied())
+    }
+
+    /// Its quota for `action` is used up for today: for the decision this scope is part of, it asks
+    /// instead of allowing ([`Scope::decide`]). Only the gate marks it, after counting.
+    pub fn spend(&mut self, action: Action) {
+        if let Some(q) = self.quota.as_mut() {
+            q.spent.insert(action);
+        }
+    }
+
+    /// What it decides for `action` it names: a spent quota's allow asks.
+    fn effect(&self, action: Action) -> Option<Effect> {
+        let e = *self.actions.get(&action)?;
+        Some(if e == Effect::Allow && self.quota.as_ref().is_some_and(|q| q.spent.contains(&action)) { Effect::Ask } else { e })
     }
 }
 
@@ -773,8 +834,8 @@ impl Scope {
     pub fn decide(&self, target: &Target, action: Action) -> (Outcome, Option<usize>) {
         let mut out = (Outcome::Deny, None);
         for (i, r) in self.0.iter().enumerate() {
-            let Some(e) = r.actions.get(&action) else { continue };
-            let o = Outcome::from(*e);
+            let Some(e) = r.effect(action) else { continue };
+            let o = Outcome::from(e);
             if o > out.0 && r.matches(target) {
                 out = (o, Some(i));
                 if o == Outcome::Allow {
@@ -941,6 +1002,18 @@ impl Scope {
             if let Some(why) = r.hours.as_ref().and_then(Hours::problem) {
                 out.push(format!("{at}: {why}"));
             }
+            if let Some(q) = &r.quota {
+                if q.per_day.is_empty() {
+                    out.push(format!("{at}: quota names no actions (leave quota out for no limit)"));
+                }
+                for (a, n) in &q.per_day {
+                    if r.actions.get(a) != Some(&Effect::Allow) {
+                        out.push(format!("{at}: quota: {a} isn't an action this rule allows (only allowed requests are counted)"));
+                    } else if !(1..=QUOTA_MAX).contains(n) {
+                        out.push(format!("{at}: quota: {a} is 1 to {QUOTA_MAX} requests a day"));
+                    }
+                }
+            }
             if let Some(keys) = &r.keys {
                 if r.product != "secrets" {
                     out.push(format!("{at}: only secrets rules name keys"));
@@ -999,6 +1072,32 @@ mod tests {
             assert!(!Scope(vec![deploy(bad.clone())]).problems().is_empty(), "{bad}");
         }
         assert!(Scope(vec![work]).problems().is_empty());
+    }
+
+    /// A quota narrows: a rule covers one it limits only when that one is limited as much or more
+    /// for each action it allows; a spent quota asks instead of allowing (other rules still
+    /// decide); a quota on an action the rule doesn't allow, or of 0, is a problem.
+    #[test]
+    fn a_quota_narrows_and_asks_once_spent() {
+        let write = |quota: serde_json::Value| rule(serde_json::json!({ "product": "code", "resources": "*", "quota": quota, "actions": { "read": "allow", "write": "allow" } }));
+        let (fifty, ten, none) = (write(serde_json::json!({ "write": 50 })), write(serde_json::json!({ "write": 10 })), write(serde_json::Value::Null));
+        assert!(none.covers(&fifty) && fifty.covers(&ten) && fifty.covers(&fifty));
+        assert!(!fifty.covers(&none) && !ten.covers(&fifty), "a parent's quota holds its children");
+        let reads = rule(serde_json::json!({ "product": "code", "resources": "*", "actions": { "read": "allow", "write": "ask" } }));
+        assert!(fifty.covers(&reads), "an action the other only asks for isn't counted");
+        let target = Target::One(Resource::new("code", "acme/site"));
+        let mut s = Scope(vec![fifty.clone()]);
+        s.0[0].spend(Action::Write);
+        assert_eq!((s.outcome(&target, Action::Write), s.outcome(&target, Action::Read)), (Outcome::Ask, Outcome::Allow));
+        assert_eq!(s.0[0], fifty, "spent isn't part of the rule");
+        s.0.push(none.clone());
+        assert_eq!(s.decide(&target, Action::Write), (Outcome::Allow, Some(1)), "another rule still allows");
+        assert_eq!(serde_json::to_value(&s.0[0]).unwrap()["quota"], serde_json::json!({ "write": 50 }));
+        for bad in [serde_json::json!({ "delete": 5 }), serde_json::json!({ "write": 0 }), serde_json::json!({})] {
+            assert!(!Scope(vec![write(bad.clone())]).problems().is_empty(), "{bad}");
+        }
+        assert!(serde_json::from_value::<Rule>(serde_json::json!({ "product": "code", "resources": "*", "quota": { "push": 5 }, "actions": { "write": "allow" } })).is_err());
+        assert!(Scope(vec![fifty]).problems().is_empty());
     }
 
     /// A rule can name part of a resource: one encryption key of a secrets project, some of its
