@@ -13,6 +13,9 @@
   // The project's flags a reviewer sets for their own view (Vercel's Flags Explorer): kept in a
   // cookie of this browser's, which roll's proxy turns into the services' `x-roll-flags`.
   const FLAGS = __ROLL_FLAGS__;
+  // That cookie's name: this preview's own (`__Host-` on HTTPS, so no other preview's page can
+  // set it); elsewhere (roll apps' hosts) the name is unset and it's `roll_flags`.
+  const FLAGS_COOKIE = (typeof __ROLL_FLAGS_COOKIE__ !== "undefined" && __ROLL_FLAGS_COOKIE__) || "roll_flags";
   // This page on main's preview (Vercel's deployment switcher): a team visitor's, where roll
   // previews serves the page (`/__roll/main`); elsewhere (roll apps' hosts) the name is unset.
   const MAIN = typeof __ROLL_MAIN__ !== "undefined" && __ROLL_MAIN__;
@@ -449,8 +452,8 @@ textarea{min-height:72px;resize:vertical}
   if (Array.isArray(FLAGS) && FLAGS.length) {
     flagBtn.hidden = false;
     const now = Object.fromEntries(
-      (document.cookie.split("; ").find((c) => c.startsWith("roll_flags=")) || "roll_flags=")
-        .slice(11)
+      (document.cookie.split("; ").find((c) => c.startsWith(`${FLAGS_COOKIE}=`)) || `${FLAGS_COOKIE}=`)
+        .slice(FLAGS_COOKIE.length + 1)
         .split("|")
         .filter(Boolean)
         .map((p) => p.split(":")),
@@ -485,7 +488,8 @@ textarea{min-height:72px;resize:vertical}
     flagForm.addEventListener("submit", (e) => {
       e.preventDefault();
       const pairs = [...flagForm.querySelectorAll("select")].filter((s) => s.value).map((s) => `${s.name}:${s.value}`);
-      document.cookie = pairs.length ? `roll_flags=${pairs.join("|")}; path=/; SameSite=Lax; max-age=2592000` : "roll_flags=; path=/; max-age=0";
+      const secure = location.protocol === "https:" ? "; Secure" : "";
+      document.cookie = pairs.length ? `${FLAGS_COOKIE}=${pairs.join("|")}; path=/; SameSite=Lax; max-age=2592000${secure}` : `${FLAGS_COOKIE}=; path=/; max-age=0${secure}`;
       location.reload();
     });
   }

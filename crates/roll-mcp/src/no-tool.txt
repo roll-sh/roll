@@ -178,6 +178,7 @@ DELETE /v1/secrets/projects/{project}/identities/{id}/machines/{chain}         a
 POST /v1/secrets/projects/{project}/identities/{id}/machines/prune             the dashboard's (forgetting ended machines; the sweeper forgets them a day after)
 * /v1/secrets/projects/{project}/kms                                           an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/kubernetes                                 an outside integration's setup: an admin's, with its credentials
+PATCH /v1/secrets/projects/{project}/kubernetes/{id}                           an outside integration's setup: an admin's (what its links may reach)
 DELETE /v1/secrets/projects/{project}/kubernetes/{id}                          an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/outside-databases                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/outside-databases/{id}                   an outside integration's setup: an admin's, with its credentials

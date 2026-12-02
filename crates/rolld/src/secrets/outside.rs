@@ -539,7 +539,7 @@ pub(super) async fn resolve(host: &str, port: u16, allow_private: bool) -> Resul
     Ok(addr)
 }
 
-pub(super) fn tls_config(ca: Option<&str>) -> Result<rustls::ClientConfig, String> {
+pub(crate) fn tls_config(ca: Option<&str>) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(c);

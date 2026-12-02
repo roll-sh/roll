@@ -4,6 +4,42 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-02 14:15.** The fifty-sixth review is done. On main it found three live bugs, all in leak rotation, plus one gap in an open PR (#1637). Landed since 05:00, each with main's CI green:
+- #1631: a leaked live link rotates in the background, an interrupted rotation is recorded, and the 55th review's items 1, 4 and 7 are done.
+- #1598: the `rust (secrets)` merge-gate job is about 12–15 s faster.
+- From the other threads:
+  - roll apps' #1636: the app-role rotate guard uses roll secrets' shared refusals.
+  - roll MCP's #1645: tenants on the hosted fleet never hold a project's superuser. That answers the first of MCP's two questions.
+  - #1635: Postgres computes are isolated per project, cut off from each other and from the host. That answers the second.
+  - roll-oidc #1650: the shared-issuer rule knows every spelling that verifies. roll secrets checks it at every login, not only at save; that PR is in flight.
+  - roll access' #1634: rules can carry time windows (`hours`).
+
+What the fifty-sixth review found:
+- Live bugs:
+  1. A writer reporting a leak rotates a live link as the operator, past the `admin` that a manual rotate asks, and nobody re-checks the reporter.
+  2. The sweeper runs queued live rotations one at a time, so one slow project holds up the others. It also doesn't check that the key still holds the leaked credential.
+  3. A queued rotation whose node stopped is never retried.
+- In an open PR: #1637's `developer` preset was offered to any OAuth client. It is now being limited to roll's own CLI, before #1637 lands.
+- Hardening: a grant with `write` on every resource can link a gateway (item 5).
+- Small items: 6 and 7.
+- Fixed in this docs change: the elevation decision had landed inside "Audit log"; it now sits under "Protected environments and approvals".
+
+In flight (each a PR or a branch):
+- #1637: `roll login` → `roll run`, plus the preset fix;
+- #1643: the UX review's items 5, 7, 8 and 9–17;
+- #1654: the 55th review's items 5 and 6 (Kubernetes, the scrub);
+- leaks you can see and act on, and Health (the UX review's items 2 and 3);
+- the shared-issuer rule checked at every login;
+- the 56th review's items 1, 2, 3, 5 and 7;
+- time-boxed elevation;
+- the deployment key's wrapper interface and Google Cloud KMS.
+
+Ranked next:
+1. The work in flight above.
+2. The rest of the root of trust beyond AWS KMS: Azure Key Vault, PKCS#11 and Vault Transit, then a FIPS build on aws-lc-rs.
+3. The 56th review's item 6, after #1637 lands: no approved-Once rule when the route names no environment, and a docs/permissions.md line on the list filter.
+4. The fifty-seventh review (cold, read only), once items 1–3 of the 56th have landed.
+
 **State, 2026-12-02 05:00.** Landed since 21:15, each with main's CI green:
 - #1602: an unseal never takes a key on its 48-bit id alone. That was the 55th review's item 2 (security).
 - #1610: rolld's sealed-start test, broken since #1564, which roll search found. `pnpm test:secrets` now runs rolld's `sealed` tests too.

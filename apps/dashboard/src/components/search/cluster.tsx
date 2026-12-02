@@ -21,6 +21,7 @@ import {
   type UndoCopy,
 } from "@/lib/search-api";
 import { earliestMoment, historyChoices, inTime, windowWords } from "@/lib/search-history";
+import { Dialog } from "../agents/ui/dialog";
 import { AppShell } from "../app-shell";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
@@ -243,7 +244,7 @@ export function SearchClusterPage({ id }: { id: string }) {
 
       {/* overflow-x-auto turns overflow-y to auto too: a tab overlapping the hairline (-mb-px)
           would make the bar scroll by a pixel and show a scrollbar on classic-scrollbar systems. */}
-      <nav className="mt-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Cluster sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x overflow-y-hidden border-b border-line" aria-label="Cluster sections">
         {TABS.filter((t) => t !== "alerts" || cluster.flavor !== "opensearch").map((t) => (
           <button
             key={t}
@@ -585,7 +586,7 @@ function Quickstart({ cluster }: { cluster: SearchCluster }) {
   const text = snippet(client, cluster);
   return (
     <Panel title="Quickstart" className="lg:col-span-3" aside={<CopyButton id="snippet" text={text} copied={copied} onCopy={copy} />}>
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2">
         {CLIENTS.map((c) => (
           <button
             key={c}
@@ -964,79 +965,69 @@ function RestoreDialog({
   const empty = !none && earliest >= t - 1;
   const inWindow = at >= earliest && at <= t;
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="restore-title"
-      className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-bg/70 px-4 py-8"
-      onKeyDown={(e) => e.key === "Escape" && close()}
-      onMouseDown={(e) => e.target === e.currentTarget && close()}
+    <Dialog
+      open
+      onClose={close}
+      busy={busy}
+      title={`Restore ${cluster.name} to a moment`}
+      footer={
+        none || empty ? (
+          <button autoFocus onClick={onClose} className={btn}>
+            Close
+          </button>
+        ) : undefined
+      }
     >
-      <div className="rise w-full max-w-lg space-y-4 rounded-xl border border-line-2 bg-panel p-5">
-        <div className="flex items-center gap-2">
-          <History className="size-4 text-muted" strokeWidth={1.5} />
-          <h2 id="restore-title" className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.03em]">
-            Restore {cluster.name} to a moment
-          </h2>
+      {none || empty ? (
+        <p className="text-[13px] text-muted">
+          {none
+            ? cluster.history_s === 0
+              ? "This cluster keeps no history, so there's no earlier moment to go back to. Set a history window in Settings to keep one from now on."
+              : "This node keeps no history (rolld --search-history 0), so there's no earlier moment to go back to."
+            : `Its history starts at ${formatTime(earliest)}: there's no earlier moment to go back to yet.`}
+        </p>
+      ) : (
+        <div className="space-y-4">
+          <label className="block space-y-1">
+            <span className="block text-[11px] text-subtle">Moment</span>
+            <input
+              type="datetime-local"
+              step={1}
+              value={toLocalInput(at)}
+              min={toLocalInput(earliest)}
+              max={toLocalInput(t)}
+              onChange={(e) => {
+                const v = fromLocalInput(e.target.value);
+                if (v != null) setAt(v);
+              }}
+              className={`${input} w-full font-mono text-[12px]`}
+            />
+            <span className={`block text-[11px] ${inWindow ? "text-subtle" : "text-danger"}`}>
+              {inWindow ? "Window" : "Pick a moment inside the window"}: <span className="font-mono">{formatTime(earliest)}</span> → now (
+              {windowWords(cluster.history_window_s)} of history)
+            </span>
+          </label>
+          <ul className="space-y-1.5 text-[13px] text-muted">
+            <li>Its indices, data streams and their aliases go back to how they were at that moment.</li>
+            <li>Its name, URL, password, users, API keys, roles, browser keys, templates, snapshot policies and settings stay as they are.</li>
+            <li>
+              What was written after it isn&apos;t lost: it&apos;s kept in an undo copy (a branch named{" "}
+              <span className="font-mono text-[12px]">{cluster.name}-undo-…</span>) until the copy expires, so you can undo the restore.
+            </li>
+            <li>The cluster reloads: open scrolls and points in time close.</li>
+          </ul>
+          <Confirm
+            word={cluster.name}
+            action="Restore"
+            busy={busy}
+            onCancel={close}
+            onConfirm={() => inWindow && onRestore(at)}
+          >
+            Restore <span className="text-fg">{cluster.name}</span> to <span className="font-mono text-fg">{formatTime(at)}</span>?
+          </Confirm>
         </div>
-        {none || empty ? (
-          <>
-            <p className="text-[13px] text-muted">
-              {none
-                ? cluster.history_s === 0
-                  ? "This cluster keeps no history, so there's no earlier moment to go back to. Set a history window in Settings to keep one from now on."
-                  : "This node keeps no history (rolld --search-history 0), so there's no earlier moment to go back to."
-                : `Its history starts at ${formatTime(earliest)}: there's no earlier moment to go back to yet.`}
-            </p>
-            <div className="flex justify-end">
-              <button autoFocus onClick={onClose} className={btn}>
-                Close
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <label className="block space-y-1">
-              <span className="block text-[11px] text-subtle">Moment</span>
-              <input
-                type="datetime-local"
-                step={1}
-                value={toLocalInput(at)}
-                min={toLocalInput(earliest)}
-                max={toLocalInput(t)}
-                onChange={(e) => {
-                  const v = fromLocalInput(e.target.value);
-                  if (v != null) setAt(v);
-                }}
-                className={`${input} w-full font-mono text-[12px]`}
-              />
-              <span className={`block text-[11px] ${inWindow ? "text-subtle" : "text-danger"}`}>
-                {inWindow ? "Window" : "Pick a moment inside the window"}: <span className="font-mono">{formatTime(earliest)}</span> → now (
-                {windowWords(cluster.history_window_s)} of history)
-              </span>
-            </label>
-            <ul className="space-y-1.5 text-[13px] text-muted">
-              <li>Its indices, data streams and their aliases go back to how they were at that moment.</li>
-              <li>Its name, URL, password, users, API keys, roles, browser keys, templates, snapshot policies and settings stay as they are.</li>
-              <li>
-                What was written after it isn&apos;t lost: it&apos;s kept in an undo copy (a branch named{" "}
-                <span className="font-mono text-[12px]">{cluster.name}-undo-…</span>) until the copy expires, so you can undo the restore.
-              </li>
-              <li>The cluster reloads: open scrolls and points in time close.</li>
-            </ul>
-            <Confirm
-              word={cluster.name}
-              action="Restore"
-              busy={busy}
-              onCancel={close}
-              onConfirm={() => inWindow && onRestore(at)}
-            >
-              Restore <span className="text-fg">{cluster.name}</span> to <span className="font-mono text-fg">{formatTime(at)}</span>?
-            </Confirm>
-          </>
-        )}
-      </div>
-    </div>
+      )}
+    </Dialog>
   );
 }
 
