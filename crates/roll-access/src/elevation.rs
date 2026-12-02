@@ -53,12 +53,16 @@ impl Access {
     /// indexed reads, never cached; a failed read fails the request, never falls back to fewer
     /// or more rules.
     pub fn session(&self, user: &str, session: Option<&str>) -> Result<Session> {
+        self.session_at(user, session, code_sql::now_ms())
+    }
+
+    /// [`Access::session`] as of `now` (Unix ms): which elevations are live then.
+    pub fn session_at(&self, user: &str, session: Option<&str>, now: i64) -> Result<Session> {
         let memberships = match self.workspace.get() {
             Some(ws) => ws.memberships_of(user).map_err(|e| Error::Internal(format!("reading memberships: {e}")))?,
             None => Vec::new(),
         };
         let standing = Arc::new(roles::session_scope(&memberships));
-        let now = code_sql::now_ms();
         let mut elevations = Vec::new();
         for e in self.store.live_elevations(user, now)? {
             if !memberships.iter().any(|m| m.project == e.project_id) {

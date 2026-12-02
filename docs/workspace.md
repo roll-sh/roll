@@ -160,6 +160,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/groups/{group}/members?after=&limit=` | | `GroupMember[]`, by user id, up to 500 |
 | `PUT /v1/workspace/groups/{group}/members/{user}` | | 204 |
 | `DELETE /v1/workspace/groups/{group}/members/{user}` | | 204 |
+| `GET /v1/workspace/projects/{id}/elevation-policy` | | `ElevationPolicy` |
+| `PUT /v1/workspace/projects/{id}/elevation-policy` | `ElevationPolicy` | `ElevationPolicy` |
 
 - `PUT` adds the resource, moves it on the canvas, or moves it from another project of the same
   owner, in one write.
@@ -225,8 +227,8 @@ docs/members.md is the design; these are its v1 routes.
 
 ### Groups
 
-docs/members-v1-1.md is the design; these are its phase 1 routes (groups and SCIM groups; not
-time-boxed elevation).
+docs/members-v1-1.md is the design; these are its phase 1 routes (groups and SCIM groups), and
+its phase 2 policy (below).
 
 - `Group`: `{id, name, description, source, external_id?, members, created_by, created_at, yours?}`. `id`
   is `grp_` and 12 random characters of lowercase base32; `source` is `roll`, or
@@ -257,6 +259,15 @@ time-boxed elevation).
 - Nobody invites themselves (403), and an invite its own maker would accept is refused: a role
   held through a group never turns into a direct one by itself.
 - A deleted account leaves its groups too (one `group.member_remove` each).
+- `ElevationPolicy` (docs/members-v1-1.md, "The project's policy"): `{enabled, approvals,
+  protected_approvals, approvers, max_for, roles}`. A project without one answers the default:
+  off (D13), 1 approval and 2 when the elevation reaches a protected environment or names none
+  (D14), approvers `["role:admin", "role:owner"]`, `max_for: "8h"` (D17; `15m`, `1h`, `4h`, `8h` or
+  `1d`), roles `["developer", "admin"]`. Approvers are `role:admin`, `role:owner`, `group:grp_…` or
+  `usr_…`, 1 to 20 of them (400 otherwise). Reading it takes `read` on the project; setting it,
+  `admin` by the caller's standing role (an elevation has no workspace rule), audited as
+  `elevation.policy`. It's kept on the project row, so it goes aside and comes back with it.
+  The elevations themselves are roll-access's (`/v1/access/elevations`, docs/permissions.md).
 - Limits, each a 409 `{code: "limit"}` naming it: 10,000 groups; 10,000 people in a group; 100 groups
   a person is in; 200 projects a group has a role on; 50 groups with a role on a project; 1,000
   projects in a person's grant (any member who'd pass it refuses the group role).

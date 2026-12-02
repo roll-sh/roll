@@ -1,7 +1,10 @@
 # Members v1.1: groups, SCIM groups and time-boxed elevation (design)
 
 Status: **phase 1 built** (groups, group roles and SCIM `Groups`, with D10–D12 and D18 as option
-(a)); time-boxed elevation (D13–D17) is still a design. This is item 6 of roll secrets' thirty-fourth product review
+(a)); **phase 2's API and enforcement built** (time-boxed elevation, D13–D17 as option (a):
+docs/permissions.md, "Time-boxed elevation for people"). Still to come: the dashboard (request
+sheet, approvals inbox, policy settings), the CLI, mail to approvers, roll secrets' chain rows and
+lease clamp, and the MCP tools (part 4). This is item 6 of roll secrets' thirty-fourth product review
 (docs/secrets-next.md, "Next"), and it builds on members v1 ([members.md](members.md), on main since
 #501). members.md's v1.1 also covers apps, previews and search becoming member products (previews
 is built, #524). This document is the other half: who holds a role, besides a person.

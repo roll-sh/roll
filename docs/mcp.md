@@ -2514,9 +2514,6 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
  6. **A tamper-evident access audit** (CloudTrail log validation): reuse roll-secrets-chain for
    roll-access's rows, with signed digests and `roll mcp audit verify`. Whether it's worth it is a
    compliance call.
- 7. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra PIM):
-   designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work. Auto-approval
-   is a business call.
  8. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
  9. **The user's decisions:** quotas per grant beyond requests a minute (counts or money; ask or refuse past them), and a catalogue of known upstreams in the dashboard (which vendors roll names).
 10. **stdio upstreams in containers** (Docker's MCP Gateway): only through the apps or previews runtime, never on a fleet node; larger, and the user's call before it starts.

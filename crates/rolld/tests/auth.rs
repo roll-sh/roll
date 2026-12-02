@@ -431,6 +431,12 @@ async fn every_control_plane_route_needs_the_operator_token() {
     .await;
     assert_eq!(s, 201, "{wide}");
     let wide = wide["token"].as_str().unwrap().to_string();
+    // Asking for a time-boxed elevation takes her session; her token never asks for her
+    // (docs/members-v1-1.md). A project's policy is off until its admin turns it on (D13).
+    let ask = serde_json::json!({ "project": hers, "role": "admin", "for": "1h", "reason": "incident" });
+    assert_eq!(http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().status().as_u16(), 403, "a token never asks");
+    let (s, off) = ada_does(reqwest::Method::POST, "/v1/access/elevations".into(), Some(ask), None).await;
+    assert_eq!((s, off["code"].as_str()), (403, Some("elevation_off")), "{off}");
     let create_in = |path: &'static str, project: String, body: serde_json::Value| {
         let (http, api, wide) = (http.clone(), api.clone(), wide.clone());
         async move {
