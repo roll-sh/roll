@@ -472,6 +472,16 @@ pub trait Runtime: Send + Sync {
     async fn exec_signal(&self, _id: &str, _signal: ExecSignal) -> anyhow::Result<()> {
         Ok(())
     }
+    /// End what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`) once its session
+    /// ended before it: SIGHUP, then after `grace` SIGKILL to the command and whatever it started,
+    /// whether or not the command itself has exited by then (a child may ignore SIGHUP).
+    async fn exec_hang_up(&self, id: &str, grace: std::time::Duration) -> anyhow::Result<()> {
+        if let Err(e) = self.exec_signal(id, ExecSignal::Hup).await {
+            tracing::debug!(error = %e, "apps: hanging up an exec");
+        }
+        tokio::time::sleep(grace).await;
+        self.exec_signal(id, ExecSignal::Kill).await
+    }
 }
 
 /// A signal for an exec's processes ([`Runtime::exec_signal`]).

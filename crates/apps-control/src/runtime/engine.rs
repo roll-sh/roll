@@ -25,6 +25,14 @@ fn exec_parts(id: &str) -> (&str, &str) {
     id.split_once('.').unwrap_or((id, ""))
 }
 
+/// An exec's processes as one inspect found them: whether it ran, its first process's pid (in
+/// Docker's pid namespace) and its container.
+struct Found {
+    running: bool,
+    pid: i32,
+    container: String,
+}
+
 /// `signal` to the process group of `pid` on this host, when the process there is the
 /// container's (rolld in another pid namespace, or on macOS, sees another or none) and rolld may
 /// signal it: whether it went.
@@ -254,13 +262,36 @@ impl Engine {
         self.call(Method::POST, &format!("/exec/{}/resize?h={rows}&w={cols}", utf8_percent_encode(exec, NAME))).await.map(|_| ())
     }
 
-    /// Send `signal` to an exec's processes: Docker doesn't end an exec when its attach closes,
-    /// so a session that ends before its command does ends it this way. Its process group on
-    /// this host when rolld may signal it here (the same pid namespace, allowed to: Docker starts
-    /// an exec as a session and group of its own, so the group is the command and what it
-    /// started); else every process in the container carrying the exec's [`SESSION_VAR`]
-    /// ([`Engine::sweep`]). Nothing once it has exited.
+    /// Send `signal` to an exec's processes (a client's signal): nothing once it has exited.
     pub async fn exec_signal(&self, exec: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        let (id, marker) = exec_parts(exec);
+        let found = self.exec_find(id).await?;
+        if !found.running {
+            return Ok(());
+        }
+        self.signal_found(&found, marker, signal).await
+    }
+
+    /// End what an exec runs after its session ended before it: Docker doesn't end an exec when
+    /// its attach closes. SIGHUP while it runs, then after `grace` SIGKILL whether or not it has
+    /// exited (what it started may ignore SIGHUP: `nohup`), to the processes the first inspect
+    /// found: the kernel doesn't give a new process the pid of a group that still has members,
+    /// and the host path checks the pid's cgroup again.
+    pub async fn exec_hang_up(&self, exec: &str, grace: Duration) -> anyhow::Result<()> {
+        let (id, marker) = exec_parts(exec);
+        let first = self.exec_find(id).await?;
+        if first.running
+            && let Err(e) = self.signal_found(&first, marker, super::ExecSignal::Hup).await
+        {
+            tracing::debug!(error = %e, "apps: hanging up an exec");
+        }
+        tokio::time::sleep(grace).await;
+        let running = self.exec_find(id).await.is_ok_and(|f| f.running);
+        self.signal_found(&Found { running, ..first }, marker, super::ExecSignal::Kill).await
+    }
+
+    /// Where an exec's processes are, as Docker says now (`GET /exec/{id}/json`).
+    async fn exec_find(&self, id: &str) -> anyhow::Result<Found> {
         #[derive(Deserialize)]
         struct State {
             #[serde(rename = "Running")]
@@ -270,18 +301,23 @@ impl Engine {
             #[serde(rename = "ContainerID")]
             container: String,
         }
-        let (id, marker) = exec_parts(exec);
         let (_, body) = self.call(Method::GET, &format!("/exec/{}/json", utf8_percent_encode(id, NAME))).await?;
         let s: State = serde_json::from_slice(&body)?;
-        if !s.running {
+        Ok(Found { running: s.running, pid: s.pid, container: s.container })
+    }
+
+    /// `signal` to what `found` names: its process group on this host when rolld may signal it
+    /// here (the same pid namespace, allowed to: Docker starts an exec as a session and group of
+    /// its own, so the group is the command and what it started); else every process in the
+    /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]), which a KILL always
+    /// runs.
+    async fn signal_found(&self, found: &Found, marker: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        if found.running && signal_host_group(found.pid, &found.container, signal) {
             return Ok(());
         }
-        if signal_host_group(s.pid, &s.container, signal) {
-            return Ok(());
-        }
-        let matched = self.sweep(&s.container, marker, signal).await?;
-        if matched == 0 && signal == super::ExecSignal::Kill {
-            tracing::warn!(container = %s.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
+        let matched = self.sweep(&found.container, marker, signal).await?;
+        if matched == 0 && found.running && signal == super::ExecSignal::Kill {
+            tracing::warn!(container = %found.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
         }
         Ok(())
     }

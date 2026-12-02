@@ -1673,6 +1673,13 @@ impl Runtime for Docker {
             None => Ok(()),
         }
     }
+
+    async fn exec_hang_up(&self, id: &str, grace: std::time::Duration) -> anyhow::Result<()> {
+        match &self.engine {
+            Some(e) => e.exec_hang_up(id, grace).await,
+            None => Ok(()),
+        }
+    }
 }
 
 /// A start's CPU: 4× the limit, at least 1 and at most 4 cores (Cloud Run's startup CPU boost):

@@ -210,26 +210,14 @@ impl Apps {
     }
 
     /// The end of a shell's or an exec's session (`id`) before its command's: SIGHUP to what it
-    /// runs, then SIGKILL after [`HANG_UP_GRACE`] if it's still going. Docker doesn't end an exec
-    /// when its attach closes, so without this a command would outlive its session, its shell
-    /// place and its limits.
+    /// runs, then SIGKILL after [`HANG_UP_GRACE`] to whatever is left of it, children that
+    /// ignored the SIGHUP too ([`crate::runtime::Runtime::exec_hang_up`]). Docker doesn't end an
+    /// exec when its attach closes, so without this a command would outlive its session, its
+    /// shell place and its limits.
     pub(crate) fn hang_up(&self, id: String) {
         let runtime = self.deps.runtime.clone();
         tokio::spawn(async move {
-            if runtime.exec_exit(&id).await.is_some() {
-                return;
-            }
-            if let Err(e) = runtime.exec_signal(&id, crate::runtime::ExecSignal::Hup).await {
-                tracing::debug!(error = %e, "apps: hanging up an exec");
-            }
-            let until = tokio::time::Instant::now() + HANG_UP_GRACE;
-            while tokio::time::Instant::now() < until {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if runtime.exec_exit(&id).await.is_some() {
-                    return;
-                }
-            }
-            if let Err(e) = runtime.exec_signal(&id, crate::runtime::ExecSignal::Kill).await {
+            if let Err(e) = runtime.exec_hang_up(&id, HANG_UP_GRACE).await {
                 tracing::warn!(error = %e, "apps: an exec outlived its session and couldn't be killed");
             }
         });
