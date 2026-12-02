@@ -87,6 +87,13 @@ impl Store {
                 "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, rate_per_minute, user_id, ask_otherwise, hint, consented, parent) VALUES (?, ?, 'token', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
                 params![id, new.name.trim(), rules, end, ip, created_by, now, parent.rate_per_minute.map(i64::from), parent.user, new.ask_otherwise, hint(&token), parent.id],
             )?;
+            // The flow guard's marks are the family's (`Store::mark`): a child starts with its
+            // parent's, as its lookup read them.
+            let (u, pr) = (&parent.taint.untrusted, &parent.taint.private);
+            c.execute(
+                "UPDATE grants SET untrusted_at = ?, untrusted_what = ?, private_at = ?, private_what = ? WHERE id = ?",
+                params![u.as_ref().map(|m| m.0), u.as_ref().map(|m| m.1.clone()), pr.as_ref().map(|m| m.0), pr.as_ref().map(|m| m.1.clone()), id],
+            )?;
             name_rules(c, &id)?;
             // No end on the secret itself: an ended `token` secret is a rotation's grace
             // (`in_grace`). The grant's end is the child's.

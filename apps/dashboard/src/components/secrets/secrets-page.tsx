@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, Keyboard, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
@@ -14,18 +14,11 @@ import { MissingProject } from "../workspace/missing-project";
 import { ProjectTabs } from "../workspace/project-tabs";
 import { Skeleton, SkeletonList } from "../loading";
 import { useMarkBusy } from "../mark-state";
-import { AccessView } from "./access";
-import { AuditView } from "./audit";
-import { CompareView } from "./compare";
+import { onDemand, useWarm } from "../on-demand";
 import { EnvView } from "./env-view";
-import { EnvironmentsView } from "./environments";
-import { EventsView } from "./events";
 import { FindKey } from "./find";
-import { HealthView } from "./health";
 import { OverviewGrid } from "./grid";
 import { PeopleScope } from "./people";
-import { CredentialsView, KeysView } from "./panels";
-import { SyncsView } from "./syncs";
 import { button, ErrorNote, useLoad } from "./ui";
 import { Dialog } from "../agents/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
@@ -71,6 +64,18 @@ export function useSecrets(): Ctx {
 export const secretsHref = (project: string, search: Search = {}) => `/dashboard/projects/${project}/secrets${stringifySearch(search)}`;
 
 /** `/dashboard/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
+// The tabs past the overview and an environment: most of the page's code.
+const HealthView = onDemand(() => import("./health").then((m) => m.HealthView));
+const CompareView = onDemand(() => import("./compare").then((m) => m.CompareView));
+const EnvironmentsView = onDemand(() => import("./environments").then((m) => m.EnvironmentsView));
+const AccessView = onDemand(() => import("./access").then((m) => m.AccessView));
+const SyncsView = onDemand(() => import("./syncs").then((m) => m.SyncsView));
+const CredentialsView = onDemand(() => import("./panels").then((m) => m.CredentialsView));
+const KeysView = onDemand(() => import("./panels").then((m) => m.KeysView));
+const EventsView = onDemand(() => import("./events").then((m) => m.EventsView));
+const AuditView = onDemand(() => import("./audit").then((m) => m.AuditView));
+const VIEWS = [HealthView, CompareView, EnvironmentsView, AccessView, SyncsView, CredentialsView, KeysView, EventsView, AuditView];
+
 export function SecretsPage({ id, search }: { id: string; search: Search }) {
   const ws = useWorkspace();
   const project = ws.projects.find((p) => p.id === id);
@@ -83,6 +88,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   const ws = useWorkspace();
   const api = useMemo(() => secretsApi(project.id), [project.id]);
   const overview = useLoad(() => api.overview(), [api]);
+  useWarm(VIEWS, !!overview.data);
   const required = useLoad(() => api.required(), [api]);
   const who = useLoad(() => secretsWhoami(), []);
   // Again after each write (`reloadEnvs`): findings follow writes. Not on the overview's first
@@ -189,7 +195,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
       >
         <div className="absolute inset-0 flex flex-col">
           <ViewsBar env={env?.slug ?? null} view={env ? null : view} loading={!overview.data && !overview.error} onShortcuts={() => setShortcuts(true)} />
-          <div id="secrets-body" tabIndex={-1} className={`relative min-h-0 flex-1 overflow-y-auto outline-none ${overview.data ? "arrive" : ""}`}>{body}</div>
+          <div id="secrets-body" tabIndex={-1} className={`relative min-h-0 flex-1 overflow-y-auto outline-none ${overview.data ? "arrive" : ""}`}><Suspense fallback={<BodySkeleton />}>{body}</Suspense></div>
           <Shortcuts open={shortcuts} onClose={() => setShortcuts(false)} />
         </div>
       </AppShell>

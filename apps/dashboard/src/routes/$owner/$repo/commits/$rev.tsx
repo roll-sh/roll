@@ -5,7 +5,7 @@ import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
 import { RefPicker } from "@/components/repo/ref-picker";
-import { TableSkeleton } from "@/components/repo/sections";
+import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortGit, shortId, type ChangesetSummary } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { nowSeconds, orNull, serverCode } from "@/lib/code-server";

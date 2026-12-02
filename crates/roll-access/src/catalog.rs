@@ -187,11 +187,12 @@ pub(crate) fn secret_path(p: &str) -> Option<String> {
     roll_secrets_ref::folder(p)
 }
 
-/// A worker's `run.scale.stream` or `run.scale.vhost`: apps reads that stream group's lag, or
-/// that vhost's queue's depth, for it (read on the stream or queue).
+/// A worker's `run.scale.stream`, `run.scale.vhost` or `run.scale.redis`: apps reads that stream
+/// group's lag, that vhost's queue's depth, or a queue's length in that Redis, for it (read on the
+/// stream, queue or Redis).
 fn apps_scale(b: &Value) -> Vec<Lent> {
     let lent = |kind: &str, field: &str| b.pointer(&format!("/run/scale/{field}")).and_then(Value::as_str).map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
-    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).collect()
+    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).chain(lent("redis", "redis")).collect()
 }
 
 /// A web service's `run.push`: apps reads each stream for it as a consumer group (read on it), and
@@ -1121,12 +1122,27 @@ fn apps_git_login_action(b: &Value) -> Action {
 /// A new apps notification: a webhook (the default) answers its signing secret once, so `reveal`;
 /// a Slack, Discord or email one (the project's owner) answers none, so `write`.
 fn apps_notification_action(b: &Value) -> Action {
+    if mails_the_project(b) {
+        return Action::Admin;
+    }
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
         // (`chat` is refused here: its own route makes one.)
         Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
+}
+
+/// An apps notification's edit: `reveal` (it can send a webhook more), `admin` when it mails the
+/// project's admins or members.
+fn apps_notification_edit_action(b: &Value) -> Action {
+    if mails_the_project(b) { Action::Admin } else { Action::Reveal }
+}
+
+/// An email notification to the project's admins or members (`to`): it mails people, as a chat
+/// install posts as them, so it's an admin's call.
+fn mails_the_project(b: &Value) -> bool {
+    matches!(b["to"].as_str(), Some("admins" | "members"))
 }
 
 /// A new apps service: `deploy` unless its source is an upload (which deploys only with `roll up`).
@@ -1593,9 +1609,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/password", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]).lends(Lend::Each(search_secret_write)),
     // A deleted cluster back (its id still resolves while it is kept): a write, like a create.
     row("POST", "/v1/search/clusters/{id}/restore", "search", W, one(PG, "cluster")),
-    // A branch's indices back to a copy of it (roll previews' restore points): it discards what
+    // A cluster's indices back in place, to a moment inside its history (`at`, keeping an undo
+    // copy) or to a copy of it (`from`: previews' restore points, an undo copy): it discards what
     // was written since, so a delete, as every reset is; the copy named in the body is one the
-    // caller may write (search checks it).
+    // caller may write, and whose IP allowlist admits it (search checks both).
     row("POST", "/v1/search/clusters/{id}/reset", "search", D, one(PG, "cluster")),
     // Any request as the cluster's owner. One that answers or sets a credential (decided by
     // search on the API the cluster routes it to) needs reveal too: the gate says whether the
@@ -2010,7 +2027,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
-    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
+    // Making one or changing it to mail the project's admins or members is admin.
+    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     // A chat install posting the project's events with buttons people answer as themselves: admin,
     // and a person's call besides (roll apps refuses a token: who administers the install is asked).
@@ -2065,7 +2083,7 @@ static ROWS: &[Row] = &[
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
-    // A worker scaled on a stream group's lag or a queue's depth has apps read it for it, and a web service's
+    // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
     row("PATCH", "/v1/apps/services/{id}", "apps", Act::Body(apps_patch_action), one(PG, "service")).lends(Lend::Each(apps_patch_lends)),
     row("*", "/v1/apps/services/{id}/", "apps", M, one(PG, "service")),
@@ -2575,6 +2593,10 @@ mod tests {
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "secret": "GIT_TOKEN" })), Action::Deploy, "a project secret sent to the source's host");
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "password": "p" })), Action::Write);
         assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "slack", "url": "https://hooks.slack.com/x" })), Action::Write);
+        // Email that mails the project's people is an admin's call, made or changed.
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "members" })), Action::Admin);
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "author" })), Action::Write);
+        assert_eq!(apps_notification_edit_action(&serde_json::json!({ "to": "admins" })), Action::Admin);
         let dep = find("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "x").unwrap();
         assert_eq!(dep.row.action("POST", &[("env".into(), "production".into())], None), Action::Deploy);
         // Past a deploy freeze: a person's call (admin), never a deploy token's.
