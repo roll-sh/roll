@@ -250,6 +250,9 @@ struct ExecControl {
     signal: Option<String>,
 }
 
+/// The most often a client's signals go to its command ([`Apps::bridge_exec`]).
+const SIGNAL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The longest an exec runs, however busy it is.
 pub const EXEC_MAX: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
 /// The most of a command's text an exec takes (a long `rsync --server` line fits many times).
@@ -336,6 +339,20 @@ impl Apps {
             (ws_tx, true)
         };
         let resize_id = id.clone();
+        // A client's signals, one at a time and at most one each [`SIGNAL_EVERY`] (each is an
+        // inspect and maybe an exec in the instance): one sent while another is on its way waits,
+        // and a newer one waiting takes its place.
+        let signal = (parking_lot::Mutex::new(None::<crate::runtime::ExecSignal>), tokio::sync::Notify::new());
+        let signaller = async {
+            loop {
+                signal.1.notified().await;
+                let Some(sig) = signal.0.lock().take() else { continue };
+                if let Err(e) = runtime.exec_signal(&resize_id, sig).await {
+                    tracing::debug!(error = %e, "apps: a client's signal");
+                }
+                tokio::time::sleep(SIGNAL_EVERY).await;
+            }
+        };
         let keys = async {
             // Whether the command still takes input: one that stopped reading (or exited) has the
             // rest dropped, and its output and exit still come.
@@ -355,10 +372,9 @@ impl Apps {
                             let _ = runtime.resize_shell(&resize_id, c.clamp(10, 1000), r.clamp(2, 500)).await;
                         }
                         Ok(ExecControl { signal: Some(name), .. }) => {
-                            if let Some(sig) = crate::runtime::ExecSignal::from_client(&name)
-                                && let Err(e) = runtime.exec_signal(&resize_id, sig).await
-                            {
-                                tracing::debug!(error = %e, "apps: a client's signal");
+                            if let Some(sig) = crate::runtime::ExecSignal::from_client(&name) {
+                                *signal.0.lock() = Some(sig);
+                                signal.1.notify_one();
                             }
                         }
                         _ => {}
@@ -380,6 +396,7 @@ impl Apps {
         let outcome = tokio::select! {
             r = screen => Some(r),
             _ = keys => None,
+            _ = signaller => None,
             _ = idle => None,
             _ = tokio::time::sleep(EXEC_MAX) => None,
             _ = gone.cancelled() => None,

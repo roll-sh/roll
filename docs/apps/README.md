@@ -5373,7 +5373,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   runs the image's own `sftp-server` from wherever its distribution keeps it
   (`openssh-sftp-server` on Debian and Alpine), else stderr says to install it and exits 127.
   The client's environment (`SendEnv`) isn't passed. `signal` requests (`HUP`, `INT`, `TERM`)
-  go to the command.
+  go to the command, one at a time and at most one every 250 ms a session (each costs an inspect
+  and maybe an exec in the instance): one sent meanwhile waits, and a newer one replaces it.
 - **A session's end is its command's.** When a session ends before its command does (the client
   went or was killed, 10 idle minutes, 8 hours, the key removed), the command and what it
   started get SIGHUP, then SIGKILL 5 s later whether or not the command itself has exited by then
