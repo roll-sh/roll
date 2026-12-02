@@ -544,6 +544,14 @@ pub enum AppsCmd {
         /// queue on the service's project), or `none`.
         #[arg(long, value_name = "VHOST:QUEUE[:PER]", conflicts_with = "scale")]
         scale_queue: Option<String>,
+        /// A worker follows a queue in a roll Redis (the Redis on the service's project):
+        /// `<redis>:<list|sidekiq|bullmq|celery>:<key or queue>[:<per instance>]`, or `none`.
+        #[arg(long, value_name = "REDIS:KIND:NAME[:PER]", conflicts_with_all = ["scale", "scale_queue"])]
+        scale_redis: Option<String>,
+        /// With `--scale-redis` and sidekiq: its scheduled and retried jobs whose time has come
+        /// count too.
+        #[arg(long, requires = "scale_redis")]
+        scale_due: bool,
         /// Public URLs (`true`), or only the project's private network (`false`).
         #[arg(long)]
         public: Option<bool>,
@@ -3943,10 +3951,15 @@ pub enum DataCmd {
     /// stdin (`--from-url < url.txt`: kept as a sealed variable first, never an argument).
     /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
     /// then the totals; exits as the copy did.
+    ///
+    /// A `redis://` or `rediss://` source is copied into the roll Redis the service is linked to
+    /// instead: every key with `DUMP` and `RESTORE`, with what's left of its time to live, and a
+    /// line of keys copied every two seconds. Not one transaction: a copy that fails leaves the
+    /// keys it copied, and `--into-existing` goes on from there, keeping the keys the target has.
     Copy {
         #[command(flatten)]
         target: Target,
-        /// The environment's variable that holds the source's `postgres://` URL. With
+        /// The environment's variable that holds the source's `postgres://` or `redis://` URL. With
         /// `--from-url`: the name the URL from stdin is kept under (default `OLD_DATABASE_URL`).
         #[arg(long, value_name = "NAME", conflicts_with = "from_secret")]
         from_var: Option<String>,
@@ -3960,10 +3973,11 @@ pub enum DataCmd {
         #[arg(long, value_name = "ROLL_REF")]
         from_secret: Option<String>,
         /// Copy into a database that already has tables (a name the dump also makes fails the
-        /// copy, and nothing is changed).
+        /// copy, and nothing is changed), or a Redis that has keys (those it has are kept, never
+        /// replaced).
         #[arg(long)]
         into_existing: bool,
-        /// Which linked Postgres database, when the service is linked to several.
+        /// Which linked Postgres database or Redis, when the service is linked to several.
         #[arg(long, value_name = "DATABASE")]
         link: Option<String>,
     },
@@ -4271,7 +4285,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4511,6 +4525,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     None => None,
                     Some("none") => Some(Value::Null),
                     Some(v) => Some(queue_scale(v)?),
+                }),
+                ("scale", match scale_redis.as_deref() {
+                    None => None,
+                    Some("none") => Some(Value::Null),
+                    Some(v) => Some(redis_scale(v, scale_due)?),
                 }),
             ] {
                 if let Some(v) = v {
@@ -7182,6 +7201,33 @@ fn queue_scale(v: &str) -> anyhow::Result<Value> {
         _ => (rest, None),
     };
     let mut sc = json!({ "vhost": vhost, "queue": queue });
+    if let Some(p) = per {
+        sc["per_instance"] = json!(p);
+    }
+    Ok(sc)
+}
+
+/// `--scale-redis`'s `<redis>:<list|sidekiq|bullmq|celery>:<name>[:<per instance>]` as
+/// `run.scale`: the Redis and the kind up to their `:`, a number after the last one the jobs per
+/// instance, the name what's between (a key may hold `:`).
+fn redis_scale(v: &str, due: bool) -> anyhow::Result<Value> {
+    let bad = || anyhow::anyhow!("--scale-redis is <redis>:<list|sidekiq|bullmq|celery>:<name>[:<per instance>]");
+    let mut parts = v.splitn(3, ':');
+    let (redis, kind, rest) = (parts.next().filter(|s| !s.is_empty()).ok_or_else(bad)?, parts.next().ok_or_else(bad)?, parts.next().filter(|s| !s.is_empty()).ok_or_else(bad)?);
+    if !matches!(kind, "list" | "sidekiq" | "bullmq" | "celery") {
+        return Err(bad());
+    }
+    let (name, per) = match rest.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && p.parse::<u64>().is_ok() => (n, p.parse::<u64>().ok()),
+        _ => (rest, None),
+    };
+    if due && kind != "sidekiq" {
+        anyhow::bail!("--scale-due counts Sidekiq's scheduled and retried jobs: --scale-redis <redis>:sidekiq:<queue>");
+    }
+    let mut sc = json!({ "redis": redis, kind: name });
+    if due {
+        sc["due"] = json!(true);
+    }
     if let Some(p) = per {
         sc["per_instance"] = json!(p);
     }

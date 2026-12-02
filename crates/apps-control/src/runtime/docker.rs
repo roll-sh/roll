@@ -375,11 +375,40 @@ impl Docker {
         let engine = Engine::local();
         let relay = engine.is_some() && !cfg!(target_os = "macos") && std::env::var("ROLL_APPS_LINK_RELAY").map_or(true, |v| v != "0");
         let links = relay.then(|| super::links::Links::new(scratch.with_file_name("links")));
+        if !relay {
+            tracing::warn!("apps: no egress proxies with this Docker (remote, macOS or ROLL_APPS_LINK_RELAY=0): builds run on the daemon's default network, which reaches what this host reaches, and closed environments can't build");
+        }
         // Listed hosts on private addresses too: local development and tests only.
         let private = std::env::var("ROLL_APPS_EGRESS_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
         Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+    }
+
+    /// A build network with no route out and no address of the host's on it (Docker 28's
+    /// isolated gateway), made once (labelled `label`), with a proxy to public hosts on 443
+    /// and 80 (`key` names it and its relay): a step reaches neither the host's services nor its
+    /// metadata nor a private range, only the proxy, and so does BuildKit on `builder` (it pulls
+    /// and fetches through it). None without egress proxies here (a remote daemon, macOS,
+    /// `ROLL_APPS_LINK_RELAY=0`).
+    async fn isolated_build(&self, network: &str, label: &str, key: &str, builder: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let Some(proxies) = &self.egress else { return Ok(None) };
+        if docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await.is_err() {
+            let made = docker(&["network", "create", "--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated", network]).await;
+            if let Err(e) = made
+                && !e.to_string().contains("already exists")
+            {
+                return Err(e.context("a build's network (Docker 28 or later: its isolated gateway)"));
+            }
+        }
+        let hosts = [super::egress::ANY_PUBLIC.to_string()];
+        let digest = proxies.serve(key, &hosts)?;
+        let relay = super::egress::relay_name(key, &digest);
+        let args = super::links::relay_args_as(&relay, network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), "egress");
+        run_relay(&relay, &args).await.map_err(|e| e.context("the build proxy's relay"))?;
+        let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &relay]).await?;
+        let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("the build's proxy has no address on {network}"))?;
+        Ok(Some(super::BuildEgress { network: network.to_string(), proxy: format!("http://{ip}:{}", super::egress::PORT), builder: builder.to_string() }))
     }
 
     /// Links served only on `ports`: the loopback ports roll's own products listen on (rolld's
@@ -1551,34 +1580,26 @@ impl Runtime for Docker {
     }
 
     async fn build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
-        if self.egress.is_none() {
-            return Ok(None);
-        }
         let network = build_network_name(project);
-        // No route out, and no address of the host's on it (Docker 28's isolated gateway): a
-        // step reaches neither the host's services nor its metadata, only the relay.
-        if docker(&["network", "inspect", "-f", "{{.Internal}}", &network]).await.is_err() {
-            let label = format!("{LABEL}.project={project}");
-            let made = docker(&["network", "create", "--internal", "--label", &label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated", &network]).await;
-            if let Err(e) = made
-                && !e.to_string().contains("already exists")
-            {
-                return Err(e.context("a closed build's network (Docker 28 or later: its isolated gateway)"));
-            }
+        self.isolated_build(&network, &format!("{LABEL}.project={project}"), &network, &network).await
+    }
+
+    async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let key = open_build_key(&self.scratch);
+        let made = self.isolated_build(OPEN_BUILD_NETWORK, &format!("{LABEL}=build"), &key, &open_builder_name(project)).await?;
+        if made.is_some() {
+            drop_dead_relays(&key).await;
         }
-        let hosts = [super::egress::ANY_PUBLIC.to_string()];
-        self.egress_proxy(&network, "", &hosts).await?;
-        let relay = super::egress::relay_name(&network, &super::egress::digest(&network, &hosts));
-        let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &relay]).await?;
-        let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("the closed build's proxy has no address on {network}"))?;
-        Ok(Some(super::BuildEgress { network: network.clone(), proxy: format!("http://{ip}:{}", super::egress::PORT), builder: network }))
+        Ok(made)
     }
 
     async fn remove_build_egress(&self, project: &str) {
-        let name = build_network_name(project);
-        // Its builder's container and its cache go with it (`buildx rm`), then its relay.
-        let _ = docker(&["buildx", "rm", "-f", &name]).await;
-        self.remove_network(&name).await;
+        // Each builder's container and its cache go with it (`buildx rm`), then the closed
+        // builds' network with its relay. The node's build network stays.
+        let closed = build_network_name(project);
+        let _ = docker(&["buildx", "rm", "-f", &open_builder_name(project)]).await;
+        let _ = docker(&["buildx", "rm", "-f", &closed]).await;
+        self.remove_network(&closed).await;
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
@@ -1931,12 +1952,52 @@ pub fn build_network_name(project: &str) -> String {
     format!("{}build-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
 }
 
-/// The BuildKit that runs a closed build's builder: the one the daemon's own builds use.
+/// The node's build network: every build but a closed environment's runs on it, each project's
+/// on a builder of its own ([`open_builder_name`]). One network for all of them, so builds use
+/// one of the host's address pools, never one a project. Never a project's (no `-` after it,
+/// and no `project` label: the sweep of closed builds' networks never takes it).
+pub const OPEN_BUILD_NETWORK: &str = "roll-apps-build";
+
+/// A project's builder on [`OPEN_BUILD_NETWORK`] (its container is buildx's
+/// `buildx_buildkit_<name>0`, its cache the volume of that name with `_state`).
+pub fn open_builder_name(project: &str) -> String {
+    format!("{}buildkit-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
+}
+
+/// The proxy of the builds on [`OPEN_BUILD_NETWORK`] of the runtime whose scratch directory is
+/// `scratch`. Every rolld on the host shares the network, so the proxy is named by where its
+/// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
+/// other's relay.
+fn open_build_key(scratch: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
+    format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// What the name of that proxy's relay starts with (a test removes its own by it).
+pub fn open_build_relay_prefix(scratch: &std::path::Path) -> String {
+    super::egress::relay_name(&open_build_key(scratch), "")
+}
+
+/// Relays of [`OPEN_BUILD_NETWORK`]'s proxies whose socket directory is gone (a rolld home
+/// deleted: a test's), but never `key`'s: each would hold a container on the network for good.
+async fn drop_dead_relays(key: &str) {
+    let ours = super::egress::relay_name(key, "");
+    let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={OPEN_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
+    for relay in on.lines().map(str::trim).filter(|r| r.starts_with(super::egress::NAME_PREFIX) && !r.starts_with(&ours)) {
+        let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
+        if !src.trim().is_empty() && !std::path::Path::new(src.trim()).exists() {
+            let _ = docker(&["rm", "-f", relay]).await;
+        }
+    }
+}
+
+/// The BuildKit that runs a build's builder: the one the daemon's own builds use.
 const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
 
-/// The project's closed builder on its network, made once for `proxy` (BuildKit pulls base
-/// images through it too); one for an older proxy address goes.
-async fn closed_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
+/// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
+/// fetches URLs through it too); one for an older proxy address goes.
+async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
@@ -1952,18 +2013,21 @@ async fn closed_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
-        Err(e) => Err(e.context("a closed build's builder")),
+        Err(e) => Err(e.context("a build's builder")),
     }
 }
 
 /// The metadata probe's script: data from the metadata endpoint by any cloud's way of asking (a
-/// GET with GCP's and Azure's headers, at the paths AWS, GCP, Azure, Hetzner, DigitalOcean and
-/// OpenStack serve; AWS's IMDSv2 token), each at most 2 s, all at once. Prints `answered` once
-/// for each that gave data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't
-/// count: with a hop limit of 1 the token never reaches a container, so nothing can be read.
+/// GET with GCP's, Azure's and Oracle's headers, at the paths AWS, GCP, Azure, Hetzner,
+/// DigitalOcean, OpenStack and Oracle serve; AWS's IPv6 one and IMDSv2 token, ECS's task
+/// endpoint, Alibaba's), each at most 2 s, all at once. Prints `answered` once for each that gave
+/// data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't count: with a hop limit
+/// of 1 the token never reaches a container, so nothing can be read.
 const METADATA_PROBE: &str = r#"m=169.254.169.254
-get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' "http://$m$1" 2>/dev/null && echo answered; }
-for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json; do get "$p" & done
+get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' --header 'Authorization: Bearer Oracle' "http://$1$2" 2>/dev/null && echo answered; }
+for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json /opc/v2/instance/ /opc/v1/instance/; do get "$m" "$p" & done
+for h in '[fd00:ec2::254]' 100.100.100.200; do get "$h" /latest/meta-data/ & done
+get 169.254.170.2 /v2/metadata &
 { printf 'PUT /latest/api/token HTTP/1.0\r\nHost: %s\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' "$m" | nc -w 2 "$m" 80 2>/dev/null | head -n 1 | grep -q ' 200' && echo answered; } &
 wait"#;
 
@@ -2117,17 +2181,20 @@ impl Builder for DockerBuilder {
         }
         cmd.env("DOCKER_BUILDKIT", "1");
         match &job.egress {
-            // A closed build: on its project's builder, whose network reaches only the proxy to
-            // public hosts (its steps get it as the proxy variables every package manager reads),
-            // and loaded into the daemon's images after.
+            // On the project's builder (its closed builds' or its other builds'), whose network
+            // reaches only the proxy to public hosts: its steps get it as the proxy
+            // variables every package manager reads, BuildKit pulls and fetches through it, and
+            // the image is loaded into the daemon's after.
             Some(e) => {
-                closed_builder(e).await?;
+                isolated_builder(e).await?;
                 cmd.args(["buildx", "build", "--builder", &e.builder, "--load", "--progress", "plain", "--file"]).arg(&dockerfile);
                 for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
                     cmd.arg("--build-arg").arg(format!("{k}={}", e.proxy));
                 }
             }
-            // Links (a database) are reached the way instances reach them.
+            // Only where the runtime has no egress proxies (a remote daemon, macOS,
+            // `ROLL_APPS_LINK_RELAY=0`): the daemon's BuildKit on its default network, which
+            // reaches what the host reaches. Links are reached the way instances reach them.
             None => {
                 cmd.args(["build", "--progress", "plain", "--file"]).arg(&dockerfile).args(["--add-host", "host.docker.internal:host-gateway"]);
             }

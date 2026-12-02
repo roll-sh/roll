@@ -250,6 +250,14 @@ CREATE TABLE IF NOT EXISTS notify_deliveries (
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS notify_due ON notify_deliveries (status, next_at);
+-- The people a project's email notifications went to in each hour (unix ms / 3,600,000): its
+-- send budget, kept across restarts and nodes.
+CREATE TABLE IF NOT EXISTS notify_mail (
+    project TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    sent INTEGER NOT NULL,
+    PRIMARY KEY (project, hour)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -899,6 +907,8 @@ pub struct CiWait {
     pub sha: String,
     pub message: String,
     pub author: Option<String>,
+    /// Who pushed, by their GitHub id, when roll's GitHub App said (an `author` email's person).
+    pub pusher: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1692,6 +1702,7 @@ impl Store {
         db.add_column("alert_silences", "every", "TEXT")?;
         // When a held alert is looked at again (one still quiet waits, never in front of others').
         db.add_column("held_alerts", "after_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("ci_waits", "pusher", "INTEGER")?;
         let store = Store { db, sealer };
         store.mark_references()?;
         store.quote_log_patterns()?;
@@ -6091,6 +6102,23 @@ impl Store {
     }
 
     /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    /// Takes up to `want` of `project`'s email recipients for `hour` (unix ms / 3,600,000), of
+    /// `per_hour`: how many it may mail now. Hours before the last are forgotten.
+    pub fn take_mail(&self, project: &str, hour: i64, want: usize, per_hour: usize) -> Result<usize> {
+        self.db.write(|c| {
+            c.execute("DELETE FROM notify_mail WHERE hour < ?", params![hour - 1])?;
+            let sent: i64 = c.query_row("SELECT sent FROM notify_mail WHERE project = ? AND hour = ?", params![project, hour], |r| r.get(0)).optional()?.unwrap_or(0);
+            let take = (per_hour as i64 - sent).clamp(0, want as i64);
+            if take > 0 {
+                c.execute(
+                    "INSERT INTO notify_mail (project, hour, sent) VALUES (?, ?, ?) ON CONFLICT (project, hour) DO UPDATE SET sent = notify_mail.sent + excluded.sent",
+                    params![project, hour, take],
+                )?;
+            }
+            Ok(take as usize)
+        })
+    }
+
     pub fn set_deploy_pusher(&self, deployment: &str, github_id: u64) -> Result<()> {
         self.db.execute("INSERT INTO deploy_pushers (deployment, github_id) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, github_id as i64])?;
         Ok(())
@@ -6232,16 +6260,17 @@ impl Store {
         self.db.write(|c| {
             c.execute("DELETE FROM ci_waits WHERE service = ? AND env = ?", params![w.service, w.env])?;
             c.execute(
-                "INSERT INTO ci_waits (service, env, landing, sha, message, author, since) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![w.service, w.env, w.landing, w.sha, w.message, w.author, now],
+                "INSERT INTO ci_waits (service, env, landing, sha, message, author, since, pusher) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![w.service, w.env, w.landing, w.sha, w.message, w.author, now, w.pusher.map(|p| p as i64)],
             )?;
             Ok(())
         })
     }
 
     pub fn ci_waits(&self) -> Result<Vec<(CiWait, i64)>> {
-        Ok(self.db.query("SELECT service, env, landing, sha, message, author, since FROM ci_waits ORDER BY since", (), |r| {
-            Ok((CiWait { service: r.get(0)?, env: r.get(1)?, landing: r.get(2)?, sha: r.get(3)?, message: r.get(4)?, author: r.get(5)? }, r.get(6)?))
+        Ok(self.db.query("SELECT service, env, landing, sha, message, author, since, pusher FROM ci_waits ORDER BY since", (), |r| {
+            let pusher = r.get::<_, Option<i64>>(7)?.map(|p| p as u64);
+            Ok((CiWait { service: r.get(0)?, env: r.get(1)?, landing: r.get(2)?, sha: r.get(3)?, message: r.get(4)?, author: r.get(5)?, pusher }, r.get(6)?))
         })?)
     }
 

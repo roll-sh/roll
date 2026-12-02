@@ -281,8 +281,8 @@ export interface Run {
   block_on?: Exclude<Severity, "unknown">;
   /** A worker follows `group`'s lag on `stream` (a roll stream of its project): one instance per `per_instance` behind. */
   /** A worker follows a stream group's lag, or a gauge of its own (`metric`: the largest series, or their `sum`). */
-  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), or its own gauge. */
-  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; metric?: string; sum?: boolean; per_instance?: number };
+  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), a Redis queue's length (`redis` a Redis on the project, with one of `list` a key, `sidekiq`/`bullmq`/`celery` a queue's name; `due` Sidekiq's due scheduled and retried jobs too), or its own gauge. */
+  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; redis?: string; list?: string; sidekiq?: string; bullmq?: string; celery?: string; due?: boolean; metric?: string; sum?: boolean; per_instance?: number };
   /** Commands on a schedule, each a job of the live deployment at its due times (Heroku Scheduler); at most 20. */
   schedules?: Scheduled[];
   /** A web service's: a roll stream's records POSTed to `path` as they arrive, the group's offset committed on a 2xx (Cloud Run's Pub/Sub push); at most 4. */
@@ -2237,7 +2237,7 @@ export const appsApi = {
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
-  /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
+  /** Copy a Postgres database into the linked one, or a Redis into the linked roll Redis (the source's URL says which); the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
   dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),

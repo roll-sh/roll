@@ -117,6 +117,11 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <span> (the route&apos;s own: approving covers it, remembering keeps it)</span>
             </p>
           )}
+          {a.flow && (
+            <p className="mt-1 text-[12px] text-subtle">
+              <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
+            </p>
+          )}
           {accessRequest(a) ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">asks for {forLabel(accessRequest(a)!.for)}:</span> {accessRequest(a)!.reason}

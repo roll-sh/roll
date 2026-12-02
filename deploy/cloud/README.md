@@ -32,6 +32,10 @@
   settle and failed (a30b64c89, 16:37): the preflight now also waits 5 minutes after the fleet last
   changed (#1444), and up to 60 minutes in all. The roll's spare instances can still trip ECS's own
   alarm check until the stack update.
+  16405f0c9 (2026-12-02, #1624) slipped past the settle step: the canary's new instance is
+  `initial` to the load balancer, not unhealthy, and CloudWatch evaluated its resets only at
+  02:08, 3.5 minutes into the bake. The settle step now lasts at least 8 minutes after the canary
+  rolls out (`SETTLE_FLOOR`, #1626), so those minutes are evaluated before the bake starts.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
   whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
