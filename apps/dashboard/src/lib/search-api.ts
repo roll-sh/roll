@@ -766,8 +766,6 @@ export const BODY_MB_STEPS = [1, 10, 50, 100, 200, 500, 1024];
 export const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"] as const;
 export type Method = (typeof METHODS)[number];
 
-export { parseConsole, type ConsoleInput } from "./search-console";
-
 export function formatCount(n: number | null | undefined) {
   if (n == null) return "—";
   if (n < 10_000) return n.toLocaleString("en-US");

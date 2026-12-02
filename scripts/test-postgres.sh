@@ -36,8 +36,9 @@ if [[ $unit_only == 0 ]]; then
     echo "postgres: Docker is not running; start it or pass --unit" >&2
     exit 1
   fi
-  # The compute images, pinned in pg-control's config.
-  for image in $(grep -o 'postgres:[0-9.]*-alpine@sha256:[0-9a-f]*' crates/pg-control/src/config.rs); do
+  # The compute images, pinned in pg-control's config, and the computes' fronts.
+  for image in $(grep -o 'postgres:[0-9.]*-alpine@sha256:[0-9a-f]*' crates/pg-control/src/config.rs) \
+               $(grep -o 'alpine/socat:[0-9.]*@sha256:[0-9a-f]*' crates/pg-control/src/compute.rs); do
     docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image"
   done
   ROLL_E2E=1 cargo test -p pg-control --test e2e -- --test-threads="${ROLL_E2E_THREADS:-4}" ${args[@]+"${args[@]}"}
