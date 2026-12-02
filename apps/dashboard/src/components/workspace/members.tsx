@@ -118,7 +118,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
       )}
 
       <section className={`${panel} overflow-hidden`}>
-        <div className="hidden grid-cols-[minmax(0,1.6fr)_7rem_minmax(0,1fr)_7rem_auto] gap-3 border-b border-line px-4 py-2 text-[11px] uppercase tracking-wide text-subtle md:grid">
+        <div className="hidden grid-cols-[minmax(0,1.6fr)_7rem_minmax(0,1fr)_7rem_auto] gap-3 border-b border-line px-4 py-2 text-[11px] font-medium text-subtle md:grid">
           <span>Person</span>
           <span>Role</span>
           <span>Environments</span>

@@ -1022,13 +1022,16 @@ pub enum SqlAs {
     /// columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
     /// The project's superuser, for the operator's SQL and a grant's that may `admin` the
-    /// endpoint. It's their SQL, so it runs under the database's own `search_path`, which the
-    /// database's owner (a branch's app role, a writer) can set: an unqualified name may then
-    /// resolve to that role's function and run as the superuser (docs/permissions.md).
+    /// endpoint. It's their SQL, so it runs under the database's own settings, which the
+    /// database's owner (a branch's app role, a writer) can set: under its `search_path` an
+    /// unqualified name may resolve to that role's function and run as the superuser, and a
+    /// `role` would make the session that role (docs/permissions.md). A session of roll's own
+    /// resets those settings before it ([`crate::roles::TAKE_BACK`]).
     Owner,
-    /// The project's superuser for roll's own work (app roles, decoys): only the catalog's names
-    /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
-    /// whatever the database's owner set.
+    /// The project's superuser for roll's own work (app roles, decoys, rolld's link SQL): it runs
+    /// as the superuser (checked), only the catalog's names resolve, row-level security never
+    /// filters, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`],
+    /// [`crate::roles::NO_TRIGGERS`]), whatever the database's owner set.
     Internal,
     /// The endpoint's branch's own role (`app_connection_uri`'s), logged in with its password on
     /// the compute, with only the catalog's names in its path to start with: what the branch's
@@ -1114,10 +1117,11 @@ async fn run_sql(
     // connection would. So the take-back runs before it on a session of roll's own, or their DDL
     // (for a `login` trigger, their session; their writes, for a table's trigger or rule) would
     // run the app role's function as the superuser.
-    // That session writes whatever the database's owner set (`default_transaction_read_only`),
-    // and if it fails their SQL doesn't run.
+    // That session runs as the superuser and writes whatever the database's owner set (`role`,
+    // `default_transaction_read_only`: `catalog_only`), resets the settings that would change who
+    // the operator's session runs as or what it sees, and if it fails their SQL doesn't run.
     if as_ == SqlAs::Owner {
-        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only} -c default_transaction_read_only=off'")).await?;
+        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only}'")).await?;
         let took = roll.batch_execute(crate::roles::TAKE_BACK).await;
         close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
         took.map_err(|e| {

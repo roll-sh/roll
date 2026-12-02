@@ -181,6 +181,11 @@ export type Grid = { path: string; environments: string[]; rows: GridRow[]; fold
 export type CompareStatus = "same" | "different" | "only_from" | "only_to" | "hidden";
 export type CompareRow = { key: string; status: CompareStatus; from: number | null; to: number | null };
 export type Compare = { from: string; to: string; path: string; rows: CompareRow[] };
+/** One key a promote would add or change (`what`: `added`, or `changed`, `comment`, `tags`, `link`, `expiry`), by fingerprint (the target's now → the one it would get; null where the caller may not reveal it there).
+ * `per_environment`: why the key probably differs between the two environments by design (the target's own linked credential, a link to the source's resource, a credential's or an address's name); clients leave it unticked. */
+export type PromoteRow = Item & { per_environment?: string };
+/** `POST …/promote` with `dry_run: true`: what it would do, writing nothing. `request`: the target takes changes only through approvals, so promoting opens a change request. A promote never removes a key. */
+export type PromotePlan = { from: string; to: string; path: string; request: boolean; rows: PromoteRow[] };
 export type RequestState = "open" | "approved" | "rejected" | "applied" | "closed" | "stale";
 /** `gates`: the gates (folder, or null for the environment's) the review counts for. */
 export type Review = { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; /** The person behind `by` (their session or own token count as one approver). */ person?: string };
@@ -275,7 +280,12 @@ export type ChangeRequest = {
   environment: string;
   path: string;
   message: string;
+  /** Who opened it, as the audit log names them: an admin's session as its person (`usr_…`), a token as itself. */
   by: string;
+  /** The person it counts as on approvals (a person's own token is them). */
+  author: string;
+  /** The caller opened it: their approval wouldn't count. */
+  yours: boolean;
   at: number;
   state: RequestState;
   items: Item[];

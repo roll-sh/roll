@@ -414,6 +414,13 @@ pub trait Authorizer: Send + Sync + 'static {
             }
         })
     }
+    /// An admin's request with their session, any method ([`roles::decisions::ADMIN_IS_OPERATOR`]):
+    /// no rule decides it, but the operator's guardrails hold it (docs/permissions.md,
+    /// "Guardrails"). One that passes goes on as before: a state-changing one through
+    /// [`Authorizer::witness`], a read straight to `next`.
+    fn handle_admin(&self, req: Request, next: Next) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
+        if safe(req.method()) { Box::pin(next.run(req)) } else { self.witness(req, next, None) }
+    }
 }
 
 /// One of roll accounts' SSO connections (docs/accounts.md, "SSO"), as it is now: what enterprise
@@ -875,6 +882,12 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
             && req.extensions().get::<MatchedPath>().is_some_and(|m| matches!(gate.access(m.as_str()), Access::User(_) | Access::UserOrCredential(_)))
         {
             return a.handle_session(req, next).await;
+        }
+        // An admin acts as the operator, held by the guardrails all the same.
+        if signed_in == Some(true)
+            && let Some(a) = gate.authorizer.get()
+        {
+            return a.handle_admin(req, next).await;
         }
         return gate.answer(witnessed, req, next, None).await;
     }

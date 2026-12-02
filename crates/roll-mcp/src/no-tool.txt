@@ -8,6 +8,7 @@ GET /v1/access/catalog                                                         t
 GET /v1/access/oauth/clients                                                   the dashboard's (the OAuth clients a person registered)
 GET /v1/access/oauth/clients/{id}                                              the dashboard's (one registered OAuth client)
 GET /v1/access/oauth/step-ups/{id}                                             the consent screen's (a step-up its person decides; a client never reads it)
+POST /v1/access/oauth/token                                                    answers a credential (a token's narrower child for a sub-agent: `roll token narrow` or the RFC 8693 exchange; a tool's answer reaches the model's context)
 POST /v1/access/tokens                                                         answers or sets a credential
 DELETE /v1/access/tokens/{id}                                                  a person's call (a token's revoke is the person's; security_checkup names them)
 PATCH /v1/access/tokens/{id}                                                   a person's call (a token's rules)
@@ -258,3 +259,8 @@ GET /v1/mcp/upstreams/{id}/connections                                         t
 DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
 PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name, in whose words and at what action)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)
+POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get                               each pinned prompt is a prompt of its own, <upstream>__<prompt> (prompts/get)
+POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete                          each pinned prompt's arguments complete through completion/complete
+POST /v1/mcp/upstreams/{id}/resources/{resource}/read                          each pinned resource is a resource of its own, roll://upstream/<upstream>/<resource>/… (resources/read)
+PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation                           a person's call (it decides what every agent is offered, and under what name)
+PUT /v1/mcp/upstreams/{id}/resources/{resource}/curation                       a person's call (it decides what every agent is offered, and under what name)

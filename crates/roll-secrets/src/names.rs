@@ -112,6 +112,16 @@ pub fn message(s: &str) -> Result<()> {
     if s.chars().count() <= MESSAGE_MAX { Ok(()) } else { Err(bad(format!("a message is at most {MESSAGE_MAX} characters"))) }
 }
 
+/// Why an admin applies something without its approvals (`bypass`): required, and audited with it.
+pub fn bypass_reason(reason: Option<&str>) -> Result<String> {
+    let r = reason.map(str::trim).unwrap_or_default();
+    if r.is_empty() {
+        return Err(bad("a bypass needs a reason (why this can't wait for an approval): it goes in the audit log"));
+    }
+    message(r)?;
+    Ok(r.to_string())
+}
+
 pub fn tags(t: &[String]) -> Result<()> {
     if t.len() > TAGS_MAX {
         return Err(bad(format!("at most {TAGS_MAX} tags")));
