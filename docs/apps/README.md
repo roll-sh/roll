@@ -5333,7 +5333,7 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   connection; a person who can't sign in any more (disabled, deleted, outside the allowed
   domains) has none. It's looked up again before each session a connection opens and every
   minute while it lasts: a key removed (or its person gone) ends the connections it signed in,
-  and whatever runs in them. Public keys only: no passwords, no keyboard-interactive, no certificates.
+  and whatever runs in them, as do two of those minutes' lookups in a row that fail. Public keys only: no passwords, no keyboard-interactive, no certificates.
 - **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
   (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (read, for anyone
   with a grant: nothing in it is a secret) answers the listener's host, port, key, fingerprint and `known_hosts` line; the

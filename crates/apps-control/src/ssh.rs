@@ -239,15 +239,23 @@ impl Apps {
                         tokio::time::sleep_until(opened + CONNECTION_MAX).await;
                     }
                 };
-                // The key that signed in, looked up again: gone, the connection goes with it.
+                // The key that signed in, looked up again: gone, the connection goes with it; two
+                // lookups in a row that fail (the accounts' database) count as gone too.
                 let removed = async {
+                    let mut failed = 0;
                     loop {
                         tokio::time::sleep(RECHECK).await;
                         let Some(s) = signed.lock().clone() else { continue };
-                        if let Some(keys) = &keys
-                            && s.removed(keys.as_ref()).await
-                        {
-                            return;
+                        let Some(keys) = &keys else { continue };
+                        match s.removed(keys.as_ref()).await {
+                            Some(true) => return "roll: this key was removed from your account",
+                            Some(false) => failed = 0,
+                            None => {
+                                failed += 1;
+                                if failed >= 2 {
+                                    return "roll: this key couldn't be checked again: connect again in a moment";
+                                }
+                            }
                         }
                     }
                 };
@@ -258,8 +266,8 @@ impl Apps {
                     _ = deadline => {
                         let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: time's up".into(), "en".into()).await;
                     }
-                    _ = removed => {
-                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account".into(), "en".into()).await;
+                    why = removed => {
+                        let _ = handle.disconnect(russh::Disconnect::ByApplication, why.into(), "en".into()).await;
                     }
                 }
             });
@@ -451,12 +459,15 @@ struct Signed {
 }
 
 impl Signed {
-    /// Whether the key is no longer this person's (removed, or they can't sign in any more). A
-    /// lookup that fails says nothing either way: not removed.
-    async fn removed(&self, keys: &dyn crate::integrations::SshKeys) -> bool {
+    /// Whether the key is no longer this person's (removed, or they can't sign in any more); none
+    /// when the lookup failed.
+    async fn removed(&self, keys: &dyn crate::integrations::SshKeys) -> Option<bool> {
         match keys.person(&self.fingerprint, false).await {
-            Ok(p) => p.as_deref() != Some(self.person.as_str()),
-            Err(_) => false,
+            Ok(p) => Some(p.as_deref() != Some(self.person.as_str())),
+            Err(e) => {
+                tracing::warn!(error = %e, "apps ssh: a signed-in key's lookup failed");
+                None
+            }
         }
     }
 }
@@ -595,8 +606,8 @@ impl russh::server::Handler for Conn {
             return Ok(());
         };
         // The key is looked up again for every session: one removed since sign-in ends the
-        // connection.
-        if signed.removed(keys.as_ref()).await {
+        // connection. (A lookup that failed is the minute's re-check's to count.)
+        if signed.removed(keys.as_ref()).await == Some(true) {
             reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
             return session.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account", "en");
         }
