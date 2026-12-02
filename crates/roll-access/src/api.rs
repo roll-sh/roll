@@ -40,6 +40,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/{id}/approve", post(approve))
         .route("/v1/access/approvals/{id}/deny", post(deny))
         .route("/v1/access/audit", get(audit))
+        .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))
         .route("/v1/access/alerts", get(alerts))
         .route("/v1/access/feedback", post(feedback))
@@ -1616,6 +1617,21 @@ async fn set_notify(State(a): S, ext: Extensions, Json(v): Json<Value>) -> crate
     Ok(Json(json!({ "chat": chat })))
 }
 
+#[derive(Deserialize)]
+struct DigestsQuery {
+    limit: Option<i64>,
+}
+
+/// `GET /v1/access/audit/digests?limit=`: the audit chain's head, the digest JWKS and the newest
+/// digests (docs/permissions.md, "Tamper evidence"): what `roll mcp audit verify` checks an export
+/// with. The whole log's, so not a person's who isn't an admin.
+async fn audit_digests(State(a): S, ext: Extensions, Query(q): Query<DigestsQuery>) -> crate::Result<Json<Value>> {
+    if let Who::User(_) = who(&a, &ext)? {
+        return Err(Error::NotFound("the audit log's digests are the whole log's, an admin's: there's none of a person's own".into()));
+    }
+    Ok(Json(blocking(a, move |a| a.store.audit_digests(q.limit.unwrap_or(100))).await?))
+}
+
 /// Where the audit log streams to (docs/permissions.md, "Audit sinks").
 async fn sinks(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     operator_only(&a, &ext, "see where the audit log goes")?;
@@ -1790,19 +1806,22 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
         // And what they did themselves, signed in.
         q.mine = Some(user.clone());
     }
-    let mut events = blocking(a.clone(), move |a| a.store.audit_log(&q)).await?;
+    let mut chained = blocking(a.clone(), move |a| a.store.audit_log_chained(&q)).await?;
     if let Some(user) = &me {
-        for e in events.iter_mut().filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
+        for e in chained.iter_mut().map(|r| &mut r.event).filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
             e.ip = None;
         }
     }
+    let events: Vec<crate::store::AuditEvent> = chained.iter().map(|r| r.event.clone()).collect();
     let names = people_named(&a, &events).await;
     if format.as_deref() == Some("csv") {
         let headers = [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"roll-audit.csv\"")];
         return Ok((headers, audit_csv(&events, &names)).into_response());
     }
-    let rows = events.iter().map(|e| {
-        let mut v = json!(e);
+    // An export's rows with their place in the chain (docs/permissions.md, "Tamper evidence"); a
+    // page's without it (an agent reading the log has no use for hashes).
+    let rows = chained.iter().map(|r| {
+        let (e, mut v) = (&r.event, if jsonl { r.to_json() } else { json!(r.event) });
         for (field, id) in [("actor_handle", actor_of(e)), ("resource_handle", e.resource.as_deref())] {
             if let Some(h) = id.and_then(|id| names.get(id)) {
                 v[field] = json!(h);

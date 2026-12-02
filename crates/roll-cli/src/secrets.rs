@@ -5039,7 +5039,7 @@ fn kube_reach(k: &Value) -> String {
 }
 
 /// Unix ms of a time given as RFC 3339 or a date (UTC midnight).
-fn parse_time(t: &str) -> anyhow::Result<i64> {
+pub(crate) fn parse_time(t: &str) -> anyhow::Result<i64> {
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(t) {
         return Ok(at.timestamp_millis());
     }
@@ -5105,7 +5105,7 @@ fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::P
 }
 
 /// A verification's answer, as a line; an error (a failed exit) when the log is broken.
-fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
+pub(crate) fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
     if !json_out {
         let (from, head) = (v["from"].as_i64(), v["head"].as_i64());
         match (from, head) {
