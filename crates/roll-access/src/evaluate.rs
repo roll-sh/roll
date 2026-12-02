@@ -254,7 +254,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 }
                 EnvFrom::None => {}
             }
-            r.index = row.index.and_then(param);
+            r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
             r.filters_itself = row.filters_itself;
             r.filters_index = row.filters_index;
             // Only a path under `…/secrets/{key}`: another route's `{key}` (an encryption key, a
