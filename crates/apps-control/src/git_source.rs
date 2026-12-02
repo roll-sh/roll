@@ -70,7 +70,7 @@ impl crate::Apps {
                 }
                 let subject = message.lines().next().unwrap_or("").chars().take(500).collect::<String>();
                 if env.wait_for_ci {
-                    let _ = self.wait_for_git_ci(&svc, &env.name, &sha, &subject, "git watch").await;
+                    let _ = self.wait_for_git_ci(&svc, &env.name, &sha, &subject, "git watch", None).await;
                     continue;
                 }
                 let body = hold.body(serde_json::json!({ "revision": sha, "message": if subject.is_empty() { format!("new commit on {branch}: {}", &sha[..12]) } else { subject } }));
@@ -125,7 +125,7 @@ impl crate::Apps {
         }
         wanted.sort();
         wanted.dedup();
-        match self.deploy_pushed_tags(&svc.id, svc, url, &wanted, "tag watch").await {
+        match self.deploy_pushed_tags(&svc.id, svc, url, &wanted, "tag watch", None).await {
             Ok((_, deployed, _)) => deployed.into_iter().map(|d| d.id).collect(),
             Err(_) => Vec::new(),
         }

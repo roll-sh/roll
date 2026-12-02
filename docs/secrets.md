@@ -949,6 +949,23 @@ roll secrets unseal                                   # each holder: their share
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
   unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
+  of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
+    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
+    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
+    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
+    Then Vault/OpenBao Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
+    The key shares stay the recovery path whatever wraps the key.
+  - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
+    aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
+    and TLS goes through rustls on that module. What the module can't do is refused, never done
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
+    the clients learn that from the answer.
+  - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
+    each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
+    a packaging choice that changes no format for anyone who doesn't use it.
 
 ## Model
 
@@ -7378,6 +7395,21 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
+
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:

@@ -49,8 +49,29 @@ pub struct CodeSource {
     repos_changed: Arc<Mutex<(HashSet<String>, bool)>>,
 }
 
+/// Name each message's repo for the engine's next pass and nudge it; one that went unheard
+/// (lag) names every repo.
+fn follow<T: Clone + Send + 'static>(
+    mut rx: broadcast::Receiver<T>,
+    repo: fn(&T) -> &String,
+    name: impl Fn(Option<&str>) + Send + 'static,
+    nudge: broadcast::Sender<()>,
+) {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(m) => name(Some(repo(&m))),
+                Err(broadcast::error::RecvError::Lagged(_)) => name(None),
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+            let _ = nudge.send(());
+        }
+    });
+}
+
 impl CodeSource {
-    /// Follow roll code: its `change` and `push` events and its landings nudge the engine and
+    /// Follow roll code: its `change` and `push` events, its landings and branches set without
+    /// either (a GitHub mirror's) nudge the engine and
     /// name their repo for its next pass, which discovers only that repo's projects (the
     /// reconciler reads the database itself, so a dropped event costs one sweep at most,
     /// `engine::Config::discover_every`), and a `work` event of an item done or closed nudges it
@@ -73,20 +94,12 @@ impl CodeSource {
                 _ => repos.1 = true,
             }
         };
-        // Landings (a default branch other repos' services and the baseline follow), as roll
-        // code's store says them: only a nudge here too.
-        let mut landings = code.store.subscribe_all();
-        let (landed, landed_tx) = (name.clone(), nudge.clone());
-        tokio::spawn(async move {
-            loop {
-                match landings.recv().await {
-                    Ok(l) => landed(Some(&l.repo)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => landed(None),
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-                let _ = landed_tx.send(());
-            }
-        });
+        // Landings (a default branch other repos' services and the baseline follow), and branches
+        // set outside a landing with no event of their own (a GitHub mirror's branch, which a
+        // branch preview follows), as roll code's store says them on this node: only a nudge
+        // here too.
+        follow(code.store.subscribe_all(), |l| &l.repo, name.clone(), nudge.clone());
+        follow(code.store.subscribe_refs(), |m| &m.repo, name.clone(), nudge.clone());
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
