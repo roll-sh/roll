@@ -89,7 +89,7 @@ export function TabNav<T extends string>({
   links?: readonly { href: string; label: string }[];
 }) {
   return (
-    <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label={label}>
+    <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label={label}>
       {tabs.map((t) => (
         <button
           key={t.value}

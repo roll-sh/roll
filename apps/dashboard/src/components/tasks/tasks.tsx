@@ -110,7 +110,7 @@ function TasksConsole() {
           )}
         </div>
 
-        <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Tasks sections">
+        <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Tasks sections">
           {TABS.map((t) => (
             <button
               key={t.id}
