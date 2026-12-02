@@ -1,6 +1,6 @@
 import { FileUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type ImportFile, type Link, type ProjectImport, type Service, type Source } from "@/lib/apps-api";
+import { appsApi, type ImportFile, type Link, type ProjectImport, type Run, type Service, type Source } from "@/lib/apps-api";
 import { looksSecret } from "@/lib/secret-names";
 import type { Template } from "@/lib/templates";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -56,6 +56,24 @@ function fromLabel(source: ProjectImport["apps"][string]["source"] | Service["so
   if (source.kind === "image") return `image ${source.image}`;
   if (source.kind === "git") return `${source.url}${source.root ? ` at ${source.root}` : ""}`;
   return "root" in source ? `from ${source.root}` : "uploaded";
+}
+
+/** The file's apps with each leader before those that go live after it (`run.release_after`
+ *  names a service made already, as the API asks), else in the file's order. */
+function inReleaseOrder<A extends { run: Partial<Run> }>(apps: Record<string, A>): [string, A][] {
+  const all = Object.entries(apps);
+  const out: [string, A][] = [];
+  const made = (n: string) => out.some(([m]) => m === n);
+  while (out.length < all.length) {
+    const before = out.length;
+    for (const [n, a] of all) {
+      const leader = a.run.release_after;
+      if (!made(n) && (!leader || made(leader) || !(leader in apps))) out.push([n, a]);
+    }
+    // A cycle (the file's check refuses one): the rest as they come.
+    if (out.length === before) for (const e of all) if (!made(e[0])) out.push(e);
+  }
+  return out;
 }
 
 /** What importing `imp` into a project that has `have` does, in order: databases, then each
@@ -253,7 +271,7 @@ export function ImportPane({ project, spot, onDone, repo, git, template }: { pro
       // Links to other apps wait until every app is made (one may name an app made after it).
       const ids = new Map([...have.services].map(([n, s]) => [n, s.service.id]));
       const later: { id: string; target: string; there?: Link[] }[] = [];
-      for (const [name, a] of Object.entries(imp.apps)) {
+      for (const [name, a] of inReleaseOrder(imp.apps)) {
         const links = a.links.filter((l) => l.kind !== "service").map((l) => ({ kind: l.kind, ref: dbs.get(dbKey(l.kind, l.name))! }));
         const there = have.services.get(name);
         const toApps = a.links.filter((l) => l.kind === "service").map((l) => l.name);

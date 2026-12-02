@@ -747,6 +747,33 @@ whole. The environment's log
   instance may still have it), as Railway's pre-deploy command and Render's do. Its output is in
   the deploy log; a non-zero exit, a timeout (the build timeout) or a cancel fails the deploy, and
   the old one keeps serving. For migrations, which must suit both the old and the new code.
+- **One release across a project's services** (`run.release_after`, `roll apps set
+  --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
+  release phase, Fly's `release_command`, Northflank's release flows): a service names another of
+  its project as its leader, so a worker never goes live on new code before web's migration ran.
+  When one landing or Git push deploys both, the follower's deploy (a push's, made for the same
+  commit in the same environment as one of the leader's) builds as before, then waits at `ready`
+  (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
+  deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
+  live; only then does it switch, through the same compare-and-swap, with the image it built (no
+  second build). Its own pre-deploy runs after the leader's release, unless it's the same command
+  as the leader's, which ran once already: the log says it's skipped. When the leader's deploy
+  fails, is canceled or is replaced by a newer push, or isn't live within `run.release_wait_s`
+  (60–21600, 30 minutes when unset), the follower fails as `held_by_release`: its error and log
+  name the leader's deployment ("the leader never went live" past the wait), and its
+  `deploy.failed` event has `reason: "held_by_release"` and `leader`. Something newer going live
+  in the follower's environment meanwhile passes it over (`superseded`); `…/cancel` cancels one
+  that waits. A follower deploy with no deploy of its leader for that commit (a deploy of the
+  worker alone, a redeploy, a rollback, a push the leader's watch paths skipped) goes live as it
+  always did, and the log says it isn't waiting. The wait is a row in the store (`release_waits`)
+  that the follower's owner reads each few seconds with the leader's deployment, whichever node
+  owns the leader: a restart or a takeover picks it up from the store (`resume_service`), and
+  nothing waits in memory. A landing queues leaders' deploys before their followers'. The leader
+  is named, so settings refuse one that isn't a service of the project, the service itself, or a
+  cycle (`worker` after `web` after `worker`): 400s. A follower's build waiting for its leader
+  has no URL of its own (it would run before the migration). Heroku's `release:` and Fly's
+  `release_command` with several processes import as the web service's pre-deploy and
+  `release_after` on the others. `api.rs::a_worker_goes_live_after_its_leaders_release`.
 - **A preview's teardown command** (`run.teardown`, roll.toml `[app.run] teardown`; Heroku's
   `pr-predestroy`): once before a preview (ephemeral) environment is deleted, whether a person,
   roll previews' adapter or a closed pull request deletes it, in a container of its live
@@ -2708,7 +2735,8 @@ kind = "bucket"            # postgres, redis, bucket, stream, nosql or search
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
-database. An app's build (`[apps.<name>.build]`, Fly's `[build]`: `dockerfile`, `target` a
+database. An app whose `[apps.<name>.run] release_after` names another of the file is made after
+it ("One release across a project's services"); naming itself or a cycle is refused. An app's build (`[apps.<name>.build]`, Fly's `[build]`: `dockerfile`, `target` a
 stage of it, `install`, `build`, `start`, `output` a static build's directory; never an image's) is the service's build settings when
 it's made, and export writes them back; a Compose build's `dockerfile` and `target` come in as
 it. An app's other environments (`[apps.<name>.environments.<env>]`, never
@@ -2835,7 +2863,7 @@ a file" takes it by its name: Render's `render.yaml` (web, private, worker and c
 `keyvalue`/`redis` and `databases` as roll's own, `fromDatabase` as a link, `generateValue` and
 `sync: false` as variables generated or asked for, a `disk` as `run.volume`), `fly.toml` (each
 of its processes a service, its build image, env, internal port, `min_machines_running`, release
-command, VM memory, its `[mounts]` as `run.volume` with the destination and `initial_size`, 1 GB
+command (with several process groups, the others go live after the web one's: `release_after`), VM memory, its `[mounts]` as `run.volume` with the destination and `initial_size`, 1 GB
 when unset), `railway.json` or `railway.toml` (start, pre-deploy, health path, replicas, cron,
 restart policy) and Heroku's `app.json` with its Procfile (a service per process, `release` the
 web one's pre-deploy, Heroku Postgres and Redis as roll's databases linked from every service,
@@ -2864,7 +2892,9 @@ is given the config vars' names only, so no value can reach roll.toml or a note:
   0.5 vCPU, Standard-2X 1024 and 1, Performance-M 2560 and 2, Performance-L 14336 and 8, a Fir
   `dyno-2c-4gb` by its name; over an instance's most, the most and a note; an unknown size, a
   note);
-- `release` (the formation's, else the Procfile's here) is the web service's `run.pre_deploy`;
+- `release` (the formation's, else the Procfile's here) is the web service's `run.pre_deploy`,
+  and every other process type's `run.release_after` is the web service (Heroku runs the release
+  phase once, before any process type moves);
 - Heroku Postgres and Redis are roll's databases linked from every service, one of each kind;
   any other add-on, and a second of a kind, is a note;
 - each custom domain is a note with its `roll domains add <host> -s <web service>`;
@@ -2972,7 +3002,8 @@ macaroon (`FlyV1 fm2_…`, what `fly tokens create` prints) goes as it is in `Au
 other as a bearer token; without one the command says how to get one (`fly tokens create
 readonly`, or `fly auth token`). It reads `/apps/{app}/machines`, `/volumes`, `/certificates`
 (following `next_cursor`) and `/secrets` (names only: Fly never answers a value), and fly.toml
-here for its `[deploy] release_command`, which no machine says. A 404 on the certificates or the
+here for its `[deploy] release_command`, which no machine says (the web service's pre-deploy, and
+every other process group's `run.release_after` the web service). A 404 on the certificates or the
 secrets is a note that they weren't read; any other refusal fails the import.
 `apps_build::imports::fly_app_to_toml` builds what the `fly.toml` importer builds, and is given the
 variables' and the secrets' names only, so no value can reach roll.toml or a note:
@@ -3218,7 +3249,8 @@ To run the other processes:
 - **As a file**: `roll apps import` in a checkout with a Procfile and none of the other files it
   knows prints roll.toml with an `[apps.<process>]` per process. `web` is a web service, every
   other process is a worker with its command as `start`, and `release:` is the web service's
-  `run.pre_deploy` (with no `web:` it's a note: no service runs it). `roll up --all` makes them.
+  `run.pre_deploy` (with no `web:` it's a note: no service runs it) with the others'
+  `run.release_after` the web service, so they go live after its release. `roll up --all` makes them.
   Nothing is left out without a word: two processes whose names come to one name here
   (`worker_1` and `worker-1`) are refused until one is renamed, a line that isn't
   `name: command` is noted by its number, and a Procfile with only `release:` is noted as a web

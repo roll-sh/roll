@@ -165,7 +165,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/volume/backups` | | `Backup[]`, newest first (7 kept) | read |
 | `POST /v1/apps/services/{id}/environments/{env}/volume/backups` | | 201 `Backup` (now) | write |
 | `POST /v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore` | `{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have) | `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile) | delete (it replaces the volume's files); with `from`, reveal on that environment too |
-| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/cancel` | | `Deployment` | deploy* |
+| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/cancel` | | `Deployment`: a queued or running deploy, or one waiting at `ready` for its leader's release (`release.state: "waiting"`), canceled; 409 otherwise | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollout` | `{action: "advance" \| "all" \| "abort", share?: number /* the step the caller saw it held at */ }` | 202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/restart` | | 202 `Environment` | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/cache/purge` | `{ paths?, tags? }` (1–100 absolute paths, any query, a trailing `*` a prefix; 1–100 tags its answers carried, any case; neither: everything) | `{ purged }`: how many kept answers went (on-demand revalidation, "Public traffic"); a Next app's shared cache too (everything emptied, or those tags and the paths' own expired) | deploy* |
@@ -383,6 +383,14 @@ type Run = {
   pre_deploy?: string;      // once per deploy, in a container of the new image with its variables and
                             // the project network (no volume), before the switch: a migration. A
                             // non-zero exit fails the deploy; the old one keeps serving
+  release_after?: string;   // another service of the project (its name) this one goes live after: a push's deploy made
+                            // for the same commit and environment as one of the leader's waits at `ready`
+                            // (`release.state: "waiting"`) until the leader's has passed its pre-deploy and gone live,
+                            // then switches; one whose leader fails, is canceled or replaced, or isn't live within
+                            // `release_wait_s`, fails as `held_by_release`. A pre-deploy command the same as the
+                            // leader's runs only there. No deploy of the leader for that push (a deploy of its own, a
+                            // rollback): it goes live as now. 400: itself, a name the project hasn't, or a cycle
+  release_wait_s?: number;  // how long such a deploy waits, 60–21600 (unset: 1800)
   schedule?: string;        // cron: five fields, in `timezone` (UTC when unset)
   timezone?: string;        // cron: an IANA zone (Europe/Budapest), its daylight saving kept; 400 for an unknown one
   timeout_s?: number;       // cron: a run's limit (default 3600); web: a request's time to its answer's head, 1–3600, then a 504 (unset: 300, Cloud Run's default; upgrades and streams that began are the app's)
@@ -827,7 +835,17 @@ type Deployment = {
   fix?: string;             // how to fix a failure roll knows (the setting and its command), read from the error
   pruned_at?: number;        // pruned (older than the environment keeps): history only, its image gone; a rollback to it is a 409
   vulnerabilities?: ScanSummary; // its image's last scan for known vulnerabilities, once one ran (a builder that scans: one node's Docker)
-  steps?: { step: "build" | "pre_deploy" | "rollout" | "live" | "failed"; at: number }[]; // when each began: on GET …/deploys/{dep} only
+  steps?: { step: "build" | "release_wait" | "pre_deploy" | "rollout" | "live" | "failed"; at: number }[]; // when each began: on GET …/deploys/{dep} only
+  release?: {                // a follower's wait for its leader's release (run.release_after): lists and a single GET
+    leader: string;          // the leader's deployment of the same push
+    leader_service: string;
+    leader_name: string;
+    state: "waiting" | "released" | "held_by_release" | "ended"; // waiting at `ready`; released (queued to go live with its
+                             // build); held_by_release (failed: its error names the leader's deployment, and its
+                             // deploy.failed event has `reason: "held_by_release"` and `leader`); ended (canceled, or
+                             // something newer went live while it waited: `superseded`)
+    until: number;           // when it stops waiting (unix ms)
+  };
   build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
   error: string | null;
   created_at: number;
