@@ -40,9 +40,8 @@ pub fn next_step(cu: f64, up: bool, min: f64, max: f64) -> f64 {
 pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
     for ep in control.store.all_endpoints()? {
         let name = container_name(&ep.id);
-        if control.driver.is_running(&name).await
-            && let Ok(port) = control.driver.port(&name).await
-        {
+        let running = control.driver.is_running(&name).await;
+        if running && let Ok(port) = control.driver.port(&ep.id).await {
             control.store.set_endpoint_state(&ep.id, EndpointState::Running, Some(port))?;
             control.store.open_segment(&ep.id, &ep.project_id, ep.cu)?;
             control.store.touch_endpoint(&ep.id)?;
@@ -52,6 +51,12 @@ pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
                 control.start_receiver(&ep, port, &project.password);
             }
         } else {
+            // Running with no front: started before computes had networks of their own (on the
+            // shared `roll` one). Shut it down cleanly; the next connection starts it isolated.
+            if running {
+                warn!(endpoint = %ep.id, "compute has no front (an older roll's); stopping it");
+                let _ = control.driver.stop(&ep.id).await;
+            }
             control.store.set_endpoint_state(&ep.id, EndpointState::Suspended, None)?;
             control.store.close_segment(&ep.id)?;
         }

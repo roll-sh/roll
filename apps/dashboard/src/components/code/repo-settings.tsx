@@ -1,0 +1,520 @@
+import { GitMerge, MessagesSquare, ScrollText, SlidersHorizontal, Sparkles, Webhook, type LucideIcon } from "lucide-react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandPolicy, type Queue, type Repo, type Visibility } from "@/lib/code-api";
+import { auditLabel, canWrite } from "@/lib/queue";
+import { Picker } from "../agents/ui/picker";
+import { ago, btn, Confirm, Connecting, input, SaveBar } from "../ui";
+import { ReviewSettingsPanel } from "./review-settings";
+import { LearningsPanel, ReviewerPanel } from "./reviewer-settings";
+import { GitHubMark, MirrorDot, Protection, Segmented, Sheet, type Run } from "./shared";
+import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
+
+/**
+ * A repository's settings: a menu of sections on the left and one section's sheets beside it, so
+ * the page is what's being set and not eleven panels in a row. Every section stays mounted (an
+ * unsaved field survives a look at another section); the open one is in the hash
+ * (`#settings/landing`).
+ */
+
+const SECTIONS = [
+  { id: "general", label: "General", icon: SlidersHorizontal, about: "Its name, who can read it and where it's kept." },
+  { id: "landing", label: "Landing", icon: GitMerge, about: "How a change gets onto the default branch." },
+  { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a change before it lands." },
+  { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each change, and what it has learned here." },
+  { id: "hooks", label: "Webhooks & CI", icon: Webhook, about: "The events this repository sends out, and the statuses CI sends in." },
+  { id: "audit", label: "Audit log", icon: ScrollText, about: "Bypasses, pauses, approvals and settings changes, newest first." },
+] as const satisfies readonly { id: string; label: string; icon: LucideIcon; about: string }[];
+
+type Section = (typeof SECTIONS)[number]["id"];
+
+/** Two sheets side by side once the panel is wide, the first the wider. */
+const pair = "grid items-start gap-4 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]";
+
+export function SettingsTab({
+  repo,
+  info,
+  tick,
+  busy,
+  run,
+  onRenamed,
+  onDeleted,
+}: {
+  repo: Repo;
+  info: CodeInfo;
+  tick: number;
+  busy: string | null;
+  run: Run;
+  onRenamed: (fullName: string) => void;
+  onDeleted: () => void;
+}) {
+  const writer = canWrite(info, repo);
+  const sections = SECTIONS.filter((s) => s.id !== "audit" || writer);
+  const [section, setSectionRaw] = useState<Section>("general");
+  useEffect(() => {
+    const h = window.location.hash.slice(1).split("/")[1];
+    // Where the page opened; the menu moves it from here on. (A section the reader can't see falls back to the first.)
+    if (SECTIONS.some((s) => s.id === h)) setSectionRaw(h as Section);
+  }, []);
+  const setSection = (s: Section) => {
+    setSectionRaw(s);
+    window.history.replaceState(null, "", s === "general" ? "#settings" : `#settings/${s}`);
+  };
+  const open = sections.find((s) => s.id === section) ?? sections[0];
+  const shown = (id: Section) => ({ hidden: open.id !== id, className: "space-y-4" });
+
+  return (
+    <div className="grid items-start gap-x-8 gap-y-5 lg:grid-cols-[12rem_minmax(0,1fr)]">
+      <nav aria-label="Settings" className="-mx-1 flex gap-0.5 overflow-x-auto scroll-fade-x px-1 [scrollbar-width:none] lg:sticky lg:top-16 lg:mx-0 lg:flex-col lg:px-0">
+        {sections.map((s) => {
+          const on = s.id === open.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              aria-current={on ? "page" : undefined}
+              onClick={() => setSection(s.id)}
+              className={`flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors duration-150 ${
+                on ? "bg-fg/[0.07] font-medium text-fg" : "text-muted hover:bg-fg/[0.04] hover:text-fg"
+              }`}
+            >
+              <s.icon className={`size-3.5 shrink-0 ${on ? "text-fg" : "text-subtle"}`} />
+              {s.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="min-w-0">
+        <div className="mb-4">
+          <h2 className="text-[17px] font-semibold tracking-[-0.025em]">{open.label}</h2>
+          <p className="mt-0.5 text-[12.5px] text-muted">{open.about}</p>
+        </div>
+
+        <div {...shown("general")}>
+          <div className={pair}>
+            <GeneralSettings repo={repo} busy={busy} run={run} onRenamed={onRenamed} />
+            <div className="min-w-0 space-y-4">
+              <GithubSheet repo={repo} />
+              <DeleteSheet repo={repo} busy={busy} run={run} onDeleted={onDeleted} />
+            </div>
+          </div>
+        </div>
+        <div {...shown("landing")}>
+          <div className={pair}>
+            <LandingSettings repo={repo} busy={busy} run={run} />
+            <QueueSettings repo={repo} tick={tick} />
+          </div>
+        </div>
+        <div {...shown("reviews")}>
+          <ReviewSettingsPanel repo={repo} writer={writer} tick={tick} busy={busy} run={run} />
+        </div>
+        <div {...shown("reviewer")}>
+          <div className={pair}>
+            <ReviewerPanel repo={repo} writer={writer} tick={tick} busy={busy} run={run} />
+            <LearningsPanel repo={repo} writer={writer} tick={tick} busy={busy} run={run} />
+          </div>
+        </div>
+        <div {...shown("hooks")}>
+          <WebhooksPanel repo={repo} writer={writer} busy={busy} run={run} />
+          <CiStatusesPanel repo={repo} />
+        </div>
+        {writer && (
+          <div {...shown("audit")}>
+            <AuditLog repo={repo} tick={tick} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** One setting: what it is and what it does on the left, its control on the right. */
+function Row({ label, hint, htmlFor, children }: { label: string; hint?: ReactNode; htmlFor?: string; children: ReactNode }) {
+  return (
+    <div className="grid gap-x-8 gap-y-2.5 px-5 py-4 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+      <div className="min-w-0">
+        <label htmlFor={htmlFor} className="text-[13px] font-medium">
+          {label}
+        </label>
+        {hint && <p className="mt-0.5 text-[12px] leading-relaxed text-subtle">{hint}</p>}
+      </div>
+      <div className="min-w-0">{children}</div>
+    </div>
+  );
+}
+
+function GeneralSettings({ repo, busy, run, onRenamed }: { repo: Repo; busy: string | null; run: Run; onRenamed: (fullName: string) => void }) {
+  const id = useId();
+  const [name, setName] = useState(repo.name);
+  const [description, setDescription] = useState(repo.description ?? "");
+  const [visibility, setVisibility] = useState<Visibility>(repo.visibility);
+  const valid = validRepoName(name);
+  const dirty = name !== repo.name || description !== (repo.description ?? "") || visibility !== repo.visibility;
+  return (
+    <Sheet title="Details">
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!valid) return;
+          const out = await run("general", () =>
+            codeApi.updateRepo(repo.full_name, {
+              name: name === repo.name ? undefined : name,
+              description,
+              visibility,
+            }),
+          );
+          if (out && out.full_name !== repo.full_name) onRenamed(out.full_name);
+        }}
+      >
+        <div className="divide-y divide-line">
+          <Row
+            label="Name"
+            htmlFor={`${id}-name`}
+            hint={name !== repo.name ? `${repo.owner}/${repo.name} will redirect to the new name.` : "Letters, digits, ., - and _."}
+          >
+            <div className="flex max-w-md items-center rounded-lg border border-line bg-panel transition focus-within:border-line-2">
+              <span className="shrink-0 pl-2.5 font-mono text-[12px] text-subtle">{repo.owner}/</span>
+              <input
+                id={`${id}-name`}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                spellCheck={false}
+                className="min-w-0 flex-1 bg-transparent py-1.5 pr-2.5 font-mono text-[12px] outline-none"
+              />
+            </div>
+            {!valid && <p className="mt-1.5 text-[12px] text-danger">Use 1–100 letters, digits, ., - or _ (not ending in .git).</p>}
+          </Row>
+          <Row label="Description" htmlFor={`${id}-description`} hint="One line, shown on the repository's page and its card.">
+            <input
+              id={`${id}-description`}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="One line about this repository"
+              className={`${input} w-full max-w-2xl`}
+            />
+          </Row>
+          <Row
+            label="Visibility"
+            hint={visibility === "public" ? "Anyone can read it on roll.sh and clone it." : "Readable with a token only."}
+          >
+            <div className="max-w-xs">
+              <Segmented
+                value={visibility}
+                options={[
+                  { label: "public", value: "public" },
+                  { label: "private", value: "private" },
+                ]}
+                onChange={setVisibility}
+              />
+            </div>
+          </Row>
+        </div>
+        <div className="px-5 pb-4">
+          <SaveBar
+            dirty={dirty}
+            invalid={!valid}
+            busy={busy === "general"}
+            onReset={() => {
+              setName(repo.name);
+              setDescription(repo.description ?? "");
+              setVisibility(repo.visibility);
+            }}
+          />
+        </div>
+      </form>
+    </Sheet>
+  );
+}
+
+/** `required_checks` is the old name of `queue`; the server still accepts and may echo it. */
+const policyOf = (p: string): LandPolicy => (p === "post_merge" ? "post_merge" : "queue");
+
+const POLICIES: { value: LandPolicy; title: string; hint: string }[] = [
+  {
+    value: "post_merge",
+    title: "Land when it merges",
+    hint: "A change lands as soon as it merges cleanly. Checks run on the branch after, and a failure opens a work item (or a revert).",
+  },
+  {
+    value: "queue",
+    title: "Merge queue",
+    hint: "Every change is tested in a batch on top of the branch before it lands. A failing change is ejected.",
+  },
+];
+
+function LandingSettings({ repo, busy, run }: { repo: Repo; busy: string | null; run: Run }) {
+  const [policy, setPolicy] = useState<LandPolicy>(policyOf(repo.land_policy));
+  const [parsed, setChecks] = useState<string[]>(repo.required_checks);
+  const reported = useReportedChecks(repo.full_name, repo.default_branch);
+  const dirty = policy !== policyOf(repo.land_policy) || parsed.join(",") !== repo.required_checks.join(",");
+  return (
+    <Sheet title="Policy">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          run("settings", () => codeApi.updateRepo(repo.full_name, { land_policy: policy, required_checks: parsed }));
+        }}
+      >
+        <div className="divide-y divide-line">
+          <div role="radiogroup" aria-label="Policy" className="grid gap-2.5 px-5 py-4 sm:grid-cols-2">
+            {POLICIES.map((p) => {
+              const on = p.value === policy;
+              return (
+                <button
+                  key={p.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  onClick={() => setPolicy(p.value)}
+                  className={`rounded-lg border p-3.5 text-left transition-colors duration-150 ${
+                    on ? "border-line-3 bg-raised" : "border-line hover:bg-fg/[0.03]"
+                  }`}
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-medium">
+                    <span className={`grid size-3.5 shrink-0 place-items-center rounded-full border ${on ? "border-accent" : "border-line-3"}`}>
+                      {on && <span className="size-1.5 rounded-full bg-accent" />}
+                    </span>
+                    {p.title}
+                  </span>
+                  <span className="mt-1.5 block text-[12px] leading-relaxed text-subtle">{p.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+          <Row
+            label="Required checks"
+            hint={
+              policy === "post_merge"
+                ? "Only a merge queue waits for checks."
+                : "A change must pass these before it's queued: roll.toml checks, or any reported over the API."
+            }
+          >
+            <div className="max-w-md">
+              <Picker
+                label="Required checks"
+                multiple
+                value={parsed}
+                onChange={setChecks}
+                options={reported.map((c) => ({ id: c, label: c, hint: `reported on ${repo.default_branch}` }))}
+                custom
+                mono
+                disabled={policy === "post_merge"}
+                placeholder="test, lint"
+              />
+            </div>
+          </Row>
+        </div>
+        <div className="px-5 pb-4">
+          <SaveBar
+            dirty={dirty}
+            busy={busy === "settings"}
+            onReset={() => {
+              setPolicy(policyOf(repo.land_policy));
+              setChecks(repo.required_checks);
+            }}
+          />
+        </div>
+      </form>
+    </Sheet>
+  );
+}
+
+/** A read-only list of names and values. */
+function Facts({ rows, mono = false }: { rows: [string, ReactNode][]; mono?: boolean }) {
+  return (
+    <dl className="divide-y divide-line text-[12.5px]">
+      {rows.map(([k, v]) => (
+        <div key={k} className="flex items-center justify-between gap-6 px-5 py-2.5">
+          <dt className={`shrink-0 text-subtle ${mono ? "font-mono text-[12px]" : ""}`}>{k}</dt>
+          <dd className={`min-w-0 truncate text-right ${mono ? "font-mono text-[12px]" : ""}`}>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** The `[queue]` and `[main]` tables of roll.toml on the default branch, read-only. */
+function QueueSettings({ repo, tick }: { repo: Repo; tick: number }) {
+  const [queue, setQueue] = useState<Queue | null>(null);
+  useEffect(() => {
+    let alive = true;
+    codeApi.queue(repo.full_name).then(
+      (q) => alive && setQueue(q),
+      () => alive && setQueue(null),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo.full_name, tick]);
+
+  const st = queue?.settings;
+  const rows: [string, string][] = st
+    ? [
+        ["[queue] checks", st.checks ? st.checks.join(", ") || "none" : "every [checks.*]"],
+        ["[queue] batch_size", String(st.batch_size)],
+        ["[queue] timeout", `${st.timeout_s}s`],
+        ["[queue] require_change_checks", String(st.require_change_checks)],
+        ["change checks", st.change_checks.join(", ") || "none"],
+        ["[main] auto_revert", String(st.auto_revert)],
+      ]
+    : [];
+  return (
+    <Sheet
+      title="roll.toml"
+      hint="Read from the default branch, never from the change being landed, so a change can't loosen its own rules."
+      aside={<span className="shrink-0 rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11px] text-muted">{repo.default_branch}</span>}
+    >
+      {st?.error && (
+        <p className="mx-5 mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] leading-relaxed break-words text-danger">
+          Couldn&apos;t read it, so the defaults apply: {st.error}
+        </p>
+      )}
+      {st ? (
+        <div className={st.error ? "mt-4 border-t border-line" : ""}>
+          <Facts rows={rows} mono />
+        </div>
+      ) : (
+        <div className="px-5 py-4">
+          <Connecting shape="lines" rows={2} label="Reading roll.toml…" />
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function GithubSheet({ repo }: { repo: Repo }) {
+  const gh = repo.github;
+  if (!gh) {
+    return (
+      <Sheet title="GitHub">
+        <p className="px-5 py-4 text-[12.5px] leading-relaxed text-muted">
+          Kept on roll, not connected to GitHub. Clone it from <span className="font-mono text-[12px] break-all text-fg">{repo.clone_url}</span>.
+        </p>
+      </Sheet>
+    );
+  }
+  return (
+    <Sheet title="GitHub">
+      <Facts
+        rows={[
+          [
+            "Repository",
+            <a key="r" href={gh.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-accent hover:underline">
+              <GitHubMark className="size-3.5" /> {gh.owner}/{gh.repo}
+            </a>,
+          ],
+          ["Installation", <span key="i" className="font-mono text-[12px]">{gh.installation_id}</span>],
+          [repo.default_branch, <Protection key="p" value={gh.default_branch_protected} />],
+          [
+            "Mirror",
+            <span key="m" className="inline-flex items-center gap-1.5">
+              <MirrorDot state={gh.mirror.state} />
+              {gh.mirror.state === "ok" ? "in sync" : gh.mirror.state}
+              {gh.mirror.last_push_at && <span className="text-subtle">· pushed {ago(gh.mirror.last_push_at)}</span>}
+            </span>,
+          ],
+        ]}
+      />
+      {gh.mirror.error && <p className="border-t border-line px-5 py-3 text-[12px] text-danger">{gh.mirror.error}</p>}
+      {gh.default_branch_protected !== true && (
+        <p className="border-t border-line px-5 py-3 text-[12px] leading-relaxed text-muted">
+          roll is the landing authority for this repository and mirrors to GitHub in batches. Protect{" "}
+          <span className="font-mono">{repo.default_branch}</span> on GitHub so only the roll App can push — direct pushes are
+          ingested, but they race the lander and can make a mirror push fail.
+        </p>
+      )}
+    </Sheet>
+  );
+}
+
+function DeleteSheet({ repo, busy, run, onDeleted }: { repo: Repo; busy: string | null; run: Run; onDeleted: () => void }) {
+  const [deleting, setDeleting] = useState(false);
+  return (
+    <Sheet title="Delete repository">
+      <div className="px-5 py-4">
+        {deleting ? (
+          <Confirm
+            word={repo.name}
+            action="Delete repository"
+            busy={busy === "delete"}
+            onCancel={() => setDeleting(false)}
+            onConfirm={async () => {
+              const ok = await run("delete", () => codeApi.deleteRepo(repo.full_name));
+              if (ok !== undefined) onDeleted();
+            }}
+          >
+            Deletes <span className="font-mono text-fg">{repo.name}</span>, its history, changes, work items and previews from
+            roll.{repo.github ? " The GitHub repository is left as it is." : " This can't be undone."}
+          </Confirm>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="min-w-0 text-[12.5px] leading-relaxed text-muted">
+              Its history, changes, work items and previews go with it.{repo.github ? " The GitHub repository stays." : ""}
+            </p>
+            <button onClick={() => setDeleting(true)} className={`${btn} shrink-0 hover:border-danger/50 hover:text-danger`}>
+              Delete repository
+            </button>
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** Bypasses, pauses and run approvals: who did what, newest first. Writers only. */
+function AuditLog({ repo, tick }: { repo: Repo; tick: number }) {
+  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    codeApi.audit(repo.full_name).then(
+      (a) => alive && (setEntries(a), setError(null)),
+      (e) => alive && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo.full_name, tick]);
+
+  return (
+    <Sheet title="Audit log" aside={entries && entries.length > 0 && <span className="font-mono text-[11px] text-subtle">{entries.length}</span>}>
+      {error ? (
+        <p className="px-5 py-4 text-[12px] text-danger">{error}</p>
+      ) : !entries ? (
+        <div className="px-5 py-4 text-[12px] text-subtle">
+          <Connecting shape="lines" rows={2} label="Loading…" />
+        </div>
+      ) : entries.length === 0 ? (
+        <p className="px-5 py-6 text-[12.5px] text-subtle">Nothing yet. A bypass, a paused queue, a run approval or a settings change shows here.</p>
+      ) : (
+        <ul className="max-h-[36rem] divide-y divide-line overflow-y-auto">
+          {entries.map((a) => (
+            <li key={a.id} className="flex items-center gap-3 px-5 py-2.5 text-[13px]">
+              <span className="min-w-0 flex-1 truncate">
+                <span className="font-mono text-[12px]">{a.actor}</span> <span className="text-muted">{auditLabel(a.action)}</span>
+                {typeof a.detail.change === "string" && <span className="font-mono text-[11px] text-subtle"> · {a.detail.change}</span>}
+              </span>
+              <span className="shrink-0 text-[11px] text-subtle">{ago(a.at)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Sheet>
+  );
+}
+
+/** The checks the branch's head reported (statuses), to pick required ones from; none when that fails. */
+function useReportedChecks(repo: string, branch: string): string[] {
+  const [checks, setChecks] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    codeApi.statuses(repo, branch).then(
+      (c) => live && setChecks([...new Set(c.statuses.map((s) => s.context))].sort()),
+      () => live && setChecks([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [repo, branch]);
+  return checks;
+}

@@ -21,11 +21,11 @@ const entryIcon = (e: TreeEntry) =>
   );
 
 /** Read-only tree and file browser at any ref or changeset, straight from the read API. */
-export function CodeBrowser({ repo }: { repo: Repo }) {
+export function CodeBrowser({ repo, at }: { repo: Repo; /** Where it opens: a folder, or a file in it. */ at?: { dir: string; file: string | null } }) {
   const [refs, setRefs] = useState<Ref[]>([]);
   const [rev, setRev] = useState(repo.default_branch);
-  const [dir, setDir] = useState("");
-  const [file, setFile] = useState<string | null>(null);
+  const [dir, setDir] = useState(at?.dir ?? "");
+  const [file, setFile] = useState<string | null>(at?.file ?? null);
   const [tree, setTree] = useState<Tree | null>(null);
   const [error, setError] = useState<string | null>(null);
 

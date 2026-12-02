@@ -36,7 +36,10 @@ export interface Branch {
   parent_id: string | null;
   created_at: number;
   endpoint: Endpoint | null;
+  /** As the project's superuser; where it doesn't sign in from outside (`tenant_superuser` false), only where the endpoint is. */
   connection_uri: string | null;
+  /** As the branch's own role, once it has one (`appRole` makes it). */
+  app_connection_uri: string | null;
   storage_bytes: number | null;
 }
 
@@ -47,6 +50,8 @@ export interface Project {
   region: string;
   created_at: number;
   branches: Branch[];
+  /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role. */
+  tenant_superuser: boolean;
 }
 
 export interface Usage {
@@ -95,6 +100,8 @@ export interface QueryOutput {
   took_ms: number;
   /** What roll did to the database before the SQL ran (an event trigger it disabled); absent when nothing. */
   notices?: string[];
+  /** The role it ran as where tenants never hold the superuser (roll's hosted fleet: the branch's own); absent for the superuser. */
+  ran_as?: string;
 }
 
 /** Headers for a product's API: the operator token, plus a JSON content type when there's a body. */
@@ -200,11 +207,14 @@ export const api = {
   health: () => call<Health>("GET", "/v1/health"),
   projects: () => call<Project[]>("GET", "/v1/projects"),
   createProject: (name: string, pg_version?: number) =>
-    call<Project & { password: string }>("POST", "/v1/projects", { name, pg_version }),
+    call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }),
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
   createBranch: (project: string, name: string, parent?: string) =>
     call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),
   deleteBranch: (project: string, branch: string) => call<null>("DELETE", `/v1/projects/${project}/branches/${branch}`),
+  /** Give a branch its own role (idempotent): its `app_connection_uri`. */
+  appRole: (project: string, branch: string) =>
+    call<{ app_connection_uri: string }>("POST", `/v1/projects/${project}/branches/${branch}/app-role`, {}),
   start: (endpoint: string) => call<{ took_ms: number }>("POST", `/v1/endpoints/${endpoint}/start`),
   suspend: (endpoint: string) => call<Endpoint>("POST", `/v1/endpoints/${endpoint}/suspend`),
   updateEndpoint: (endpoint: string, body: { min_cu?: number; max_cu?: number; suspend_timeout_s?: number }) =>

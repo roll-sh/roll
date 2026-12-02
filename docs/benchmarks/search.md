@@ -70,6 +70,266 @@ over rounds with the min–max spread; trust a difference only where the spreads
   request (sum of the process's threads' `schedstat` run time) of two binaries loaded with the
   same data and measured interleaved.
 
+## Size ceiling (2026-12-02)
+
+How big can one cluster get on one roll node before something breaks or degrades badly? A
+cluster lives on one node (the holder of its lease, docs/search/architecture.md "On the fleet"),
+and so do all its shards. This section measures one shard as it grows under sustained bulk
+indexing. It uses short runs at 1, 2, 4 and 8 GiB, and extrapolates the larger sizes from those
+curves (it doesn't load one huge index).
+
+### The answer
+
+- **Nothing broke at the largest size measured.** One shard took 65.9M log documents (9.71 GiB
+  stored) in 17 minutes on 4 cores. It indexed 40,000–100,000 documents a second, depending on
+  other tenants' load, and 64,600 a second on average. No bulk failed and nothing was refused with
+  a 429. `_count` equalled the acknowledged documents (65,945,000), and anonymous memory peaked at
+  1.8 GiB.
+- **Merging degrades first.** A persistent shard merges with one thread. At full indexing speed,
+  segments pile up at about 4 a second: 592 at 1 GiB, 2,100 at 4 GiB and 4,406 at 9.7 GiB. Every
+  query that walks the segments slows down with them. A top-10 match took 3.4 ms on a merged 4 GiB
+  index, 123 ms with 2,100 segments, and 383 ms with 4,406. At a steady 20,000 documents a second,
+  the one thread kept up (11–91 segments). A build with 4 merge threads kept up at full speed
+  (21–172 segments up to 4 GiB). It spent more CPU a document on merges (84–105 µs, against
+  60–72), so its peak indexing rate was 15–30% lower. That build is an experiment and isn't
+  shipped (follow-up 1).
+- **Aggregations over every document grow linearly with the documents.** A `terms` or
+  `date_histogram` over the whole shard costs 20–50 ns a document on one core, whatever the
+  segment count. That is 0.25 s at 7M documents, 0.6–1.0 s at 28M and 2–2.6 s at 66M. On these
+  documents, a 50 GB shard (about 340M) would take 7–17 s per full-range panel. That is the
+  practical limit for a dashboard over one shard.
+- **A takeover or a replaced node waits for the whole shard.** With the local cache empty, the
+  first query came after downloading every segment: 0.8 s at 1 GiB, 2–5 s at 4 GiB, and 24 s at
+  9.7 GiB with 4,406 segments. The object store was a directory on the same disk, so these are
+  lower bounds: S3 is slower per byte and per object. A restart that keeps the local cache
+  answered in 45–256 ms on merged indices, and in 1.8–6.5 s with 4,406 segments to open.
+- **Memory doesn't limit the size.** Segments are memory-mapped files, so the page cache holds
+  them and they aren't part of the process's heap. A shard being written held 0.85–1.85 GiB of
+  anonymous memory at every size: indexing buffers and merges. What a loaded shard keeps on its
+  heap for its segments was 3.5 MB at 1 GiB and 18 MB at 4 GiB with 11–172 segments, and 416 MB
+  with 4,406 segments.
+- **The WAL stays bounded.** A shard commits once it holds 64 MiB in memory or once its log is
+  60 s old, so the WAL never holds more than about a minute of writes: 150–606 MiB at its peak in
+  these runs. Crash recovery replays at most that.
+
+### Compared with Elasticsearch's shard sizing
+
+Elasticsearch and OpenSearch publish shard-size guidance:
+
+- 10–50 GB per shard;
+- under 200M documents per shard;
+- historically about 20 shards per GB of JVM heap (Elasticsearch 8 replaced this with per-field
+  heap costs).
+
+roll has no heap rule. The limits that apply instead:
+
+| limit | Elasticsearch / OpenSearch | roll, as measured |
+| --- | --- | --- |
+| shard size | 10–50 GB | measured to 9.7 GiB; nothing broke |
+| what bounds a shard | heap, recovery time | full-range aggregation time (20–50 ns a document per shard), takeover download time, and with today's single merge thread, the indexing rate |
+| memory | ~20 shards per GB of heap (older guidance) | 0.85–1.85 GiB while a shard is written; 3.5–18 MB of heap per merged GiB at rest; segments live in the page cache |
+| sustained indexing | per node | one shard, 4 cores: 40,000–100,000 docs/s unthrottled, 60–72 µs of CPU a document including merges (84–105 µs with 4 merge threads); one merge thread keeps up at 20,000 docs/s, not at 40,000+ |
+
+**The recommendation that follows:**
+
+- Keep a shard under about 10 GiB (about 65M log documents like these). Use more shards beyond
+  that: a search runs its shards in parallel.
+- Keep each shard under about 20,000 documents a second of sustained indexing until merges run in
+  parallel (follow-up 1).
+- For a dashboard budget of a second, plan about 30M documents per shard for full-range
+  aggregations.
+
+These numbers come from one shard on a 4-core cgroup. Several shards and several tenants on one
+node aren't measured yet.
+
+### Method
+
+`scripts/bench-search-size.sh` (harness `scripts/bench-search-size.py`):
+
+- **Server.** A release `search-dev` (`53d7e33019`) with `--data-dir`, so objects go to
+  `<data>/objects`, a directory on the same disk. It runs in a `systemd-run --user` unit with an
+  8 GiB memory limit, pinned to CPUs 14-17,32-35 (4 cores / 8 hardware threads, as in the rest of
+  this page). The harness reads the unit's own cgroup (`memory.stat` anon and file, `cpu.stat`).
+- **Clients.** 8 bulk clients pinned to CPUs 10-13,28-31, each sending 5,000-document `_bulk`
+  requests (`create`, auto ids).
+- **Documents.** `scripts/bench-search-ecs.py`'s access log, about 450 bytes of JSON each, with
+  real-time timestamps, generated as they're sent. The index has one shard, no replica, the
+  strict ECS mapping and default settings (refresh 1 s, request durability).
+- **Every 5 s.** The harness records acknowledged documents, `_stats` (store, segments, merges,
+  translog), the server's memory, the server's CPU, and the *foreign cores*: busy time on the
+  server's 8 CPUs that wasn't the server.
+- **The probe.** One query a second from the mix below runs throughout, so latency is also known
+  while indexing runs.
+- **Checkpoints.** When the store passes 1, 2, 4 and 8 GiB, indexing pauses. The mix runs for 10 s
+  at 1 client and 10 s at 8 clients (`request_cache=false`), then indexing resumes.
+- **At the end.** Cold starts: (a) two restarts on the same data directory, and (b) two starts
+  with the local cache deleted. Each times the first and second query from the port opening.
+  Then a *quiet* bench, which waits until no merge runs: a checkpoint's bench shares the CPUs
+  with the merges that indexing left running.
+- **The query mix.**
+  - `text_match`: a top-10 `match` on `message`;
+  - `filter_count`: two term filters with `track_total_hits` (about 0.08% of documents match);
+  - `discover_60s`: the last 60 s sorted by `@timestamp` desc, 50 hits;
+  - `agg_terms_all`: two `terms` over every document;
+  - `agg_histo_all`: a 1-minute `date_histogram` with an `avg` over every document;
+  - `agg_recent_5m`: a 10 s histogram with `terms` over the last 5 minutes. Because the data
+    is minutes old, that is most of the index.
+
+Three runs, one per configuration (the host was shared throughout, load 20–100):
+
+| run | build | indexing | ran | size | load (1 min) | foreign cores on the server's 8 CPUs |
+| --- | --- | --- | --- | --- | --- | --- |
+| run1 | as shipped (1 merge thread) | as fast as it takes | 1,021 s | 65.9M docs, 9.71 GiB | 42–94 | 0.3–5.4 |
+| run2b | experiment: 4 merge threads (`ROLL_EXP_MERGE_THREADS`, not in `main`) | as fast as it takes | 535 s | 28.4M docs, 4.0 GiB | 44–76 | 0–4.3 |
+| run3 | as shipped | 20,000 docs/s | 361 s | 7.2M docs, 1.02 GiB | 20–77 | 1.3–6.1 |
+
+Checks on every number:
+
+- Every bulk and query returned 200. `_count` matched the acknowledged documents in every run,
+  and the `terms` aggregation's buckets summed to the document count.
+- **Limiter.** Indexing was CPU-bound. The server used 3–7.8 of its 8 threads, and the rate
+  followed the foreign cores (100,000+ a second at under 1 foreign core, about 40,000 at 5).
+  The clients weren't the limit: their generator does about 55,000 documents a second per
+  process.
+- **Repeats.** One run per configuration, so read the indexing rates as ranges with their load.
+  The segment-count effect is 25–100×, far outside that noise.
+
+### Growth (run1: as shipped, unthrottled)
+
+| indexing s | docs | store | docs/s (last ~60 s) | segments | anon memory | foreign cores | load |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 66 | 3.0M | 0.44 GiB | 45,082 | 157 | 694 MiB | 3.5 | 65 |
+| 188 | 11.6M | 1.70 GiB | 85,000 | 728 | 1,137 MiB | 0.5 | 73 |
+| 309 | 21.4M | 3.16 GiB | 63,197 | 1,414 | 993 MiB | 4.1 | 59 |
+| 431 | 29.3M | 4.31 GiB | 67,049 | 2,034 | 1,074 MiB | 2.7 | 73 |
+| 553 | 39.3M | 5.79 GiB | 82,705 | 2,974 | 1,415 MiB | 0.9 | 53 |
+| 675 | 49.2M | 7.25 GiB | 71,148 | 3,589 | 1,362 MiB | 4.1 | 54 |
+| 798 | 56.2M | 8.26 GiB | 57,097 | 4,082 | 1,245 MiB | 4.9 | 77 |
+| 922 | 61.5M | 9.05 GiB | 40,164 | 4,207 | 1,282 MiB | 5.4 | 94 |
+| 1,021 | 65.9M | 9.71 GiB | 49,167 | 4,406 | 1,469 MiB | 3.1 | 82 |
+
+- **Stored size.** 150–158 bytes a document (about a third of the JSON), the same in every run.
+- **Bulk latency.** A 5,000-document bulk took 0.3–0.85 s at p50 per 2-minute window, and at most
+  1.46 s at p99. It didn't grow with the index; it followed the foreign load.
+- **run2b** (4 merge threads) indexed at 35,000–70,000 a second per minute, under similar foreign
+  load (0–4.3 cores). Its 5-second peaks at no foreign load were 75,000–93,000, where run1's
+  reached 113,000–122,000 at under half a core. It kept 21–52 segments to 2.5 GiB and 102–172 at
+  3–4 GiB, with 3–4 merges running.
+- **run3** (20,000 docs/s) stayed between 11 and 91 segments.
+
+### Queries by size
+
+p50 at 1 client, in ms; the last row is the whole mix's throughput at 8 clients.
+
+| query | 1 GiB, 7.2M, 15 segments (run3, quiet) | 4 GiB, 28.4M, 27 segments (run2b, quiet) | 1 GiB, 7.1M, 592 segments (run1¹) | 4 GiB, 27.4M, 2,100 segments (run1¹) | 9.7 GiB, 65.9M, 4,413 segments (run1¹) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `text_match` | 2.4 | 3.4 | 46.6 | 123 | 383 |
+| `filter_count` | 3.3 | 9.9 | 20.4 | 76 | 194 |
+| `discover_60s` | 2.5 | -² | 4.8 | 8.7 | 31.6 |
+| `agg_terms_all` | 245 | 583 | 207 | 850 | 2,003 |
+| `agg_histo_all` | 362 | 1,040 | 298 | 1,340 | 2,624 |
+| mix at 8 clients | 29.5 q/s | 6.6 q/s | 21.1 q/s | 7.9 q/s | 4.9 q/s |
+
+¹ run1's checkpoints ran with one merge still going (1 of the 8 threads) and 2.7–4.8 foreign
+cores; run1's segments never merged down, so those columns are what its users would see.
+² The quiet bench ran minutes after the last write, so the 60 s window held 4 documents: no
+number.
+
+- **Selective queries at a stated latency.** At 8 clients on the merged indices, `text_match`,
+  `filter_count` and `discover_60s` stayed at a p50 of 1–20 ms and a p99 of 10–40 ms. The mix's
+  throughput is set by the full-range aggregations: at 8 clients they took 0.37–0.59 s at p50 at
+  1 GiB, and 1.3–2.8 s at 4 GiB.
+- **While indexing.** The probe saw much slower answers, because searches share the CPUs with
+  indexing. At full speed (run1, run2b), even `text_match` took 0.3–0.6 s at p50 up to 8 GiB, and
+  1.4 s past it with run1's backlog of segments.
+  At 20,000 docs/s (run3) it took 91 ms at p50, where the same index answered in 2.4 ms with
+  nothing writing (follow-up 2).
+
+### Cold start at size
+
+First and second query after the port opens; two starts each.
+
+| index | segments | (a) restart, local cache kept: first | second | (b) local cache empty, all from the object store: first | second |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.02 GiB, 7.2M (run3) | 15 | 45 / 57 ms | 3.4 ms | 741 / 842 ms | 3–4 ms |
+| 3.98 GiB, 28.4M (run2b) | 27–44 | 256 / 56 ms | 3–4 ms | 1,950 / 5,046 ms | 3–4 ms |
+| 9.71 GiB, 65.9M (run1) | 4,406 | 6,518 / 1,833 ms | 322–338 ms | 23,483 / 24,743 ms | 294–319 ms |
+
+- **Merged indices.** (b) costs 0.5–1.25 s a GiB from a local directory: on S3, a 10 GiB shard
+  would take tens of seconds, and a 50 GiB one minutes. "Cold start at size" (item 16) explains
+  why: a shard waits for every segment before it opens.
+- **Many segments.** With 4,406 segments it costs 2.4 s a GiB, and opening them costs seconds even
+  from the local cache.
+- **Restarts.** (a)'s restarts likely still had the segments in the page cache.
+
+### Disk and object storage
+
+- **Local disk.** It must hold the whole loaded shard: the cache never evicts a file a reader maps,
+  so `--search-cache-bytes` (10 GiB) isn't a cap on a loaded index. Merged-away segments stay
+  cached up to that budget: run2b's cache directory was 10.65 GiB for a 4 GiB index.
+- **Object storage.** It holds the live segments, merged-away segments until garbage collection
+  takes them, and the WAL inside the history window:
+  - after run1's 19 minutes: 20 GB of segment objects (9,626, of which 4,406 were live) and
+    5.1 GB of WAL for a 9.71 GiB index;
+  - `search-dev` runs no garbage collection. On rolld, garbage collection runs hourly with an
+    hour's grace, so a shard under sustained indexing keeps 1–2 hours of merge output in object
+    storage beside its live size.
+
+### What limits each, in short
+
+| measure | what limits it | evidence |
+| --- | --- | --- |
+| largest index | nothing reached at 9.7 GiB; by extrapolation, aggregation latency and takeover time, not memory | anon flat at 0.85–1.85 GiB; aggregations linear; download time linear |
+| documents and stored bytes | 150–158 B a document; local disk must hold the loaded shard | run1–3 |
+| sustained indexing | CPU (60–72 µs a document with merges); beyond ~20,000 docs/s per shard, the single merge thread falls behind | run1 vs run2b vs run3 |
+| queries at a latency | segment count while merges lag; full-range aggregations at 20–50 ns a document | the queries table |
+| memory | not a limit at these sizes | 8 GiB cgroup never neared on anon |
+| the WAL | not a limit: at most ~60 s of writes | peaks of 150–606 MiB |
+| object-storage round trips | cold start and takeover: one download per segment before the first query | 0.8 s at 1 GiB to 24 s at 9.7 GiB from a local directory |
+| heap breakers | not reached by this mix (aggregations of low cardinality); see follow-up 3 for containers | no 429 in any run |
+| cold start | bytes and segment count | the cold start table |
+
+### Follow-ups found
+
+1. **Persistent shards merge on one thread.** `search-server/src/persist/mod.rs`'s
+   `shard_config` sets `merge_threads: 1`. The shard's own default is `(cores / 2).clamp(1, 4)`,
+   Elasticsearch's default, and `index.merge.scheduler.max_thread_count` isn't read. With 4
+   threads, segments stayed at 21–172 at full speed instead of 2,100 at 4 GiB, for about 40%
+   more CPU a document. It's a one-line change, but on a fleet merges are CPU a tenant doesn't
+   pay for per request, so it needs a fairness decision: a node-wide merge pool, or threads sized
+   to a cluster's plan. Not in this PR.
+2. **Searches wait behind indexing on a busy node.** Elasticsearch gives searches and writes
+   separate thread pools. On roll, while a shard indexed at full speed, a top-10 match took
+   0.3–0.6 s, and 91 ms at 20,000 docs/s, against 2.4 ms with nothing writing.
+3. **`search-dev`'s memory budget ignores the cgroup.** The breakers' node budget is half of
+   `/proc/meminfo`'s total, not the container's limit, so in an 8 GiB container they believe they
+   have 62 GiB. rolld has `--search-memory-mb`; reading `memory.max` would make the default safe
+   in containers.
+4. **Still to measure:**
+   - the cold start on S3 at 4–10 GiB;
+   - several shards and several tenants on one node (`FairScheduler` hands out turns per request,
+     not CPU);
+   - the indexing rate at which one merge thread stops keeping up (between 20,000 and 40,000
+     docs/s here);
+   - a high-cardinality aggregation against the request breaker;
+   - Elasticsearch at the same sizes.
+
+### Rerun
+
+```sh
+cargo build --release -p search-server --bin search-dev
+# 60 GB free plus MAX_DATA_GIB are needed; the data directory is deleted at the end.
+CAP_S=1020 MAX_DATA_GIB=30 scripts/bench-search-size.sh target/release/search-dev ~/size-ceiling
+# a paced run: RATE=20000 CHECKPOINTS_GIB=1; on a shared host: LOCKS="<lane lock files>"
+```
+
+The run writes `<work dir>/out/<RUN>/`:
+
+- `samples.jsonl`: every sample, probe, checkpoint and bench;
+- `bulk-*.log`: every bulk's latency;
+- `coldstart.jsonl`;
+- `summary.md`: the tables above (`bench-search-size.py summary <out>`).
+
 ## Round 13: nested and http_logs rerun, nested date histograms from the points tree (2026-11-19)
 
 The Rally losses left in `docs/search/README.md` (Next, the Rally item) were on two tracks:

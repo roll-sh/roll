@@ -454,8 +454,8 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     let c = Cluster::in_memory("pit-rs").await;
     for (m, u, b) in [
         ("PUT", "/p", r#"{"mappings":{"properties":{"team":{"type":"keyword"},"secret":{"type":"keyword"}}}}"#),
-        ("PUT", "/p/_doc/1?refresh=true", r#"{"team":"red","secret":"s1"}"#),
-        ("PUT", "/p/_doc/2?refresh=true", r#"{"team":"blue","secret":"s2"}"#),
+        ("PUT", "/p/_doc/1?refresh=true", r#"{"team":"red","secret":"secret-one"}"#),
+        ("PUT", "/p/_doc/2?refresh=true", r#"{"team":"blue","secret":"secret-two"}"#),
         ("PUT", "/_security/role/r", r#"{"indices":[{"names":["p"],"privileges":["read"]}]}"#),
         ("PUT", "/_security/user/r", r#"{"password":"r-password-1","roles":["r"]}"#),
     ] {
@@ -471,7 +471,8 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
     let text = v.to_json();
     assert_eq!((s, hits(&v)), (200, 1), "the role query added since: {text}");
-    assert!(!text.contains("s1") && !text.contains("s2"), "a field removed since: {text}");
+    // Values no random point-in-time id can hold (one held `s1`).
+    assert!(!text.contains("secret-one") && !text.contains("secret-two"), "a field removed since: {text}");
     assert_eq!(call(&c, "PUT", "/_security/role/r", r#"{"indices":[{"names":["other"],"privileges":["read"]}]}"#, None).await.0, 200);
     let (s, v) = call(&c, "POST", "/_search", &search, Some("r")).await;
     assert_eq!((s, v.pointer(&["error", "type"]).and_then(Value::as_str)), (403, Some("security_exception")), "{}", v.to_json());

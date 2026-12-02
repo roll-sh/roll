@@ -1746,28 +1746,39 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-12-01; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
+Working order (2026-12-02; the product review's gaps, ~/.local/share/roll-review/search/product-review-2026-11-30.md
 on the watchdog's machine, are folded in). Work in review or fixing first:
-- **an undo in place and backups by default** (gap 3; #1559, round 2: `at` bounded by the history
-  actually kept, a crashed reset's copy swept, the source's allowlist deciding a reset, a restored
-  undo copy kept, `--search-history-max` defaulting to the node's window);
-- **the tools teams already have** (gap 4; #1576, round 2: a view list authorized name by name,
-  so `,*` and `,_all` reach only what the role covers). The matrix itself runs Kibana 9.5.5,
-  OpenSearch Dashboards 3.9, Grafana, Filebeat, Logstash, Fluent Bit and Vector against roll.
-
-In progress:
-- item 34's slice 1b (resume, stats, metadata sync, notification in place of 1a's polling);
-- **cost that follows use** (gap 1): CPU metered per request, usage across a person's clusters,
-  an opt-in spend cap and current comparisons. The price itself is the user's call;
-- **email, Slack and PagerDuty actions** (gap 7): a watch or alert with one of them fails on every
-  run today.
+- **the reset's follow-ups** (#1642, in round-1 review: the fleet's history window kept by every
+  node, read before the config moves);
+- **cost that follows use** (gap 1; #1604, round-1 fixes: a by-query run with
+  `wait_for_completion=false` metered and capped, control-plane writes and jobs stopped at the cap,
+  usage narrowed for scoped tokens, cap changes audited, a deleted cluster's usage kept). The price
+  itself is the user's call;
+- **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
+  from its own key, SMTP credentials sealed and never answered, a total deadline on every send);
+- item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
+  checked at parse time);
+- **single sign-on on the data plane** (gap 6; #1632, slice 1 the JWT realm, round-1 fixes: the
+  realm matches `iss` exactly (roll-oidc's shared-issuer spellings closed in #1650), a JWT user's
+  jobs stop with the realm);
+- the fleet front's HTTP/2 limits (#1514's LOW-1) and the audit follow-ups in item 36 (refused
+  reads coalesced, rolld's in-process calls attributed, a failed forward recorded), on
+  `fix/search-h2-limits-audit`;
+- ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
+  multitenancy (#1659).
 
 Then:
-- **single sign-on on the data plane** (gap 6: SAML, OIDC and JWT realms);
-- **the size ceiling, measured** (gap 5's measuring half, above item 6), with short runs;
-- the fleet front's HTTP/2 limits (#1514's LOW-1: on a fleet the REST port is axum's server);
-- the audit follow-ups in item 36 (refused reads coalesced, rolld's in-process calls attributed,
-  a failed forward recorded);
+- the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
+  one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
+  docs/s a shard):
+  - persistent shards merging on more than one thread, with a fleet fairness rule
+    (`persist/mod.rs` `merge_threads: 1`; 4 threads held 21–172 segments where 1 reached 2,100
+    at 4 GiB);
+  - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
+    idle);
+  - `search-dev`'s node budget from the cgroup's `memory.max`;
+  - then the same runs on S3 and with several shards and tenants;
+- single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
@@ -1779,6 +1790,14 @@ Then:
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
   LOW-5 (a drop recorded in the index's metadata).
+
+Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
+inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
+daily `found-snapshots` backups for every new cluster); the tools teams already have (#1576 and
+#1625, gap 4: Kibana 9.5.5, OpenSearch Dashboards 3.9, Grafana, Filebeat, Logstash, Fluent Bit and
+Vector run against roll in a tested matrix, and a view list is authorized name by name); the size
+ceiling measured (#1639, gap 5); roll-oidc's shared-issuer rule taking every spelling that verifies
+(#1650: a trailing slash, Google's scheme-less issuer).
 
 Landed 2026-11-30 and 12-01: cross-cluster replication slice 1a (#1475, item 34, after three
 reviews: follow, pause, info and unfollow in one store; the follower trusts only the leader's
@@ -2227,7 +2246,9 @@ deterministic (#396).
    doesn't keep the win: at load 120, first query 425 → 439 ms and first write 505 → 797 ms
    (opening segments got faster, WAL replay waited behind the held downloads). Left: the
    lazy-sections build rerun under the same load as its base, then the same on S3 and for 10 and 50 GB indices, p99, Graviton, and the
-   first query's own ranges after a short wake.
+   first query's own ranges after a short wake. At 1–10 GiB (docs/benchmarks/search.md, "Size
+   ceiling"; the object store a local directory), a wake with an empty local cache answered its
+   first query in 0.8 s at 1 GiB, 2–5 s at 4 GiB and 24 s at 9.7 GiB with 4,406 segments.
 17. **Private networking and customer keys** (design in
    [private-networking.md](private-networking.md); Elastic Cloud PrivateLink traffic filters and BYOK,
    AWS OpenSearch VPC domains and KMS): the data plane is public with IP allowlists; roll apps and

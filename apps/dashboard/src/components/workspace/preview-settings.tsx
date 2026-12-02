@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { isProduction, parseRouteBudgets, previewsApi, routeBudgetLines, unmaskedNote, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch } from "@/lib/previews-api";
+import { isProduction, parseRouteBudgets, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -267,8 +267,9 @@ function Form({
               const mode = rule ?? (s.data === "branch" ? "branch" : schema ? "schema" : "skip");
               const unmasked = unmaskedNote(r.kind, mode, Object.keys(s.masking?.[id] ?? {}).length);
               // Read for every resource, so one switched to "branch" here shows them at once.
-              const suggestions = mode === "branch" ? suggested.suggestions.filter((x) => x.resource === id && !s.masking?.[id]?.[x.path]) : [];
-              const unread = mode === "branch" ? suggested.unread.find((x) => x.resource === id) : undefined;
+              const copies = mode === "branch" || mode === "subset";
+              const suggestions = copies ? suggested.suggestions.filter((x) => x.resource === id && !s.masking?.[id]?.[x.path]) : [];
+              const unread = copies ? suggested.unread.find((x) => x.resource === id) : undefined;
               return (
                 <div key={id} className="border-t border-line first:border-t-0">
                   <div className="flex items-center gap-2 px-2.5 py-1.5">
@@ -290,9 +291,33 @@ function Form({
                       <option value="">Default ({s.data === "branch" ? "branch" : schema ? "schema only" : "skipped"})</option>
                       <option value="branch">Branch</option>
                       {schema && <option value="schema">Schema only</option>}
+                      {r.kind === "postgres" && <option value="subset">Subset</option>}
                       <option value="skip">Skip</option>
                     </select>
                   </div>
+                  {mode === "subset" && (
+                    <div className="px-2.5 pb-2">
+                      <textarea
+                        aria-label={`Subset of ${names.get(id) ?? r.ref}`}
+                        key={subsetLines(s.subset?.[id])}
+                        defaultValue={subsetLines(s.subset?.[id])}
+                        placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders"}
+                        rows={Math.max(2, subsetLines(s.subset?.[id]).split("\n").length)}
+                        onBlur={(e) => {
+                          const rule = parseSubset(e.target.value);
+                          const map = { ...(s.subset ?? {}) };
+                          if (rule) map[id] = rule;
+                          else delete map[id];
+                          set("subset", map);
+                        }}
+                        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+                        spellCheck={false}
+                      />
+                      <p className="mt-1 text-[11px] text-subtle">
+                        Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
+                      </p>
+                    </div>
+                  )}
                   {unmasked && <p className="px-2.5 pb-1.5 text-[11px] text-soft">{unmasked}</p>}
                   {(r.kind === "nosql" || r.kind === "postgres" || r.kind === "search") && (
                     <div className="px-2.5 pb-2">
