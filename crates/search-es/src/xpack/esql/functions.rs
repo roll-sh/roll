@@ -70,6 +70,7 @@ pub enum F {
     /// `CATEGORIZE` (a grouping only: not in [`NAMES`]).
     Categorize,
     Hash,
+    JsonExtract,
     LTrim,
     Left,
     Length,
@@ -204,6 +205,7 @@ const NAMES: &[(&str, F)] = &[
     ("ends_with", F::EndsWith),
     ("from_base64", F::FromBase64),
     ("hash", F::Hash),
+    ("json_extract", F::JsonExtract),
     ("ltrim", F::LTrim),
     ("left", F::Left),
     ("length", F::Length),
@@ -410,7 +412,7 @@ impl F {
         use F::*;
         match self {
             E | Pi | Tau | Now => Exact(0),
-            Atan2 | CopySign | Hypot | Pow | Scalb | ClampMax | ClampMin | Contains | EndsWith | StartsWith | Hash | Left | Right | Split | DateExtract | DateTrunc
+            Atan2 | CopySign | Hypot | Pow | Scalb | ClampMax | ClampMin | Contains | EndsWith | StartsWith | Hash | JsonExtract | Left | Right | Split | DateExtract | DateTrunc
             | MvAppend | MvConcat | MvContains | MvDifference | MvIntersection | MvPercentile | MvPseriesWeightedSum | MvUnion => Exact(2),
             Clamp | Replace | DateDiff => Exact(3),
             Log | Round | DateFormat | MvSort | ToInteger | ToLong | ToIp | Repeat => Range(1, 2),
@@ -438,6 +440,8 @@ impl F {
             (BitLength | ByteLength | Concat | Contains | EndsWith | StartsWith | Hash | LTrim | RTrim | Trim | Length | Md5 | Sha1 | Sha256 | Reverse | ToLower | ToUpper | FromBase64 | ToBase64 | UrlDecode | UrlEncode | UrlEncodeComponent | Split | ToText, 0) => STRING,
             (Concat | Contains | EndsWith | StartsWith | Hash | Split | Replace | DateParse | MvConcat | MvZip | CidrMatch, _) if i > 0 => STRING,
             (TopSnippets, 0 | 1) => STRING,
+            (JsonExtract, 0) => ("keyword, text or _source", |t| t.is_string() || t == DataType::Source),
+            (JsonExtract, _) => STRING,
             (TopSnippets, _) => return None,
             (Left | Right | Substring | Repeat | Locate | MvSlice | IpPrefix, _) if i >= 1 && !(self == Locate && i == 1) => INTEGER,
             (Locate, 1) => STRING,
@@ -788,6 +792,15 @@ pub fn check(f: F, written: &str, call: &str, at: (usize, usize), args: &[Arg<'_
             {
                 let cause = EsError::java(400, "no_such_algorithm_exception", format!("{alg} MessageDigest not available"));
                 return Err(invalid(format!("invalid algorithm for [{call}]: {alg} MessageDigest not available")).caused_by(cause));
+            }
+        }
+        // The path is parsed while planning, unless the document is `null`.
+        F::JsonExtract => {
+            if let Some(p) = lit_str(1)
+                && args[0].ty != DataType::Null
+                && !args[0].lit.is_some_and(V::is_null)
+            {
+                super::json_extract::parse_path(p).map_err(EsError::illegal_argument)?;
             }
         }
         F::Space | F::Repeat => {
@@ -1256,6 +1269,14 @@ fn eval_call(f: F, args: &[V], types: &[DataType]) -> Result<V, Fail> {
             multi(parts)
         }
         Md5 | Sha1 | Sha256 => V::Str(hex(&digest(if f == Md5 { "MD5" } else if f == Sha1 { "SHA-1" } else { "SHA-256" }, text(0).as_bytes()).unwrap_or_default())),
+        JsonExtract => {
+            let path = text(1);
+            let segs = super::json_extract::parse_path(&path).map_err(|e| warn(format!("java.lang.IllegalArgumentException: {e}")))?;
+            match super::json_extract::extract(a0.as_str().unwrap_or_default(), &segs) {
+                Ok(v) => v.map_or(V::Null, V::Str),
+                Err(m) => return Err(warn(m.message(&path))),
+            }
+        }
         Hash => match digest(&text(0), text(1).as_bytes()) {
             Some(d) => V::Str(hex(&d)),
             None => return Err(warn(format!("java.security.NoSuchAlgorithmException: {} MessageDigest not available", text(0)))),

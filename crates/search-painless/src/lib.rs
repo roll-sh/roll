@@ -54,6 +54,8 @@ pub mod xcontent;
 pub use contexts::Context;
 pub use engine::{compile_painless, compiled_bytes, Compiled, Engine, Instance, Lang, MemoryCharge, RegexEnabled, Script, Settings, Stats, Vars};
 pub use error::{Position, ScriptError};
+/// `java.lang.Character`'s `digit` and `isJavaIdentifierPart`, for hosts that follow a Java parser.
+pub use unicode::{digit as java_digit, java_identifier_part};
 /// Unit tests run with executions' memory accounts, as hosts do.
 #[cfg(test)]
 #[global_allocator]

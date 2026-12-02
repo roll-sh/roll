@@ -17,6 +17,7 @@ pub mod datasources;
 pub mod exec;
 pub mod fulltext;
 pub mod functions;
+pub mod json_extract;
 pub mod memory;
 pub mod parser;
 pub mod profile;
