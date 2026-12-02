@@ -813,18 +813,25 @@ async fn ilm_rolls_an_index_over_on_its_own() {
 }
 
 /// A node still on a shorter history configuration keeps what another node's promises: every
-/// node keeps the largest window of the nodes recently seen, in its checks and in its store.
+/// node keeps the largest window of the nodes recently seen, in its checks and in its store, from
+/// its next refresh on (every node refreshes, whatever singletons it holds).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_node_keeps_the_longest_window_the_fleet_promises() {
     let leases = MemoryStore::new();
     let objects = search_store::test_objects("windows");
     let catalog = Arc::new(search_control::store::Store::memory().unwrap());
-    let two_days = Duration::from_secs(2 * 86_400);
-    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max) = (two_days, two_days)).await;
-    let b = node_with("b", &leases, &objects, &catalog, |_| {}).await;
+    let (tick, two_days) = (Duration::from_millis(200), Duration::from_secs(2 * 86_400));
+    // b first, on the defaults: what it saw at its start is only its own.
+    let b = node_with("b", &leases, &objects, &catalog, |c| c.purge_interval = Some(tick)).await;
     let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
-    assert_eq!((s, &c["history_window_s"]), (200, &json!(172_800)), "{c}");
-    assert_eq!(b.control.data.history_window("win"), 172_800_000);
+    assert_eq!((s, &c["history_window_s"]), (200, &json!(86_400)), "{c}");
+    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max, c.purge_interval) = (two_days, two_days, Some(tick))).await;
+    let seen = eventually(10, async || {
+        let w = (b.control.history_max_s(), b.control.data.history_window("win"));
+        (w == (172_800, 172_800_000), w)
+    })
+    .await;
+    assert!(seen.is_ok(), "b never kept a's window: {seen:?}");
 }
 
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
@@ -943,4 +950,38 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
     let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
     assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
+}
+
+/// TEMP PROBE 1642-P1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_1642_nodes_up_before_a_raise_keep_their_own_window() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("windows-p1");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let fast = |c: &mut SearchConfig| {
+        c.purge_interval = Some(Duration::from_millis(300));
+        c.gc_interval = Some(Duration::from_millis(300));
+    };
+    let b = node_with("b", &leases, &objects, &catalog, fast).await;
+    let c = node_with("c", &leases, &objects, &catalog, fast).await;
+    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win2"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let two_days = Duration::from_secs(2 * 86_400);
+    let a = node_with("a", &leases, &objects, &catalog, |c| {
+        fast(c);
+        (c.history_retention, c.history_max) = (two_days, two_days);
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for (n, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        eprintln!(
+            "PROBE P1 node {name}: purge={} gc={} owns win2={} history_max_s={} store window(win2)={} store window(other)={}",
+            n.cluster.owns("singleton:search-purge"),
+            n.cluster.owns("singleton:search-gc"),
+            n.cluster.owns(&search_control::cluster::key("win2")),
+            n.control.history_max_s(),
+            n.control.data.history_window("win2"),
+            n.control.data.history_window("nothing-registered"),
+        );
+    }
 }

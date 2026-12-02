@@ -46,6 +46,13 @@ pub const OPERATOR: &str = "operator";
 /// The part of a path parameter an entry keeps.
 const MAX_PARAM: usize = 256;
 
+/// On a request rolld makes in process for roll's own work (`rolld::secrets::Api`): named
+/// [`SYSTEM`], whatever else it carries (`Operator`, which rolld's products need), and not asked
+/// by the allowlist. Extensions never come from the wire; a forward to the cluster's owner
+/// carries it as [`crate::cluster::INTERNAL_CLIENT`], signed.
+#[derive(Clone, Copy, Debug)]
+pub struct InProcess;
+
 /// A request about one cluster: who makes it, from where, and what it turned out to do.
 #[derive(Debug)]
 pub struct Via {
@@ -77,16 +84,14 @@ impl Via {
     /// token itself; the operator's token and an open daemon are the operator; a request with
     /// neither an identity nor an address is roll's own.
     pub fn of(ext: &Extensions, relayed: bool) -> Via {
-        let grant = roll_auth::Grant::on(ext);
         let address = ext.get::<roll_auth::ClientIp>().map(|c| search_server::allow::canonical(c.0));
-        // The operator's own token from this machine (no grant, no person, a loopback peer) is
-        // rolld calling itself: roll previews restoring a preview's data, say. It's roll's own
-        // call, which no allowlist filters; the operator's token from anywhere else still is.
-        let own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
-        let address = address.filter(|_| !own);
+        let grant = roll_auth::Grant::on(ext);
+        // rolld's own call in process, here or on the node that forwarded it.
+        let own = ext.get::<InProcess>().is_some() || ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.client.as_deref() == Some(crate::cluster::INTERNAL_CLIENT));
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),
+            (None, None) if own => (SYSTEM.to_string(), None, None),
             (None, None) if roll_auth::Operator::on(ext) || address.is_some() => (OPERATOR.to_string(), None, None),
             (None, None) => (SYSTEM.to_string(), None, None),
         };

@@ -1183,9 +1183,11 @@ impl Control {
         // grows keep history only from now less the window they had (plus, on a fleet, the time
         // other nodes take to read the new one and keep by it too).
         let (default, max) = (control.cfg.history_retention.as_secs() as i64, control.cfg.history_max.max(control.cfg.history_retention).as_secs() as i64);
-        let lag = if control.cfg.catalog.is_some() { control.history_refresh().as_secs() as i64 } else { 0 };
+        // On a fleet, a refresh period (other nodes adopt the new window by then) and a minute
+        // of clock skew between nodes.
+        let lag = if control.cfg.catalog.is_some() { control.history_refresh().as_secs() as i64 + 60 } else { 0 };
         let now_s = (now_ms() + 999).div_euclid(1000);
-        match control.store.widen_history(&control.cfg.node_name, default, max, now_s, lag, now_s - control.history_fresh_s()).await {
+        match control.store.widen_history(&control.cfg.node_name, default, max, now_s, lag, control.history_fresh_s()).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(clusters = n, "search history windows grew; each keeps history from now on"),
             Err(e) => tracing::warn!(error = %e, "recording the node's history windows failed"),
@@ -1194,6 +1196,7 @@ impl Control {
         control.start_metering();
         control.start_gc();
         control.start_purges();
+        control.start_history_refresh();
         control.start_always_on();
         control.start_job_wakes();
         control.start_site_rechecks();
@@ -1490,8 +1493,10 @@ impl Control {
     }
 
     /// Tells this node's store `c`'s window before anything here reads or keeps its history.
+    /// Only its own (`history_s`), as its spec gives it: the store applies the node's default
+    /// and maximum, which follow the fleet, so nothing is frozen here.
     fn register_window(&self, c: &SearchCluster) {
-        self.data.set_history_window(&c.name, Some(self.window_s(c) as u64 * 1000));
+        self.data.set_history_window(&c.name, c.history_s.map(|s| s.max(0) as u64 * 1000));
     }
 
     fn apply(mut c: SearchCluster, o: ClusterOptions) -> Result<SearchCluster> {
@@ -2049,6 +2054,8 @@ impl Control {
     /// deleted.
     async fn clean_reset(&self, id: &str, started: i64, undo: Option<&str>) -> Result<()> {
         self.data.delete_cluster(&reset_copy(id, started)).await?;
+        // #1559 named the copy `reset_<id>` (its mark in seconds): gone too, idempotently.
+        self.data.delete_cluster(&format!("reset_{id}")).await?;
         if let Some(u) = undo
             && !self.store.name_in_use(u).await?
         {
@@ -2071,19 +2078,20 @@ impl Control {
             for (id, _) in page {
                 // Live: as its owner would run a reset. Deleted: nothing can reset it.
                 let live = self.store.get(&id).await?;
-                let _lease = match (&live, self.cluster_leases()) {
-                    (Some(c), Some(l)) => match l.cluster().lease(&crate::cluster::key(&c.name)).await {
-                        Ok(Some(g)) => Some(g),
-                        _ => continue,
-                    },
-                    _ => None,
-                };
                 let _op = match &live {
                     Some(c) => match self.operation(c, true, "clean-up") {
                         Ok(op) => Some(op),
                         Err(_) => continue,
                     },
                     None => None,
+                };
+                // One its owner holds is cleaned there, as it loads ([`Control::clean_on_load`]).
+                let _lease = match (&live, self.cluster_leases()) {
+                    (Some(c), Some(l)) => match l.cluster().lease(&crate::cluster::key(&c.name)).await {
+                        Ok(Some(g)) => Some(g),
+                        _ => continue,
+                    },
+                    _ => None,
                 };
                 // Read again under them: a reset that began since has its own, fresh mark.
                 let Some((started, undo)) = self.store.reset_marker(&id).await? else { continue };
@@ -2493,6 +2501,19 @@ impl Control {
         if let Some(t) = token {
             self.wakes.finish(&name, t);
         }
+        tokio::spawn(self.clean_on_load(id));
+    }
+
+    /// What a crash left of a reset of cluster `id` (its mark), removed by its owner as it loads:
+    /// a cluster that stays loaded (always-on, busy) never lets the purge sweep take its lease.
+    /// Under its operation, as a reset; a reset running here (its operation held) is left alone.
+    async fn clean_on_load(self: Arc<Self>, id: String) {
+        let Ok(Some((started, undo))) = self.store.reset_marker(&id).await else { return };
+        let Ok(Some(c)) = self.store.get(&id).await else { return };
+        let Ok(_op) = self.operation(&c, true, "clean-up") else { return };
+        if let Err(e) = self.clean_reset(&id, started, undo.as_deref()).await {
+            tracing::warn!(cluster = c.name, error = %e, "removing what an unfinished reset left failed; the sweep retries");
+        }
     }
 
     /// Waits until no wake that may have read `name`'s previous description is still on its
@@ -2877,6 +2898,20 @@ impl Control {
         Ok(deleted)
     }
 
+    /// [`Control::refresh_history_windows`] every [`Control::history_refresh`] on every node, whatever
+    /// singletons it holds: its owners prune by the fleet's window, and its record stays fresh.
+    fn start_history_refresh(&self) {
+        let Some(me) = self.me.get().cloned() else { return };
+        tokio::spawn(async move {
+            loop {
+                let Some(every) = me.upgrade().map(|c| c.history_refresh()) else { return };
+                tokio::time::sleep(every).await;
+                let Some(c) = me.upgrade() else { return };
+                c.refresh_history_windows().await;
+            }
+        });
+    }
+
     /// [`Self::purge_deleted`] every `purge_interval`, on one node of a fleet at a time
     /// (`singleton:search-purge`), as garbage collection is placed.
     fn start_purges(&self) {
@@ -2895,7 +2930,6 @@ impl Control {
                     Ok(n) => tracing::info!(purged = n, "purged deleted search clusters"),
                     Err(e) => tracing::warn!(error = %e, "purging deleted search clusters failed"),
                 }
-                c.refresh_history_windows().await;
                 match c.sweep_resets(now_ms() - 3_600_000).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(cleaned = n, "removed what unfinished search resets left"),
@@ -3550,12 +3584,12 @@ impl Control {
                     continue;
                 }
                 // Each cluster's own window, so what its history keeps is collected as it says, and
-                // at least the fleet's default.
+                // at least the fleet's default (the node's, refreshed: `start_history_refresh`).
                 c.refresh_history_windows().await;
                 match c.store.history_windows().await {
                     Ok(all) => {
                         for (name, h) in all {
-                            c.data.set_history_window(&name, Some(c.window_of(h) as u64 * 1000));
+                            c.data.set_history_window(&name, h.map(|s| s.max(0) as u64 * 1000));
                         }
                     }
                     Err(e) => {

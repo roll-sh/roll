@@ -1133,32 +1133,33 @@ impl Store {
     }
 
     /// Node `node` starts with history settings `default` and `max` (seconds). Against what the
-    /// fleet kept until now (the largest settings of the nodes seen since `fresh_after`, itself
-    /// included as it was before), every cluster whose window grows keeps history only from
-    /// `now` less its old window plus `lag` (`history_from`): a shorter one pruned the rest, and
-    /// other nodes go on pruning by it until they read the new (`lag` is how long that takes).
-    /// With nothing recorded at all (this code's first start on the catalog), it can't tell what
-    /// pruned before, so every live cluster keeps history from `now`. Records the node's
-    /// settings ([`Store::fleet_history`]). Returns how many clusters it bounded.
-    pub async fn widen_history(&self, node: &str, default: i64, max: i64, now: i64, lag: i64, fresh_after: i64) -> anyhow::Result<usize> {
+    /// fleet kept until now (the largest settings of the newest records: those within `fresh_s`
+    /// of the latest, this node's own from before included), every cluster whose window grows
+    /// keeps history only from `now` less its old window plus `lag` (`history_from`): a shorter
+    /// one pruned the rest, and other nodes go on pruning by it until they read the new (`lag` is
+    /// how long that takes). The newest records, not merely fresh ones: after an outage the last
+    /// settings the fleet ran with still bound it, never a node long gone. With nothing recorded
+    /// (this code's first start on the catalog: #1559's single record, else nothing), every live
+    /// cluster keeps history from `now`. Records the node's settings ([`Store::fleet_history`])
+    /// and forgets records a month older than the newest. Returns how many clusters it bounded.
+    pub async fn widen_history(&self, node: &str, default: i64, max: i64, now: i64, lag: i64, fresh_s: i64) -> anyhow::Result<usize> {
         Ok(self.db.write(|x| {
-            let fleet: Option<(i64, i64)> = x
-                .query_row("SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1", params![fresh_after], |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)))?;
-            // #1559's single record, before nodes recorded their own.
-            let legacy = || -> code_sql::Result<Option<(i64, i64)>> {
-                let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
-                Ok(get("history_default_s")?.zip(get("history_max_s")?))
+            let newest: Option<i64> = x.query_row("SELECT MAX(seen_at) FROM search_node_history", params![], |r| r.get(0))?;
+            let known: Option<(i64, i64)> = match newest {
+                Some(t) => x.query_row(
+                    "SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1",
+                    params![t - fresh_s],
+                    |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)),
+                )?,
+                // #1559's single record, before nodes recorded their own.
+                None => {
+                    let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
+                    get("history_default_s")?.zip(get("history_max_s")?)
+                }
             };
-            let known = match fleet {
-                Some(f) => Some(f),
-                None => match legacy()? {
-                    Some(l) => Some(l),
-                    // Never recorded: whatever pruned before is unknown.
-                    None if x.query_row("SELECT COUNT(*) FROM search_node_history", params![], |r| r.get::<_, i64>(0))? == 0 => None,
-                    // Every node's record is old (the fleet was down): theirs still bound it.
-                    None => x.query_row("SELECT MAX(default_s), MAX(max_s) FROM search_node_history", params![], |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)))?,
-                },
-            };
+            if let Some(t) = newest {
+                x.execute("DELETE FROM search_node_history WHERE seen_at < ?1", params![t - 30 * 86_400])?;
+            }
             x.execute(
                 "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",
                 params![node, default, max, now],
