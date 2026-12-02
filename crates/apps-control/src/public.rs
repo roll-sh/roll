@@ -420,7 +420,7 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             let Some(sending) = Place::take(&apps, |a| &a.otlp_project_sends, project, OTLP_PROJECT_SENDS) else { return busy() };
             let body = match otlp_body(req.into_body()).await {
                 Ok(b) => b,
-                Err(e) => return e,
+                Err(e) => return e.into_response(),
             };
             drop(sending);
             let Ok(reading) = apps.otlp_reads.clone().try_acquire_owned() else { return busy() };
@@ -435,7 +435,7 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
 
 /// An OTLP export's body: at most [`OTLP_MAX`], in at most half a minute, and past its first
 /// second never slower than [`OTLP_MIN_RATE`] (a 408 the moment it falls behind).
-async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, Response> {
+async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
     use http_body_util::BodyExt;
     let start = tokio::time::Instant::now();
     let mut body = http_body_util::Limited::new(body, OTLP_MAX);
@@ -444,9 +444,9 @@ async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, Response> {
         let behind = std::time::Duration::from_secs(1) + std::time::Duration::from_secs_f64(got.len() as f64 / OTLP_MIN_RATE as f64);
         let by = start + behind.min(std::time::Duration::from_secs(30));
         match tokio::time::timeout_at(by, body.frame()).await {
-            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the export came too slowly: send it at 64 KiB/s or more, in under 30 s").into_response()),
+            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the export came too slowly: send it at 64 KiB/s or more, in under 30 s")),
             Ok(None) => return Ok(got.freeze()),
-            Ok(Some(Err(_))) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response()),
+            Ok(Some(Err(_))) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB")),
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     got.extend_from_slice(&data);
