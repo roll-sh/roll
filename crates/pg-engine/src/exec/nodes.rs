@@ -2723,6 +2723,41 @@ mod projection_tests {
         });
     }
 
+    /// `OrderLen::of` is `minimal_tuple_len_order` of each row: runs of rows with the same
+    /// leading values in the tuple's order (a numeric, a char(n), a text of 127 bytes and more:
+    /// a long header, aligned), a run's values changing, a NULL among them (the bitmap), a
+    /// place that differs row after row, rows sharing nothing.
+    #[test]
+    fn order_len_is_each_rows_minimal_tuple_len() {
+        with_ctx(|ctx| {
+            use super::super::workmem::{OrderLen, minimal_tuple_len_order};
+            let text = |s: &str| Value::Text(Arc::from(s));
+            let num = |i: i64| Value::Numeric(Arc::new(crate::types::numeric::Numeric::from_i64(i)));
+            let types = vec![DataType::Bpchar(25), DataType::NUMERIC, DataType::Text, DataType::Int4, DataType::NUMERIC, DataType::Int8];
+            let order = [2usize, 0, 1, 5, 3, 4];
+            let mut rows: Vec<Row> = Vec::new();
+            for outer in 0..7i64 {
+                let name = text(&format!("Supplier#{outer:09}"));
+                let comment = text(&"c".repeat(40 + 30 * outer as usize));
+                let bal = num(outer * 100_000_000_000 + 12);
+                for inner in 0..4i64 {
+                    let comment = if outer == 2 { Value::Null } else { comment.clone() };
+                    let cost = if inner == 3 && outer == 5 { Value::Null } else { num(inner * 31) };
+                    rows.push(vec![name.clone(), bal.clone(), comment, Value::Int4(inner as i32), cost, Value::Int8(outer)]);
+                }
+            }
+            for i in 0..4i64 {
+                rows.push(vec![text("x"), num(i), text("y"), Value::Int4(1), num(2), Value::Int8(3)]);
+            }
+            for start in [0, 3, 28] {
+                let mut lens = OrderLen::default();
+                for (i, r) in rows[start..].iter().enumerate() {
+                    assert_eq!(lens.of(r, &types, &order, ctx), minimal_tuple_len_order(r, &types, &order, ctx), "row {} from {start}", start + i);
+                }
+            }
+        });
+    }
+
     #[test]
     fn fallback_preserves_duplicates_reordering_expressions_and_missing_columns() {
         with_ctx(|ctx| {
@@ -7514,6 +7549,8 @@ impl HashJoinNode {
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
         // batch's table is made of them, not of the keys evaluated again.)
         let mut prekeys = Some(Vec::new());
+        // (The tuples' lengths, the columns that stay from row to row counted once a run.)
+        let mut lens = super::workmem::OrderLen::default();
         // (A Parallel Hash over a whole index-only scan: its rows read as the table's, the
         // same rows in another order, which nothing reads.)
         let inner_plan = match (&ph, &st) {
@@ -7559,7 +7596,7 @@ impl HashJoinNode {
                     continue;
                 }
                 let h = super::pghash::combine(&k, &ktypes, Some(&cat));
-                let tlen = super::workmem::minimal_tuple_len_order(&r, &ttypes, &order, ctx);
+                let tlen = lens.of(&r, &ttypes, &order, ctx);
                 hj.build_insert(r, h, tlen, ctx)?;
                 if hj.batched() {
                     prekeys = None;
