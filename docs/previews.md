@@ -1304,7 +1304,23 @@ thirty-fourth review found them in the clear.
     rehearsals are for `branch` resources only.
   - On ext4 the structure-only branch still copies the data directory before emptying it
     (pg-control's `schema_only`): a subset saves the stored bytes, the masking's time and the
-    rows, not that copy's time. Measured below.
+    rows, not that copy's time. Measured (`data.rs::subset_on_real_postgres_holds_every_foreign_key`
+    with `RPV_SUBSET_SCALE=15`, Postgres 18 in Docker on ai-server, debug build, load 30–70 from
+    other sessions; the branch there is `CREATE DATABASE … STRATEGY FILE_COPY` then emptied, as
+    pg-control's directory copy and emptying are): eight tables, 1,417,600 rows, 142 MB.
+
+    | | Subset (10%, orders by a `WHERE`, their items as children) | Full copy |
+    | --- | --- | --- |
+    | Rows | 155,726 (11%) | 1,417,600 |
+    | Size | 24 MB | 142 MB |
+    | Made in | 10.0–26.6 s: choosing 7.0–7.3 s, copying 9.2–16.4 s, the copy and emptying under 1 s | 0.2–0.25 s |
+    | Masking two columns (30,000 and 300,000 rows on the full copy) | 1.4–3.2 s | 3.9–4.3 s |
+
+    So on this machine, a subset of a database this size is a sixth of the bytes, and slower to
+    make than a copy of its files from the page cache: it pays off in what a preview stores and
+    masks (and evicts to object storage when idle), and in time only once the database is
+    larger than what a file copy does in those seconds, or once pg-control's `schema_only`
+    stops copying the whole directory.
 - **Nothing serves data that isn't ready.** A reset first stops the preview's services. A
   service doesn't start while any of its preview's data is being branched, reset, masked or
   seeded. A mask that fails is retried before its branch counts as ready.
