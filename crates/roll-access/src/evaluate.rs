@@ -385,7 +385,8 @@ impl Ctx {
                 started: self.started,
                 client: self.client.as_deref(),
             };
-            crate::audit::write(&self.access, AuditEvent { rule, ..e.event() });
+            // A time-boxed elevation's approval, when only it allowed the request.
+            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
             return;
         }
         let e = AuditEvent {
