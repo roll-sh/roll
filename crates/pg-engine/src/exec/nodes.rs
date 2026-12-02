@@ -2519,6 +2519,10 @@ impl Node for FilterNode {
         }
         Ok(None)
     }
+
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        self.input.read_whole(ctx);
+    }
 }
 
 struct ProjectNode {
@@ -3049,6 +3053,11 @@ impl Node for ProjectNode {
             self.moves = project_moves(&self.exprs);
         }
         Ok(r)
+    }
+
+    /// (A projection reads a row of its input for each of its own.)
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        self.input.read_whole(ctx);
     }
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
@@ -5805,6 +5814,84 @@ struct NestLoopNode {
     /// The joined rows' columns a projection above takes (`project_columns`): each row made
     /// of them alone, from the outer and inner rows where they are.
     pick: Option<Box<[u32]>>,
+    /// Every row of the join will be read (`Node::read_whole`), and its inner index scans
+    /// read a batch of outer rows at a time (`Ahead`), once tried (`whole`: asked, not tried
+    /// yet).
+    whole: bool,
+    ahead: Option<Box<Ahead>>,
+}
+
+/// Inner rows a batch of a serial nested loop's outer rows fetches together, about: the
+/// batch's outer rows are as many as fetched that many inner rows in the batch before, the
+/// first batch's one. (TPC-H q02's build side, 80 inner rows an outer row, plain dist: 2.173 G
+/// rescanning per outer row; 1.944 G at 128, 1.964 at 512, 1.972 at 2,048, 1.990 at 16,384,
+/// 1.938 with every outer row in one batch, whose rows a multi-get reads in the table's
+/// order; q11 0.727, 0.632, 0.647, 0.651, 0.657, 0.656. Cycles rose with the batch: at
+/// 16,384 q02 took 4 to 11% more than rescanning, a batch's rows decoded long after its
+/// multi-get sought them.)
+const AHEAD_ROWS: usize = 128;
+/// Outer rows of a batch, at most (`pipe`'s `LOOKUP_BATCH`: the outer rows a parallel scan's
+/// workers look up together).
+const AHEAD_MAX: usize = 64;
+/// Index entries of a batch, at most (`LookupScratch::bound`): a batch that finds more (an
+/// outer row whose key has that many rows) goes to the serial join, which reads an inner
+/// scan's rows a few at a time and holds none of them.
+const AHEAD_ENTRIES: usize = 4096;
+
+/// A serial nested loop's inner index scans a batch of outer rows at a time, when every row
+/// of the join will be read (`Node::read_whole`: a hash join's build side, an aggregate's
+/// input): the batch's outer rows are read first, then their index entries, then every
+/// entry's row by one sorted multi-get (`Lookup::batch`, as a parallel scan's workers run
+/// it), each row decoded once into the columns the join reads, where the join rescanning its
+/// inner side per outer row pays the scan node's calls for every row (TPC-H q02's build
+/// side: 80 partsupp rows of each of 1,984 suppliers; q11's two joins the same). The joined
+/// rows, their order and the scans' counts are the serial join's; a batch with a row a
+/// kernel leaves to `eval`, or with more index entries than a batch holds, is run the serial
+/// way, its counts dropped (three such batches running: the rest of the join too).
+struct Ahead {
+    lk: Box<super::lookup::Lookup>,
+    sc: super::lookup::LookupScratch,
+    /// The batch's outer rows, each one's inner rows (`rows`: the table's columns a row) and
+    /// the outer row and inner row the join is at.
+    ls: Vec<Row>,
+    got: Vec<super::lookup::Got>,
+    rows: Vec<Value>,
+    at: usize,
+    pos: Option<usize>,
+    /// The next batch's outer rows.
+    size: usize,
+    /// The batch's rows go to the serial join (the lookup left one to it), and the batches
+    /// left so one after another (after a few: the rest of the join).
+    serial: bool,
+    left: u32,
+}
+
+/// Whether running `p` shows in nothing but its rows, its errors and its scans' counts
+/// whenever it runs: no volatile call and no data change (`plan_observable`), and no function
+/// of the user's at all (a stable one may raise a notice).
+fn plan_silent(p: &Plan) -> bool {
+    fn user_call(e: &Expr) -> bool {
+        let mut u = false;
+        e.walk(&mut |x| match x {
+            Expr::Call(d, ..) if d.oid >= crate::catalog::FIRST_USER_OID => u = true,
+            Expr::Subquery(s) => u |= s.func.is_some() || user_calls(&s.plan),
+            _ => {}
+        });
+        u
+    }
+    fn user_calls(p: &Plan) -> bool {
+        let mut es = Vec::new();
+        crate::sql::explain::node_exprs(p, &mut es);
+        es.iter().any(|e| user_call(e)) || crate::sql::explain::plan_inputs(p).iter().any(|c| user_calls(c))
+    }
+    !crate::sql::explain::plan_observable(p) && !user_calls(p)
+}
+
+/// What `NestLoopNode::ahead_step` gives: a joined row, or the next outer row to join the
+/// serial way (None: the outer side has ended).
+enum AheadStep {
+    Row(Row),
+    Outer(Option<Row>),
 }
 
 /// A nested loop's inner rows for one outer row: collected (a Material's, a memo's, a
@@ -6045,6 +6132,8 @@ impl NestLoopNode {
             rescans: 0,
             right_node: None,
             pick: None,
+            whole: false,
+            ahead: None,
         }
     }
 
@@ -6321,6 +6410,140 @@ impl NestLoopNode {
 }
 
 impl NestLoopNode {
+    /// `Ahead` for this join, when its inner side is one a lookup reads (`Lookup::new`: a
+    /// plain index scan by equality with the outer row's values, nothing per row on this
+    /// thread) and the serial join would rescan it per outer row (`streams`).
+    #[cold]
+    #[inline(never)]
+    fn start_ahead(&mut self, ctx: &ExecCtx) -> Result<()> {
+        if !self.streams(ctx) || self.stage.is_some() || self.inner.is_some() {
+            return Ok(());
+        }
+        let lk = super::lookup::Lookup::new(
+            self.kind,
+            &self.right_plan,
+            &self.params,
+            self.cond.as_ref(),
+            self.nleft,
+            self.nright,
+            self.keep.clone(),
+            ctx,
+        )?;
+        // (The inner rows a batch's values hold: the scan's own columns.)
+        let table_wide = matches!(&*self.right_plan, Plan::Scan(s) if s.table.columns.len() == self.nright);
+        if let Some(lk) = lk.filter(|l| l.batches() && table_wide) {
+            let mut sc = super::lookup::LookupScratch::default();
+            sc.bound(AHEAD_ENTRIES);
+            super::lookup::note_serial();
+            self.ahead = Some(Box::new(Ahead {
+                lk: Box::new(lk),
+                sc,
+                ls: Vec::new(),
+                got: Vec::new(),
+                rows: Vec::new(),
+                at: 0,
+                pos: None,
+                size: 1,
+                serial: false,
+                left: 0,
+            }));
+        }
+        Ok(())
+    }
+
+    /// The join's next row from the batch read ahead (`Ahead`), the next batch read when it
+    /// is done; or the next outer row for the serial join (a batch the lookup left a row of,
+    /// and the outer side's end).
+    fn ahead_step(&mut self, ctx: &ExecCtx) -> Result<AheadStep> {
+        use super::lookup::Got;
+        let NestLoopNode { ahead, left, pick, kind, nleft, nright, .. } = self;
+        let (nleft, nright) = (*nleft, *nright);
+        let taken = |v: &mut Value| std::mem::replace(v, Value::Null);
+        loop {
+            let a = ahead.as_mut().expect("a batch read ahead");
+            if a.serial {
+                if a.at < a.ls.len() {
+                    a.at += 1;
+                    return Ok(AheadStep::Outer(Some(std::mem::take(&mut a.ls[a.at - 1]))));
+                }
+                // (Left batch after batch: a join the lookup can't decide. Else on with the
+                // next batch: one key with too many rows doesn't end the batches.)
+                if a.left >= 3 {
+                    *ahead = None;
+                    return Ok(AheadStep::Outer(left.next(ctx)?));
+                }
+                a.serial = false;
+            }
+            while a.at < a.ls.len() {
+                let Got::Rows(from, to) = a.got[a.at] else { unreachable!("a batch with a row left is serial") };
+                let (from, to) = (from as usize, to as usize);
+                let pos = a.pos.unwrap_or(from);
+                if pos >= to {
+                    let l = std::mem::take(&mut a.ls[a.at]);
+                    a.at += 1;
+                    a.pos = None;
+                    if from == to && *kind == JoinKind::Left {
+                        let mut out = l;
+                        out.extend(std::iter::repeat_n(Value::Null, nright));
+                        return Ok(AheadStep::Row(match pick {
+                            Some(p) => p.iter().map(|&c| out.get_mut(c as usize).map_or(Value::Null, taken)).collect(),
+                            None => out,
+                        }));
+                    }
+                    super::pipe::drop_row(l);
+                    continue;
+                }
+                ctx.check()?;
+                a.pos = Some(pos + nright);
+                let (l, r) = (&a.ls[a.at], &mut a.rows[pos..pos + nright]);
+                let row: Row = match pick {
+                    Some(p) => p
+                        .iter()
+                        .map(|&c| match c as usize {
+                            c if c < nleft => l.get(c).cloned().unwrap_or(Value::Null),
+                            c => r.get_mut(c - nleft).map_or(Value::Null, taken),
+                        })
+                        .collect(),
+                    None => {
+                        let mut out = Vec::with_capacity(nleft + nright);
+                        out.extend_from_slice(l);
+                        out.extend(r.iter_mut().map(taken));
+                        out
+                    }
+                };
+                return Ok(AheadStep::Row(row));
+            }
+            // The next batch: its outer rows, then their inner rows.
+            a.ls.clear();
+            a.at = 0;
+            a.pos = None;
+            while a.ls.len() < a.size {
+                match left.next(ctx)? {
+                    Some(l) => a.ls.push(l),
+                    None => break,
+                }
+            }
+            if a.ls.is_empty() {
+                return Ok(AheadStep::Outer(None));
+            }
+            a.lk.batch(&a.ls, &mut a.got, &mut a.rows, &mut a.sc, None);
+            if a.got.iter().any(|g| matches!(g, Got::Left)) {
+                a.lk.drop_counts(&mut a.sc);
+                super::pipe::truncate_row(&mut a.rows, 0);
+                a.serial = true;
+                a.left += 1;
+                continue;
+            }
+            a.left = 0;
+            // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
+            // this one's.)
+            let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
+            a.size = (AHEAD_ROWS / per).clamp(1, AHEAD_MAX);
+            a.lk.take_counts(&mut a.sc);
+            a.lk.flush(ctx);
+        }
+    }
+
     /// The next row (with its level) or part.
     fn step(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         use super::pipe::Item;
@@ -6352,7 +6575,14 @@ impl NestLoopNode {
                 return Ok(None);
             }
             if self.cur.is_none() {
+                if std::mem::take(&mut self.whole) && level == super::pipe::ALL {
+                    self.start_ahead(ctx)?;
+                }
                 let next = match level {
+                    super::pipe::ALL if self.ahead.is_some() => match self.ahead_step(ctx)? {
+                        AheadStep::Row(r) => return Ok(Some(Item::Row(r, level))),
+                        AheadStep::Outer(l) => l,
+                    },
                     super::pipe::ALL => self.left.next(ctx)?,
                     _ => match self.left.next_item(ctx)? {
                         None => None,
@@ -6492,6 +6722,16 @@ impl Node for NestLoopNode {
             self.right = None;
             self.inner = None;
         }
+        // (A batch read ahead is the run before's: its rest goes unread, as its outer rows'.)
+        match self.ahead.as_mut() {
+            Some(a) if a.serial => self.ahead = None,
+            Some(a) => {
+                a.ls.clear();
+                a.at = 0;
+                a.pos = None;
+            }
+            None => {}
+        }
         self.right_matched.clear();
         self.rescans += 1;
         Ok(true)
@@ -6521,6 +6761,17 @@ impl Node for NestLoopNode {
 
     fn next_item(&mut self, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
         self.step(ctx)
+    }
+
+    /// (An inner or left join's every outer row is read then, in its order: its outer side
+    /// is read whole too.)
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        if matches!(self.kind, JoinKind::Inner | JoinKind::Left) && self.cur.is_none() && self.unmatched_right.is_none() {
+            // (Its outer rows read ahead of its inner scans: only when reading them shows in
+            // nothing that the rows between would come between.)
+            self.whole = plan_silent(&self.left_plan);
+            self.left.read_whole(ctx);
+        }
     }
 
     /// (An inner or left join, before its first row, not under EXPLAIN ANALYZE: its rows
@@ -7286,6 +7537,8 @@ impl HashJoinNode {
                 && st.is_none()
                 && matches!(&*inner_plan, Plan::Join { .. })
                 && narrow.as_ref().is_some_and(|(n, ..)| node.project_columns(&n.cols, ctx));
+            // (The build reads the inner side to its end.)
+            node.read_whole(ctx);
             while let Some(mut r) = node.next(ctx)? {
                 let computed = match base {
                     Some(b) if r.len() > b => Some(r.split_off(b)),
