@@ -1,5 +1,5 @@
 import { RollLogo } from "@roll/brand";
-import { Bot, GitBranch, House, KeyRound, Plus, Search } from "lucide-react";
+import { Bot, House, KeyRound, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -21,7 +21,8 @@ const row =
 
 /**
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
- * agents are doing, this month's spend), the agents live right now, and the month's spend across
+ * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
+ * no row of its own), the agents live right now, and the month's spend across
  * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
  * open theirs is the nav's current row, not the page's under them.
  */
@@ -53,9 +54,6 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
 
       <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
-      </SideLink>
-      <SideLink href="/dashboard/code" icon={<GitBranch className="size-3.5" />} active={!agentsOpen && pathname.startsWith("/dashboard/code")}>
-        Code
       </SideLink>
       <AgentsLink open={agentsOpen} />
 

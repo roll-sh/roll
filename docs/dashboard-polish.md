@@ -317,7 +317,7 @@ the agents' header pieces counted above, and the products' clients that Home's r
 ## Keys (`components/go-keys.tsx`)
 
 Linear's "G then H", in every page's frame:
-- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- `G` then `H`, `C` or `A` goes to Home, the list of repositories, or MCP and access.
 - In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
   metrics.
 - `?` lists them, with ⌘K and ⌘J.
@@ -447,7 +447,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next fresh look at other threads' pages**, against Linear and Vercel.
+1. **An apps service's Settings** is one 8,400 px page of sections; look at it against Vercel's
+   project settings (what's found first, what's rarely touched).
+2. **The next fresh look at other threads' pages**, against Linear and Vercel.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -461,6 +463,22 @@ Looked at and fixed on 2026-12-02:
   confirm).
 - The conventions ratchet (#1617) caught its first slip in the merge queue: two 12 px icons in
   secrets' value reveal from #1618, made 14 px.
+- The second look, after search's restore to a moment (#1559), access's guardrails (#1622) and
+  time windows (#1634), and apps' Redis copy (#1606), on a rolld built from main (an older one
+  drew "Invalid Date" in the restore dialog, its history fields missing):
+  - The token builder's "Only between" drew a 12-hour clock in a box too narrow for its AM/PM, so
+    18:00 read "06:00"; the week broke after Wednesday. The times fit and the days have a row.
+  - Tab strips that scroll sideways (a search cluster's sixteen tabs at 1440 px cut "Performance"
+    to "Perf") gave no sign of more. `.scroll-fade-x` in globals.css fades the edge that has
+    more, and only that one, from the strip's own scroll position; 18 strips use it.
+  - The OAuth clients field's placeholder listed four clients and was cut off; it adds one at a
+    time, and says so.
+- Two dialogs were drawn by hand: search's Restore to a moment and the "Confirm it's you" prompt
+  (sudo mode). Neither held focus inside nor made the page behind inert, and they looked unlike
+  the others. Both are the shared `Dialog` now (focus stays inside on Tab, Escape closes, the
+  page blurs behind), and `reauth-dialog.test.tsx` covers the prompt's flow: a code confirms and
+  the change runs again, Cancel leaves it refused. Access's waiting approvals and secrets' Notify
+  me are anchored popovers (`role="dialog"` without `aria-modal`), as they should be.
 - Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
   when a route's loader, head or skeleton imports a module outside a short list (it names the
   file, the line and the module).

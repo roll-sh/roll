@@ -164,7 +164,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         </span>
       }
     >
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-3 [scrollbar-width:none]" role="tablist">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-3 [scrollbar-width:none]" role="tablist">
         {CLIENTS.map((c) => (
           <button
             key={c}
@@ -1112,7 +1112,7 @@ function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) =
         value={entry}
         onChange={(e) => setEntry(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && void add()}
-        placeholder="claude.ai, localhost, device, cursor:"
+        placeholder="one at a time: claude.ai, cursor:"
         className={`${input} w-80 max-w-full font-mono text-[12px]`}
         aria-label="An OAuth client that may connect"
       />

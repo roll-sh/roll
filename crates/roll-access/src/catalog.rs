@@ -1253,6 +1253,8 @@ const TASKS_SECRETS: &[&str] = &["headers"];
 const STORAGE_SECRETS: &[&str] = &["webhook_secret", "secret_access_key", "session_token", "anon_key", "service_key"];
 const QUEUE_SECRETS: &[&str] = &["password", "urls", "password_hash"];
 const SEARCH_SECRETS: &[&str] = &["password"];
+/// A preview's answer: its link and each service's and earlier push's carry the link's access token.
+const PREVIEW: &[&str] = &["share_url"];
 
 const PG: &[&str] = &["id"];
 const REPO: &[&str] = &["owner", "repo"];
@@ -1407,6 +1409,9 @@ static ROWS: &[Row] = &[
     // superuser (pg-control's `SqlAs::Writer`), unless the grant may `admin` the endpoint; it
     // drops objects only if the grant may `delete` there.
     row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint")).capable(&[Action::Admin, Action::Delete]),
+    // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
+    // roll's own SQL: a schema change, never the superuser in the caller's hands.
+    row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
     // ── Redis ──
     row("GET", "/v1/redis", "redis", R, Tgt::AnyGrant),
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),
@@ -2230,10 +2235,14 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // ── previews (feature/roll-previews, docs/previews.md) ──
     // A preview's link carries its access token (`share_url`, also each service's and earlier
-    // ones'): the link is a credential, as its QR code is.
-    row("GET", "/v1/previews", "previews", R, list("id")).reveals(&["share_url"]),
+    // ones'): the link is a credential, as its QR code is. Every route that answers a preview has
+    // its own row hiding it (`PREVIEW`): a prefix row's `reveals` would refuse the prefix's other
+    // answers that aren't JSON (a crop, a recording, a log stream, a 204) to a grant without
+    // reveal. `rolld/tests/auth.rs` calls every route of the product with such a grant.
+    row("GET", "/v1/previews", "previews", R, list("id")).reveals(PREVIEW),
     // Its project is the body's `project` (or `X-Roll-Project`, which must name the same one).
-    row("POST", "/v1/previews", "previews", W, Tgt::Create { project: None, place: None, id_field: "id" }).env(EnvFrom::Fixed("preview")).project_in_body("project"),
+    // One already there is answered as it is.
+    row("POST", "/v1/previews", "previews", W, Tgt::Create { project: None, place: None, id_field: "id" }).env(EnvFrom::Fixed("preview")).project_in_body("project").reveals(PREVIEW),
     // Each event is its project's: a member, or a token held to some projects, follows theirs
     // (a deleted preview's event too: its project still resolves).
     row("GET", "/v1/previews/events", "previews", R, Tgt::List { items: Some("events"), id_field: "project", kind: Some("project") }),
@@ -2242,6 +2251,8 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // Setting them answers them all, values too: admin, hidden as reading them is.
+    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
@@ -2253,15 +2264,20 @@ static ROWS: &[Row] = &[
     // A deploy hook's answer is its secret URL (shown once), as the bypass's is.
     row("POST", "/v1/previews/projects/{project}/hooks", "previews", REVEAL, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
-    row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(&["share_url"]),
-    row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("*", "/v1/previews/{id}/", "previews", M, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/reset", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // Kept longer, built again, put to sleep, woken: each answers the preview.
+    row("POST", "/v1/previews/{id}/keep", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/refresh", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/sleep", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/wake", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/reset", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Putting a restore point back replaces the data the preview has now, as a reset does.
-    row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // An earlier push it no longer keeps, started again (its 410 page's button, from roll).
-    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
     // the previews serve from changes: write, as a visit's own write is. With `replay_login` it
@@ -2318,12 +2334,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/previews/{id}/mail/{mail}", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Accepting a visual change is a person's call (with `visual_review = "required"` previews
     // refuses tokens anyway): admin, so a write token can't wave its own diff through.
-    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
-    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // ── roll code ──
     row("GET", "/v1/code", "code", R, Tgt::AnyGrant),
     row("GET", "/v1/code/health", "code", R, Tgt::AnyGrant),

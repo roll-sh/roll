@@ -30,9 +30,11 @@ pub struct Config {
     /// Behind roll cloud's edge: connection strings name `<endpoint>.<domain>` over TLS (the
     /// server name picks the endpoint) instead of `public_host` and `options=endpoint=`.
     pub public_domain: Option<String>,
-    /// How computes reach this daemon's internal API (WAL for restores and replicas).
+    /// Where computes' fronts reach this daemon's WAL route (restores and replicas): empty for a
+    /// unix socket under `home` (no address of the host's involved), or `http://host:port` over
+    /// TCP where a socket can't be mounted into a container (Docker Desktop).
     pub internal_url: String,
-    /// Shared secret for the internal API.
+    /// Key for the WAL route's per-branch tokens.
     pub internal_token: String,
     /// Memory per compute unit. Neon/AWS sizing is 1 CU = 1 vCPU + 4 GiB; laptops get less.
     pub mem_mb_per_cu: u64,
@@ -46,6 +48,14 @@ pub struct Config {
     pub base_every_wal_bytes: u64,
     pub defaults: EndpointDefaults,
     pub pricing: Pricing,
+    /// Whether the people and tokens a project is for may hold its superuser: the SQL console's
+    /// and `admin` grants' SQL run as it ([`crate::SqlAs::Owner`]), and its connection string
+    /// logs in through the proxy. Off on roll's hosted fleet (rolld:
+    /// `ROLL_POSTGRES_TENANT_SUPERUSER`, off by default behind the edge), where the superuser is
+    /// a shell in the compute container (`COPY … TO PROGRAM`, the server's files): that SQL runs
+    /// as the branch's own role ([`crate::SqlAs::AppOwner`]), and the proxy refuses the
+    /// superuser's logins. roll's own SQL ([`crate::SqlAs::Internal`]) is unchanged.
+    pub tenant_superuser: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +89,7 @@ impl Config {
             public_host: "127.0.0.1".into(),
             public_domain: None,
             public_port: 55432,
-            internal_url: "http://host.docker.internal:7070".into(),
+            internal_url: String::new(),
             internal_token: String::new(),
             mem_mb_per_cu: 1024,
             evict_after_s: 24 * 3600,
@@ -92,6 +102,7 @@ impl Config {
                 history_retention_s: 7 * 86_400,
             },
             pricing: Pricing { usd_per_cu_hour: 0.0408, usd_per_gb_month: 0.08, usd_per_gb_month_s3: 0.023 },
+            tenant_superuser: true,
         }
     }
 

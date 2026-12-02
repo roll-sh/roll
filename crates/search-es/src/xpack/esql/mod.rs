@@ -781,12 +781,15 @@ pub async fn put_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
-/// The expressions a view get or delete names: its `{name}` list, `*` for none or for `_all`
-/// alone (`_all` in a list is a name), as Elasticsearch resolves views (index abstractions there:
-/// `views_crud_as_index_actions`).
+/// The expressions a view get or delete names: its `{name}` list split at commas and never
+/// trimmed (` v1` and `\t` are names, which a role must cover as written), `*` for none or for
+/// `_all` alone (`_all` in a list is a name), as Elasticsearch resolves views (index abstractions
+/// there: `views_crud_as_index_actions`).
 pub fn view_expressions(ctx: &Ctx) -> Vec<String> {
-    let exprs = ctx.path_param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default();
-    if exprs.is_empty() || exprs == ["_all"] { vec!["*".to_string()] } else { exprs }
+    match ctx.path_param("name") {
+        None | Some("" | "_all") => vec!["*".to_string()],
+        Some(list) => list.split(',').map(str::to_string).collect(),
+    }
 }
 
 /// The concrete view names among `exprs`, each authorized as given; a wildcard is narrowed to

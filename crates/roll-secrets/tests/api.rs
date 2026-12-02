@@ -2187,6 +2187,9 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     let mine = Some(json!({ "value": "mine", "type": "personal" }));
     assert_eq!(admin("root", Method::PUT, "/environments/staging/secrets/SHARED", mine.clone()).await.0, StatusCode::OK);
     assert_eq!(shared_for("root").await, "mine");
+    let (_, list) = admin("root", Method::GET, "/environments/staging/secrets", None).await;
+    let rows: Vec<(Value, Value)> = list.as_array().unwrap().iter().filter(|r| r["key"] == "SHARED").map(|r| (r["type"].clone(), r["overridden"].clone())).collect();
+    assert_eq!(rows, [(json!("shared"), json!(true)), (json!("personal"), json!(false))], "the list keeps the shared row the override replaces, just before it: {list}");
     assert_eq!(shared_for("eve").await, "from-staging", "another admin's session");
     assert_eq!(api.values("staging", "/").await["values"]["SHARED"], "from-staging", "the operator's token");
     let token = api.token(json!({ "name": "ci", "actions": ["read", "reveal"] }));
