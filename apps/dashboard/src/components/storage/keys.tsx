@@ -52,7 +52,7 @@ export function SdkSnippet({
   const full = snippet(sdk, info.endpoint, info.region, id, secret, bucket);
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-bg">
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-line px-2 py-1.5">
+      <div className="flex items-center gap-1 overflow-x-auto scroll-fade-x border-b border-line px-2 py-1.5">
         {SDKS.map((s) => (
           <button
             key={s}

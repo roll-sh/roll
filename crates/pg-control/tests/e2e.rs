@@ -3,11 +3,10 @@
 //!
 //! They need Docker and the compute images (`pg_control::config::IMAGES`), so they only run with
 //! `ROLL_E2E=1` (`scripts/test-postgres.sh` sets it). Optional:
-//! - `ROLL_E2E_BIND=0.0.0.0` where containers can't reach the host's loopback (Linux)
 //! - `ROLL_E2E_S3_BUCKET` (+ `ROLL_E2E_S3_ENDPOINT`, AWS env vars) to use S3 instead of a directory
 
 use futures::{SinkExt, StreamExt};
-use pg_control::compute::container_name;
+use pg_control::compute::{EDGE_NETWORK, container_name, front_name, project_network};
 use pg_control::history::Target;
 use pg_control::store::{Branch, Endpoint, EndpointState, LocalState, Project};
 use pg_control::{Config, Control, SqlAs, api, reconciler};
@@ -16,7 +15,6 @@ use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::{Lsn, StorageConfig};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,15 +75,13 @@ impl Harness {
         let _ = tracing_subscriber::fmt().with_env_filter("pg_control=info,pg_storage=info").with_test_writer().try_init();
         // Under target/ (not the system temp dir) so Docker Desktop can always bind-mount it.
         let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(unique("e2e"));
-        let bind: IpAddr = std::env::var("ROLL_E2E_BIND").unwrap_or_else(|_| "127.0.0.1".into()).parse().unwrap();
-        let api_listener = tokio::net::TcpListener::bind((bind, 0)).await.unwrap();
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_port = api_listener.local_addr().unwrap().port();
         let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
         let mut config = Config::local(home.clone());
         config.public_port = proxy_listen.port();
         config.learn_answers_at_start = learn_answers_at_start;
-        config.internal_url = format!("http://host.docker.internal:{api_port}");
         if let Ok(bucket) = std::env::var("ROLL_E2E_S3_BUCKET") {
             config.storage = StorageConfig::S3 {
                 bucket,
@@ -203,6 +199,12 @@ impl Drop for Harness {
             let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
             if !ids.is_empty() {
                 let _ = std::process::Command::new("docker").args(["rm", "-f"]).args(&ids).output();
+            }
+        }
+        if let Ok(out) = std::process::Command::new("docker").args(["network", "ls", "-q", "--filter", &label]).output() {
+            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+            if !ids.is_empty() {
+                let _ = std::process::Command::new("docker").args(["network", "rm"]).args(&ids).output();
             }
         }
         if std::env::var("ROLL_E2E_KEEP").is_err() {
@@ -1131,6 +1133,18 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     .await
     .unwrap();
 
+    // A deploy from before SCRAM verifiers set the password itself, and `pg_stat_statements`
+    // (every compute preloads it) kept the statement, for anyone holding `pg_read_all_stats` (a
+    // read-only grant) to read: the next deploy forgets it, and nothing roll sends since has it.
+    c.batch_execute("CREATE EXTENSION pg_stat_statements").await.unwrap();
+    c.batch_execute(&format!("DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', '{}'::text, '{password}'::text); END $roll$", main.id)).await.unwrap();
+    let recorded = |pw: String| {
+        let c = &c;
+        async move { c.query_one("SELECT count(*) FROM pg_stat_statements WHERE strpos(query, $1) > 0", &[&pw]).await.unwrap().get::<_, i64>(0) }
+    };
+    assert_eq!(recorded(password.clone()).await, 1, "the old deploy's statement is recorded");
+    c.batch_execute("SELECT count(*) AS password FROM t").await.unwrap();
+
     // Made as the superuser since (the SQL editor): the role's once it's asked for again, which
     // each deploy does, with the same password.
     c.batch_execute("CREATE TABLE from_console (id int)").await.unwrap();
@@ -1138,6 +1152,8 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{denied:?}");
     let again = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     assert_eq!(again.app_password, main.app_password);
+    assert_eq!(recorded(password.clone()).await, 0, "a statement with the password is still in pg_stat_statements");
+    assert_eq!(recorded("AS password".into()).await, 1, "an app's statement that only says password keeps its statistics");
     a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap();
     // What a write-only token's SQL makes is `roll_owner`'s, a role made only now: the owner role
     // is its member (roll apps' data copies leave theirs to it too), so it stays the app's to change.
@@ -1154,6 +1170,7 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     let uri = r["app_connection_uri"].as_str().unwrap();
     let rotated = h.control.branch_in(&db.project.id, &db.branch.id).unwrap().app_password.unwrap();
     assert!(uri.contains(&format!(":{rotated}@")) && rotated != password, "{uri}");
+    assert_eq!(recorded(rotated.clone()).await, 0);
     assert!(h.control.swap_app_password(&db.project.id, &db.branch.id, &password, "other").await.unwrap().is_none(), "only in place of the one it has");
     assert!(h.connect_as(&main.id, &password, &db.ep.id).await.is_err(), "the old password logs in no more");
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1165,7 +1182,9 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     // A branch made now carries the root's role, owning the tables: the branch's own role takes
     // them, and migrates.
     let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    assert!(h.connect_as(&main.id, &rotated, &h.primary(&dev).id).await.is_ok(), "the copy has the root's role");
     let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    assert!(h.connect_as(&main.id, &rotated, &h.primary(&dev).id).await.is_err(), "the root's role logs in no more on a branch's copy once that has a role of its own");
     let d = h.connect_as(&dev.id, dev.app_password.as_deref().unwrap(), &h.primary(&dev).id).await.unwrap();
     d.batch_execute("ALTER TABLE t ADD COLUMN dev_note text; ALTER TABLE app_made ADD COLUMN dev_note text; DROP TABLE from_console").await.unwrap();
     assert!(!d.query_one(powers, &[]).await.unwrap().get::<_, bool>(0));
@@ -1262,6 +1281,90 @@ async fn branches_are_isolated_copies() {
     let err = h.try_connect(&db.project.password, Some(&feature_ep.id)).await.unwrap_err();
     assert_eq!(sql_state(&err), Some(&SqlState::INVALID_CATALOG_NAME));
     assert!(h.control.delete_branch(&db.project.id, "main").await.is_err(), "root branch is protected");
+}
+
+/// `docker exec` in a container: whether the command succeeded.
+async fn exec_ok(container: &str, args: &[&str]) -> bool {
+    let out = tokio::process::Command::new("docker").arg("exec").arg(container).args(args).output().await.unwrap();
+    out.status.success()
+}
+
+/// `pg_isready` from inside `container` against `host`: 0 if Postgres answered, 2 if nothing did
+/// (3, a bad invocation, would prove nothing either way).
+async fn isready_from(container: &str, host: &str, port: &str) -> i32 {
+    let args = ["exec", container, "pg_isready", "-q", "-t", "3", "-U", "roll", "-d", "main", "-h", host, "-p", port];
+    tokio::process::Command::new("docker").args(args).output().await.unwrap().status.code().unwrap_or(-1)
+}
+
+async fn docker_out(args: &[&str]) -> String {
+    let out = tokio::process::Command::new("docker").args(args).output().await.unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn computes_reach_only_their_own_project() {
+    let h = harness!();
+    let a = h.project(None).await;
+    let b = h.project(None).await;
+    let (a_name, b_name) = (container_name(&a.ep.id), container_name(&b.ep.id));
+    let ip = |name: String| async move { docker_out(&["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", &name]).await };
+
+    // A branch of A's runs on A's network: A's computes reach each other (replicas their
+    // primary, a copy its parent).
+    let dev = h.control.create_branch(&a.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev);
+    let d = h.connect(&a, &dev_ep.id).await;
+    assert_eq!(count(&d, "SELECT count(*) FROM pg_class WHERE relname = 'pg_class'").await, 1);
+    assert_eq!(isready_from(&a_name, &container_name(&dev_ep.id), "5432").await, 0, "A's branch, from A");
+
+    // Nothing of B's, by name or address: its compute, nor its front.
+    let mut b_hosts = vec![b_name.clone()];
+    b_hosts.extend(ip(b_name.clone()).await.split_whitespace().map(String::from));
+    b_hosts.extend(ip(front_name(&b.ep.id)).await.split_whitespace().map(String::from));
+    assert!(b_hosts.len() >= 3, "{b_hosts:?}");
+    for host in &b_hosts {
+        assert_eq!(isready_from(&a_name, host, "5432").await, 2, "B's {host}, from A");
+    }
+
+    // Nothing of the host's: a listener on all its addresses hears nothing from A, tried at
+    // every gateway a container could know (Docker's default bridge, `host-gateway`, the
+    // fronts' network) and by the name `host.docker.internal`.
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = heard.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let gateway = |net: &'static str| async move { docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", net]).await };
+    let mut hosts: Vec<String> = vec!["host.docker.internal".into()];
+    hosts.extend(gateway("bridge").await.split_whitespace().map(String::from));
+    hosts.extend(gateway(EDGE_NETWORK).await.split_whitespace().map(String::from));
+    assert!(hosts.len() >= 3, "{hosts:?}");
+    for host in &hosts {
+        assert_eq!(isready_from(&a_name, host, &port).await, 2, "the host at {host}, from A");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 0, "the host heard from A's compute");
+    // The listener does answer a container on a network with a route (A's front), unless this
+    // host's firewall drops all of them: then the check above proves less here.
+    let edge_gateway = gateway(EDGE_NETWORK).await;
+    let control = format!("TCP:{}:{port},connect-timeout=3", edge_gateway.split_whitespace().next().unwrap());
+    if exec_ok(&front_name(&a.ep.id), &["socat", "-u", "OPEN:/dev/null", &control]).await {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(heard.load(std::sync::atomic::Ordering::SeqCst) > 0, "the control connection arrived");
+    } else {
+        eprintln!("this host's firewall drops containers' connections to it: the host check proves less here");
+    }
+
+    // A project's network goes with its last compute; the other's stays.
+    drop(d);
+    h.control.delete_project(&b.project.id).await.unwrap();
+    let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
+    assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
+    assert!(exists(project_network(&a.project.id)).await, "A's stays");
 }
 
 // ── history: point-in-time restore, restore in place, eviction, host loss ──
@@ -1587,11 +1690,13 @@ async fn http_api() {
     let (_, e) = h.get(&format!("/v1/endpoints/{ep}")).await;
     assert_eq!(e["state"], json!("suspended"));
 
-    // The internal WAL API needs the token.
+    // The internal WAL API needs the branch's own token: not the key, nor another branch's.
     let branch = created["branches"][0]["id"].as_str().unwrap();
     let file = "000000010000000000000001";
     assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token=wrong")).await.0, 403);
-    let token = &h.control.config.internal_token;
+    assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token={}", h.control.config.internal_token)).await.0, 403);
+    assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token={}", h.control.wal_token("br_other"))).await.0, 403);
+    let token = &h.control.wal_token(branch);
     let r = h.http.get(format!("{}/internal/wal/{branch}/{file}?token={token}", h.api)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.bytes().await.unwrap().len(), 16 * 1024 * 1024);

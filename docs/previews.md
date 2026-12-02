@@ -461,9 +461,12 @@ previews there are:
 - **A pass converges only the previews that are due**, read by `next_at`'s index
   (`Store::due_rows`): with nothing due it reads no preview.
 - **A pass discovers only the projects something named** (`Engine::want`):
-  - a roll code event's repo's projects: a `change` or `push` event, or a landing, names its
-    repo (`Source::repos_changed`), and the projects with that repo on their canvas are looked up
-    (`Workspace::projects_of`). A `work` event names only its work item, for the notes;
+  - a roll code event's repo's projects: a `change` or `push` event, a landing, or a branch set
+    with neither (a GitHub mirror's branch moved with no change on it, or deleted, or imported:
+    roll code's store says it, `Store::subscribe_refs`, on the node that set it; it's no webhook
+    event) names its repo (`Source::repos_changed`), and the projects with that repo on their
+    canvas are looked up (`Workspace::projects_of`). A `work` event names only its work item, for
+    the notes;
   - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
     deploy hook, a Git URL service's push);
   - the project of a preview that was just converged (a slot it freed, its head's browser
@@ -481,15 +484,13 @@ previews there are:
     (15 s at most). One used meanwhile is due early: its project is discovered, nothing is
     found to do, and its due time moves on. A `keep` asks for its project at once.
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
-  once when roll code's feed lagged. The sweep is the safety net under all of the above, and the
-  only thing that finds what nothing says:
-  - a branch a GitHub mirror moved with no change on it (`update_ref` publishes no landing and
-    no `push` event; one with a change is a `change` event);
+  once when roll code's feed lagged (or its store's landings or branches did). The sweep is the
+  safety net under all of the above, and the only thing that finds what nothing says:
   - a repo whose owner changed in roll code, or a resource's home moved to another project
     (the workspace tells the project that gained it, not the one that lost it);
   - a settled preview's usage, and the reset and idle schedules.
 
-  The broadcast is only a nudge, so a dropped event costs one sweep at most. A sweep that's
+  The broadcasts are only nudges, so a dropped event or branch costs one sweep at most. A sweep that's
   wanted stays wanted until it has read the projects: a read that fails leaves it for the next
   pass.
 - **The timer pass's housekeeping reads only what's due or runs here**, never every preview,
@@ -1264,19 +1265,33 @@ thirty-fourth review found them in the clear.
     the same input gives the same output, in every branch and every table, so joins on a masked
     value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
-    on, and the user triggers of the masked tables and of every partition and inheritance child
-    of theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its
-    own) switched off and then put back exactly as they were (`ALWAYS` and `REPLICA` ones
-    included), so no audit trigger copies the old values into another table, none keeps a row's
-    old value, and nothing fires outward. The masked tables' rules are disabled the same way and
+    on, and the user triggers of the masked tables, of every partition and inheritance child of
+    theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its own),
+    and of every table a foreign key's `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` rewrites as
+    a masked column changes (and so on down), switched off and then put back exactly as they were
+    (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into another
+    table, none keeps a row's old value, and nothing fires outward. A cascade still carries the
+    masked value into the rows that point at it. The masked tables' rules are disabled the same way and
     put back as they were: a `DO ALSO` rule would copy the old values out, and a `DO INSTEAD
     NOTHING` one would leave every row as it was while the sheet says "masked". **Masking runs
     none of the database's own code.** It runs as the superuser, and the tables are main's,
     whose own role can write functions (masked bases and rehearsals are fresh branches of main).
-    So a table whose CHECK, exclusion constraint, index expression or predicate, or default or
-    generated column calls a function no superuser owns (straight or through an operator), or a
-    masked column whose domain's CHECK or a cast to or from its type does, isn't masked: the
-    masking fails (and the preview with it, retried) with an error naming the object and its
+    So it starts with `SET LOCAL ROLE NONE` and `row_security = off`, and goes on only where both
+    the session's user and the current one are superusers: a database's owner can make every
+    session start as another role (`ALTER DATABASE … SET role`, which `RESET ROLE` goes back to),
+    under which a forced row security policy could hide rows from both the rewrite and its count.
+    A database that sets a role for every session is refused outright, the setting named: the
+    `VACUUM FULL` after the rewrite runs in a session of its own (it can't follow a `SET ROLE` in
+    one statement), as that role, and skips a table the role doesn't own. Every other statement
+    previews sends as the superuser (masking's own, and its reads of the parent's columns, its
+    schema and a branch's locks) starts with pg-control's `roles::NO_TRIGGERS`, the same guard
+    for the session (and pg-control's take-back resets such a setting). Only tables are masked:
+    a view named in a table's place (the `UPDATE` would reach the table under it, triggers on),
+    a materialized view, or a foreign table among a masked table's partitions is refused, named.
+    And a table whose CHECK, exclusion constraint, index expression or predicate, partition key,
+    or default or generated column calls a function no superuser owns (straight or through an
+    operator), or a rewritten column whose domain's CHECK or a cast to or from its type does,
+    isn't masked: the masking fails (and the preview with it, retried) with an error naming the object and its
     function (`constraint checked_email_check on table s.checked calls s.chk(text)`), read from
     the catalog's dependencies. Make the function a superuser's, or don't mask what it guards.
     And every row takes its rule: each table's rewrite must reach as many rows as the table
@@ -1321,8 +1336,12 @@ thirty-fourth review found them in the clear.
         store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
         one, no project's says anything of another's, and nothing more is stored. It's in no
         answer, log line, error or `Debug`: it goes to the branch once, inside the masking
-        statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
-        off the server's logging of itself on failure and of its duration. The masking runs as the
+        statement, into a temporary table of that transaction's (`roll_salt`, dropped at its end
+        and never in the write-ahead log), and the statement turns off the server's logging of
+        itself on failure and of its duration. Not a setting: any code that runs in the session
+        reads those whoever it runs as, and could keep the salt in a table that stays in the
+        masked base, where only the superuser reads the table. None of the database's code should run
+        during the rewrite (above); this holds if something still does. The masking runs as the
         superuser and fires no event trigger: each is a superuser's, but its function may be the
         branch's role's to rewrite (one an older pg-control handed it), and it would run as the
         superuser. From PostgreSQL 17 `event_triggers` is off for it; before, `session_replication_role
@@ -1636,6 +1655,28 @@ thirty-fourth review found them in the clear.
     the token, so the token doesn't stay in the address bar or in `Referer`. Followed again by
     someone who already has the cookie, the link's token (and a share link's) is taken off the
     URL before the service gets the request, under any access: a service never reads either.
+  - *Cookie names.* Every cookie of the gate's (`roll_access_<preview>`, `roll_share_<preview>`,
+    `roll_visit_<preview>`, `roll_pass_<preview>`, `roll_own_<preview>`,
+    `roll_flags_<preview>`, `__roll_dpl`) is named with `__Host-` over HTTPS (`Secure`,
+    `Path=/`, no `Domain`), as roll apps' gate's are: every preview is under one domain, and a
+    cookie another tenant's page sets on the parent domain would otherwise reach this host by the
+    same name. Plain HTTP (local development) can't set a `__Host-` cookie, so there the names are
+    as they are. The names from before are never read (one set from another host can't be told
+    from roll's), only kept from the app until browsers drop them: people come in again by their
+    link, or are signed in again.
+  - *Only a navigation signs someone in.* Every way in that sets a cookie (`/__roll/pass`,
+    `/__roll/visit`, the link's `?roll_access=` and a share link's `?roll_share=`) is taken only on
+    a browser's own top-level navigation (`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest:
+    document`); anything else is a 403 that sets nothing, before the token is looked at. So an
+    `<img>`, a script or a frame on any page of the preview domain plants nobody's share link or
+    session on a reviewer. A request with no Fetch Metadata at all is taken only over plain HTTP
+    (local development: browsers send it over HTTPS and to localhost); over HTTPS it's refused.
+    roll apps' gate has the same rule. A client that isn't a browser opens a private preview with
+    the bypass header, not a link. Someone already in (a cookie) who follows the link again gets
+    the page, its token taken off the URL. A top-level navigation another site starts can still
+    carry someone else's share link, as a link to it would; the reviewer sees the page they land
+    on. Under team access a live roll session wins over a share link's cookie (the session is
+    read first).
   - Anything else gets a 401 page. It links "through roll": the project's Previews tab with
     `?preview=<id>&go=<service>`. A person signed in to roll is sent on to the service with its
     link, so a reviewer who comes from the pull request's plain URL gets in, and the token is
@@ -1652,7 +1693,8 @@ thirty-fourth review found them in the clear.
       minute) to the page they wanted: only for a URL at one of the preview's own service
       hosts, and only for a person's session, never a token.
     - *A session of its own.* The ticket goes back to the preview's host (`/__roll/visit`),
-      which trades it for a host-only `HttpOnly`, `SameSite=Lax` cookie, `roll_visit_<preview>`,
+      which trades it for a host-only `HttpOnly`, `SameSite=Lax` cookie, `roll_visit_<preview>`
+      (`__Host-` over HTTPS; only on a top-level navigation, above),
       for 12 hours, and redirects to a path on the same host (no `//`, `/\` or control
       characters). The ticket's URL is the service's own (its scheme, host and port, as roll
       runs it); only the path and query come from `to`, so a crafted `to` can't send the ticket
@@ -1876,7 +1918,7 @@ thirty-fourth review found them in the clear.
       preview's code's to read and set: there is none. A visitor let in on one host by a cookie
       (the link's, a share link's, a signed-in person's session) is instead handed on: their
       first page load there (a `GET` a browser says is a navigation, `Sec-Fetch-Dest: document`)
-      is redirected through `/__roll/pass` on
+      is redirected through `/__roll/pass` (a top-level navigation only, above) on
       each of the preview's other services (at most 8) and back to the page they asked for, and
       each host sets its own cookie on the way, as if they'd come in there: the link's or the
       share link's token as the links roll hands out carry them (a share link's cookie ends with
@@ -2416,8 +2458,8 @@ service's: "Notes on every preview", below).
     characters, a selector of 300, 5 errors and 5 failed requests, 20 steps, 200 characters
     each. Anything that isn't that shape is a 400.
   - **Sealed, and for half an hour.** With the deployment key, bound to its preview and its
-    row. At most 20 wait per preview (the oldest go), each for half an hour. With no key
-    nothing is kept, the page's script is told so, and the note rides in the address as it did
+    row. At most 20 wait per visit (the oldest go; counted as every upload is, "Counted"
+    below), each for half an hour. With no key nothing is kept, the page's script is told so, and the note rides in the address as it did
     (`fb_path`, `fb_selector`, `fb_note`…).
   - **Read in roll.** roll's window reads the draft by its token (`GET …/drafts/{draft}`), as a
     person signed in who may open the preview, as often as it asks: a reload or a sign-in on
@@ -2531,7 +2573,8 @@ service's: "Notes on every preview", below).
 - A reviewer sets the project's feature flags for their own view (Vercel's Flags Explorer): with
   `flags` (`[{name, options}]`, at most 20, each name and option 1-60 letters, digits, `-`, `_` or
   `.`), the page's toolbar gets "Flags": each flag a choice (the app's own, or one of its
-  options), applied to this browser only by reloading with a cookie (`roll_flags`). The preview's
+  options), applied to this browser only by reloading with a cookie of that preview's own
+  (`roll_flags_<preview>`, `__Host-` over HTTPS, so another preview's page can't set it). The preview's
   proxy turns it into the header the services read, `x-roll-flags: new-checkout=on,theme=dark`,
   only what the project's rule names with one of its options; the cookie never reaches the
   services, and an `x-roll-flags` a visitor sends is dropped. The app reads the header where it
@@ -2690,9 +2733,9 @@ service's: "Notes on every preview", below).
   visitor's cookie the credential, as `/__roll/notes`). A browser that refuses, or a reviewer
   who says no, leaves the note as it was: it still posts. roll reads the picture by its own
   bytes, never by its type: a PNG, JPEG or WebP of at most 1 MiB and 1600 by 1600, decoded whole,
-  or a 400 (413 past 1 MiB). It waits half an hour for its note (20 at most per preview for the
-  team, 20 per share link; a guest's only while their link's 10 notes an hour aren't spent, 429
-  after) under a one-use token: a guest's note carries it (`screen`) and keeps it as theirs;
+  or a 400 (413 past 1 MiB). It waits half an hour for its note (20 at most per visit: one
+  visitor's never pushes out another's; a guest's only while their link's 10 notes an hour aren't
+  spent, 429 after) under a one-use token (what a page sends is counted, below): a guest's note carries it (`screen`) and keeps it as theirs;
   for the team the page hands it to roll's window (`fb_screen`), which posts the note and then
   attaches it (`POST …/notes/{note}/screen`, the note's own author only). It's kept as the
   note's picture, in the crop's place (`GET …/notes/{note}/crop` with its own type and
@@ -2735,11 +2778,20 @@ service's: "Notes on every preview", below).
     (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
     as `/__roll/screen`), unless the reviewer unticks "Attach a replay of my last 48 s here".
     roll answers a one-use token (`rrc_…`), which waits half an hour for its note (5 at most
-    per preview for the team, 5 per share link). A guest's note carries it (`recording`); for
+    per visit; counted, below). A guest's note carries it (`recording`); for
     the team the page hands it to roll's window (`fb_recording`), which posts the note and then
     attaches it (`POST …/notes/{note}/recording`, the note's own author only, once a note). A
     note goes without it when the upload takes over 2 s (roll's window opens on the click; a
     guest's, sent from the page itself, waits 10 s).
+  - **Counted.** Whatever a page sends roll to keep for a note (a picture, a replay, its
+    requests, a draft) is counted, before it's read, in one write with its count: 40 an hour
+    (`notes::UPLOADS_PER_HOUR`, a note's worth of each for a share link's 10 notes) per visit
+    of the team's, and per share link for all of its guests together, then a 429 until the
+    hour moves on. What waits for a note is capped per visit (the hash of the visit's own id,
+    `roll_own_<preview>`, never anything of the person), not per preview or per link, so a
+    visitor sending many never pushes out another reviewer's before their note claims it. A
+    request with no visit (the cookie a page load with the button gets) sends none (403).
+    `visit::tests::a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`.
   - **Read as untrusted on roll.** The body is read no further than 2 MiB (413 past it), by its
     shape (anything else a 400; 20,000 events and 100,000 nodes at most), and cleaned before
     it's kept (`recording::clean`): masked again by the recorder's own rules, and everything
@@ -2934,6 +2986,17 @@ preview up`) makes something in the project: an admin's, the request naming the 
 (their session's grant isn't a token): their name on an accept, a person's accept for a required
 rule. Tokens (their scopes are roll MCP's catalog, and a rule naming a project reaches the
 previews in it), the operator and admins see every project.
+
+A grant that can't reveal (a viewer, a developer whose environments leave out `preview`, a token
+without `reveal`) never gets a credential in an answer, whichever route answers it: every route
+that answers a `Preview` (the list and one, its create when it's there already, keep, refresh,
+sleep, wake, a push started again, reset, restore, rehearse, accept, refuse, approve, delete)
+hides `share_url` (the preview's, each service's, each earlier push's: they carry the link's
+token) as `[redacted]`, and `PUT …/projects/{project}/settings`, as its `GET`, hides `env` and
+`env_for`. Each has a catalogue row of its own for it: a `reveals` on the prefix rows would refuse
+the prefix's answers that aren't JSON (a crop, a recording, a 204) to such a grant.
+`rolld/tests/auth.rs::no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal` calls
+every route rolld serves under `/v1/previews` with one.
 
 | Route | Body | Answer |
 | --- | --- | --- |

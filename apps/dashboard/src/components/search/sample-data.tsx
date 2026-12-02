@@ -320,7 +320,7 @@ function FirstQueries({
 
   return (
     <div className="rise border-t border-line">
-      <div className="flex gap-1 overflow-x-auto px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
         {queries.map((x, i) => (
           <button
             key={x.id}

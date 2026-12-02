@@ -223,7 +223,7 @@ export function NosqlDatabase({ id }: { id: string }) {
         </p>
       </div>
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Database sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Database sections">
         {TABS.map((t) => (
           <button
             key={t}
