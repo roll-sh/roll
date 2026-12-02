@@ -1113,7 +1113,9 @@ was to audit every grant.
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every
   method, `Authorizer::handle_admin`) and their tokens. Only the operator's own token
   (`ROLL_ADMIN_TOKEN`) passes, as break-glass, and an open daemon (no operator token, loopback only)
-  with it. Decided 2026-12-01, reversible: `exempt_admins: true` lets admins pass too, one field.
+  with it. Decided 2026-12-01 and kept 2026-12-02 (safest): admins are bound too, because an admin's
+  session or token is the account an attacker most wants, and the operator's own token stays the
+  break-glass. `exempt_admins: true` lets admins pass too, one field, if a deployment wants it.
 - **Changing them.** The policy is the operator's (no grant changes it). An admin signed in, or
   whoever holds their session, may add guardrails but never take one away or change one, nor set
   `exempt_admins`: that's a 403 for anyone but the operator's own token. A compromised admin
