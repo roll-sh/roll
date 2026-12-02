@@ -295,6 +295,12 @@ in 8 s; two runs gave the same numbers):
 | a search cluster | 563 KiB | 462 KiB |
 | an apps service | 527 KiB | 467 KiB |
 
+Home, looked at next: `lib/search-api.ts` re-exported `parseConsole` from `lib/search-console.ts`,
+so every page that lists a project's resources (Home, a project, a product's list) downloaded
+search's console code. Its one user imports it directly now: Home 425 → 418 KiB, a project 488 →
+480, Postgres 383 → 376. What's left on Home is React and the router (about 160 KiB), the shell,
+the agents' header pieces counted above, and the products' clients that Home's resource list joins.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -441,9 +447,7 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Home's first load** (424 KiB of scripts): what besides React, the router and the shell it
-   carries, and whether the projects' panels need all of it before they show.
-2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+1. **The next fresh look at other threads' pages**, against Linear and Vercel.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
