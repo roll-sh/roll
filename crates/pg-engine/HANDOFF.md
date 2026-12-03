@@ -26888,6 +26888,10 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-5`** (plain dist, **r24** on `994a7bb2b5`): q14 **-3.7%** with format 5 (1.338 -> 1.289
+G; it was +7.5%), the 22 -10.5%. **Still worse with format 5: q20 +2.0%, q05 +1.0%, q03 +0.7%, q04
++0.4%;** the bulk rows, the load, OLTP and TPC-B-like as below. The default stays off.
+
 **`cand/a356-4`** (plain dist, **r22** on `e99c3ae8a2`, one binary, format 4 against format 5;
 BENCH "Storage format 5, cand/a356-4" has the table): the 22 **-10.2%** (72.11 -> 64.73 G), VmHWM
 -13.7%, range reads -11.8 / -14.3%, point selects -4.2%; q10 -15.9%, q15 -7.2% and q06 -11.2% now
@@ -26900,6 +26904,44 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: a scan without batch kernels decodes its rows from the blocks' columns (`cand/a356-5`, agent 356)
+
+On origin's `994a7bb2b5` (cand/a356-4 in; its code is `f5fe04d5c7`'s, built as **h9**). **r24** this
+candidate on it, plain dist. BENCH "Storage format 5, cand/a356-5" has every cell. Format 5 only.
+
+**Where q14 lost.** Its hash join's build side (`part`, a parallel sequential scan) has no batch
+kernel (`Pre::new` gives none: no filter and no probe above it), so `Reader::next_row_with` made
+every row of its column blocks whole (`LazyRows::make_cols`: `ColDir::rows_into`, 4.5% of the
+query), and the row path decoded the bytes again (`Decode::row_with`) before the build key was
+computed over the row (`Decode::with_extra`).
+
+**What changed.** Such a scan (`cols_rows_fit`: no filter, no bounded sort, not an index-only
+scan, no distance read from the stored bytes; values computed over the row allowed) has a row
+loop of its own, `run_rows_cols`: `Reader::next_col_row` hands it a row of a column block decoded
+straight from the block's columns (`Decode::row_cols`, through `ColDir::decoded`, the columns
+`need` marks, a column added since as its `missing` value), never made; other rows (L0, the
+memtable) as `run_rows` reads them; the stages, the batches sent and the rows counted as
+`run_rows` has them (cand/a352-6's `KeyWant` credits included). `COL_ROWS` counts its rows.
+`Decode::with_extra` is `#[inline(always)]`: the second caller had left it out of line, and
+`run_rows` with it (r23: TPC-H q14 +0.50 / +0.58% with the switch off; r24: +0.10 / -0.22%,
+`run_rows` 11,220 bytes against h9's 11,449, r23's 8,340).
+
+**Measured** (r24 against h9, two alternating pairs): format 5 q14 -9.8 / -10.0% (1.438 -> 1.296
+G), q13 -2.0 / -2.4%, the 22 -0.32 / -0.36%, the bulk steps within their spread; switch off the
+22, the bulk steps and the reads within their spread. Format 4 against format 5 on r24: q14
+1.338 -> 1.289 G, **-3.7%** (it was +7.5%); the 22 -10.5%.
+
+**Test**: `parallel_scan::probe_keys_read_from_an_index` runs a hash join whose build side is
+such a scan, serial against parallel, after VACUUM wrote column blocks; with `ROLL_COLBLOCKS=1` it
+asserts `run_rows_cols` decoded over 400,000 rows from the columns.
+
+**Checks** on `6aecad0741` (this code): quick-check switch off and on, the counted full-disk
+tests, crash-binary seeds 1-5 and power drop 1-5 with column blocks: pass (quick-check: 368 tests switch off over the files it touches, 431 in 21 binaries switch on, verify-checked, regress, isolation, pg_dump, crash seeds 1-3 x 2; the diagnostic commit counted 2,671 of 7,243 blocks written as column blocks in regress). Clippy: nothing new in the files changed.
+
+**Left in the flip table** (r24, format 4 against format 5): q20 +2.0%, q05 +1.0%, q03 +0.7%,
+q04 +0.4%; DELETE, ANALYZE, VACUUM, the count steps and INSERT ... SELECT as cand/a356-4 measured
+them; the load, OLTP and TPC-B-like to be measured again on the shipped build.
 
 ## Storage format 5: keyed scans pass rows by the key column where they lie, a block's wanted rows pushed from it; index fetches leave rows unmade (`cand/a356-4`, agent 356)
 
