@@ -95,6 +95,22 @@ pub struct Runtime {
     pub notify: crate::notify::Limits,
 }
 
+/// Ends the cluster's watch and monitor runs (it's being unloaded: deleted, handed over, capped
+/// or evicted), so none keeps sending or holds the cluster after it's gone; waits a few seconds
+/// for them to let go. Their next fire times were set before they started, so the next owner
+/// doesn't run them twice. Returns how many were ended.
+pub async fn abort_runs(cluster: &crate::Cluster) -> usize {
+    let n = cluster.xpack.watcher_runs.abort_all() + cluster.xpack.alerting_runs.abort_all();
+    if n > 0 {
+        let settled = async {
+            cluster.xpack.watcher_runs.settled().await;
+            cluster.xpack.alerting_runs.settled().await;
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), settled).await;
+    }
+    n
+}
+
 /// The `_nodes` header plus the node, as the cache-clearing APIs answer.
 pub fn nodes_ack(ctx: &Ctx) -> Value {
     let mut nodes = crate::json::Map::new();

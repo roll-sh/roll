@@ -747,11 +747,14 @@ const MAX_RUNNING: usize = 4;
 /// The longest a monitor that keeps failing waits between runs.
 const MAX_BACKOFF_MS: i64 = 3_600_000;
 
-/// Monitors running right now, each a task of its own off the job loop (the host keeps the
-/// cluster loaded meanwhile, [`Runs::busy`]).
+/// Runs going on right now (monitors', and watches' through [`crate::xpack::Runtime::watcher_runs`]),
+/// each a task of its own off the job loop: the host keeps the cluster loaded meanwhile
+/// ([`Runs::busy`]), and an unload ends them ([`Runs::abort_all`]) so none outlives its cluster.
 #[derive(Default)]
 pub struct Runs {
     running: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The task of each run started with [`Runs::track`].
+    aborts: parking_lot::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>,
     finished: tokio::sync::Notify,
 }
 
@@ -767,7 +770,27 @@ impl Runs {
 
     pub(crate) fn end(&self, id: &str) {
         self.running.lock().remove(id);
+        self.aborts.lock().remove(id);
         self.finished.notify_waiters();
+    }
+
+    /// Keeps the task of run `id` (begun with [`Runs::begin`]), to end it on an unload; a run that
+    /// ended already is left alone.
+    pub(crate) fn track(&self, id: &str, task: tokio::task::AbortHandle) {
+        let running = self.running.lock();
+        if running.contains(id) {
+            self.aborts.lock().insert(id.to_string(), task);
+        }
+    }
+
+    /// Ends every run now (the cluster is being unloaded): their tasks stop at their next await,
+    /// dropping what they hold of the cluster. Returns how many there were.
+    pub fn abort_all(&self) -> usize {
+        let tasks: Vec<tokio::task::AbortHandle> = self.aborts.lock().drain().map(|(_, t)| t).collect();
+        for t in &tasks {
+            t.abort();
+        }
+        tasks.len()
     }
 
     /// Waits until no monitor runs.
@@ -813,17 +836,21 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
         started += 1;
         match cluster.handle() {
             Some(c) => {
-                tokio::spawn(async move {
-                    struct Slot(std::sync::Arc<Cluster>, String);
-                    impl Drop for Slot {
-                        fn drop(&mut self) {
-                            self.0.xpack.alerting_runs.end(&self.1);
-                        }
+                // The slot ends the run however its task ends: done, panicked or aborted.
+                struct Slot(std::sync::Arc<Cluster>, String);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0.xpack.alerting_runs.end(&self.1);
                     }
-                    let slot = Slot(c.clone(), id.clone());
-                    let _ = tokio::spawn(async move { run::scheduled(&c, &id, now).await }).await;
-                    drop(slot);
+                }
+                let task = tokio::spawn({
+                    let id = id.clone();
+                    async move {
+                        let _slot = Slot(c.clone(), id.clone());
+                        run::scheduled(&c, &id, now).await;
+                    }
                 });
+                runs.track(&id, task.abort_handle());
             }
             // A cluster not shared behind a handle (tests): run here.
             None => {

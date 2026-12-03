@@ -426,10 +426,19 @@ pub fn sealed_watch(cluster: &Cluster, w: &Map, trusted: &dyn Fn(&str) -> bool) 
 /// A stored watch with its secrets settled ([`http::rebind`]): sealed and bound to this cluster,
 /// or in a watch a branch `inherited`, taken out where they aren't the branch's own.
 pub fn rebound_watch(cluster: &Cluster, w: &Map, sealer: &crate::seal::Sealer, inherited: bool, copied: &dyn Fn(&str) -> bool) -> Map {
-    match map_requests(&Value::Obj(w.clone()), &|r| http::rebind(cluster, r, sealer, inherited, copied)) {
+    let mut m = match map_requests(&Value::Obj(w.clone()), &|r| http::rebind(cluster, r, sealer, inherited, copied)) {
         Value::Obj(m) => m,
         _ => w.clone(),
+    };
+    // An email action's own password, taken before roll refused it: never used, so not kept.
+    if let Some(Value::Obj(actions)) = m.get_mut("actions") {
+        for a in actions.values_mut() {
+            if let Some(Value::Obj(e)) = a.as_object_mut().and_then(|a| a.get_mut("email")) {
+                e.shift_remove("password");
+            }
+        }
     }
+    m
 }
 
 /// A stored watch without its secrets ([`http::inherited`]): a branch's copy of its parent's.

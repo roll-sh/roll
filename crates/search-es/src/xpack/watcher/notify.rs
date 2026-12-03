@@ -821,12 +821,71 @@ mod tests {
             sent += 1;
         }
         assert_eq!(sent, 20);
-        // Pointed at another server, the account's password stays with the one it was set for.
+        // An action password stored before it was refused isn't kept once the cluster settles
+        // its secrets (as it does when it opens).
+        let stored = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{}},"actions":{"m":{"email":{"to":"a@example.com"}}}}"#;
+        assert_eq!(call(&c, "PUT", "/_watcher/watch/old?active=false", stored).await.0, 201);
+        c.update(|st| {
+            let mut rec = st.metadata.xpack.get(super::super::WATCHES, "old").cloned().unwrap();
+            if let Some(Value::Obj(e)) = rec.as_object_mut().and_then(|r| r.get_mut("watch")).and_then(|w| w.as_object_mut()).and_then(|w| w.get_mut("actions")).and_then(|a| a.as_object_mut()).and_then(|a| a.get_mut("m")).and_then(|m| m.as_object_mut()).and_then(|m| m.get_mut("email")) {
+                e.insert("password".into(), "act-pw-8".into());
+            }
+            crate::xpack::store::put(st, super::super::WATCHES, "old", rec, 1).map(|_| ())
+        })
+        .await
+        .unwrap();
+        assert!(!call(&c, "GET", "/_watcher/watch/old", "").await.1.contains("act-pw-8"), "printed");
+        crate::seal::seal_leftovers(&c).await.unwrap();
+        assert!(!format!("{:?}", c.state().metadata).contains("act-pw-8"), "still stored");
+        // Pointed at another server, the account's password stays with the one it was set for;
+        // set again, the answer names the server it's now bound to.
         let c = cluster(hook, &smtp, true).await;
         assert_eq!(call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.mail.smtp.host":"localhost"}}"#).await.0, 200);
         let a = status(&call(&c, "POST", "/_watcher/watch/_execute", &mail("ops@example.com")).await.1);
         assert!(a.to_json().contains("set it again"), "{}", a.to_json());
         assert!(smtp.rx.try_recv().is_err(), "sent to the new server");
+        let (_, again) = call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.mail.smtp.secure_password":"smtp-pw-3"}}"#).await;
+        let key = "xpack.notification.email.account.mail.smtp.secure_password";
+        assert_eq!(json(&again).get("bound_to").and_then(|b| b.get(key)), Some(&Value::from(format!("localhost:{}", smtp.port))), "{again}");
+    }
+
+    /// A scheduled run is bounded whatever its watch asks for (`read_timeout: 3650d` is held to
+    /// roll's ceiling), and an unload ends it at once: the run lets go of the cluster, and the
+    /// cluster isn't kept by it.
+    #[tokio::test]
+    async fn an_unload_ends_a_running_watch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    held.push(sock);
+                    accepted.notify_one();
+                }
+            }
+        });
+        let mut cfg = ClusterConfig::new("u");
+        cfg.unsealed_secrets = true;
+        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+        c.enable_background_tasks();
+        let w = format!(r#"{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{}}}},"actions":{{"h":{{"webhook":{{"method":"post","url":"http://127.0.0.1:{port}/x","connection_timeout":"30d","read_timeout":"3650d","body":"b"}}}}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_watcher/watch/slow", &w).await.0, 201);
+        let now = crate::time::now_millis();
+        super::super::run_due(&c, now).await;
+        assert_eq!(super::super::run_due(&c, now + 2 * 3_600_000).await, 1);
+        accepted.notified().await;
+        assert!(c.xpack.watcher_runs.busy());
+        assert_eq!(crate::xpack::abort_runs(&c).await, 1);
+        assert!(!c.xpack.watcher_runs.busy());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&c) > 1 && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&c), 1, "the run still holds the cluster");
     }
 
     /// Without the private-address setting, accounts pointing at loopback aren't reached, and a

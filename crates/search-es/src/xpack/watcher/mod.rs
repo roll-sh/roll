@@ -759,6 +759,11 @@ pub fn next_due(st: &crate::meta::ClusterState) -> Option<i64> {
     st.metadata.xpack.iter(WATCHES).filter_map(|(_, w)| due_at(w)).min()
 }
 
+/// The longest a scheduled execution may take, whatever its watch's inputs and actions do (each
+/// request is bounded too, [`http::MAX_CONNECT_MS`] and [`http::MAX_READ_MS`]): past it the run
+/// ends without recording, and the watch fires again at its next time.
+pub const RUN_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Triggers every watch that is due (the job scheduler's turn), each on a task of its own (at
 /// most four at once, as monitors run): its next fire time is set first, so a run waiting on a
 /// slow server neither holds the scheduler (ISM, ILM, other watches) nor makes the watch due
@@ -794,17 +799,22 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
         started += 1;
         match cluster.handle() {
             Some(c) => {
-                tokio::spawn(async move {
-                    struct Slot(std::sync::Arc<Cluster>, String);
-                    impl Drop for Slot {
-                        fn drop(&mut self) {
-                            self.0.xpack.watcher_runs.end(&self.1);
-                        }
+                // The slot ends the run however its task ends: done, panicked, past
+                // [`RUN_MAX`], or aborted by an unload ([`crate::xpack::abort_runs`]).
+                struct Slot(std::sync::Arc<Cluster>, String);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0.xpack.watcher_runs.end(&self.1);
                     }
-                    let slot = Slot(c.clone(), id.clone());
-                    let _ = tokio::spawn(async move { trigger(&c, &id, scheduled).await }).await;
-                    drop(slot);
+                }
+                let task = tokio::spawn({
+                    let id = id.clone();
+                    async move {
+                        let _slot = Slot(c.clone(), id.clone());
+                        let _ = tokio::time::timeout(RUN_MAX, trigger(&c, &id, scheduled)).await;
+                    }
                 });
+                runs.track(&id, task.abort_handle());
             }
             // A cluster not shared behind a handle (tests): run here.
             None => {

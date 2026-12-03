@@ -37,6 +37,11 @@ pub const REDACTED: &str = "::es_redacted::";
 
 const MAX_RESPONSE: usize = 10 * 1024 * 1024;
 
+/// The longest a request may take to connect, and to read its answer, whatever a watch sets
+/// (`connection_timeout`, `read_timeout`): together they're the request's whole deadline.
+pub const MAX_CONNECT_MS: i64 = 30_000;
+pub const MAX_READ_MS: i64 = 60_000;
+
 fn parse_err(msg: impl Into<String>) -> EsError {
     EsError::new(400, "parse_exception", msg)
 }
@@ -453,8 +458,9 @@ pub fn render(cluster: &Cluster, stored: &Map, render: &dyn Fn(&Value) -> EsResu
         headers,
         auth,
         body,
-        connect_timeout_ms: stored.get("connection_timeout_in_millis").and_then(Value::as_i64).unwrap_or(10_000),
-        read_timeout_ms: stored.get("read_timeout_millis").and_then(Value::as_i64).unwrap_or(10_000),
+        // A watch's own timeouts, held under roll's ceilings: Elasticsearch takes any.
+        connect_timeout_ms: stored.get("connection_timeout_in_millis").and_then(Value::as_i64).unwrap_or(10_000).clamp(1, MAX_CONNECT_MS),
+        read_timeout_ms: stored.get("read_timeout_millis").and_then(Value::as_i64).unwrap_or(10_000).clamp(1, MAX_READ_MS),
     })
 }
 
@@ -623,7 +629,8 @@ pub async fn send_with(cluster: &Cluster, req: &Request, allow_private: &str, wh
     // The whole exchange is bounded too, not each read: a server answering a byte at a time
     // never trips a read timeout, and would hold the run (a watch's, a monitor's) for as long as
     // it liked. Its limit is the request's connect and read timeouts together.
-    let total = std::time::Duration::from_millis((req.connect_timeout_ms.max(1) + req.read_timeout_ms.max(1)) as u64);
+    let ms = req.connect_timeout_ms.clamp(1, MAX_CONNECT_MS).saturating_add(req.read_timeout_ms.clamp(1, MAX_READ_MS));
+    let total = std::time::Duration::from_millis(ms as u64);
     let timed_out = || EsError::java(500, "socket_timeout_exception", format!("the request to {}:{} took longer than {} ms", req.host, req.port, total.as_millis()));
     tokio::time::timeout(total, exchange(rb, req)).await.map_err(|_| timed_out())?
 }

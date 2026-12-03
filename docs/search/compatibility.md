@@ -220,7 +220,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   gets a failed status, unsent). The credentials are bound to the `smtp_account`'s host and port
   when they're set (the account must exist first): a config pointed at another server fails
   until they're set again, and no second `smtp_account` may take a name another has (the
-  credentials are keyed by it), where OpenSearch's keystore follows the name.
+  credentials are keyed by it), where OpenSearch's keystore follows the name. The settings
+  update's `bound_to` names the server they were bound to; check it before setting them again for
+  an account that was pointed elsewhere.
   **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
   `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
@@ -738,7 +740,11 @@ and `xpack::watcher::notify`'s test checks roll against the same records and byt
   An SMTP password is also bound to the server its account names when it's set (`smtp.host` and
   port, which must be set first or in the same update): pointed at another server later, the
   account fails until the password is given again (on Elasticsearch a keystore value follows the
-  account's name). A roll secrets reference (`roll://…`) is refused (400); references aren't taken
+  account's name). The update's answer says which server each SMTP credential it set is bound to
+  (`bound_to`: `{"<setting>": "<host>:<port>"}`, a field Elasticsearch never answers since it
+  takes no secure setting there): when an account fails with "set it again", check the host it
+  names now (someone who can edit the account may have pointed it at their own server) before
+  giving the password again. A roll secrets reference (`roll://…`) is refused (400); references aren't taken
   here yet.
 - **slack**: one request per `to` recipient (`{channel, username, icon_emoji|icon_url, text,
   attachments}`), static and `dynamic_attachments`; the record's `sent_messages` as 9.5.5 prints
@@ -772,12 +778,17 @@ and `xpack::watcher::notify`'s test checks roll against the same records and byt
   most 50 recipients. The limits are kept in memory on the node running the cluster's jobs: a
   cluster that unloads or moves starts again at a full burst, and there is no budget across an
   owner's clusters (mail goes through the tenant's own SMTP account, events with their own key).
-  Every request has a total deadline (its connect and read timeouts together, 20 s for Slack and
-  PagerDuty), not only one per read, so a server answering a byte at a time can't hold a run (this
-  covers webhooks and `http` inputs too); one Slack action takes at most 30 s for all its
-  recipients, an email session 30 s. Scheduled watches run on tasks of their own (four at once
-  per cluster, their next fire time set first), as monitors do, so ISM, ILM, SLM and other watches
-  never wait on a notification. `jira` actions are simulated but never sent.
+  Every request has a total deadline, its connect and read timeouts together (20 s for Slack and
+  PagerDuty), not only one per read. **Difference:** a webhook's or `http` input's own
+  `connection_timeout` is held to 30 s and its `read_timeout` to 60 s (Elasticsearch takes any
+  value; the watch keeps and prints what it was given). One Slack action takes at most 30 s for all
+  its recipients, an email session 30 s, and a scheduled execution 5 minutes in all (past it, it
+  ends unrecorded and fires again at its next time), so a server answering a byte at a time can't
+  hold a run. Scheduled watches run on tasks of their own (four at once per cluster, their next
+  fire time set first), as monitors do, so ISM, ILM, SLM and other watches never wait on a
+  notification; a cluster that's unloaded (deleted, handed over, put to sleep, over its spend cap
+  or evicted for memory) ends its watch and monitor runs at once. `jira` actions are simulated but
+  never sent.
 
 Task results: on the Elasticsearch dialect `.tasks` is a hidden, restricted system index (as
 `TaskResultsService` creates it); the OpenSearch dialect keeps it an ordinary index, which its

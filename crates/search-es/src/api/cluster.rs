@@ -1206,7 +1206,17 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
         st.metadata.cluster_setting(k).or_else(|| ctx.cluster.config.node_setting(k)).map(str::to_string)
     };
-    let secure = crate::notify::secure::seal_changes(ctx.cluster, secure, &|k| crate::notify::secure::target_for(&st, k, &setting))?;
+    // Where each SMTP credential was bound, answered so whoever sets one sees the server it will
+    // be sent to (an account someone else repointed shows here, not only when mail fails).
+    let bound: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+    let secure = crate::notify::secure::seal_changes(ctx.cluster, secure, &|k| {
+        let t = crate::notify::secure::target_for(&st, k, &setting)?;
+        if let Some(t) = &t {
+            bound.borrow_mut().push((k.to_string(), t.clone()));
+        }
+        Ok(t)
+    })?;
+    let bound = bound.into_inner();
     drop(st);
     cluster_settings::validate_update_in(ctx.cluster.dialect, "persistent", &persistent)?;
     cluster_settings::validate_update_in(ctx.cluster.dialect, "transient", &transient)?;
@@ -1260,11 +1270,17 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     for k in secure_set {
         persistent.set(k, crate::notify::secure::REDACTED);
     }
-    Reply::ok(obj! {
+    let mut out = obj! {
         "acknowledged" => true,
         "persistent" => persistent.to_json(flat),
         "transient" => applied(&transient).to_json(flat),
-    })
+    };
+    if !bound.is_empty()
+        && let Value::Obj(m) = &mut out
+    {
+        m.insert("bound_to".into(), Value::Obj(bound.into_iter().map(|(k, t)| (k, Value::from(t))).collect()));
+    }
+    Reply::ok(out)
 }
 
 const ALLOCATION_EXPLAIN_DOCS: &str = "https://www.elastic.co/docs/api/doc/elasticsearch/v9/operation/operation-cluster-allocation-explain";
