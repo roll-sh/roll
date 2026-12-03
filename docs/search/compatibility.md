@@ -661,7 +661,8 @@ transform still wrote its next checkpoint and a watch still indexed every second
 on purpose, so that revoking a
 leaked key or deleting a user stops everything they left behind. The check fails when an API key
 is gone, invalidated or expired, or when a file, native or reserved user (an internal user, on
-the OpenSearch dialect) is gone or disabled. Service accounts pass, and so do roll's index
+the OpenSearch dialect) is gone or disabled. It also fails for a `jwt` realm's user when the
+realm is gone or disabled, or when the role mappings no longer give it one of its roles (sso.md). Service accounts pass, and so do roll's index
 scopes. Then the job runs nothing and fails as its type does. The reason names the user or key,
 never a secret:
 - a transform goes to `failed` at once, also when it is `unattended`, with "task encountered
@@ -2873,8 +2874,9 @@ the rest are skipped by the tests' own prerequisites.
   `max_snapshot_bytes_per_sec`/`max_restore_bytes_per_sec` couldn't move the data within
   `timeout`; it doesn't exercise a blob store: roll's own repositories keep snapshot contents
   in the cluster's storage, and an `s3` repository's bucket isn't touched by it (`_verify` is).
-- x-pack (`crates/search-es/src/xpack/`): security (native realm, API keys, tokens, role
-  mappings, privileges, request authorization), ES|QL, SQL, EQL, enrich, transforms, async
+- x-pack (`crates/search-es/src/xpack/`): security (native realm, API keys, tokens, the `jwt`
+  realm configured per cluster through `_roll/security/realm` (sso.md), role mappings with
+  Elasticsearch's rules and templates, privileges, request authorization), ES|QL, SQL, EQL, enrich, transforms, async
   search, ILM, search applications, query rules, connectors, graph, terms enum, text structure
   and watcher run for real (roll runs the syncs of Elastic-managed `postgresql` and `s3`
   connectors, on demand and on their schedules, as Elastic Cloud runs native connectors:
