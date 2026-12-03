@@ -344,6 +344,7 @@ dependencies = [
  "roll-fetch",
  "roll-intercept",
  "roll-net",
+ "roll-oidc",
  "roll-secrets-ref",
  "roll-workspace",
  "rustls-native-certs",

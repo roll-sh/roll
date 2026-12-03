@@ -1295,14 +1295,15 @@ async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> R
     let Some(access) = apps.db(move |s| s.access(&sid, &e)).await.ok().flatten().filter(|a| a.bypass_hash.is_some() || !a.bypass_issuers.is_empty()) else { return page(StatusCode::NOT_FOUND, "Not found", "There's nothing here.") };
     let given = req.headers().get("x-roll-preview-bypass").and_then(|v| v.to_str().ok());
     let by_secret = given.zip(access.bypass_hash.as_deref()).is_some_and(|(g, want)| same(&token_hash(g), want));
-    let by_token = || async {
+    let token = req.headers().get(OIDC_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let by_token = async {
         let fork = access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some());
-        match req.headers().get(OIDC_HEADER).and_then(|v| v.to_str().ok()) {
-            Some(token) if !fork && !access.bypass_issuers.is_empty() => apps.oidc_admits(&access.bypass_issuers, token).await,
+        match token {
+            Some(token) if !fork && !access.bypass_issuers.is_empty() => apps.oidc_admits(&access.bypass_issuers, &token).await,
             _ => false,
         }
     };
-    if !by_secret && !by_token().await {
+    if !by_secret && !by_token.await {
         return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "a snapshot takes the project's bypass secret (x-roll-preview-bypass), or CI's OIDC token (x-roll-preview-oidc)" }))).into_response();
     }
     let name = query_value(&req, "name").unwrap_or_default();
