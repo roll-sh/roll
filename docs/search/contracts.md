@@ -1151,6 +1151,7 @@ impl Wal {
     pub async fn wait_ack(&self, lsn: Lsn) -> Result<()>;      // translog.durability=request: local fsync, or S3 with sync_objects
     pub async fn durable(&self, lsn: Lsn) -> Result<()>;       // local fsync
     pub async fn durable_remote(&self, lsn: Lsn) -> Result<()>; // in object storage (seals the file now)
+    pub async fn shipped(&self, lsn: Lsn) -> Result<()>;       // in object storage at the WAL's own pace (adds no upload)
     pub async fn sync_remote(&self) -> Result<()>;  pub fn flush_now(&self);  pub fn stats(&self) -> WalStats;
     pub fn check_room(&self) -> Result<()>;          // WalFull when appends would be refused (check before applying an op)
     pub fn cluster_stats(&self, cluster: &str) -> ClusterWalStats;   // per-tenant uncommitted ops/bytes

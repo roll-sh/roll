@@ -39,6 +39,8 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/{id}", get(approval))
         .route("/v1/access/approvals/{id}/approve", post(approve))
         .route("/v1/access/approvals/{id}/deny", post(deny))
+        .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
+        .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
         .route("/v1/access/audit", get(audit))
         .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))
@@ -454,8 +456,8 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         }
     }
     let (a2, q, h, path) = (a.clone(), uri.query().map(str::to_string), headers.clone(), uri.path().to_string());
-    let params2 = params.clone();
-    let mut target = tokio::task::spawn_blocking(move || crate::evaluate::target(&a2, row, &path, &params2, q.as_deref(), &h, person))
+    let (params2, body_env) = (params.clone(), row.env_in_body(c.body.as_ref()));
+    let mut target = tokio::task::spawn_blocking(move || crate::evaluate::target(&a2, row, &path, &params2, q.as_deref(), &h, body_env, person))
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
     crate::evaluate::project_from_body(row, &mut target, c.body.as_ref()).map_err(Error::BadRequest)?;
@@ -518,8 +520,11 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
     {
         let product = row.product;
+        // D19: with their elevations only for `roll login`'s connection.
+        let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
         let session = blocking(a.clone(), move |a| {
-            let mut scope = (*a.session_grant(&u, None)?.scope).clone();
+            let s = a.session(&u, None)?;
+            let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
             scope.0.extend(a.own_rule(product, &u));
             Ok(scope)
         })
@@ -1163,7 +1168,9 @@ async fn approvals(State(a): S, ext: Extensions, Query(q): Query<ApprovalsQuery>
     let grants: Option<Vec<String>> = match (who.mine(), q.grant) {
         (None, g) => g.map(|g| vec![g]),
         (Some(user), g) => {
-            let mine = grants_of(&a, user).await?;
+            let mut mine = grants_of(&a, user).await?;
+            // Their own elevations' asks are filed under them (docs/members-v1-1.md).
+            mine.insert(crate::store::session_of(user));
             Some(match g {
                 Some(g) => mine.contains(&g).then_some(g).into_iter().collect(),
                 None => mine.into_iter().collect(),
@@ -1243,8 +1250,10 @@ async fn may_decide(a: &Arc<Access>, ext: &Extensions, id: &str) -> crate::Resul
         Who::User(u) => {
             let id2 = id.to_string();
             let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
-            // Their own tokens', and those roll's policy names them to approve.
-            if grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user) { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
+            // Their own tokens', those roll's policy names them to approve, and their own
+            // elevation (which someone else approves: decided, it says so).
+            let own_elevation = found.grant_id == crate::store::session_of(&u.user);
+            if own_elevation || grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user) { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
         }
     }
 }
@@ -1265,7 +1274,7 @@ async fn approval(State(a): S, ext: Extensions, Path(id): Path<String>, Query(q)
         Who::User(_) => false,
     };
     let not_mine = match who.mine() {
-        Some(user) => !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user),
+        Some(user) => found.grant_id != crate::store::session_of(user) && !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user),
         None => false,
     };
     if hidden || not_mine {
@@ -1325,6 +1334,9 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     let Some(until) = until else { return Ok(None) };
     let id2 = id.to_string();
     let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
+    if found.method == crate::store::ELEVATE {
+        return Err(Error::BadRequest("an elevation lasts the time it asked for: approve it as it is".into()));
+    }
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }

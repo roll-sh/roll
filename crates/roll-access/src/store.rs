@@ -18,6 +18,8 @@ mod machine;
 mod bootstrap;
 mod reach;
 mod exchange;
+mod elevations;
+pub use elevations::{ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -228,12 +230,13 @@ const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (par
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// roll's own CLI (`roll login`): the one first-party client, built into every deployment and
 /// never registered, so no registration (`rlc_…`) or metadata document (a URL) can be it. Its
-/// redirects are loopback only, on any port (RFC 8252 7.3), and it signs devices in too (RFC 8628).
+/// redirects are loopback IP literals only, on any port (RFC 8252 7.3; never `localhost`, 8.3), and
+/// it signs devices in too (RFC 8628).
 pub const CLI_CLIENT_ID: &str = "roll-cli";
 
 /// [`CLI_CLIENT_ID`]'s client.
 pub fn cli_client() -> Client {
-    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback", "http://localhost/callback"].map(String::from).to_vec();
+    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback"].map(String::from).to_vec();
     Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None }
 }
 
@@ -384,10 +387,14 @@ impl Grant {
     pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
         use crate::decided::Decided;
         let text = scope.0.get(i)?.clone();
+        let own = self.rules.0.len();
         if self.kind == "session" {
+            // Past its standing rules: a time-boxed elevation's (docs/members-v1-1.md).
+            if i >= own {
+                return Some(Decided::Elevation { approval: temporary.get(i - own)?.clone(), text });
+            }
             return Some(Decided::Session { text });
         }
-        let own = self.rules.0.len();
         if i < own {
             let (index, hash) = match &self.narrowed {
                 Some((at, hash)) => (*at.get(i)?, hash.clone()),
@@ -1122,6 +1129,10 @@ impl Store {
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
+        db.ensure_schema(elevations::SCHEMA)?;
+        // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
+        db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("elevations", "told_end", "INTEGER NOT NULL DEFAULT 0")?;
         crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.

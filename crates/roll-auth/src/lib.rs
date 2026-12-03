@@ -378,6 +378,23 @@ pub trait Grants: Send + Sync + 'static {
         let _ = user;
         None
     }
+    /// As [`Grants::try_session`], with only `user`'s standing rules: their own and their groups'
+    /// roles, never a time-boxed elevation (docs/members-v1-1.md, D16). What decides for others
+    /// (a review, a `role:` approver, seeing decoys) asks this. Whatever `try_session` says by
+    /// default.
+    fn try_standing(&self, user: &str) -> Result<Option<Grant>, String> {
+        self.try_session(user)
+    }
+    /// The session grant a person's token `grant` acts within (`Within`) now: their session with
+    /// their live elevations only for a grant an elevation reaches (D19: their sessions and
+    /// `roll login`'s connection), their standing rules for any other. `Ok(None)`: no person
+    /// behind it, or they can't sign in. Whatever `try_session` says by default.
+    fn try_within(&self, grant: &Grant) -> Result<Option<Grant>, String> {
+        match grant.user.as_deref() {
+            Some(user) => self.try_session(user),
+            None => Ok(None),
+        }
+    }
     /// Whose grant `id` is, whether or not it still works: `Some(Some(usr_…))` a person's,
     /// `Some(None)` the operator's, `None` unknown. What a person registered through their token
     /// (a rotator, a sink) is theirs, and acts while they may, after the token ends. Blocking.

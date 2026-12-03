@@ -84,7 +84,7 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
 - It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
   `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
   can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
-  8252: its only redirects, on any port) or a device code, and opens the consent screen with PKCE
+  8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
   (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
   from. The person chooses what it may do there, as for any MCP client; a person's login waits for
   an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
@@ -681,7 +681,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 - A roll secret another product writes or reads once as the caller is lent the same way:
   - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare or DigitalOcean token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, or `digitalocean_token` with `provider: "digitalocean"`: `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's; `route53` and `clouddns` read no secret).
   - **What's checked:** `write` (or `reveal`) on that folder as roll secrets decides it, protected environments included. The environment and path are checked as roll secrets names them, so a pattern like `prod*` is refused rather than remembered as a wildcard.
-  - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
+  - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), a share's `from.path` beside its `from.environment` (the share's environment too, as a path names others'), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
   - **A remembered approval** keeps to what it named. When the route's own action asked too (admin on the cluster), the card names both ("write secrets prj_… in production:/ai, and admin search cl_…"), and remembering keeps both. What the approval covers is recorded when the gate asks (the approval's `also`), never worked out again from the token at approval time, so a later approval never remembers more than it asked. That route's own rule is skipped when the token's rules, temporary ones included, allow it already, and remembering is refused when roll's policy asks again for it. A route whose action its body decides records none.
   - **A secret a product keeps following needs `reveal` allowed outright.** That covers an inference endpoint keyed by a secret (its sync) and a bound `roll://` reference: either is checked again as its maker at every use, so an approval can't stand in for it.
@@ -856,6 +856,11 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   cluster). The query runs as a principal scoped to them, and every
   index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
   there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
+- Judgment lists are indices (`roll-judgments-<name>`): `…/judgments/{name}` and its
+  `_from_clicks` are about that index (the catalogue's `index_named`), so
+  `{id: "cl_1", index: "roll-judgments-shop-*"}` manages the shop's lists; `…/judgments` filters by
+  index and answers the lists the decision reaches. `_from_clicks` also needs an allowed read of
+  its body's `index` (`roll_auth::OtherIndex`), as `evaluate` does of a stored list's.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
@@ -1112,8 +1117,11 @@ offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supp
 consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
 for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
 CLI" with any redirect, or a device code started under any other client, never gets it. A device
-code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4); its page says
-when it was asked from another network than the browser's. A person's own
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4), and approved
+with `developer` it reveals their unprotected environments without asking, as `gh auth login`'s
+device codes give whatever they ask. Its page says when it was asked from another network than the
+browser's, which signing in over SSH also does, so the page, not the network, is what to read
+before approving. A person's own
 CLI acts within their session, so it reveals without asking only where their role already does
 (docs/members.md, D3). Protected environments, production included, still ask, as do delete and
 deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
@@ -1365,10 +1373,13 @@ type Approval = {
   allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
   a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
   remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
-  rules go already). On a route whose path names no environment (roll secrets' `POST …/shares`,
-  `…/leases/{id}/renew`), that rule names none either, so for that one request it reaches the
-  resource in every environment. A share's `from` is then only a label on a ciphertext the client
-  already holds. The gate doesn't yet read an environment from a request's body.
+  rules go already). A share of a stored key (roll secrets' `POST …/shares` with `from`) is
+  decided where its body says the key is (`from.environment`, `from.path`), so it asks, or is
+  refused, as any reveal there would be, and the approved rule names that environment and folder.
+  One without `from` is the project's. A lease's renewal (`…/leases/{id}/renew`) names no
+  environment the gate can read (the lease's is roll secrets'), so its approved rule names none
+  either: for that one request it reaches the project in every environment, and roll secrets asks
+  the grant again in the lease's own.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
@@ -1478,6 +1489,56 @@ database asks once, rather than being refused or asking at every call.
   for longer. What two people approved under a gate is marked so (`gated`): that gate doesn't
   make it ask again. A read-only token's rules for a while that a gate covers just don't apply.
 - Nothing runs when it's approved: the agent waits with `access_wait_approval`, then goes on.
+
+### Time-boxed elevation for people
+
+A person asks for a role on one of their projects, or one environment of it, for a while, with a
+reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)). It's an approval,
+not a second system:
+
+- `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
+  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
+  the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
+  403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
+  past 5 pending or active; the same ask again is the one waiting. Its approval has method
+  `ELEVATE`, grant `session:<usr_…>` (the person, not one session), and waits 24 hours.
+- Its gates: the project's policy (`approvals`, or `protected_approvals` when the environment is
+  protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
+  `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
+  plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
+  nor a token (403). Each approval is counted again when the next one lands: an approver demoted
+  meanwhile stops counting. It can't be remembered (400).
+- Approved, an `elevations` row is written in the same write, and every request after builds the
+  session grant with its rules (the role's product rules in that environment or all of them, never
+  a workspace rule) until `until` (`for` from the approval): read on every request, never cached,
+  lapsing on every node with nothing to revoke. A request only it allowed carries
+  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`, `approval`).
+  A guardrail refuses it as any rule.
+- **Who it reaches (D19):** the person's sessions and `roll login`'s connection (OAuth client
+  `roll-cli`), within its rules. Any other token of theirs (`rlt_…`, another `rlo_…` client, an
+  agent's) acts within their standing rules: `/v1/access/check`, roll MCP's tool listing and roll
+  secrets' `Within` (`Grants::try_within`) all read the same. An agent that needs more asks with
+  its own access request.
+- Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
+  button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
+  under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
+  renewal never goes past it. Each start and end leaves an `elevation.start` / `elevation.end` row
+  in the project's roll secrets chain, from a durable outbox (`Access::on_elevation`); an end also
+  re-checks what the person made.
+- **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
+  (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
+  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
+  which an elevation never has.
+- `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
+  operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
+  with their session or a token: ending only narrows; anyone who may decide it; a standing admin of
+  the project; the operator). Pending, `DELETE` withdraws it. 409 `ended` once it's over.
+- roll's audit log has `elevation.ask`, `.approve` (each approver), `.deny`, `.start`, `.end` (with
+  why) and `.expire` (a sweep every minute; one whose person left the project is ended there too,
+  though the grant dropped it at once).
 
 ### What a product is told about an approval
 
@@ -2504,6 +2565,7 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
+| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

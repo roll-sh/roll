@@ -106,7 +106,7 @@ impl Config {
             },
             pricing: Pricing { usd_per_cu_hour: 0.0408, usd_per_gb_month: 0.08, usd_per_gb_month_s3: 0.023 },
             tenant_superuser: true,
-            compute_networks: Default::default(),
+            compute_networks: crate::compute::NETWORKS,
         }
     }
 

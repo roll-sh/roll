@@ -764,6 +764,8 @@ impl Store {
         let month = month_start(db.now_ms()? / 1000);
         db.write(|x| x.execute("INSERT INTO search_node_settings (k, v) VALUES ('usage_months_from', ?1) ON CONFLICT (k) DO NOTHING", params![month]).map(drop))?;
         let rollup_from: i64 = db.read(|x| x.query_row("SELECT v FROM search_node_settings WHERE k = 'usage_months_from'", params![], |r| r.get(0)))?;
+        // Each node's history settings and when it last said so ([`Store::fleet_history`]).
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_node_history (node TEXT PRIMARY KEY, default_s INTEGER NOT NULL, max_s INTEGER NOT NULL, seen_at INTEGER NOT NULL)")?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -991,7 +993,8 @@ impl Store {
             }
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
-                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15, history_from = ?16,
+                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15,
+                 history_from = CASE WHEN ?16 IS NULL THEN history_from WHEN history_from IS NULL OR history_from < ?16 THEN ?16 ELSE history_from END,
                  spend_cap_usd = ?17 WHERE id = ?1",
                 params![
                     c.id,
@@ -1233,15 +1236,21 @@ impl Store {
         Ok(v)
     }
 
-    /// Marks a reset to a moment of cluster `id` under way (`Some`: when it began and its undo
-    /// copy's name, before anything is made), or done (`None`: what it made is kept or removed).
-    pub async fn set_reset_marker(&self, id: &str, marker: Option<(i64, &str)>) -> anyhow::Result<()> {
-        let (at, undo) = marker.map_or((None, None), |(a, u)| (Some(a), Some(u)));
-        self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = ?2, reset_undo = ?3 WHERE id = ?1", params![id, at, undo]).map(drop))?;
+    /// Marks a reset to a moment of cluster `id` under way: when it began (Unix ms, which also
+    /// names its point-in-time copy) and its undo copy's name, before anything is made.
+    pub async fn set_reset_marker(&self, id: &str, started_ms: i64, undo: &str) -> anyhow::Result<()> {
+        self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = ?2, reset_undo = ?3 WHERE id = ?1", params![id, started_ms, undo]).map(drop))?;
         Ok(())
     }
 
-    /// The reset marker of cluster `id` ([`Store::set_reset_marker`]), deleted rows included.
+    /// Unmarks the reset of cluster `id` that began at `started_ms`, only if that is still its
+    /// mark (a newer reset's isn't touched). Returns whether it did.
+    pub async fn clear_reset_marker(&self, id: &str, started_ms: i64) -> anyhow::Result<bool> {
+        Ok(self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = NULL, reset_undo = NULL WHERE id = ?1 AND reset_started_at = ?2", params![id, started_ms]))? == 1)
+    }
+
+    /// The reset mark of cluster `id` ([`Store::set_reset_marker`]): when it began (ms) and its
+    /// undo copy's name. Deleted rows included.
     pub async fn reset_marker(&self, id: &str) -> anyhow::Result<Option<(i64, Option<String>)>> {
         Ok(self.db.read(|x| {
             x.query_row("SELECT reset_started_at, reset_undo FROM search_clusters WHERE id = ?1 AND reset_started_at IS NOT NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1249,10 +1258,18 @@ impl Store {
         })?)
     }
 
-    /// Clusters (ids) whose reset to a moment began before `before` and never finished: what a
-    /// crash midway left ([`Store::set_reset_marker`]).
-    pub async fn stale_resets(&self, before: i64) -> anyhow::Result<Vec<String>> {
-        Ok(self.db.read(|x| x.query("SELECT id FROM search_clusters WHERE reset_started_at IS NOT NULL AND reset_started_at < ?1 LIMIT 100", params![before], |r| r.get(0)))?)
+    /// Clusters whose reset to a moment began before `before_ms` and never finished (what a crash
+    /// midway left), with when each began: a page at a time after `after` (began, id), in that
+    /// order, so ones whose clean-up keeps failing never hold the rest back.
+    pub async fn stale_resets(&self, before_ms: i64, after: Option<(i64, &str)>) -> anyhow::Result<Vec<(String, i64)>> {
+        let (t, id) = after.unwrap_or((i64::MIN, ""));
+        Ok(self.db.read(|x| {
+            x.query(
+                "SELECT id, reset_started_at FROM search_clusters WHERE reset_started_at IS NOT NULL AND reset_started_at < ?1 AND (reset_started_at > ?2 OR (reset_started_at = ?2 AND id > ?3)) ORDER BY reset_started_at, id LIMIT 100",
+                params![before_ms, t, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?)
     }
 
     /// Whether a live or deleted cluster row is named `name` (a deleted one by its kept name too).
@@ -1260,19 +1277,48 @@ impl Store {
         Ok(self.db.read(|x| x.query_row("SELECT 1 FROM search_clusters WHERE name = ?1 OR deleted_name = ?1 LIMIT 1", params![name], |r| r.get::<_, i64>(0)).optional())?.is_some())
     }
 
-    /// The node's history settings changed from what the catalog last recorded (`default`, `max`,
-    /// seconds): every cluster whose window grows because of it keeps history only from `now`
-    /// less its old window (`history_from`), since a shorter one pruned the rest. Records the new
-    /// settings. Returns how many clusters it bounded.
-    pub async fn widen_history(&self, default: i64, max: i64, now: i64) -> anyhow::Result<usize> {
+    /// Node `node` starts with history settings `default` and `max` (seconds). Against what the
+    /// fleet kept until now (the largest settings of the newest records: those within `fresh_s`
+    /// of the latest, this node's own from before included), every cluster whose window grows
+    /// keeps history only from `now` less its old window plus `lag` (`history_from`): a shorter
+    /// one pruned the rest, and other nodes go on pruning by it until they read the new (`lag` is
+    /// how long that takes). The newest records, not merely fresh ones: after an outage the last
+    /// settings the fleet ran with still bound it, never a node long gone. With nothing recorded
+    /// (this code's first start on the catalog: #1559's single record, else nothing), every live
+    /// cluster keeps history from `now`. Records the node's settings ([`Store::fleet_history`])
+    /// and forgets records a month older than the newest. Returns how many clusters it bounded.
+    pub async fn widen_history(&self, node: &str, default: i64, max: i64, now: i64, lag: i64, fresh_s: i64) -> anyhow::Result<usize> {
         Ok(self.db.write(|x| {
-            let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
-            let (old_default, old_max) = (get("history_default_s")?, get("history_max_s")?);
-            for (k, v) in [("history_default_s", default), ("history_max_s", max)] {
-                x.execute("INSERT INTO search_node_settings (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![k, v])?;
+            let newest: Option<i64> = x.query_row("SELECT MAX(seen_at) FROM search_node_history", params![], |r| r.get(0))?;
+            let known: Option<(i64, i64)> = match newest {
+                Some(t) => x.query_row(
+                    "SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1",
+                    params![t - fresh_s],
+                    |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)),
+                )?,
+                // #1559's single record, before nodes recorded their own.
+                None => {
+                    let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
+                    get("history_default_s")?.zip(get("history_max_s")?)
+                }
+            };
+            if let Some(t) = newest {
+                x.execute("DELETE FROM search_node_history WHERE seen_at < ?1", params![t - 30 * 86_400])?;
             }
-            let (Some(old_default), Some(old_max)) = (old_default, old_max) else { return Ok::<_, code_sql::Error>(0) };
-            if default <= old_default && max <= old_max {
+            x.execute(
+                "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",
+                params![node, default, max, now],
+            )?;
+            let Some((old_default, old_max)) = known else {
+                let n = x.execute(
+                    &format!("UPDATE search_clusters SET history_from = ?1 WHERE {LIVE} AND (history_from IS NULL OR history_from < ?1)"),
+                    params![now],
+                )?;
+                return Ok::<_, code_sql::Error>(n);
+            };
+            // Every node keeps the largest: what the fleet keeps by from now on.
+            let (new_default, new_max) = (default.max(old_default), max.max(old_max));
+            if new_default <= old_default && new_max <= old_max {
                 return Ok(0);
             }
             let rows: Vec<(String, Option<i64>, Option<i64>)> =
@@ -1280,14 +1326,30 @@ impl Store {
             let mut n = 0;
             for (id, h, from) in rows {
                 let was = h.unwrap_or(old_default).clamp(0, old_max);
-                let is = h.unwrap_or(default).clamp(0, max);
+                let is = h.unwrap_or(new_default).clamp(0, new_max);
                 if is > was {
-                    let floor = (now - was).max(from.unwrap_or(i64::MIN));
+                    let floor = (now - was + lag).min(now).max(from.unwrap_or(i64::MIN));
                     x.execute("UPDATE search_clusters SET history_from = ?2 WHERE id = ?1", params![id, floor])?;
                     n += 1;
                 }
             }
             Ok(n)
+        })?)
+    }
+
+    /// Node `node` is still up with these history settings (seconds): recorded as of `now`.
+    /// Returns the largest settings of every node seen since `fresh_after` (itself included):
+    /// what every node keeps by, so one still on a shorter configuration never prunes history
+    /// another node promised. A node that left drops out once its record is older.
+    pub async fn fleet_history(&self, node: &str, default: i64, max: i64, now: i64, fresh_after: i64) -> anyhow::Result<(i64, i64)> {
+        Ok(self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",
+                params![node, default, max, now],
+            )?;
+            let fleet: Option<(i64, i64)> = x
+                .query_row("SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1", params![fresh_after], |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)))?;
+            Ok::<_, code_sql::Error>(fleet.map_or((default, max), |(d, m)| (d.max(default), m.max(max))))
         })?)
     }
 

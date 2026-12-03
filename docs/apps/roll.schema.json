@@ -41,6 +41,16 @@
           "type": "string",
           "description": "Runs once before a preview environment is deleted (its data cleaned up); at most 2 minutes, never holding the delete."
         },
+        "release_after": {
+          "type": "string",
+          "description": "Another service of the project this one goes live after: a push's deploy waits for the leader's deploy of the same push to pass its pre-deploy and go live."
+        },
+        "release_wait_s": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 21600,
+          "description": "How long a deploy waits for its leader's release (default 1800); past it, it fails as held_by_release."
+        },
         "schedule": {
           "type": "string",
           "description": "A cron's schedule (five fields, or @hourly, @daily\u2026)."

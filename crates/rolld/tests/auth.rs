@@ -431,6 +431,12 @@ async fn every_control_plane_route_needs_the_operator_token() {
     .await;
     assert_eq!(s, 201, "{wide}");
     let wide = wide["token"].as_str().unwrap().to_string();
+    // Asking for a time-boxed elevation takes her session; her token never asks for her
+    // (docs/members-v1-1.md). A project's policy is off until its admin turns it on (D13).
+    let ask = serde_json::json!({ "project": hers, "role": "admin", "for": "1h", "reason": "incident" });
+    assert_eq!(http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().status().as_u16(), 403, "a token never asks");
+    let (s, off) = ada_does(reqwest::Method::POST, "/v1/access/elevations".into(), Some(ask), None).await;
+    assert_eq!((s, off["code"].as_str()), (403, Some("elevation_off")), "{off}");
     let create_in = |path: &'static str, project: String, body: serde_json::Value| {
         let (http, api, wide) = (http.clone(), api.clone(), wide.clone());
         async move {
@@ -1445,6 +1451,18 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
     let status = r.status();
     let text = r.text().await.unwrap();
     assert!(status == 200 && text.contains("fake-prod-value"), "{status} {text}");
+
+    // A share of a stored key is a reveal where the key is (the gate reads the body's `from`): a
+    // token limited to development shares from there, never from production.
+    let rules = serde_json::json!([{ "product": "secrets", "resources": [{ "project": project }], "environments": ["development"], "actions": { "reveal": "allow" } }]);
+    let (s, made) = does(ada, reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": "dev-only", "rules": rules })).await;
+    assert_eq!(s, 201, "{made}");
+    let dev_only = made["token"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    for (env, want) in [("production", 403), ("development", 201)] {
+        let share = serde_json::json!({ "ciphertext": "A".repeat(40), "note": "fake", "from": { "environment": env, "path": "/", "key": "APP_KEY" } });
+        let r = http.post(format!("{api}/v1/secrets/projects/{project}/shares")).bearer_auth(&dev_only).json(&share).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), want, "a share from {env}: {}", r.text().await.unwrap_or_default());
+    }
 }
 
 /// Open (no token, loopback): only a loopback name is answered, so a page can't reach the API by

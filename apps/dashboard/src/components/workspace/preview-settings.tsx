@@ -735,8 +735,9 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
       <ul className="mt-0.5">
         {shown.map((x) => (
           <li key={x.path} className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-[11px] text-subtle" title={`${x.path}: ${x.why}`}>
+            <span className="min-w-0 flex-1 truncate text-[11px] text-subtle" title={`${x.path}: ${x.why}${x.carries?.length ? `, carried to ${x.carries.join(", ")}` : ""}`}>
               <span className="font-mono text-soft">{x.path}</span> · {x.why} · <span className="font-mono">{x.rule}</span>
+              {x.carries?.length ? <> · carried to <span className="font-mono">{x.carries.join(", ")}</span></> : null}
             </span>
             <button type="button" aria-label={`Add mask ${x.path} = ${x.rule}`} onClick={() => onAdd([x])} className={add}>
               <Plus className="size-3.5" strokeWidth={1.5} /> Add mask

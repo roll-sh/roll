@@ -327,7 +327,14 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
 export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+
+/** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
+export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
+  if (a.method !== "ELEVATE") return null;
+  const args = (a.args ?? {}) as { role?: unknown; for?: unknown; reason?: unknown };
+  return { role: String(args.role ?? ""), for: String(args.for ?? ""), reason: String(args.reason ?? "") };
+}
 
 /** Whether `a` lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
 export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }): boolean {
@@ -341,7 +348,7 @@ export function accessRequest(a: { method?: string; args?: unknown }): { for: st
   return { for: String(args.for ?? ""), reason: String(args.reason ?? "") };
 }
 
-const FOR_LABEL: Record<string, string> = { "15m": "15 minutes", "1h": "an hour", "8h": "8 hours", "1d": "a day" };
+const FOR_LABEL: Record<string, string> = { "15m": "15 minutes", "1h": "an hour", "4h": "4 hours", "8h": "8 hours", "1d": "a day" };
 export const forLabel = (f: string) => FOR_LABEL[f] ?? f;
 
 /** The name an approval records for whoever is looking (`operator`, or a person's `usr_…`). */
@@ -370,6 +377,43 @@ export function gateProgress(a: Pick<Approval, "gates" | "approved_by">): string
 }
 
 export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "used";
+
+export type ElevationRole = "developer" | "admin";
+export type ElevationState = "pending" | "active" | "ended" | "denied" | "expired";
+
+/** What a member asks for (docs/members-v1-1.md, "What a person asks for"). */
+export interface ElevationAsk {
+  project: string;
+  role: ElevationRole;
+  environment?: string;
+  for: "15m" | "1h" | "4h" | "8h" | "1d";
+  reason: string;
+}
+
+/** A time-boxed elevation, as `/v1/access/elevations` answers it. */
+export interface Elevation {
+  id: string;
+  user: string;
+  handle: string;
+  project: string;
+  role: ElevationRole;
+  environment: string | null;
+  for: ElevationAsk["for"];
+  reason: string;
+  summary: string;
+  state: ElevationState;
+  gates: Gate[];
+  approved_by: string[];
+  created_at: number;
+  expires_at: number | null;
+  decided_by: string | null;
+  denied_why: string | null;
+  granted_at: number | null;
+  until: number | null;
+  ended_at: number | null;
+  ended_by: string | null;
+  ended_why: string | null;
+}
 
 export interface Approval {
   /** The route's own rule a lend's approval covers too (its own action asked as well): approving covers it, remembering keeps it. */
@@ -471,6 +515,7 @@ export type DecidedBy =
   | { kind: "rule"; index: number; hash: string; text: Rule }
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
+  | { kind: "elevation"; approval?: string; text: Rule }
   | { kind: "ask_otherwise" }
   | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy }
   | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy };
@@ -484,6 +529,8 @@ export function decidedByText(d: DecidedBy): string {
       return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
     case "session":
       return `Their role: ${describeRule(d.text)}`;
+    case "elevation":
+      return `Their time-boxed elevation${d.approval ? ` (${d.approval})` : ""}: ${describeRule(d.text)}`;
     case "ask_otherwise":
       return "No rule: the token asks for anything else";
     case "never":
@@ -1068,6 +1115,13 @@ export const accessApi = {
   /** `remember`: also allow the same action on the same resource for a while, or always. */
   approve: (id: string, remember?: Remember) => call<Approval>("POST", `${approval(id)}/approve`, remember && remember !== "once" ? { remember } : {}),
   deny: (id: string, reason?: string) => call<Approval>("POST", `${approval(id)}/deny`, { reason }),
+  /** Ask for a time-boxed elevation (a person's session only; docs/members-v1-1.md). */
+  askElevation: (ask: ElevationAsk) => call<Elevation>("POST", "/v1/access/elevations", ask),
+  /** The caller's own elevations, and those they may decide (`mine`: only their own). */
+  elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
+    call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
+  /** End an elevation now, or withdraw one still waiting. */
+  endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {

@@ -1202,17 +1202,22 @@ const ESQL_PARAMS: &[&str] = &["format", "delimiter", "drop_null_columns"];
 /// (`roll_auth::IndexScope`: the token's index patterns, or every index for one reaching the whole
 /// cluster). The operator's, with no grant, runs as the cluster's own.
 async fn esql(State(c): State<AppState>, Path(id): Path<String>, method: Method, uri: axum::http::Uri, headers: HeaderMap, ext: Extensions, body: Body) -> Result<Response, ControlError> {
-    let scope = match roll_auth::IndexScope::on(&ext) {
-        // No grant's decision: the operator's (or an open daemon's, `Caller::of`) runs as the
-        // cluster's own. A grant or a person without one is refused, never the cluster's own.
-        None if matches!(Caller::of(&ext), Caller::All) && roll_auth::Grant::on(&ext).is_none() => None,
-        None => return Err(ControlError::Forbidden("this route runs only for the operator or a grant the gate decided".into())),
-        Some(roll_auth::IndexScope(None)) => Some("*".to_string()),
-        Some(roll_auth::IndexScope(Some(p))) if p.is_empty() => return Err(ControlError::Forbidden("the grant reaches no index of this cluster".into())),
-        Some(roll_auth::IndexScope(Some(p))) => Some(p.join(",")),
-    };
+    let scope = index_scope(&ext, "*")?;
     let api_path = format!("/v1/search/clusters/{}/esql", urlencoding::encode(&id));
     esql_route(&c, &id, method, api_path, scope, uri.query(), &headers, body).await
+}
+
+/// The indices a `filters_index` route reaches (`roll_auth::IndexScope`): the grant's index
+/// patterns, `whole` for one reaching the whole cluster, `None` for the operator's request with no
+/// grant (the cluster's own). A grant or a person without the gate's decision is refused.
+fn index_scope(ext: &Extensions, whole: &str) -> Result<Option<String>, ControlError> {
+    match roll_auth::IndexScope::on(ext) {
+        None if matches!(Caller::of(ext), Caller::All) && roll_auth::Grant::on(ext).is_none() => Ok(None),
+        None => Err(ControlError::Forbidden("this route runs only for the operator or a grant the gate decided".into())),
+        Some(roll_auth::IndexScope(None)) => Ok(Some(whole.to_string())),
+        Some(roll_auth::IndexScope(Some(p))) if p.is_empty() => Err(ControlError::Forbidden("the grant reaches no index of this cluster".into())),
+        Some(roll_auth::IndexScope(Some(p))) => Ok(Some(p.join(","))),
+    }
 }
 
 /// `POST /v1/search/clusters/{id}/indices/{index}/esql`: as the path's indices (the gate decided
@@ -1322,9 +1327,11 @@ async fn index_evaluate(State(c): State<AppState>, Path((id, index)): Path<(Stri
     Ok(Json(crate::evaluate::answer(&spec, &answers)).into_response())
 }
 
-/// `GET …/judgments`: the cluster's judgment lists ([`crate::judgments`]).
-async fn judgment_lists(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(c.judgment_lists(&id).await?))
+/// `GET …/judgments`: the cluster's judgment lists ([`crate::judgments`]), those whose index the
+/// grant reaches (`roll_auth::IndexScope`).
+async fn judgment_lists(State(c): State<AppState>, Path(id): Path<String>, ext: Extensions) -> ApiResult<Value> {
+    let scope = index_scope(&ext, &crate::judgments::all_lists())?;
+    Ok(Json(c.judgment_lists(&id, scope.as_deref()).await?))
 }
 
 /// `GET …/judgments/{name}`: how the list was built and its judged queries, in `evaluate`'s shape.
@@ -1348,8 +1355,14 @@ async fn judgment_list_put(State(c): State<AppState>, Path((id, name)): Path<(St
 
 /// `POST …/judgments/{name}/_from_clicks`: makes or replaces list `name` from an index's click
 /// analytics (`{index, min_searches?, max_rank?, days?}`, [`crate::judgments::coec`]).
-async fn judgment_list_from_clicks(State(c): State<AppState>, Path((id, name)): Path<(String, String)>, body: bytes::Bytes) -> ApiResult<Value> {
+///
+/// The gate decided the list's index; the clicks are the body's index's, so the caller's decision
+/// must read that index too ([`roll_auth::OtherIndex`]).
+async fn judgment_list_from_clicks(State(c): State<AppState>, Path((id, name)): Path<(String, String)>, ext: Extensions, body: bytes::Bytes) -> ApiResult<Value> {
     let p = crate::judgments::parse_from_clicks(&body).map_err(ControlError::Invalid)?;
+    if !roll_auth::OtherIndex::reaches(&ext, &p.index, roll_auth::scope::Action::Read) {
+        return Err(ControlError::Forbidden(format!("this grant doesn't read [{}], whose clicks the list is built from: allow read on it too (a rule that asks doesn't ask here: it refuses)", p.index)));
+    }
     Ok(Json(c.judgments_from_clicks(&id, &name, &p).await?))
 }
 

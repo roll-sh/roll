@@ -46,6 +46,13 @@ pub const OPERATOR: &str = "operator";
 /// The part of a path parameter an entry keeps.
 const MAX_PARAM: usize = 256;
 
+/// On a request rolld makes in process for roll's own work (`rolld::secrets::Api`): named
+/// [`SYSTEM`], whatever else it carries (`Operator`, which rolld's products need), and not asked
+/// by the allowlist. Extensions never come from the wire; a forward to the cluster's owner
+/// carries it as [`crate::cluster::INTERNAL_CLIENT`], signed.
+#[derive(Clone, Copy, Debug)]
+pub struct InProcess;
+
 /// A request about one cluster: who makes it, from where, and what it turned out to do.
 #[derive(Debug)]
 pub struct Via {
@@ -79,9 +86,19 @@ impl Via {
     pub fn of(ext: &Extensions, relayed: bool) -> Via {
         let address = ext.get::<roll_auth::ClientIp>().map(|c| search_server::allow::canonical(c.0));
         let grant = roll_auth::Grant::on(ext);
+        // rolld's own call in process, here or on the node that forwarded it.
+        let own = ext.get::<InProcess>().is_some() || ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.client.as_deref() == Some(crate::cluster::INTERNAL_CLIENT));
+        // A second way in, for now: the operator's own token from this machine (no grant, no
+        // person, a loopback peer) is rolld calling itself over HTTP, as roll previews do, and no
+        // list filters it either. It goes once previews call in process with `InProcess`: a
+        // same-host proxy would make every caller look local (the residual risk; the operator's
+        // token can rewrite the list anyway).
+        let loopback_own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
+        let address = address.filter(|_| !loopback_own);
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),
+            (None, None) if own => (SYSTEM.to_string(), None, None),
             (None, None) if roll_auth::Operator::on(ext) || address.is_some() => (OPERATOR.to_string(), None, None),
             (None, None) => (SYSTEM.to_string(), None, None),
         };
@@ -449,7 +466,8 @@ mod tests {
             assert!(!relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         // `/keysmith` isn't under `/keys`; a route nobody listed is the caller's request.
-        for p in ["/request", "/branches", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
+        // A reset puts a copy's data in the cluster: decided as a branch is.
+        for p in ["/request", "/branches", "/reset", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
             assert!(relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         assert_eq!(params("/v1/search/clusters/{id}/indices/{index}/docs/{doc}", "/v1/search/clusters/srch_1/indices/logs%2Da/docs/7"), Some(json!({"index": "logs-a", "doc": "7"})));

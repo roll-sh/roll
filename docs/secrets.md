@@ -816,6 +816,23 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   binds the ciphertext to roll secrets. Rotation works the same with `ROLL_SECRET_KEY_KMS_PREVIOUS`.
   If KMS can't decrypt it, every route answers 503 with KMS's error code (never key material), and
   health reports `"key": "kms"`.
+- **The deployment key from Google Cloud KMS.** The same with a key in Cloud KMS:
+  `ROLL_SECRET_KEY_GCP_KMS` holds the key's name and the ciphertext,
+  `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>:<base64 ciphertext>`,
+  as `roll secrets key wrap --gcp <key name> --file key` prints it (no gcloud needed; the key is
+  read from stdin without `--file`). The additional authenticated data `roll=secrets` binds the
+  ciphertext to roll secrets, as AWS's encryption context does. rolld calls `cryptoKeys.decrypt`
+  once at startup with Google's standard credentials: the metadata server on GCE and GKE
+  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key.
+  rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
+  `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
+  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
+  Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
+  `"key": "gcp-kms"`.
+- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
+  and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
+  new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
+  path whatever wraps the key.
 - **Split into shares.** `roll secrets key split` and `combine` hold the deployment key as N-of-M
   shares, and rolld can start sealed and be unsealed by them, with the key never in its
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
@@ -864,8 +881,8 @@ roll secrets key combine --out key                                 # shares on s
   two holders being away or gone. Record who holds which index, never a share, in the runbook.
 - **Recovering.** Any threshold of the holders run `combine` on one machine, each typing or pasting
   their share when asked (nothing echoes; a bad share is refused and asked for again). The key goes
-  to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or encrypted for
-  `ROLL_SECRET_KEY_KMS`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
+  to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or wrapped for
+  `ROLL_SECRET_KEY_KMS` or `ROLL_SECRET_KEY_GCP_KMS`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
   rolld starts sealed and holders give it their shares themselves (next section).
 - **Rotating.** Shares follow the key: after a rotation (see "Encryption"), split the new key and
   have holders destroy the old shares once health reports `"resealed": all` and the previous key is
@@ -893,7 +910,7 @@ roll secrets unseal                                   # each holder: their share
   `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
   split means only its shares count, and naming the key means only its shares unseal, whoever
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
-  `ROLL_SECRET_KEY_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
@@ -947,17 +964,18 @@ roll secrets unseal                                   # each holder: their share
   cluster secret, in every node's environment) would then be worth the key itself.
 - **A restart starts sealed again.** Nothing of the key or the shares outlives the process, so
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
-  holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
-  unattended choice, with the shares kept for recovery.
-- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
-  of trust today. These come next, in this order:
-  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
-    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
-    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
-    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
-    Then Vault/OpenBao Transit, for teams moving from Vault.
-  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
-    The key shares stay the recovery path whatever wraps the key.
+  holders again. Where that's too much for routine restarts, a KMS (`ROLL_SECRET_KEY_KMS`,
+  `ROLL_SECRET_KEY_GCP_KMS`) is the unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the first step built).** AWS KMS and Google
+  Cloud KMS are the outside roots of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key** (built: `crates/roll-secrets-wrap`). AWS KMS
+    is one implementation of it, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`, built) another.
+    Then Azure Key Vault (Managed HSM where the customer has it), so a deployment on any of the
+    three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
+    YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware. Then Vault/OpenBao
+    Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation (built: rolld refuses to start with
+    two). The key shares stay the recovery path whatever wraps the key.
   - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
@@ -1377,9 +1395,11 @@ staleness, it's only flagged: nothing stops working in roll. `roll secrets set K
 environment, each key's `exposed_in` names the unprotected environments that hold the very same
 value: production's database password pasted into staging, where more people, previews and less
 vetted code can read it. Values are compared by fingerprint (per project; nothing is decrypted),
-plain values only: links and references are expected to match, and the empty value is skipped.
-Only environments the caller may read are named. The environment's list marks the key "also in
-staging", and `roll secrets insights` prints `ALSO IN staging`.
+stored values only: links and references are expected to match, the empty value is skipped, and so
+is a plain key ("Plain keys"). Only environments the caller may read are named. The environment's
+list marks the key "also in staging", and `roll secrets insights` prints `ALSO IN staging`. A key
+whose value was found leaked carries `leak` ("Leak alerts") until the value changes or someone
+dismisses it, and its row says "leaked".
 
 **Read alerts** (Doppler's and 1Password's activity alerts). The environment's notify URL also
 hears of reads that look unlike the reader, from the audit log, within a sweep of happening:
@@ -1411,7 +1431,7 @@ is one click.
 
 `GET …/health` (`roll secrets health`, the dashboard's Health view) is every finding above in
 every standard environment and folder at once, worst first, so none waits on someone opening the
-right folder: `decoy_used` (a decoy key's credential was used; only the project's admins see it, signed in or
+right folder: `leaked` (a value found leaked and still the key's, see "Leak alerts"), `decoy_used` (a decoy key's credential was used; only the project's admins see it, signed in or
 the operator, see Decoys), `off_policy` (the project is below roll secrets' policy, "Guardrails": its `production`
 (`key` empty), its `leaks.rotate` (`environment` and `key` empty), or a sync of a kind the policy
 leaves out or storing a cloud key under `no_stored_cloud_keys` (`key` the sync's id; such a sync
@@ -1487,6 +1507,43 @@ use instead; see "Syncing without a cloud key"),
 and it's older than that). Each `Finding` names the environment, folder and key where it's set,
 with a detail (the other environments, the reason, the date): never a value, and nothing is
 decrypted. Only what the caller may read is listed, and `weak` only where it may reveal.
+A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
+
+**Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `decoy_used`),
+`serious` (`expired`, `missing`, `exposed`, `public`) or `warning` (everything else). Open
+`critical` and `serious` findings are the ones to fix now: the Health tab's count, the sidebar's
+badge, Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
+person dismissed.
+
+**Leak alerts.** A leak ("When a value leaks") is a lasting alert, as GitHub's secret scanning
+alerts ([docs](https://docs.github.com/en/rest/secret-scanning/secret-scanning)) and Infisical's
+secret scanning findings ([docs](https://infisical.com/docs/documentation/platform/secret-scanning/findings))
+are, not only a row in the feed: each shared value a leak matched is recorded in `leak_alerts` in
+the same write as its `secret.leaked` row, with where it was found (a roll code repository, text
+someone reported published, a push let through with break glass), when, and whether roll can rotate
+it. It's the `leaked` finding on Health, with `leak: {found, first_at, last_at, rotatable}` and a
+detail saying what to do: rotate it (`…/secrets/{key}/rotate`, the Health view's Rotate) when roll
+can, else revoke it where it was issued and set a new value. The key's row carries it too
+(`leak` on its insight, "leaked" in the dashboard), and so do the daily reminder and `roll secrets
+health`. It resolves on its own once the key holds another value: a rotation, a new value, or the
+key deleted. Nothing else closes it, and the same value found again only moves `last_at`. A
+personal value's leak has no alert (only its owner sees the value); its `secret.leaked` row stays.
+
+**Dismissing a finding.** A finding that isn't to fix can be dismissed with a reason, as GitHub's
+secret scanning alerts are: `revoked` (the leaked credential was revoked where it was issued),
+`false_positive`, `used_in_tests` or `wont_fix`, and a one-line comment (`POST …/health/dismiss`,
+the Health view's Dismiss, `roll secrets dismiss ISSUE KEY --reason …`). It stays on Health, dimmed,
+with `dismissed: {reason, comment?, by, at}`, and stops counting: not in the badges, Home, the
+daily reminder or `roll secrets health`'s exit code. `POST …/health/reopen` (`--reopen`) takes it
+back. Both are audited (`health.dismiss`, `health.reopen`). A caller dismisses only a finding it
+sees now, with `write` where it is (`admin` of the project for one with no environment). A
+`leaked` finding's dismissal holds for the value that leaked: another value found leaked opens
+again.
+
+**In CI.** `roll secrets health` exits non-zero only on open findings at `--fail-on`'s level or
+worse: `critical`, `serious` (the default), `warning` (any finding) or `never`. Dismissed findings
+never fail it, so it can gate a pipeline. With `--json` it prints the answer and fails only when
+`--fail-on` is given.
 
 **In the browser.** `public` is a server's credential under a name a framework puts in the
 JavaScript it sends to every visitor: `NEXT_PUBLIC_` (Next.js), `NUXT_PUBLIC_`, `EXPO_PUBLIC_`,
@@ -1520,8 +1577,9 @@ made in the browser) and an expired or expiring key's new date, each one change,
 request where the environment is protected. "New values for all N in Staging" does every weak key
 of one environment at once: one change (or one change request) with a random value for each. The
 Health tab and the sidebar's Secrets entry carry
-the count of findings to fix now (expired, missing, exposed), and Home lists them across every
-project (`GET /v1/secrets/findings`, `roll secrets health --all`).
+the count of findings to fix now (open `critical` and `serious` ones, "Levels"), and Home lists them
+across every project (`GET /v1/secrets/findings`, `roll secrets health --all`). A leak's row has
+Rotate where roll can rotate it, and every finding has Dismiss (Reopen once dismissed).
 
 Health, `POST …/leaks`, `POST …/scan`, `GET /v1/secrets/search` and `GET /v1/secrets/findings` filter each
 finding by the caller's own access: roll secrets asks the caller's roll-access Grant, so
@@ -1632,9 +1690,11 @@ A link is `{kind, ref, field, mode, options}`:
     already running (the leaked value may be the password it set): it fails with a 409, and the
     leak's `rotation.failed` says so.
   - **Recorded when its node stopped.** The node running a rotation says so every minute while
-    its product works (`live_rotations.seen_at`), so a slow one (roll apps' redeploys) never
-    lapses. A claim lapses 20 minutes after its node went quiet: it stopped between asking the
-    product and recording the answer, so the credential may have changed. The sweeper for these
+    its product works (`live_rotations.seen_at`), for 45 minutes at most, so a slow one (roll
+    apps' redeploys, 15 minutes) doesn't lapse and a hung one doesn't hold the resource, or its
+    project's leak queue, for good. A claim lapses 20 minutes after its node went quiet, or after
+    those 45 minutes: it stopped between asking the product and recording the answer, or the
+    product never answered, so the credential may have changed. The sweeper for these
     (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
     records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
     rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
@@ -3904,6 +3964,22 @@ it, and leaves out dynamic keys and what doesn't resolve instead of failing the 
   holds a sensitive one, directly or through a reference, in `sensitive`, so it uses them and never
   shows them (roll apps puts them in a container's environment and masks them in its variables, as
   its own sealed ones).
+
+### Plain keys
+A key tagged `plain` (`roll secrets set PORT 8080 --tag plain`, or the row's "Mark as config
+(plain)") is configuration, not a secret: `PORT`, `NODE_ENV`, an app's name. Doppler's unmasked
+secrets ([docs](https://docs.doppler.com/docs/secret-visibility)) and Vercel's environment variables
+that aren't sensitive ([docs](https://vercel.com/docs/environment-variables/sensitive-environment-variables))
+draw the same line. It reuses reads' existing `plain` list, which named linked keys whose field
+isn't a credential (a host, a port), so a consumer that hides values in its logs (roll apps) may show
+it.
+- Health never calls it `exposed` (the same value in staging and production is expected), `weak`
+  or `public`, and its row shows neither "also in" nor "weak".
+- A leak scan never matches it: a value meant to be in code is no leak, and doesn't block a land.
+- It's still read, revealed and audited as any key is: `plain` changes what roll flags, not who may
+  read it.
+- A key is `plain` or `sensitive`, never both (400). Sensitive is for good, so a sensitive key never
+  becomes plain, and a promote that carries `plain` onto a sensitive key drops it.
 ### Encryption keys
 Encryption as a service, as Vault's Transit engine and Infisical's KMS give: an app sends data and
 gets ciphertext back under a named key that never leaves roll, so it can keep encrypted fields (card
@@ -3935,8 +4011,12 @@ numbers, tokens, notes) in its own database without holding a key.
   malformed one a 400. Signing is `write` on the project, as encrypting is: a grant can't yet be
   narrowed to one key, so anyone who may write the project's secrets may sign with its keys.
 - A key can be brought from outside, as Vault's and Infisical's KMS imports: `POST …/transit {name,
-  key, vault_version?}` or `…/rotate {key, vault_version?}` (admin; `roll secrets transit import NAME
-  [--vault-version N]` with the key on stdin) takes 32 bytes (base64) as the first or newest version.
+  key, vault_version?}` or `…/rotate {key, vault_version?}` (admin and reveal on the key; `roll
+  secrets transit import NAME [--vault-version N]` with the key on stdin) takes 32 bytes (base64) as
+  the first or newest version. Bringing a key is reveal: whoever knows a version computes everything
+  encrypted, signed or HMACed under it from then on, with no decrypt to audit. So `…/rotate {key}`
+  takes a key only into one whose versions were all brought (409 once roll has made one: bring a key
+  as a new key), as Vault and AWS KMS import only into imported keys.
   From Vault's transit (an exportable `aes256-gcm96` key, `vault read
   transit/export/encryption-key/NAME/<n>`), name each version's Vault number: Vault's own
   ciphertexts, `vault:v<n>:…`, then decrypt under it (Vault's AAD is empty, so no context; derived
@@ -3965,7 +4045,8 @@ roll secrets import  .env [--overwrite]                         # one change (.e
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
 roll secrets set     KEY=VALUE --personal                       # your own override, read wherever you're signed in as yourself (roll login); not with a ROLL_TOKEN
-roll secrets health                                            # every finding, every environment, worst first
+roll secrets health  [--fail-on critical|serious|warning|never]  # every finding, every environment, worst first; fails on open ones at serious or worse
+roll secrets dismiss ISSUE KEY -e ENV [--path /] --reason revoked|false_positive|used_in_tests|wont_fix [--comment …] | --reopen   # a finding that isn't to fix
 roll secrets bind    KEY --host api.stripe.com… [--header 'Authorization: Bearer {}' | --query NAME] [--untrusted]   # for placeholders; unbind KEY takes it off
 roll secrets setup   [-p P -e ENV --path /] | --approve | --show | --clear   # this directory's project (alone: approve roll.toml's, or pick)
 roll secrets doctor                                            # this machine's setup, checked
@@ -4543,7 +4624,10 @@ webhook design do.
 - **The event.** Each folder that leaked gets `secret.leaked` in the project that holds the value.
   It goes out once a day for the same keys and place, and also whenever a rotation starts. It
   carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed or live
-  link. A person's personal value, a plain value, and a dynamic link are never rotatable.
+  link. A person's personal value, a stored value, and a dynamic link are never rotatable.
+- **The alert.** Each shared value it matched is a `leaked` finding on Health until the key holds
+  another value ("Leak alerts", under Health): with `leaks.rotate` off, that's where Rotate is.
+- **Plain keys** ("Plain keys") never match: configuration is meant to be in code.
 - **`leaks.rotate`, a project setting** (`PATCH /v1/secrets/projects/{project}
   {leaks: {rotate}}`, an admin's, audited as `leaks.rotate`; Settings, "Leaked keys";
   `roll secrets leaks managed|off`; Terraform's `roll_secrets_project` `leak_rotate`; held at
@@ -4561,10 +4645,13 @@ webhook design do.
     minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
     merge queue, a land, a push scan) never waits for it. The queue goes oldest first, four at a
     time on each node, and a project has at most one in flight across the fleet, so one project's
-    slow redeploys hold up no other's. The claim checks that the key still holds the leaked
-    credential: one rotated by hand or relinked since rotates nothing (`outcome`: "already rotated
-    (on another credential since the leak)"). Its `rotation.succeeded` or `rotation.failed` follows
-    the `secret.leaked` event.
+    slow redeploys hold up no other's (nor one resource linked from two projects: it rotates in
+    one, and the other then finds it rotated). The claim checks that the key still holds the leaked
+    credential: one whose resource was rotated since (by hand, say) rotates nothing (`outcome`:
+    "already rotated (on another credential since the leak)"); one relinked since to another
+    resource, or to none, is `failed`, and the key is failing on health (`rotation_failing`):
+    nothing rotated the leaked resource, so rotate it where it lives. Its `rotation.succeeded` or
+    `rotation.failed` follows the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
   `leaked: true`), or a push let through with break glass, rotates a key only where the reporter
@@ -5197,8 +5284,11 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   - It holds the forms of each value swapped into the request: as is, base64 (standard and URL-safe,
     padded or not), percent-encoded (upper and lower case hex), and inside a JSON string: serde's
     escapes (`"`, `\`, control characters), that with `/` as `\/` (PHP's `json_encode` default), and
-    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), each only where it
-    differs from the others. A value under 8 bytes isn't looked for: it would match ordinary bytes,
+    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), .NET's
+    `System.Text.Json` default (`"`, `&`, `'`, `+`, `<`, `>`, `` ` `` and everything past ASCII as
+    `\u002B`…, upper case hex), and Python's `json.dumps` (everything past ASCII as `\u00e9`…); and
+    standard base64 with PHP's `\/` and .NET's `\u002B`. Each only where it differs from the others,
+    16 at most. A value under 8 bytes isn't looked for: it would match ordinary bytes,
     and every match ends the placeholder.
   - `headers(&HeaderMap)` looks at each response header's name and value; `chunk(&[u8])` at the body
     as it arrives, carrying the last (longest form − 1) bytes over, so a value split between two
@@ -5876,17 +5966,20 @@ open it.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
   one. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
-  in the project, and where it came from (`registration_reaches`: a person's token stands for its
-  person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  where it came from, or in the project for one without `from` (`registration_reaches`: a
+  person's token stands for its person). One whose maker was removed, demoted or disabled ends
+  unopened (404, a `share.revoke` audit row). An admin account's session is recorded as the person (their `usr_…`, not
   `operator`); open shares an admin's session made before this are `operator`, which always
   passes, and health flags them (`operator_made`). A member removed or an account disabled ends
   their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
-  there (a `key` that isn't a key's name is a 400: it would never meet a key's cut-off). The server can't see that the ciphertext holds that value; it records the claim so an
-  incident's cut-off of that key or folder expires the share ([Reach](#reach)). A share without
-  `from` (a value typed or piped in) is counted by reach as `unattributed_shares`.
+  there, and only there (rolld's gate decides it in that environment and folder too, so a token
+  limited to `development` shares from there and never from `production`). A `key` that isn't a
+  key's name is a 400: it would never meet a key's cut-off. The server can't see that the
+  ciphertext holds that value; it records the claim so an incident's cut-off of that key or folder
+  expires the share ([Reach](#reach)). A share without `from` (a value typed or piped in) is
+  counted by reach as `unattributed_shares`.
 
 ### Asking for a value
 
@@ -7389,8 +7482,8 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
-**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
-docs/members-v1-1.md, with option (a) of each of its open decisions:
+**Time-boxed elevation for people (decided 2026-12-02, built).** This is the design in docs/members-v1-1.md, with option (a) of each of
+its open decisions (docs/permissions.md, "Time-boxed elevation for people", has the routes):
 - **D13, off by default:** a project admin enables an elevation policy per project.
 - **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
   requests count them.
@@ -7398,6 +7491,10 @@ docs/members-v1-1.md, with option (a) of each of its open decisions:
 - **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
   accepts, `approve-run`, approvers, members, tokens, decoys).
 - **D17, length:** 8 hours by default, at most a day.
+- **D19, who it reaches (decided 2026-12-03):** the person's sessions and `roll login`; their other
+  tokens (CI tokens, agents' connections) act within their standing role. What roll secrets issues
+  under one (a dynamic lease, a one-time share) ends by its `until`, and each start and end is an
+  `elevation.start` / `elevation.end` row in the project's chain.
 
 Why: least privilege until someone asks for more, the same approval count as change requests, and
 no way for an elevation to approve its own escalations. These are Infisical's access requests',
@@ -7861,7 +7958,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -7979,7 +8076,9 @@ isn't in the workspace is 404.
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
-| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project) |
+| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}}` ("Health") |
+| `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
+| `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
@@ -8080,10 +8179,10 @@ isn't in the workspace is 404.
 | `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?}` | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |
 | `GET /transit` | | `TransitKey[]` (`read`; versions and dates, never key material) |
-| `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64) |
+| `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64, and `reveal` too) |
 | `PATCH /transit/{name}` | `{min_decrypt_version}` | `TransitKey` (`admin`) |
 | `DELETE /transit/{name}?confirm=` | | 204; 400 unless `confirm` repeats the name (`admin`) |
-| `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`); 409 for a Vault version it has |
+| `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`; with `key`, `reveal` too); 409 for a Vault version it has, or a `key` into a key with a version roll made |
 | `POST /transit/{name}/encrypt` | `{plaintext, context?}` or `{items: […]}` | `{ciphertext}` or `{items: [{ciphertext}]}` (`write`) |
 | `POST /transit/{name}/rewrap` | `{ciphertext, context?}` or `{items: […]}` | `{ciphertext}` or `{items}` (`write`) |
 | `POST /transit/{name}/decrypt` | `{ciphertext, context?}` or `{items: […]}` | `{plaintext}` or `{items}` (`reveal`, audited) |

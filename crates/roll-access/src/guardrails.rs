@@ -228,7 +228,8 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     let action = row.action_with(&method, &params, json_body.as_ref(), &parts.headers);
     let needs: Vec<Action> = std::iter::once(action).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
     let (a, path, query, headers, params2) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone(), params.clone());
-    let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, false)).await else {
+    let body_env = row.env_in_body(json_body.as_ref());
+    let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, body_env, false)).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": "checking roll's policy failed" }))).into_response();
     };
     let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());

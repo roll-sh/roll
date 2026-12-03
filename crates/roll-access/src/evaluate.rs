@@ -208,7 +208,11 @@ pub(crate) fn project_from_body(row: &Row, target: &mut Target, body: Option<&Va
 /// it (absent is `/`), or why the request is refused before anyone is asked.
 pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Value>) -> Result<(), String> {
     let (Some(field), Target::One(r)) = (row.path_body, target) else { return Ok(()) };
-    let named = match body.and_then(|b| b.get(field)) {
+    // A folder of the environment the body names (a share's `from`): none without one.
+    if matches!(row.env, EnvFrom::Body(_)) && row.env_in_body(body).is_none() {
+        return Ok(());
+    }
+    let named = match body.and_then(|b| catalog::body_field(b, field)) {
         None | Some(Value::Null) => "/",
         Some(Value::String(p)) => p.as_str(),
         Some(_) => return Err(format!("{field} is a folder: / or /folder/…")),
@@ -217,10 +221,12 @@ pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Val
     Ok(())
 }
 
-/// What a request is about, from its row and path. `person`: a person's grant decides it (their
-/// session, or a token of theirs), which a canvas's project reaches only where it trusts the
-/// resource ([`Access::resource_as`]).
-pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, person: bool) -> Target {
+/// What a request is about, from its row and path (and the environment its body names,
+/// [`Row::env_in_body`]). `person`: a person's grant decides it (their session, or a token of
+/// theirs), which a canvas's project reaches only where it trusts the resource
+/// ([`Access::resource_as`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, body_env: Option<String>, person: bool) -> Target {
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let product = row.product.to_string();
     // Storage acts in the account a request names. Bucket names repeat across accounts, so a
@@ -252,9 +258,15 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                     r.protected = access.resolvers.protected(row.product, &id, e);
                     r.environment = Some(e.into());
                 }
+                EnvFrom::Body(_) => {
+                    if let Some(e) = &body_env {
+                        r.protected = access.resolvers.protected(row.product, &id, e);
+                        r.environment = Some(access.resolvers.environment(row.product, &id, e));
+                    }
+                }
                 EnvFrom::None => {}
             }
-            r.index = row.index.and_then(param);
+            r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
             r.filters_itself = row.filters_itself;
             r.filters_index = row.filters_index;
             // Only a path under `…/secrets/{key}`: another route's `{key}` (an encryption key, a
@@ -275,6 +287,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
             let environment = match row.env {
                 EnvFrom::Param(p) => param(p),
                 EnvFrom::Fixed(e) => Some(e.into()),
+                EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
             Target::Create { product, project, environment }
@@ -385,7 +398,8 @@ impl Ctx {
                 started: self.started,
                 client: self.client.as_deref(),
             };
-            crate::audit::write(&self.access, AuditEvent { rule, ..e.event() });
+            // A time-boxed elevation's approval, when only it allowed the request.
+            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
             return;
         }
         let e = AuditEvent {
@@ -587,17 +601,22 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
-    let within = match person.as_ref().filter(|_| as_user) {
+    // With their live elevations (docs/members-v1-1.md) only for `roll login`'s connection (D19):
+    // any other token of theirs acts within their standing rules.
+    let reach = crate::elevation::reaches(&ctx.grant);
+    let elevated = match person.as_ref().filter(|_| as_user) {
         Some(p) => {
             let (a, u) = (access.clone(), p.user.clone());
-            match blocking(move || a.session_grant(&u, None)).await {
-                Ok(g) => Some(g),
+            match blocking(move || a.session(&u, None)).await {
+                Ok(s) if reach => Some(s),
+                Ok(s) => Some(s.without_elevations()),
                 Err(e) => return e.into_response(),
             }
         }
         None => None,
     };
-    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within }).await
+    let within = elevated.as_ref().map(|s| s.grant.clone());
+    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within, elevated }).await
 }
 
 /// How [`judge`] decides: for a token (a person's acts `within` their session), or for a person's
@@ -611,6 +630,9 @@ struct Judge {
     limit: Option<(u32, u32, std::time::Duration)>,
     person: Option<roll_auth::SignedIn>,
     within: Option<roll_auth::Grant>,
+    /// The person's session as it is now, with its standing rules and its time-boxed elevations
+    /// apart (the session's own, or the one a person's token acts within).
+    elevated: Option<crate::elevation::Session>,
 }
 
 /// A signed-in person's request (not an admin's) on a route their session may call: on a member
@@ -639,16 +661,19 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let (a, u, ses) = (access.clone(), person.user.clone(), person.session.clone());
     // A person roll acts for (`roll_auth::ActAsPerson`) has no session: named for them, as a
     // token's is.
-    let grant = match blocking(move || a.session_grant(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
-        Ok(g) => g,
+    let elevated = match blocking(move || a.session(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
+        Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let stored = Grant { id: grant.id.to_string(), name: grant.name.to_string(), kind: "session", rules: (*grant.scope).clone(), user: Some(person.user.clone()), ..Default::default() };
+    // Its standing rules are its own; a live elevation's are rules an approval allowed until its
+    // end (added in `judge`, unless the route is decided by standing rules alone).
+    let grant = &elevated.grant;
+    let stored = Grant { id: grant.id.to_string(), name: grant.name.to_string(), kind: "session", rules: (*elevated.standing).clone(), user: Some(person.user.clone()), ..Default::default() };
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
     let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
-    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None }).await
+    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
 /// A refusal for a person's session or their token's session: a project they aren't a member of
@@ -690,7 +715,7 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
-    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within } = j;
+    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within, elevated } = j;
     let access = ctx.access.clone();
     ctx.person = as_user;
     // A nested service (storage) sees its path without the prefix: the original has it.
@@ -720,6 +745,17 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
             return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+        }
+    }
+    // A person's time-boxed elevations do the work, and never decide for others (D16): a row
+    // decided by standing rules alone doesn't count them, for their session or their token.
+    if let Some(e) = &elevated {
+        if row.standing {
+            if !session {
+                within = Some(e.standing_grant());
+            }
+        } else if session {
+            ctx.grant.temporary.extend(e.elevations.iter().cloned());
         }
     }
     // Matched by its real path (a catch-all, a nest, a signed hop): the log names the real route.
@@ -784,14 +820,6 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    let mut target = {
-        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
-        let params = params.clone();
-        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, as_user)).await {
-            Ok(t) => t,
-            Err(e) => return Error::Internal(e.to_string()).into_response(),
-        }
-    };
     ctx.list_prefix = storage_account(row, original.query(), &parts.headers);
     // The body, when the action depends on it.
     let mut buffered: Option<bytes::Bytes> = None;
@@ -807,6 +835,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", if row.array_body { "the body is a JSON array".into() } else { "the body is a JSON object".into() }, json!({}));
     }
+    let mut target = {
+        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
+        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_ref()));
+        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
+            Ok(t) => t,
+            Err(e) => return Error::Internal(e.to_string()).into_response(),
+        }
+    };
     // A create that names its project in its body is decided by it (and by nothing else).
     if let Err(why) = project_from_body(row, &mut target, json_body.as_ref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_ref())) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
@@ -1317,9 +1353,22 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 Err(resp) => return *resp,
             }
         }
-        Outcome::Allow if session => {}
+        // A person's session: allowed by an elevation's rule alone names its approval.
         Outcome::Allow if passed.is_some() => approved = passed,
         Outcome::Allow => approved = remembered(&access, &ctx.grant, &scope, &target, action).await,
+    }
+    // A person's token within their session: the token's rules allowed it, and their session
+    // reached it through an elevation only.
+    if approved.is_none()
+        && !session
+        && !row.standing
+        && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
+        && let Some(e) = &elevated
+        && let Some((id, until)) = e.elevated_for(&target, &needs)
+    {
+        let (a, id2) = (access.clone(), id.clone());
+        let by = blocking(move || a.store.elevation_row(&id2)).await.ok().flatten().map(|r| r.approved_by.iter().map(|b| b.as_str().into()).collect()).unwrap_or_default();
+        approved = Some(roll_auth::Approved { id: id.into(), by, until: Some(until) });
     }
     // Allowed: on as the operator's, narrowed, with the grant for products and the audit. A grant
     // reviews and comments only as itself (roll code takes these headers from the operator).
