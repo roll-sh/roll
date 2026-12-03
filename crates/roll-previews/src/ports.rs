@@ -811,6 +811,11 @@ pub struct Target {
     /// With `access_token` or `signed_in`: the project's bypass secret's SHA-256 (hex), which
     /// opens it for automation too (`x-roll-preview-bypass`).
     pub bypass_sha256: Option<String>,
+    /// With `access_token` or `signed_in`, on a trusted preview: the project's `bypass_issuers`,
+    /// each subject resolved for this preview (GitHub's default: its repo's mirror; a rule that
+    /// resolves to none left out). A backend whose own gate serves it (roll apps) lets CI's token
+    /// in by them (`x-roll-preview-oidc`), as the runtime's gate does.
+    pub bypass_issuers: Vec<crate::settings::BypassIssuer>,
     /// The SHA-256 (hex) of the key its preview's services call each other with
     /// (`ROLL_PREVIEW_KEY`, sent in `x-roll-preview-key`; [`crate::store::Store::service_key`]): a
     /// backend whose own gate serves it (roll apps) lets a request carrying it in, as the
@@ -866,6 +871,8 @@ impl Target {
         }
         a["key_sha256"] = json!(self.key_sha256);
         a["untrusted"] = json!(self.untrusted);
+        // Always sent (none clears what the backend holds).
+        a["bypass_issuers"] = json!(self.bypass_issuers);
         // Its webhook URLs (roll apps' gate: that path only, `?roll_hook=`, no cookie).
         if !self.webhooks.is_empty() {
             a["webhooks"] = json!(self.webhooks.iter().map(|(path, hash)| json!({ "path": path, "token_sha256": hash })).collect::<Vec<_>>());

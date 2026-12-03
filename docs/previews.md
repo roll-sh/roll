@@ -1875,8 +1875,8 @@ thirty-fourth review found them in the clear.
       at most once per link per day (`shares.opened_day`), under any access. The CI bypass
       header records nothing. Services on roll apps sign people in through roll apps, so they
       don't show here.
-    - *Services on roll apps.* They get `access: {signed_in: true, bypass_sha256}` on their `pv-`
-      environment, so roll apps' own sign-in flow and its own check decide (its
+    - *Services on roll apps.* They get `access: {signed_in: true, bypass_sha256, bypass_issuers}`
+      on their `pv-` environment (the issuers with each subject resolved, a fork's none), so roll apps' own sign-in flow and its own check decide (its
       `AccountsVisitors` and `/dashboard/apps/visit`: admins only today), not previews'. roll
       apps refuses `signed_in` on a node without roll's dashboard address (`web_url`), which
       fails the deploy. Share links open them as previews' own (see Share links). roll
@@ -1981,7 +1981,10 @@ thirty-fourth review found them in the clear.
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
     preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret.
+    none. A fork's preview never opens to a token, as it never does to the secret. Services on
+    roll apps take it at roll apps' gate: each trusted private preview's environment gets the
+    rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
+    its services' access again.
 
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
