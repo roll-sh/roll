@@ -25475,6 +25475,76 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## Range reads, round 3: a block run takes an index's derived entries (agent 352)
+
+BENCH "Range reads, round 3" has the tables. The clean state's range read (`tools/bench/l0probe.sh`, manifest
+checked: `l0=0`) spent about 120 instructions a row in `Block::read` and 70 in `RowBatch::push_copy` (plain dist
+of `47dd6c1bc`, per-instruction samples with LBR call stacks): the primary key's entries.
+
+**Why.** An index entry whose value is the row's storage key it ends with is stored derived: `F_DERIVED`, the value
+field the length of that tail, no value bytes (`derived_tail`; most entries of an index on a table with row keys).
+`Block::run_rows_to` stopped its run at every such entry and `Cursor::run_into` sent a block of them a row at a time,
+so every secondary index range read took its entries one at a time: `Scan::position`, `Block::read` (the key rebuilt
+in the cursor, the value made in `BlockPos::dval`), `push_value` copying it, a run that stopped at the next entry.
+
+**What changed** (`storage/sst.rs`, `storage/batch.rs`, `storage/mod.rs`; cand/a352-9).
+
+- A row block's derived entries go in its run: the key pushed as any key (the short path's fixed move, or
+  `push_shared`), the value made from it into the batch's own bytes (`RowBatch::push_key_derived` /
+  `push_shared_derived`: the key's first 4 bytes, 4 zero bytes, its last `tail` bytes, as `Block::read` makes
+  `dval`); the block's value offset not moved past them. The run's visibility, stop and older-version tests are as
+  for any entry; an entry whose tail the key can't hold stops the run for the merge.
+- A loop of its own: `run_rows_to`'s `DER` (with it false the loop is the one it was), reached through
+  `Block::run_rows_derived` (out of line) from `run_into`, and only where the run can take the block's keys: no other
+  source's entries taken in it (`ov`), and no stop unless the head's user key fits `sst::KEY` (at a stop a longer key
+  is left to the merge). Elsewhere, in column blocks, `run_patched` and the keyed walks, derived entries go as
+  before.
+- **The forms before, and q20.** The derived test inside the one loop (n22) cost every table row ~9 instructions:
+  q01 +0.72%, q12 +1.09%, q21 +1.10%. The arms in `run_rows` (n23) put it out of line. With both fixed, q20 stayed
+  +1.8% in every pass, padded or not (`NOJCC`: the 32-byte jump padding of `tools/dist-flags.sh` left out of both
+  arms, q20 0.8077 -> 0.8221 G), so not placement. Its 8,332 lookups on `lineitem_l_partkey_l_suppkey_idx` alone
+  (a lateral of `partsupp` over it) cost 749.8 M -> 763.9 M a query, and a profile at a rate under perf's sample cap
+  here (1,500 a second; the earlier ones had lost samples unevenly) put 13.5 M of it in `run_rows_derived`: those
+  entries are 43-byte keys, a lookup's range has a stop, and the run's long-key path gives up at a stop at once, so
+  every entry of a lookup called a run that took nothing where the base stepped (~230 instructions an entry). Hence
+  the key-length condition: the query 749.8 M -> 749.2 M with it, q20 +0.09%.
+
+**Measured** (plain dist, `tools/dist.sh`; **b28** = origin's `994a7bb2b`, **n29** = this change on it (`9cdafb2f6`,
+the candidate's code before its rebase onto `81ea4461b`, which changed no storage file); sums and hashes equal in
+every run):
+
+- `tools/bench/l0probe.sh` (lane B; none / an L0 file over the ranges / the memtable too, each phase's manifest
+  checked): 1,000-row 1,843,096 -> 1,736,124 (**-5.80%**) / -5.69% / -5.58%; 100-row 285,351 -> 273,858
+  (**-4.03%**) / -3.83% / -3.81%. Point select: +1.15% / +8.21% / -0.07%, then in a second pair in the other order
+  -1.2% / +0.30% / +0.02% (b28 against n29): the L0 cell takes ~34.9 k or ~37.6 k in either build, run to run.
+- `tools/bench/lsm-states.sh oltp` (lane A): range1k 1,838.2 k -> 1,730.9 k (-5.8%), range100 286.1 k -> 274.7 k
+  (-4.0%), state b the same against a; point 34.2 k -> 34.9 k, then 34.4 k / 34.4 k in the second pair.
+- TPC-H SF1 (lane C, B / N / N / B): the 22 72.084 -> 71.459 G (**-0.87%**): q06 -3.99%, q18 -2.75%, q15 -2.61%,
+  q16 -2.07%, q05 -1.52%, q14 -0.92%, q04 -0.77%; q20 +0.09%, q21 +0.25%, q12 +0.17%, q01 +0.14%.
+- `bulkix.sh` (agent 337's bulk load, 1M rows in 50 commits, then two index builds; four pairs, n24 against b22: the
+  load's and the index builds' rows are table rows and index writes, which the later changes don't touch): load
+  10,034 -> 10,022 user instructions a row (-0.12%), index builds 5,945 -> 5,955 (+0.16%).
+
+**Checks.** `storage::tests::runs_take_derived_index_entries`: an index's entries (one indexed value in five
+entries, one in four of them longer than `sst::KEY`) mixing derived values and stored ones, versions the snapshot
+doesn't see, deleted entries, entries written again with a value of their own; read whole and over ranges that begin
+and end inside blocks, in batches of 1, 7 and 256 (runs stopped by the batch's room and the range's ends), against the
+row-at-a-time scan (`Scan::next`) and the snapshot; the runs took derived entries (`sst::DERIVED_RUN`).
+`parallel_scan` (14: its bitmap and index-only paths), `big_tables`, `heap_order_scan`, `index_key_format`.
+`tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids
+big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format"` on `3495ada1e` (on `81ea4461b`):
+29 test binaries, clippy 16 warnings, none new in a changed file, tests 473 passed in 25 binaries, crash seeds 1-3 x 2
+rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 473 passed
+(verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed.
+`tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against its dist build: ok.
+
+**Not done.** The shipped build's pair (PGO, 347's rule): to follow.
+
+**Left.** (1) A derived block with another source's entries (`ov`, `run_patched`) still goes a row at a time.
+(2) `fetch_dense_ref` reads the entries' values only: their keys are made all the same. (3) A range with a
+stop over entries longer than `sst::KEY` (index lookups of composite keys: q20's) goes a row at a time: the run's
+long-key path compares no key with a stop. Comparing them there would let those runs too.
+
 ## l0probe.sh in the repo: its "none newer" state is the manifest's (agent 352)
 
 `tools/bench/l0probe.sh` (README "Range reads over newer versions") is agent 327's range-read harness, run from

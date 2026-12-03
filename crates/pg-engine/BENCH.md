@@ -2873,6 +2873,88 @@ applied unchanged): **b4** origin's head, **n4** this candidate on it (`574a3e61
 - `tools/crash-binary.py` seed 1 against n4's plain binary: ok in 61 s.
 
 
+## Range reads, round 3: a block run takes an index's derived entries (2026-12-03, agent 352)
+
+HANDOFF "Range reads, round 3" has what it means. Plain dist builds (`tools/dist.sh`): **b28** = origin's `994a7bb2b`,
+**n29** = the change on it (`9cdafb2f6`). User instructions a read (a row, for the bulk script); sums and hashes equal
+in every run.
+
+### `tools/bench/l0probe.sh` (lane B; each phase's manifest checked)
+
+| phase | read | b28 | n29 |
+|---|---|---:|---:|
+| none | point | 35,229 | 35,635 (+1.15%) |
+| none | range100 | 285,351 | 273,858 (-4.03%) |
+| none | range1k | 1,843,096 | 1,736,124 (-5.80%) |
+| l0_30 | point | 34,889 | 37,753 (+8.21%) |
+| l0_30 | range100 | 292,286 | 281,084 (-3.83%) |
+| l0_30 | range1k | 1,884,585 | 1,777,376 (-5.69%) |
+| l0mem | point | 34,907 | 34,881 (-0.07%) |
+| l0mem | range100 | 298,180 | 286,808 (-3.81%) |
+| l0mem | range1k | 1,929,267 | 1,821,561 (-5.58%) |
+
+A second pair in the other order (n29 first): point select n29 35,272 / 37,670 / 34,890, b28 35,686 / 37,556 / 34,884.
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b28 a | b28 b | n29 a | n29 b |
+|---|---:|---:|---:|---:|
+| point_simple | 39,230 | 39,391 | 39,585 | 39,630 |
+| point | 34,223 | 34,718 | 34,882 | 35,008 |
+| range100 | 286,078 | 288,573 | 274,662 (-4.0%) | 277,011 (-4.0%) |
+| range1k | 1,838,158 | 1,840,850 | 1,730,926 (-5.8%) | 1,734,586 (-5.8%) |
+
+Point in the second pair: 34.4 k in both builds, both states.
+
+### TPC-H SF1 (lane C, B / N / N / B; G user instructions, the two passes of each averaged)
+
+| query | b28 | n29 | |
+|---|---:|---:|---:|
+| q01 | 7.3960 | 7.4062 | +0.14% |
+| q02 | 1.8273 | 1.8274 | +0.01% |
+| q03 | 3.5109 | 3.5121 | +0.03% |
+| q04 | 0.9689 | 0.9615 | -0.77% |
+| q05 | 1.8942 | 1.8655 | -1.52% |
+| q06 | 2.9035 | 2.7876 | -3.99% |
+| q07 | 2.3743 | 2.3754 | +0.05% |
+| q08 | 1.1896 | 1.1898 | +0.03% |
+| q09 | 7.2705 | 7.2706 | +0.00% |
+| q10 | 4.5723 | 4.5623 | -0.22% |
+| q11 | 0.6370 | 0.6369 | -0.02% |
+| q12 | 5.9308 | 5.9407 | +0.17% |
+| q13 | 3.8556 | 3.8546 | -0.03% |
+| q14 | 1.3422 | 1.3298 | -0.92% |
+| q15 | 1.1222 | 1.0928 | -2.61% |
+| q16 | 2.1697 | 2.1246 | -2.07% |
+| q17 | 1.3686 | 1.3685 | -0.00% |
+| q18 | 14.9880 | 14.5759 | -2.75% |
+| q19 | 0.4595 | 0.4598 | +0.07% |
+| q20 | 0.8253 | 0.8259 | +0.09% |
+| q21 | 4.8920 | 4.9041 | +0.25% |
+| q22 | 0.5861 | 0.5867 | +0.11% |
+| the 22 | 72.084 | 71.459 | -0.87% |
+
+### q20 on the way (G user instructions a run, two passes)
+
+| build | q20 | the 22 |
+|---|---:|---:|
+| n22: the derived test in the table rows' loop (`f0ef724bb`, against b22 `02ea0b529`) | +2.19% | -0.52% |
+| n24: a loop of its own, `run_rows_derived` out of line (`b7caed730`, against b22) | +1.76% | -0.84% |
+| n27u / b27u: n24's code on `994a7bb2b`, both without the jump padding | +1.79% | -0.84% |
+| n28: derived blocks with other sources' entries a row at a time (`74412cc59`, against b28) | +2.00% | -0.82% |
+| n29: and a stop only over keys within `sst::KEY` | +0.09% | -0.87% |
+
+q20's lineitem lookups alone (`select count(*), sum(x.q) from partsupp ps, lateral (select sum(l_quantity) ...
+where l_partkey = ps.ps_partkey and l_suppkey = ps.ps_suppkey ...) x where ps.ps_partkey between 1 and 2083`, 8,332
+lookups): b28 749.8 M a query, n28 763.9 M, n29 749.2 M.
+
+### `bulkix.sh` (1M rows in 50 commits of INSERT ... SELECT, then CREATE INDEX on two columns; lane C, four pairs, b22 / n24)
+
+| | b22 | n24 |
+|---|---|---|
+| load, a row | 10,100 / 9,976 / 9,989 / 10,069 (10,034) | 10,039 / 9,976 / 10,096 / 9,976 (10,022, -0.12%) |
+| index builds, a row | 5,933 / 5,957 / 5,960 / 5,931 (5,945) | 5,962 / 5,961 / 5,938 / 5,958 (5,955, +0.16%) |
+
 ## Range reads through a unique index compare less (2026-12-01, agent 352)
 
 HANDOFF "Range reads through a unique index compare less" has what it means. Plain dist builds (`tools/dist.sh`):
