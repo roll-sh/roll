@@ -193,9 +193,29 @@ static ROTATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// A key whose revocation fails this many more times (its product down).
 static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
+/// What the fake rewound for rollbacks with their data, as whom, in order.
+static REWOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
+    /// `main`'s WAL position and the time for `cache`, as rolld reads them.
+    async fn restore_point(&self, kind: apps_control::model::LinkKind, r#ref: &str, branch: Option<&str>) -> anyhow::Result<Option<apps_control::model::RestorePoint>> {
+        let at = code_sql::now_ms() / 1000;
+        let lsn = (kind == apps_control::model::LinkKind::Postgres).then(|| format!("0/{:X}", code_sql::now_ms()));
+        let branch = branch.map(str::to_string).or_else(|| lsn.as_ref().map(|_| format!("br_{ref}")));
+        Ok(Some(apps_control::model::RestorePoint { kind, r#ref: r#ref.to_string(), branch, at, lsn, timeline: lsn_timeline(kind), error: None }))
+    }
+
+    /// Bob may rewind Postgres but not Redis (roll-access says so in rolld).
+    async fn may_rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint) -> bool {
+        !(*who == apps_control::integrations::Acting::Person("usr_bob".into()) && p.kind == apps_control::model::LinkKind::Redis)
+    }
+
+    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint) -> anyhow::Result<String> {
+        REWOUND.lock().push(format!("{} {} as {}", p.label(), p.lsn.clone().unwrap_or_else(|| p.at.to_string()), who.as_kept()));
+        Ok(format!("{}_old", p.r#ref))
+    }
+
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match (kind.as_str(), r#ref) {
             ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
@@ -7278,6 +7298,75 @@ async fn a_rollback_restores_its_deployments_variables() {
     assert_eq!((v["MODE"].as_str(), v.get("TOKEN")), (Some("broken"), None), "{v}");
     let (_, listed) = call(&w.api, "GET", &format!("{base}/variables"), None).await;
     assert!(listed["vars"].as_array().unwrap().iter().any(|x| x["name"] == "TOKEN" && x["sealed"] == true), "{listed}");
+}
+
+fn lsn_timeline(kind: apps_control::model::LinkKind) -> Option<u32> {
+    (kind == apps_control::model::LinkKind::Postgres).then_some(1)
+}
+
+/// The data rolled back with the code: each deployment records where its linked Postgres and
+/// Redis were before its pre-deploy; a rollback with its data to the one before lists them (dry
+/// run), is refused before anything changes when the caller lacks the right on one, and
+/// otherwise puts the environment in maintenance, rewinds each database as the caller, rolls the
+/// image back and leaves maintenance, each step in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
+    let w = world().await;
+    let (svc, d1) = image_service(&w, "rewinds", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    for l in ["postgres/main", "redis/cache"] {
+        assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/{l}"), Some(json!({}))).await.0, StatusCode::OK);
+    }
+    let (_, d2) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+    let d2 = settled(&w, &id, "production", d2["id"].as_str().unwrap()).await;
+    assert_eq!(d2["status"], "active", "{d2}");
+    let points = d2["restore_points"].as_array().unwrap();
+    assert_eq!(points.iter().map(|p| p["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["postgres", "redis"], "{d2}");
+    assert!(points[0]["lsn"].is_string() && points[0]["branch"] == "br_main", "{d2}");
+    let as_person = |user: &'static str, path: String, body: Value| {
+        let api = w.api.clone();
+        async move {
+            let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    // The dry run says what goes back where, and that bob may not rewind the Redis.
+    let (st, plan) = as_person("usr_bob", format!("{base}/rollback"), json!({"data": true, "dry_run": true})).await;
+    assert_eq!((st, &plan["to"], &plan["points_of"], &plan["ready"]), (StatusCode::OK, &d1["id"], &d2["id"], &json!(false)), "{plan}");
+    assert_eq!(plan["databases"].as_array().unwrap().iter().map(|d| d["allowed"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false], "{plan}");
+    // Refused before anything changes, naming what he lacks.
+    let (st, e) = as_person("usr_bob", format!("{base}/rollback"), json!({"data": true})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("redis:cache") && !e["error"].as_str().unwrap().contains("postgres:main"), "{e}");
+    assert!(REWOUND.lock().is_empty());
+    assert_eq!(call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.0, StatusCode::NOT_FOUND);
+    let env = w.apps.store.environment(&id, "production").unwrap();
+    assert_eq!((env.maintenance, env.active.as_deref()), (None, d2["id"].as_str()));
+    // Ada may: each database rewound as her, then the image, then out of maintenance.
+    let (st, r) = as_person("usr_ada", format!("{base}/deploys/{}/rollback", d1["id"].as_str().unwrap()), json!({"data": true})).await;
+    assert_eq!((st, &r["state"]), (StatusCode::ACCEPTED, &json!("maintenance")), "{r}");
+    let mut done = Value::Null;
+    for _ in 0..1000 {
+        done = call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.1;
+        if done["state"] == "done" || done["state"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(done["state"], "done", "{done}");
+    let rewound = REWOUND.lock().clone();
+    assert_eq!(rewound, [format!("postgres:main/br_main {} as usr_ada", points[0]["lsn"].as_str().unwrap()), format!("redis:cache {} as usr_ada", points[1]["at"])]);
+    assert!(done["databases"].as_array().unwrap().iter().all(|d| d["state"] == "rewound" && d["kept"].is_string()), "{done}");
+    let env = w.apps.store.environment(&id, "production").unwrap();
+    let live = w.apps.store.deployment(env.active.as_deref().unwrap()).unwrap();
+    assert_eq!((env.maintenance, live.rollback_of.as_deref(), Some(live.id.as_str())), (None, d1["id"].as_str(), done["deployment"].as_str()));
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let steps: Vec<&str> = act.as_array().unwrap().iter().rev().filter_map(|e| e["kind"].as_str()).filter(|k| k.starts_with("audit.data_rollback.")).collect();
+    assert_eq!(steps, ["audit.data_rollback.started", "audit.data_rollback.maintenance", "audit.data_rollback.rewound", "audit.data_rollback.rewound", "audit.data_rollback.deploying", "audit.data_rollback.done"], "{act}");
 }
 
 /// A worker that keeps crashing is restarted each time (backing off), and three crashes in ten
