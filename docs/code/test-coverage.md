@@ -2039,7 +2039,9 @@ holding a tiny ACP agent that answers `initialize`.
 | what roll secrets issues under an approval with an end (an elevation) ends by it: a dynamic lease, its renewal, a one-time share; an elevation's start and end are rows in the project's chain | `roll-secrets/tests/api.rs::what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained` |
 | `roll projects elevation-policy` shows and sets a project's policy; `roll access request` opens the dashboard's request sheet filled in | `roll-cli/tests/projects.rs::an_elevation_policy_is_set_and_a_request_opens_the_dashboard` |
 | the request sheet offers what the policy allows above the member's own role, filled in from `roll access request`'s link | `apps/dashboard/src/lib/workspace-elevation.test.ts` |
-| a person's token never asks for an elevation; a project's policy is off until its admin turns it on | `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` |
+| a person's token asks for an elevation past the gate, held to the project's policy (off until its admin turns it on) | `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` |
+| a refusal offers the elevation the policy allows (`request` on the 403: to the session, never to a token it wouldn't reach); a token of the person asks for them, named on the ask | `roll-access/tests/access.rs::an_elevation_is_rules_on_the_session_for_a_while` |
+| the dashboard reads a 403's offer and opens the request sheet filled in; the CLI prints the `roll access request` for it | `apps/dashboard/src/lib/workspace-elevation.test.ts`, `roll-cli/src/main.rs::a_refusal_names_the_elevation_to_ask_for` |
 
 ## Measurements
 

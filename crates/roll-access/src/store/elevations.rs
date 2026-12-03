@@ -100,6 +100,8 @@ pub struct ElevationAsk<'a> {
     pub length: &'a str,
     pub reason: &'a str,
     pub summary: String,
+    /// The person's token that asked for them (its name), when one did.
+    pub via: Option<&'a str>,
 }
 
 /// The session grant id an elevation's approval is filed under: the person, not one session, so
@@ -114,7 +116,7 @@ impl Store {
     pub fn ask_elevation(&self, a: &ElevationAsk<'_>) -> Result<(Approval, bool)> {
         let now = code_sql::now_ms();
         let grant = session_of(a.user);
-        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason }).to_string();
+        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason, "via": a.via }).to_string();
         let found = self.db.write(|c| {
             let same: Option<String> = c
                 .query_row(

@@ -3,8 +3,8 @@
 Status: **phase 1 built** (groups, group roles and SCIM `Groups`, with D10–D12 and D18 as option
 (a)); **phase 2 built** (time-boxed elevation, D13–D17 and D19 as option (a): the API and
 enforcement, mail to approvers, roll secrets' chain rows and lease clamp, the dashboard and the
-CLI; docs/permissions.md, "Time-boxed elevation for people"). Still to come: the MCP tools
-(part 4) and the "Request access" offer on a 403. This is item 6 of roll secrets' thirty-fourth product review
+CLI; docs/permissions.md, "Time-boxed elevation for people"); and part 4, the MCP tools
+(`access_request`, `access_elevations`, `access_end`) and the offer on a 403. This is item 6 of roll secrets' thirty-fourth product review
 (docs/secrets-next.md, "Next"), and it builds on members v1 ([members.md](members.md), on main since
 #501). members.md's v1.1 also covers apps, previews and search becoming member products (previews
 is built, #524). This document is the other half: who holds a role, besides a person.
@@ -378,9 +378,15 @@ type Elevation = ElevationAsk & {
   for. Workspace rules are never part of an elevation.
 - At most **5** pending or active elevations per person. Asking for the same thing again returns
   the one waiting, as a token's access request does.
-- Asking takes the person's **session** (the dashboard). A token never asks for its person. An
-  agent that holds a person's token asks for itself with the existing token access request
-  (permissions.md, "Access requests"), which its person decides.
+- Asking takes the person's session (the dashboard) or a token of theirs (an agent's
+  `access_request` tool; since part 4, `TOKENS_ASK_FOR_ELEVATION`). A token's ask says so to its
+  approvers ("asked through their token …"), and under D19 the elevation never reaches that
+  token: its person's session and `roll login` get it, once someone else approves. An agent that
+  needs more for itself still asks with its own token access request (permissions.md, "Access
+  requests"), which its person decides.
+- **A refusal offers it.** A 403 to a member (their session, or `roll login`) on a project whose
+  policy is on carries `request: {project, role, action, environments, url}`, the weakest role the
+  policy lets them ask for that would allow it; the dashboard and the CLI offer it.
 
 ### The project's policy
 

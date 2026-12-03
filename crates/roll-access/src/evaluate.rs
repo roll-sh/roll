@@ -681,7 +681,10 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
 /// what their role lacks. `named`: the resource as the path names it. A 404 echoes only that (or
 /// the project the caller named), never the id it resolved to or the project it's in, so a
 /// stranger's resource answers exactly as a missing one.
-fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>) -> Response {
+///
+/// `offer`: the time-boxed elevation the project's policy would let them ask for (docs/members-v1-1.md,
+/// "Asking"), carried as `request` on the 403.
+fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>, offer: Option<Value>) -> Response {
     let gone = |what: String| (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("no {what}") }))).into_response();
     let project = match target {
         // A resource in none of their projects (or in one that doesn't trust it): its project
@@ -707,10 +710,26 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
                 Some(r) => format!(": {} {} may; a project admin changes members' roles", if r == Role::Admin { "an" } else { "a" }, r.as_str()),
                 None => String::new(),
             };
-            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), json!({ "needs": { "product": about, "action": action, "resource": p } }))
+            let mut more = json!({ "needs": { "product": about, "action": action, "resource": p } });
+            if let Some(o) = offer {
+                more["request"] = o;
+            }
+            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), more)
         }
         (None, _) => deny(StatusCode::FORBIDDEN, "forbidden", format!("your roles can't {action} {about}"), json!({ "needs": { "product": about, "action": action } })),
     }
+}
+
+/// The elevation a refused person could ask for instead (`refuse_session`'s `offer`): only for a
+/// person (never the operator or an admin account), through what an elevation reaches (D19: their
+/// session, `roll login`'s connection), never an agent's call through roll's MCP server.
+async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_auth::SignedIn>, target: &Target, action: Action, product: &'static str) -> Option<Value> {
+    let p = person.filter(|p| !p.admin)?;
+    if ctx.mcp.is_some() || !crate::elevation::reaches(&ctx.grant) {
+        return None;
+    }
+    let (a, user, target) = (access.clone(), p.user.clone(), target.clone());
+    blocking(move || Ok(a.elevation_offer(&user, &target, action, product))).await.ok().flatten()
 }
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
@@ -1060,7 +1079,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (o, a, _) = weakest(&needs, &w.scope, &target);
         if o != Outcome::Allow {
             ctx.audit(Some(row), Some(a), describe(&target), "deny", None, StatusCode::FORBIDDEN);
-            return refuse_session(&w.scope, &target, a, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, a, row.product).await;
+            return refuse_session(&w.scope, &target, a, row.product, named.as_deref(), offer);
         }
     }
     // What it hands this resource from others (a branch's parent, a remote) its session must
@@ -1088,7 +1108,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
         } else if outcome == Outcome::Deny {
-            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, action, row.product).await;
+            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref(), offer);
             // The row says what decided it, as a token's refusal does (a lent resource, when one did).
             ctx.about = lent.as_ref().map(|(p, _)| *p);
             ctx.audit(Some(row), Some(action), lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target)), "deny", None, refusal.status());

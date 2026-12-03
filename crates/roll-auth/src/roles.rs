@@ -63,6 +63,11 @@ pub mod decisions {
     /// within their standing rules: an approver approves a person doing a job, not every
     /// credential that person handed out. An agent that needs more asks with its own token.
     pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
+    /// A person's own token (an agent's over MCP, `access_request`) may ask for an elevation for
+    /// them, named on the ask ("asked through token …") so its approvers see it. Since D19 the
+    /// elevation never reaches that token, so asking gains it nothing; their session and `roll
+    /// login` get it once someone else approves. `false`: asking takes their session only.
+    pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
 }
 
 /// D11's options: who may give a group a role on a project.

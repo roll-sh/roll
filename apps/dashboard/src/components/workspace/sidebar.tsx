@@ -12,7 +12,7 @@ import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
-import { ActiveElevations } from "./elevation";
+import { ActiveElevations, ElevationOfferNote } from "./elevation";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
@@ -82,6 +82,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         </div>
         <MonthMeter elapsed={month.elapsed} days={month.days} />
       </Link>
+      <ElevationOfferNote />
       <ActiveElevations />
       <AccountMenu />
     </div>

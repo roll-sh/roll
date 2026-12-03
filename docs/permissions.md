@@ -1497,7 +1497,9 @@ reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)).
 not a second system:
 
 - `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
-  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  session, or a token of theirs (an agent's `access_request` tool): `202` with the `Elevation`,
+  `pending`. A token's ask is named on it (`via`, "asked through their token …") for its
+  approvers, and the elevation never reaches that token (D19); the operator's tokens are refused.
   `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
   the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
   403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
@@ -1521,6 +1523,12 @@ not a second system:
   agent's) acts within their standing rules: `/v1/access/check`, roll MCP's tool listing and roll
   secrets' `Within` (`Grants::try_within`) all read the same. An agent that needs more asks with
   its own access request.
+- **Asking from a refusal.** A person's session, or `roll login`'s connection, refused on a member
+  product of a project whose policy is on and where they're a member gets `request: {project, role,
+  action, environments, url}` on the 403: the weakest role the policy lets them ask for whose rules
+  would allow it, and the dashboard's request sheet filled in. The dashboard offers it on any
+  refusal and the CLI prints `roll access request …`. Never for the operator, an admin account, an
+  agent's call through roll's MCP server, or a token an elevation wouldn't reach (D19).
 - Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
   button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
   under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
@@ -2565,7 +2573,6 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
-| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

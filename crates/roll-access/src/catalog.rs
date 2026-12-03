@@ -1329,6 +1329,9 @@ static ROWS: &[Row] = &[
     // A person's elevations (docs/members-v1-1.md): a token of theirs lists, reads and ends them
     // (ending only narrows); the handler keeps it to its person's own.
     row("GET", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
+    // A person's token asks for its person (`TOKENS_ASK_FOR_ELEVATION`, named on the ask); the
+    // elevation never reaches that token (D19).
+    row("POST", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("DELETE", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
