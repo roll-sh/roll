@@ -684,7 +684,7 @@ mod tests {
     async fn run(c: &Cluster, id: &str) -> (Vec<Value>, String) {
         let w = json(WATCHES).get(id).cloned().unwrap();
         assert_eq!(call(c, "PUT", &format!("/_watcher/watch/{id}?active=false"), &w.to_json()).await.0, 201);
-        let (s, ran) = call(c, "POST", &format!("/_watcher/watch/{id}/_execute"), "{}").await;
+        let (s, ran) = call(c, "POST", &format!("/_watcher/watch/{id}/_execute"), r#"{"record_execution":true}"#).await;
         assert_eq!(s, 200, "{ran}");
         let mut actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
         actions.sort_by_key(|a| a.get("id").map(Value::to_es_string));
@@ -780,6 +780,11 @@ mod tests {
             let accepted: Vec<String> = transcript.iter().filter_map(|l| l.strip_prefix("RCPT TO:<")).map(|r| r.trim_end_matches('>').to_string()).filter(|r| !r.contains("reject")).collect();
             assert_eq!(session.rcpts, accepted);
         }
+        // The records kept in `.watcher-history-*` (a hidden index) hold none of the secrets.
+        assert_eq!(call(&c, "POST", "/.watcher-history-*/_refresh?expand_wildcards=all", "").await.0, 200);
+        let (_, history) = call(&c, "GET", "/.watcher-history-*/_search?expand_wildcards=all&size=10", "").await;
+        assert_eq!(json(&history).pointer(&["hits", "total", "value"]), Some(&Value::from(2)), "{history}");
+        assert!(!secrets.iter().any(|s| history.contains(s)), "a secret in the history: {history}");
     }
 
     /// What a person relies on beyond the shapes: the allow lists and the rate limit hold, an
