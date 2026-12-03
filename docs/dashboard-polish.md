@@ -451,7 +451,13 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **What else every page carries**, now that motion is gone: by source over Home's first load,
+2. **A full Content-Security-Policy for the dashboard.** Framing is refused now (#1752); the rest
+   of a CSP is defence in depth against a script that gets in: `script-src` with a nonce for the
+   server-rendered pages' inline scripts (TanStack Start's hydration), `connect-src` naming the API
+   origins (`VITE_ROLL_API`, rolld's product endpoints), `img-src` for avatars and previews' shots,
+   `object-src 'none'`, `base-uri 'self'`. Start with `Content-Security-Policy-Report-Only` and the
+   pages' own reports (`dashboard/client-errors.ts` takes reports) before enforcing.
+3. **What else every page carries**, now that motion is gone: by source over Home's first load,
    React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
    framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
    call or two each, the agents client's automations, Linear and integrations clients (12), and
@@ -582,6 +588,12 @@ Looked at and fixed on 2026-12-02:
   run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
   uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
   and an event no group lists yet shows under Other (#1747).
+- What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
+  refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
+  reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
+  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
+  a page's path from the sites it links to (#1752).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
