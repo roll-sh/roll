@@ -2282,6 +2282,10 @@ impl Accum for UserAccum {
 
 // ── per-group state ──
 
+/// How many of a hashed aggregation's first rows are tried against the last row's group
+/// before the try is kept or given up (`AggNode::run`'s `last`).
+const LAST_TRIED: u32 = 1024;
+
 /// One aggregate's state within a group: DISTINCT / ORDER BY inputs are buffered.
 pub struct AggState {
     acc: Box<dyn Accum>,
@@ -3474,8 +3478,12 @@ impl AggNode {
             // (The group the row before went to, in this table: a row with that group's own
             // key values is of it, with no normalised key, hash or lookup made. Rows come so
             // from a sorted input and from a join's rows of one outer row: TPC-H q16's
-            // 118,568 joined rows come by part, 6.5 a group.)
+            // 118,568 joined rows come by part, 6.5 a group. Tried on the input's first rows and
+            // then kept only where one row in eight or more is such a one (`LAST_TRIED` rows
+            // counted): a hash join's rows in its probe side's order, TPC-H q13's 1.5 million
+            // by customer in orders' order, paid a key comparison a row for nothing, +1%.)
             let mut last: Option<usize> = None;
+            let (mut last_on, mut last_tried, mut last_hit) = (true, 0u32, 0u32);
             loop {
                 let row = match parts {
                     true => match input.next_item(ctx)? {
@@ -3558,7 +3566,17 @@ impl AggNode {
                 for g in &self.groups {
                     key.push(eval(g, &row, ctx)?);
                 }
-                let again = last.filter(|&g| !key.is_empty() && groups[g].0 == key);
+                let again = match last_on {
+                    true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
+                    false => None,
+                };
+                if last_on {
+                    last_tried += 1;
+                    last_hit += again.is_some() as u32;
+                    if last_tried == LAST_TRIED {
+                        last_on = last_hit >= LAST_TRIED / 8;
+                    }
+                }
                 let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
                 let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
                 let found = match again {
