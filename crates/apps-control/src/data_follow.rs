@@ -980,10 +980,11 @@ impl Apps {
         self.db(move |s| s.add_copy_follow(&f, &kept)).await
     }
 
-    /// The job's copy step is about to make the source's slot.
-    pub(crate) async fn follow_slot_soon(self: &Arc<Self>, id: &str) {
+    /// The job's copy step is about to make the source's slot: recorded first, so every end
+    /// drops it (the step doesn't run when this fails).
+    pub(crate) async fn follow_slot_soon(self: &Arc<Self>, id: &str) -> Result<()> {
         let i = id.to_string();
-        let _ = self.db(move |s| s.mark_copy_follow(&i, Some(true), None)).await;
+        self.db(move |s| s.mark_copy_follow(&i, Some(true), None)).await
     }
 
     /// What a run status means for a follow whose copy ended that way: anything but following
