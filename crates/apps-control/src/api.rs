@@ -76,6 +76,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/services/{id}/changes", get(changes))
         .route("/v1/apps/projects/{project}/notifications", get(targets).post(add_target))
         .route("/v1/apps/projects/{project}/limits", get(limits).put(set_limits))
+        .route("/v1/apps/projects/{project}/activity", get(project_activity))
         .route("/v1/apps/projects/{project}/signing", get(signing).put(set_signing).delete(delete_signing))
         .route("/v1/apps/projects/{project}/usage", get(project_usage))
         .route("/v1/apps/projects/{project}/drains", get(drains).post(add_drain))
@@ -652,22 +653,14 @@ async fn get_service(State(apps): S, Path(id): Path<String>) -> R {
     ok(apps.service(&id).await?)
 }
 
-/// The keys a JSON patch sets (`run.min_instances`, `name`), for the audit trail.
-fn changed(v: &Value) -> Vec<String> {
-    match v.as_object() {
-        Some(o) => o.iter().flat_map(|(k, v)| match v.as_object() {
-            Some(inner) if !inner.is_empty() => inner.keys().map(|i| format!("{k}.{i}")).collect::<Vec<_>>(),
-            _ => vec![k.clone()],
-        }).collect(),
-        None => Vec::new(),
-    }
-}
-
 async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
     let patch = body(&b)?;
+    let before = serde_json::to_value(apps.service(&id).await?).unwrap_or_default();
     let s = apps.patch_service(&id, patch.clone()).await?;
     apps.settings_changed();
-    apps.audit("settings", &id, "", actor(&ext), json!({ "changed": changed(&patch) })).await;
+    // A service's settings hold no secret (its logins and variables have routes of their own).
+    let changes = crate::audit::changes(&patch, &before, &serde_json::to_value(&s).unwrap_or_default(), |_| true);
+    apps.audit("settings", &id, "", actor(&ext), json!({ "changed": crate::audit::keys(&patch), "changes": changes })).await;
     ok(s)
 }
 
@@ -696,6 +689,34 @@ async fn activity(State(apps): S, Path(id): Path<String>, Query(q): Query<Activi
     ok(apps.activity(&id, truthy(&q.all), q.before).await?)
 }
 
+#[derive(Deserialize)]
+struct ProjectActivityQuery {
+    /// One service's entries (its id).
+    service: Option<String>,
+    /// One actor's, as entries name them.
+    actor: Option<String>,
+    /// One kind without `audit.` (`settings`), or the start of several (`drain`).
+    action: Option<String>,
+    /// Older than this event (its `seq`): the next page back.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// A project's audit log: its own changes and every service's, newest first, a page at a time.
+async fn project_activity(State(apps): S, Path(project): Path<String>, Query(q): Query<ProjectActivityQuery>) -> R {
+    if let Some(a) = &q.action
+        && (a.is_empty() || a.len() > 64 || !a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'))
+    {
+        return Err(Error::BadRequest("action is an audit kind without audit. (settings, variables, drain)".into()));
+    }
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(Error::BadRequest("limit is 1 to 200".into()));
+    }
+    let f = crate::store::ActivityFilter { service: q.service, actor: q.actor, action: q.action, before: q.before };
+    ok(apps.project_activity(&project, f, limit).await?)
+}
+
 async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let l = apps.put_link(&id, &kind, &r, body(&b)?).await?;
     apps.settings_changed();
@@ -718,8 +739,25 @@ async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn update_drain(State(apps): S, Path((project, did)): Path<(String, String)>, b: Bytes) -> R {
-    ok(apps.update_drain(&project, &did, body(&b)?).await?)
+/// A drain's settings before→after: where it sends (its URL, header values) only by name.
+fn plain_drain_key(k: &str) -> bool {
+    !matches!(k, "url" | "headers" | "bucket" | "search")
+}
+
+/// What an audit entry says of a drain: never its URL's path or a header's value.
+fn drain_audited(d: &Value) -> Value {
+    json!({ "drain": d["id"], "host": d["host"], "format": d["format"], "sources": d["sources"] })
+}
+
+async fn update_drain(State(apps): S, Path((project, did)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == did).map(|d| serde_json::to_value(d).unwrap_or_default()).unwrap_or_default();
+    let d = apps.update_drain(&project, &did, patch.clone()).await?;
+    let after = serde_json::to_value(&d).unwrap_or_default();
+    let mut data = drain_audited(&after);
+    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_drain_key));
+    apps.audit_project("drain.changed", &project, actor(&ext), data).await;
+    ok(d)
 }
 
 async fn test_drain(State(apps): S, Path((project, did)): Path<(String, String)>) -> R {
@@ -734,12 +772,16 @@ async fn drains(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.drains(&project).await?)
 }
 
-async fn add_drain(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
-    Ok((StatusCode::CREATED, Json(apps.add_drain(&project, body(&b)?).await?)).into_response())
+async fn add_drain(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    let d = apps.add_drain(&project, body(&b)?).await?;
+    apps.audit_project("drain.added", &project, actor(&ext), drain_audited(&d)).await;
+    Ok((StatusCode::CREATED, Json(d)).into_response())
 }
 
-async fn delete_drain(State(apps): S, Path((project, id)): Path<(String, String)>) -> R {
+async fn delete_drain(State(apps): S, Path((project, id)): Path<(String, String)>, ext: Extensions) -> R {
+    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == id).map(|d| serde_json::to_value(d).unwrap_or_default());
     apps.delete_drain(&project, &id).await?;
+    apps.audit_project("drain.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "drain": id }), drain_audited)).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -759,13 +801,13 @@ async fn signing(State(apps): S, Path(project): Path<String>) -> R {
 
 async fn set_signing(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
     let v = apps.set_signing(&project, body(&b)?).await?;
-    apps.audit("signing.set", "", "", actor(&ext), json!({ "project": project, "keys": v["keys"].as_array().map_or(0, Vec::len), "required": v["required"] })).await;
+    apps.audit_project("signing.set", &project, actor(&ext), json!({ "keys": v["keys"].as_array().map_or(0, Vec::len), "required": v["required"] })).await;
     ok(v)
 }
 
 async fn delete_signing(State(apps): S, Path(project): Path<String>, ext: Extensions) -> R {
     apps.delete_signing(&project).await?;
-    apps.audit("signing.removed", "", "", actor(&ext), json!({ "project": project })).await;
+    apps.audit_project("signing.removed", &project, actor(&ext), json!({})).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -773,16 +815,33 @@ async fn limits(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.limits(&project).await?)
 }
 
-async fn set_limits(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
-    ok(apps.set_limits(&project, body(&b)?).await?)
+async fn set_limits(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.limits(&project).await?;
+    let after = apps.set_limits(&project, patch.clone()).await?;
+    // Both are set each time: one left out is cleared, so both sides are said.
+    let both = json!({ "alert_usd": patch.get("alert_usd").cloned().unwrap_or(Value::Null), "hard_usd": patch.get("hard_usd").cloned().unwrap_or(Value::Null) });
+    apps.audit_project("limits", &project, actor(&ext), json!({ "changes": crate::audit::changes(&both, &before, &after, |_| true) })).await;
+    ok(after)
 }
 
 async fn targets(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.targets(&project).await?)
 }
 
-async fn add_target(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
+/// What an audit entry says of a notification target: never its URL's path, a key or a secret.
+fn target_audited(t: &Value) -> Value {
+    json!({ "target": t["id"], "kind": t["kind"], "host": t["host"], "events": t["events"] })
+}
+
+/// A target's settings before→after: its URL and keys only by name.
+fn plain_target_key(k: &str) -> bool {
+    !matches!(k, "url" | "routing_key" | "api_key")
+}
+
+async fn add_target(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
     let t = apps.add_target(&project, body(&b)?).await?;
+    apps.audit_project("notification.added", &project, actor(&ext), target_audited(&t)).await;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
@@ -799,16 +858,25 @@ async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions,
         _ => None,
     };
     let t = apps.bind_chat(&project, by, body(&b)?).await?;
-    apps.audit("chat.bound", "", "", actor(&ext), json!({ "project": project, "target": t.id, "to": t.host })).await;
+    apps.audit_project("chat.bound", &project, actor(&ext), json!({ "target": t.id, "to": t.host })).await;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
-async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, b: Bytes) -> R {
-    ok(apps.update_target(&project, &nid, body(&b)?).await?)
+async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_default();
+    let t = apps.update_target(&project, &nid, patch.clone()).await?;
+    let after = serde_json::to_value(&t).unwrap_or_default();
+    let mut data = target_audited(&after);
+    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_target_key));
+    apps.audit_project("notification.changed", &project, actor(&ext), data).await;
+    ok(t)
 }
 
-async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, String)>) -> R {
+async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions) -> R {
+    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default());
     apps.delete_target(&project, &nid).await?;
+    apps.audit_project("notification.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "target": nid }), target_audited)).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1018,10 +1086,16 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
             return Err(Error::Forbidden(format!("{env}: a pv- environment is roll previews' own (it makes one for each preview)")));
         }
     }
+    let before = match apps.environment(&id, &env).await {
+        Ok(e) => serde_json::to_value(e).unwrap_or_default(),
+        Err(_) => Value::Null,
+    };
     let e = apps.put_environment_by(&id, &env, put.clone(), maker(&ext)).await?;
     apps.settings_changed();
-    // The access token is a secret: the trail says it changed, never what it is.
-    apps.audit("environment", &id, &env, actor(&ext), json!({ "changed": put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() })).await;
+    // Its access (a token, a password), runtime config and the like can hold a secret: the trail
+    // names them, never what they are.
+    let changes = crate::audit::changes(&put, &before, &serde_json::to_value(&e).unwrap_or_default(), crate::audit::plain_env_key);
+    apps.audit("environment", &id, &env, actor(&ext), json!({ "changed": put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(), "changes": changes })).await;
     ok(e)
 }
 
