@@ -1,34 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { SearchForm } from "@/components/code/search";
 import { SearchResults } from "@/components/repo/search-results";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
-import { ApiError } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { serverCode } from "@/lib/code-server";
-
-type Query = { q: string; regex: boolean; case: boolean; path: string; rev: string };
+import type { Query } from "@/lib/repo-server";
 
 const flag = (v: string | undefined) => ["1", "true", "on"].includes(v ?? "");
-
-const search = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; query: Query }) => d)
-  .handler(async ({ data: { repo, query } }) => {
-    try {
-      const result = await serverCode().search(repo, {
-        q: query.q,
-        regex: query.regex,
-        case: query.case,
-        path: query.path || undefined,
-        rev: query.rev || undefined,
-      });
-      return { result };
-    } catch (e) {
-      // A bad pattern, or a revision that doesn't exist: said on the page, not an error page.
-      if (e instanceof ApiError && (e.status === 400 || (e.status === 404 && query.rev))) return { error: e.message };
-      throw e;
-    }
-  });
 
 /** Code search over the default branch: literal and case-insensitive by default, regex on request. */
 export const Route = createFileRoute("/$owner/$repo/search")({
@@ -39,7 +16,11 @@ export const Route = createFileRoute("/$owner/$repo/search")({
     path: (sp.path ?? "").trim(),
     rev: (sp.rev ?? "").trim(),
   }),
-  loader: async ({ context: { repo }, deps: query }) => (query.q ? search({ data: { repo: repo.full_name, query } }) : null),
+  loader: async ({ context: { repo }, deps: query }) => {
+    if (!query.q) return null;
+    const { search } = await import("@/lib/repo-server");
+    return search({ data: { repo: repo.full_name, query } });
+  },
   head: ({ match }) => repoHead(match.context.repo, "Search"),
   component: SearchPage,
   pendingComponent: () => <TableSkeleton />,

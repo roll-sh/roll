@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { GitCommitHorizontal, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
@@ -8,23 +7,14 @@ import { RefPicker } from "@/components/repo/ref-picker";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortGit, shortId, type ChangesetSummary } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, serverCode } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";
 import { ago, formatDate } from "@/lib/time";
-
-const PAGE = 50;
-
-const loadCommits = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; rev: string; path?: string; cursor?: string }) => d)
-  .handler(async ({ data: { repo, rev, path, cursor } }) => ({
-    page: await orNull(serverCode().log(repo, { rev, path, limit: PAGE, cursor })),
-    now: nowSeconds(),
-  }));
 
 /** First-parent history of a ref, optionally of one path, newest first and grouped by day. */
 export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
   loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor }),
   loader: async ({ context: { repo }, params: { rev }, deps }) => {
+    const { loadCommits } = await import("@/lib/repo-server");
     const { page, now } = await loadCommits({ data: { repo: repo.full_name, rev, ...deps } });
     return { page: or404(page), now };
   },

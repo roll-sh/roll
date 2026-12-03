@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-react";
 import { DiffViewer } from "@/components/code/diff";
 import { PreviewEnvironmentView } from "@/components/code/preview-environment";
@@ -13,34 +12,18 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { shortId, type Change, type ReviewStatus } from "@/lib/code-api";
 import { checkRows, type CheckRow } from "@/lib/ci";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, serverCode } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";
 import { ago } from "@/lib/time";
-
-const loadChange = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; number: string }) => d)
-  .handler(async ({ data: { repo, number } }) => {
-    const code = serverCode();
-    const c = await orNull(code.change(repo, number));
-    if (!c) return null;
-    // Reviews are extra: a server without them (or a hiccup) still shows the change.
-    const soft = <T,>(p: Promise<T>) => p.catch(() => null);
-    const [diff, reviews, threads, status, statuses] = await Promise.all([
-      orNull(code.compare(repo, c.base, c.head)),
-      soft(code.reviews(c.id)),
-      soft(code.threads(c.id)),
-      soft(code.reviewStatus(c.id)),
-      soft(code.statuses(repo, c.head)),
-    ]);
-    return { c, diff, reviews, threads, status, statuses, now: nowSeconds() };
-  });
 
 /**
  * One change, read-only: description, the diff with its review threads, reviews, checks and
  * preview. Reviewing and landing happen through the API or the dashboard.
  */
 export const Route = createFileRoute("/$owner/$repo/changes/$number")({
-  loader: async ({ context: { repo }, params: { number } }) => or404(await loadChange({ data: { repo: repo.full_name, number } })),
+  loader: async ({ context: { repo }, params: { number } }) => {
+    const { loadChange } = await import("@/lib/repo-server");
+    return or404(await loadChange({ data: { repo: repo.full_name, number } }));
+  },
   head: ({ match, loaderData, params: { number } }) => {
     const c = loaderData?.c;
     return repoHead(match.context.repo, c ? `${c.title} · #${c.number}` : `Change ${number}`);

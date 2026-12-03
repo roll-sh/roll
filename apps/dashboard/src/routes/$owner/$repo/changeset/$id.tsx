@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
 import { CopyLine } from "@/components/repo/clone-box";
@@ -8,17 +7,13 @@ import { changesetHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortGit, shortId } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, serverCode } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";
 import { ago, formatDateTime } from "@/lib/time";
-
-const loadChangeset = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; id: string }) => d)
-  .handler(async ({ data: { repo, id } }) => ({ cs: await orNull(serverCode().changeset(repo, id)), now: nowSeconds() }));
 
 /** One changeset: message, who and when, ids, parents and the diff against its first parent. */
 export const Route = createFileRoute("/$owner/$repo/changeset/$id")({
   loader: async ({ context: { repo }, params: { id } }) => {
+    const { loadChangeset } = await import("@/lib/repo-server");
     const { cs, now } = await loadChangeset({ data: { repo: repo.full_name, id } });
     return { cs: or404(cs), now };
   },

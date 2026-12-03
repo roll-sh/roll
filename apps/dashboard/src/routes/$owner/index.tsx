@@ -6,7 +6,6 @@ import { Monogram } from "@/components/repo/avatar";
 import { Sparkline } from "@/components/repo/meta";
 import { PublicShell } from "@/components/repo/public-header";
 import { languageShares, type Repo } from "@/lib/code-api";
-import { loadOwner } from "@/lib/code-server";
 import { pageHead } from "@/lib/head";
 import { or404, ownerOr404 } from "@/lib/public-pages";
 import { formatCount } from "@/lib/redis-api";
@@ -15,6 +14,7 @@ import { ago, formatDate } from "@/lib/time";
 export const Route = createFileRoute("/$owner/")({
   loader: async ({ params }) => {
     ownerOr404(params.owner);
+    const { loadOwner } = await import("@/lib/code-server");
     const { owner, now } = await loadOwner({ data: params.owner });
     return { owner: or404(owner), now };
   },
