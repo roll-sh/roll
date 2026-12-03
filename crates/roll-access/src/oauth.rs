@@ -582,14 +582,11 @@ fn token_type(bound: bool) -> &'static str {
 
 /// Bind tokens this request made to the key its DPoP proof showed (none: they stay bearer
 /// tokens), before they're answered.
-async fn bind(a: &Arc<Access>, jkt: Option<&str>, secrets: &[&str]) -> Result<bool, Response> {
+async fn bind(a: &Arc<Access>, jkt: Option<&str>, secrets: &[&str]) -> Result<bool, Error> {
     let Some(jkt) = jkt else { return Ok(false) };
     let (a2, jkt, secrets) = (a.clone(), jkt.to_string(), secrets.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    match tokio::task::spawn_blocking(move || a2.store.bind_dpop(&secrets.iter().map(String::as_str).collect::<Vec<_>>(), &jkt)).await {
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(e)) => Err(e.into_response()),
-        Err(e) => Err(Error::Internal(e.to_string()).into_response()),
-    }
+    tokio::task::spawn_blocking(move || a2.store.bind_dpop(&secrets.iter().map(String::as_str).collect::<Vec<_>>(), &jkt)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    Ok(true)
 }
 
 fn token_answer(grant: &crate::store::Grant, access: String, refresh: String, bound: bool) -> Response {
@@ -638,7 +635,7 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
                         Json(json!({ "access_token": access, "token_type": token_type(bound), "expires_in": ACCESS_TTL_MS / 1000, "scope": if read_only { "read-only" } else { "granted" } })),
                     )
                         .into_response(),
-                    Err(r) => r,
+                    Err(e) => e.into_response(),
                 },
                 Err(e) => e.into_response(),
             };
@@ -656,7 +653,7 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
                     Json(json!({ "access_token": access, "token_type": token_type(bound), "expires_in": ACCESS_TTL_MS / 1000, "scope": scope })),
                 )
                     .into_response(),
-                Err(r) => r,
+                Err(e) => e.into_response(),
             },
             Err(e) => e.into_response(),
         };
@@ -681,7 +678,7 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
                     })),
                 )
                     .into_response(),
-                Err(r) => r,
+                Err(e) => e.into_response(),
             },
             Err(e) => e.into_response(),
         };
@@ -731,7 +728,7 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
         Ok(Ok((grant, access, refresh))) if refreshing => token_answer(&grant, access, refresh, jkt.is_some()),
         Ok(Ok((grant, access, refresh))) => match bind(&a2, jkt, &[&access, &refresh]).await {
             Ok(bound) => token_answer(&grant, access, refresh, bound),
-            Err(r) => r,
+            Err(e) => e.into_response(),
         },
         Ok(Err(e)) => e.into_response(),
         Err(e) => Error::Internal(e.to_string()).into_response(),

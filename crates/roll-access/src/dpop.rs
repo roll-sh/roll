@@ -122,14 +122,21 @@ const ALL: usize = 200_000;
 /// Per node: a proof replayed to another node inside the window is a narrow risk roll accepts
 /// (docs/permissions.md, "DPoP"), and the token is still bound to the key.
 #[derive(Default)]
-pub struct Seen(Mutex<(HashMap<String, HashMap<String, i64>>, usize)>);
+pub struct Seen(Mutex<Jtis>);
+
+/// Per token (its `ath`), each `jti` and until when it's kept; and how many are kept in all.
+#[derive(Default)]
+pub struct Jtis {
+    by_token: HashMap<String, HashMap<String, i64>>,
+    count: usize,
+}
 
 impl Seen {
     /// Whether `jti` is new for `token`; remembered until `iat` + the window. Full (one token's
     /// share, or everyone's), it's refused: a proof never passes unremembered.
     pub fn first(&self, token: &str, p: &Proof, now: i64) -> Result<(), &'static str> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, count) = &mut *guard;
+        let Jtis { by_token: map, count } = &mut *guard;
         if *count >= ALL {
             map.retain(|_, jtis| {
                 jtis.retain(|_, until| *until > now);
