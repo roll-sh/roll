@@ -1220,7 +1220,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
   for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any
   node checks it) that a mail program POSTs with no session to `/v1/apps/unsubscribe`, which sets
-  their `none`. A GET of the link shows a button and never acts (mail scanners open links), and a
+  their `none`. The link is there only when `ROLL_CODE_PUBLIC_URL` is `https://` (RFC 8058). A GET of the link shows a button and never acts (mail scanners open links), and a
   bad or expired token says only that, before anything is looked up
   (`api.rs::each_person_narrows_their_own_email_and_unsubscribes_in_one_click`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
