@@ -773,6 +773,12 @@ or make someone an admin.
   dialog (mounted by the app shell) takes the proof, and the call runs once more (`withReauth` in
   `lib/reauth.ts`, used by the accounts client and every product's `call` in `roll-api.ts`).
 - Each confirmation, and each refused one, is in the person's security log (`reauth`).
+- Approving a risky request is stricter than sudo mode (docs/permissions.md, "A fresh second
+  factor"): two hours of freshness don't count. Each such approval takes its own proof, bound to
+  it: a passkey challenge derived from the approval (`roll_auth::Sessions::fresh_factor`, kept in
+  `passkey_challenges` under the purpose `approval:<binding>`, 5 minutes, once), or a TOTP code for
+  someone with no passkey (its step used once, wrong codes counted as at sign-in). Recovery and
+  email codes don't approve.
 
 ### Your address
 
