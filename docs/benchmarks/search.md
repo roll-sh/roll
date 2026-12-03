@@ -326,6 +326,12 @@ clusters and shards with a merge running, merges reserve their memory first, and
 and HNSW fan-out is borrowed from the same pool (docs/search/architecture.md, "Write path"). On
 the server's 8 hardware threads that is a pool of 4 and up to 4 merges for the one shard.
 
+These numbers were measured at 49f034736c, the first version of #1677. Its review round then
+changed how merges take threads and memory: a merge's BP and HNSW fan-out now comes from the
+pool (a merge on a pool thread runs BP on one thread, where each merge used up to 8 before),
+merges reserve their memory first, and own threads are capped per node. The rerun on that
+version waits for disk on the shared host.
+
 The check is the size-ceiling harness at a small scale: one shard, unthrottled, to 1 GiB (about
 4 minutes of indexing), a checkpoint bench at 1 GiB, cold starts and a quiet bench. It ran once
 per arm, on one binary (`--merge-threads 0`: one thread per shard, as before). The arms ran
