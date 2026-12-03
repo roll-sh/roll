@@ -1781,7 +1781,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             }
             let v = api.call(reqwest::Method::POST, &format!("/v1/previews/projects/{id}/subset-estimate"), Some(body)).await?;
             if !as_json {
-                println!("{:<40} {:>12} {:>12}  {}", "TABLE", "ROWS", "KEPT", "RULE");
+                println!("{:<40} {:>12} {:>12}  RULE", "TABLE", "ROWS", "KEPT");
                 for t in v["tables"].as_array().into_iter().flatten() {
                     let rule = if t["whole"] == true { format!("{} (whole)", s(&t["rule"])) } else { s(&t["rule"]) };
                     let own = if t["own"].is_null() { "  (own unknown)" } else { "" };

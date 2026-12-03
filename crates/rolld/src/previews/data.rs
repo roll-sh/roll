@@ -3223,6 +3223,7 @@ mod tests {
             let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
             let near = if got == 0.0 { e.kept == 0 } else { (0.5..=2.0).contains(&(e.kept as f64 / got)) };
             assert!(near, "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+            eprintln!("{t}: estimated {}, kept {got}", e.kept);
         }
         assert!((0.67..=1.5).contains(&(estimate.total as f64 / kept as f64)), "estimated {} rows in all, the subset kept {kept}", estimate.total);
         let t = |n: &str| estimate.tables.iter().find(|e| e.table == n).unwrap();

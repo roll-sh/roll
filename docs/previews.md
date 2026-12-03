@@ -1376,8 +1376,16 @@ thirty-fourth review found them in the clear.
     plus each scan a key followed down without an index makes (each batch of 20,000 scans the
     child whole, at about a million rows a second), named in a warning with the columns to
     index. A parent that sleeps isn't woken for it. Measured
-    (`data.rs::subset_on_real_postgres_estimate_is_near_what_it_keeps`, Postgres 18 in Docker):
-    within a factor of 2 of what the subset then kept, table by table, and of 1.5 in all.
+    (`data.rs::subset_on_real_postgres_estimate_is_near_what_it_keeps`, Postgres 18 in Docker,
+    references spread evenly; the test holds it to a factor of 2 per table and 1.5 in all):
+
+    | Table (rule) | Estimated | Kept |
+    | --- | --- | --- |
+    | countries (`all`) | 50 | 50 |
+    | customers (10%, and what the orders reference) | 1,335 | 1,332 |
+    | orders (a `where` on a date) | 1,992 | 1,980 |
+    | order_items (children of orders) | 5,976 | 5,940 |
+    | In all | 9,353 | 9,302 |
   - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
     subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
     preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
