@@ -2199,7 +2199,9 @@ curation field left out is none. `plan` prints each change, each refusal, the dr
 upstreams that aren't in the file; `--json` prints the same. `apply` runs the plan's changes one at
 a time and stops at the first the route refuses, saying how many were made before it. Applying a
 file twice changes nothing the second time, and an export, planned or applied as it is, changes
-nothing.
+nothing. An upstream the file registers is planned again once it's registered, from what roll has
+then: a stdio server lists nothing until its first build is done, so its pins stop that run (apply
+the file again once `roll mcp upstream show` reads it).
 
 What was decided, and why (2026-12-03, the safest workable option each time):
 
