@@ -7612,15 +7612,21 @@ dependencies = [
 name = "roll-mcp"
 version = "0.1.0"
 dependencies = [
+ "apps-build",
+ "apps-control",
  "axum",
  "base64 0.22.1",
  "code-sql",
  "futures",
+ "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
  "reqwest",
  "roll-access",
  "roll-auth",
+ "roll-cluster",
+ "roll-fetch",
+ "roll-mcp-bridge",
  "roll-net",
  "roll-secrets-ref",
  "roll-workspace",
@@ -7632,6 +7638,10 @@ dependencies = [
  "tracing",
  "url",
 ]
+
+[[package]]
+name = "roll-mcp-bridge"
+version = "0.1.0"
 
 [[package]]
 name = "roll-net"

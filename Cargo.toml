@@ -191,6 +191,7 @@ apps-control = { path = "crates/apps-control" }
 roll-access = { path = "crates/roll-access" }
 roll-oidc = { path = "crates/roll-oidc" }
 roll-mcp = { path = "crates/roll-mcp" }
+roll-mcp-bridge = { path = "crates/roll-mcp-bridge" }
 roll-net = { path = "crates/roll-net" }
 roll-intercept = { path = "crates/roll-intercept" }
 roll-secrets = { path = "crates/roll-secrets" }
