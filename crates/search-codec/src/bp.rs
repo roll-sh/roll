@@ -11,9 +11,10 @@
 //! 1. Build a forward index (unit → ids of its terms) over the inverted fields, keeping terms
 //!    whose doc freq is in `[min_doc_freq, max_doc_freq_ratio * max_doc]` (rare terms do not
 //!    help and frequent ones cost the most). It is built term-major from the postings and then
-//!    transposed, so peak memory is three `u32`s per kept posting (the term-major list, whose
-//!    capacity can reach twice its length, and the transposed one); when that would exceed
-//!    `ram_budget_bytes` the segment is left as is, so the budget bounds the forward index.
+//!    transposed: the term-major list's capacity and the transposed list, a `u32` each per
+//!    kept posting (the list doubles as it grows, unless `postings_hint` sized it). When that
+//!    would exceed `ram_budget_bytes` the segment is left as is, so the budget bounds the
+//!    forward index.
 //! 2. Split the units in two halves. Each iteration computes every unit's bias
 //!    `Σ log2(df_right(t)) - log2(df_left(t))` over its terms (negative: drawn to the left), and
 //!    if the most right-leaning unit on the left and the most left-leaning unit on the right
@@ -51,9 +52,11 @@ pub struct BpOptions {
     pub fields: Option<Vec<u32>>,
     /// Threads for the top levels of the recursion.
     pub threads: usize,
-    /// Memory the forward index may use (a bound: 12 bytes a kept posting); larger segments are
-    /// not reordered.
+    /// Memory the forward index may use (a bound); larger segments are not reordered.
     pub ram_budget_bytes: usize,
+    /// Kept postings expected: the term-major list is allocated for them up front, so it doesn't
+    /// double past them (and its capacity counts against the budget either way).
+    pub postings_hint: Option<usize>,
     /// Set, the reordering stops at its next check (building the forward index, each bisection
     /// and each swap iteration) and returns `None`: Lucene's `OneMerge.checkAborted`.
     pub abort: Option<Arc<AtomicBool>>,
@@ -73,6 +76,7 @@ impl Default for BpOptions {
             fields: None,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
             ram_budget_bytes: 768 << 20,
+            postings_hint: None,
             parents: None,
             abort: None,
         }
@@ -134,9 +138,8 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
     }
     let max_df = ((opts.max_doc_freq_ratio as f64 * max_doc as f64) as u64).max(1);
     // Term-major lists of units.
-    let mut flat: Vec<u32> = Vec::new();
+    let mut flat: Vec<u32> = Vec::with_capacity(opts.postings_hint.unwrap_or(0).min(opts.ram_budget_bytes / 8));
     let mut term_ends: Vec<u64> = Vec::new();
-    let budget_postings = opts.ram_budget_bytes / 12;
     for f in src.field_infos() {
         if !f.index.is_indexed() || opts.fields.as_ref().is_some_and(|fs| !fs.contains(&f.number)) {
             continue;
@@ -161,7 +164,8 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
             let df = (flat.len() - start) as u64;
             if df >= opts.min_doc_freq as u64 && df <= max_df {
                 term_ends.push(flat.len() as u64);
-                if flat.len() > budget_postings {
+                // The list's capacity plus the transposed list built from it.
+                if (flat.capacity() + flat.len()).saturating_mul(4) > opts.ram_budget_bytes {
                     return Ok(None);
                 }
             } else {

@@ -138,13 +138,16 @@ server.
      the small ones).
    - **Memory.** A merge reserves what it may hold before it starts
      (`search_index::merge::budget::merge_bytes`), and BP is held to its part:
-     - when it BP-reorders (2^18 documents and more), BP's forward index: BP's RAM budget is set
-       to 12 bytes a posting of the merge's inputs (every inverted field's `sum_doc_freq`), so it
-       never holds more, capped at 768 MiB (the same cutoff as before: a larger merge isn't
-       reordered); plus about 28 bytes a document;
+     - when it BP-reorders (2^18 documents and more), BP's forward index: the postings BP will
+       keep (those of terms in 4,096 documents or more) are estimated from the inputs' term
+       dictionaries, BP's list is allocated for them with a quarter more room, and BP's RAM budget
+       is set to that (8 bytes a posting), so it never holds more; capped at 768 MiB (a larger
+       merge isn't reordered); plus about 28 bytes a document;
      - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
-       side, never more than the data it writes, and 16 bytes a document of doc maps;
-     - for vector fields, the HNSW graph (about `8m + 52` bytes a vector).
+       side, never more than the data it writes, and for vector fields the HNSW graph (about
+       `8m + 52` bytes a vector);
+     - BP frees its forward index before the writer starts, so a merge reserves the larger of the
+       two, plus 16 bytes a document of doc maps that both phases hold.
 
      A merge starts only while every running merge's reservation and its own fit in an eighth of
      the node's memory budget, except when no shard of the node is merging (one always may); a

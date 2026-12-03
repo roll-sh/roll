@@ -27,11 +27,13 @@
 //! threads and forced-merge slots go to waiters by the payer level: the one whose payer holds the
 //! fewest first, then in arrival order.
 //!
-//! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): when it
-//! BP-reorders, BP's forward index, whose RAM budget is set to the reservation so it can't hold
-//! more (12 bytes a posting of its inputs, at most 768 MiB), and about 28 bytes a document;
-//! the writer's spill streams that grow side by side (64 MiB each, never more than the data);
-//! 16 bytes a document of doc maps; and for vector fields the HNSW graph. Any merge starts only
+//! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): the larger
+//! of BP's phase and the writer's (BP frees its forward index before writing starts), plus 16
+//! bytes a document of doc maps. BP's phase is its forward index, whose RAM budget is the
+//! reservation so it can't hold more ([`bp_budget`]: 8 bytes a posting it is expected to keep,
+//! with a quarter more room, at most 768 MiB), and about 28 bytes a document; the writer's is its
+//! spill streams that grow side by side (64 MiB each, never more than the data) and, for vector
+//! fields, the HNSW graph. Any merge starts only
 //! while every running merge's reservation and its own fit in [`MergeLimits::memory`], except
 //! when no shard of the node is merging (one always may), and forced merges (bounded by their
 //! slots). A shard waiting for memory waits like one waiting for an own thread. The shard reports
@@ -399,18 +401,18 @@ impl Drop for ForcedPermit {
 /// metadata and term index, plus a points field's leaves).
 pub const SPILL_STREAMS: usize = 5;
 
-/// BP's forward index per posting of the inputs: the term-major list (whose capacity can reach
-/// twice its length) and its transpose, `u32`s each ([`search_codec::BpOptions`]).
-pub const BP_BYTES_PER_POSTING: usize = 12;
-
 /// The most BP's forward index may take ([`search_codec::BpOptions`]'s default budget).
 pub const BP_MAX_BYTES: usize = 768 << 20;
 
-/// BP's RAM budget for a merge whose inputs hold `postings` postings (every inverted field's
-/// `sum_doc_freq`): enough for all of them, so only the 768 MiB cap ever stops a reordering, and
-/// the reservation BP can't exceed.
-pub fn bp_budget(postings: u64) -> usize {
-    usize::try_from(postings).unwrap_or(usize::MAX).saturating_mul(BP_BYTES_PER_POSTING).clamp(1 << 20, BP_MAX_BYTES)
+/// BP's postings hint and RAM budget for a merge expected to keep `postings` postings (its
+/// inputs' frequent terms' doc freqs, [`crate::shard`]'s estimate), with a quarter more room:
+/// the term-major list is allocated for the hint and the transposed list is as long as it, so
+/// the budget is 8 bytes a hinted posting. BP can't hold more than the budget (it leaves a merge
+/// unordered first), capped at 768 MiB.
+pub fn bp_budget(postings: u64) -> (usize, usize) {
+    let hint = usize::try_from(postings).unwrap_or(usize::MAX).saturating_add(usize::try_from(postings / 4).unwrap_or(usize::MAX)).max(1 << 16);
+    let ram = hint.saturating_mul(8).min(BP_MAX_BYTES);
+    (hint.min(ram / 8), ram)
 }
 
 /// The HNSW graph of `vectors` vectors with `m` connections: level 0 holds `2m` neighbours a
@@ -425,17 +427,20 @@ pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
 /// included), `bp_ram` BP's budget when it reorders ([`bp_budget`]), `spill` the bytes each
 /// spill stream keeps in memory, `hnsw` its vector fields' graphs ([`hnsw_bytes`]).
 ///
+/// BP runs, and frees its forward index, before the writer starts, so the merge holds the
+/// larger of the two phases:
 /// - BP: its forward index (at most `bp_ram`), and per document its unit and offset arrays and
-///   the bias scratch (about 28 bytes).
-/// - The writer: each spill stream holds at most `spill` and never more than the data it
-///   writes (`bytes` in all), and the doc maps of the merge and of a reordering (16 bytes a
-///   document).
+///   the bias scratch (about 28 bytes);
+/// - the writer: each spill stream holds at most `spill` and never more than the data it writes
+///   (`bytes` in all), and the HNSW graphs;
+///
+/// plus, through both, the doc maps of the merge and of a reordering (16 bytes a document).
 pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, hnsw: usize) -> usize {
     let docs = usize::try_from(docs).unwrap_or(usize::MAX);
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(28)));
-    let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(docs.saturating_mul(16));
-    bp.saturating_add(writer).saturating_add(hnsw)
+    let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(hnsw);
+    bp.max(writer).saturating_add(docs.saturating_mul(16))
 }
 
 #[cfg(test)]
@@ -703,10 +708,10 @@ mod tests {
     }
 
     #[test]
-    fn bp_budget_covers_every_posting_up_to_the_cap() {
-        assert_eq!(bp_budget(10_000_000), 120_000_000);
-        assert_eq!(bp_budget(1_000_000_000), BP_MAX_BYTES);
-        assert_eq!(bp_budget(0), 1 << 20);
+    fn bp_budget_covers_the_estimate_up_to_the_cap() {
+        assert_eq!(bp_budget(8_000_000), (10_000_000, 80_000_000));
+        assert_eq!(bp_budget(1_000_000_000), (BP_MAX_BYTES / 8, BP_MAX_BYTES));
+        assert_eq!(bp_budget(0), (1 << 16, 8 << 16));
         assert_eq!(hnsw_bytes(1000, 16), 1000 * (128 + 4 + 48));
     }
 
@@ -714,8 +719,10 @@ mod tests {
     fn merge_bytes_is_bounded_by_its_parts() {
         // A small merge reserves about its own size, not 5 streams of 64 MiB.
         assert_eq!(merge_bytes(1000, 100_000, None, 64 << 20, 0), 100_000 + 16_000);
+        // BP and the writer run one after the other: the larger counts, with the doc maps.
         // A BP-sized one: the forward index, its arrays, the streams and the doc maps.
         let docs = 1u64 << 18;
-        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + ((5 * 64) << 20) + 44 * (1 << 18) + 7);
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + 44 * (1 << 18));
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(1 << 20), 64 << 20, 7), ((5 * 64) << 20) + 7 + 16 * (1 << 18));
     }
 }
