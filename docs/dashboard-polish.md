@@ -447,9 +447,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' Kubernetes
-   allowlists (#1654) and previews' CI OIDC (#1652), landed; secrets' leak alerts (#1658) and
-   search's cost that follows use (#1604) once they land.
+1. **Weight that crept back.** What each page downloads grew while other threads' features
+   landed on 2026-12-02 (`weight.mjs`, the same rolld): Home 424 → 433 KiB, secrets 531 → 544,
+   search 462 → 480, apps 467 → 474. Find what joined the entry or a page's first chunk, and send
+   it back to its tab or load it on demand (`onDemand`, `prefetchVia`).
+2. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
+   (#1658) and search's cost that follows use (#1604) once they land; then search's cluster list's
+   id line, cut on a phone like storage's was (#1689), which waits on #1604's edit of that file.
+3. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
+   `Teach`'s wrapped commands, the restore and reauth dialogs.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -510,6 +516,11 @@ Looked at and fixed on 2026-12-02:
   edge: `roll secrets set … KEY=valu`, and the install line's `| sh`. They wrap now, a wrapped
   command's rest indented under it so it never reads as the next command; copying still gives one
   command a line.
+- A sweep of every main page at 390 and 1440 px (`review-1203/sweep.mjs`: page overflow, anything
+  past the right edge, text cut with no tooltip, page errors) found no overflow. Text cut with no
+  way to read it on a phone, where there's no hover: Home's "No computer connected yet: run roll
+  agen…", the stat hints in queues, streams, Postgres and tasks, and a bucket's id line. They wrap
+  on a phone and keep a tooltip above it (#1689).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
