@@ -889,7 +889,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `CKM_RSA_PKCS_OAEP` and SHA-256 (the public key wraps, the private key unwraps); OAEP takes no
   associated data, so `roll=secrets` is sealed in front of the key and checked when it's unwrapped.
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
-  `rsa-oaep-sha1:`. Make the key on the HSM with its own tools, sensitive and not extractable.
+  `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
   every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
   EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
@@ -1076,6 +1076,10 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
   process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
   (`false` in an ordinary build).
+- **PKCS#11 without SHA-1.** A token whose RSA-OAEP knows only SHA-1 (SoftHSM 2.6) gets
+  `rsa-oaep-sha1:` in an ordinary build; a FIPS build refuses to wrap with it (naming the token's
+  limitation) and refuses an `rsa-oaep-sha1:` setting at startup. Wrap the key again with an AES key,
+  or an RSA key on a token whose OAEP does SHA-256.
 - **Building it** needs CMake, Go and a C compiler; an ordinary build needs none of them and never
   builds the module. CI builds the ordinary build only; the FIPS build is gated locally (Go from
   the `golang:1.25` image).
