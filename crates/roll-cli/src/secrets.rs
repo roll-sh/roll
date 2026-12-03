@@ -5899,11 +5899,16 @@ async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
                 (None, Some(t)) => (Kind::AzureKeyVault, t.trim().to_string()),
                 (None, None) => bail!("--gcp <key name> or --azure <key id>"),
             };
-            let (check, section): (fn(&str) -> Result<(), String>, &str) = match kind {
-                Kind::AzureKeyVault => (az::check_key_id, "The deployment key from Azure Key Vault"),
-                _ => (g::check_key_name, "The deployment key from Google Cloud KMS"),
+            let section = match kind {
+                Kind::AzureKeyVault => {
+                    az::check_key_id(&target).map_err(anyhow::Error::msg)?;
+                    "The deployment key from Azure Key Vault"
+                }
+                _ => {
+                    g::check_key_name(&target).map_err(anyhow::Error::msg)?;
+                    "The deployment key from Google Cloud KMS"
+                }
             };
-            check(&target).map_err(anyhow::Error::msg)?;
             let key = read_key(file.as_deref(), terminal)?;
             let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match kind {
                 Kind::AzureKeyVault => Box::new(az::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?),
