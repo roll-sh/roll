@@ -460,7 +460,7 @@ function KeyValue({
                 if (r.t === "error") setErr(r.v);
                 else onDeleted();
               }}
-              className="rounded-md bg-danger px-2 py-1 font-medium text-white"
+              className="rounded-md bg-danger-fill px-2 py-1 font-medium text-white"
             >
               Delete
             </button>
