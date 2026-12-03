@@ -7533,14 +7533,14 @@ mod tests {
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
         let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
-        let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).unwrap();
-        assert_eq!(queue("landing:5", "x"), (x.clone(), false));
+        let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).map(|(d, made)| (d.id, made)).unwrap();
+        assert_eq!(queue("landing:5", "x"), (x.id.clone(), false));
         let (y, made) = queue("landing:6", "y");
         assert!(made);
-        assert_eq!(queue("landing:5", "x"), (x, false), "read again: answered, not queued over y");
+        assert_eq!(queue("landing:5", "x"), (x.id, false), "read again: answered, not queued over y");
         assert_eq!(queue("landing:6", "y"), (y.clone(), false));
         let newest: String = s.db.query_row("SELECT id FROM deployments WHERE status = 'queued'", params![], |r| r.get(0)).unwrap();
-        assert_eq!(newest, y.id);
+        assert_eq!(newest, y);
     }
 
     #[test]
