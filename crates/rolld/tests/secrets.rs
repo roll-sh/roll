@@ -898,7 +898,9 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
     gone.0.lock().unwrap().push(src16.clone());
     let image16 = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 16).unwrap().1;
-    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", image16, "-c", "wal_level=logical"]);
+    // On TLS too: into 18 the subscription is made, and it would fail on SSL before Postgres
+    // looked at the publication's tables.
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", "-e", &cert, "-e", &key, "--entrypoint", "sh", image16, "-c", start]);
     assert!(ok, "the 16 source starts: {err}");
     let src16_at = published(&src16);
     let on_src16 = |db: &str, sql: &str| {
