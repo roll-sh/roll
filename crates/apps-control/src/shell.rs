@@ -129,8 +129,14 @@ impl Apps {
     /// most [`PER_PERSON_EXECS`] of its [`MAX_SESSIONS`] shell places, so one person can't take
     /// them all. Held until the exec ends, with its [`Apps::shell_slot`].
     pub fn person_exec_slot(&self, service: &str, env: &str, person: &str) -> Result<Slot> {
-        let count = self.exec_people.lock().entry((crate::env_key(service, env), person.to_string())).or_default().clone();
-        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+        let (count, n) = {
+            let mut people = self.exec_people.lock();
+            // Counters no slot holds any more go (under the lock, so none is being taken).
+            people.retain(|_, c| Arc::strong_count(c) > 1);
+            let count = people.entry((crate::env_key(service, env), person.to_string())).or_default().clone();
+            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            (count, n)
+        };
         let slot = Slot(count);
         if n > PER_PERSON_EXECS {
             return Err(Error::Refused(Code::LimitReached, format!("you have {PER_PERSON_EXECS} sessions open in {env} (of its {MAX_SESSIONS} shell places): close one first")));

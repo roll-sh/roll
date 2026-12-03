@@ -220,7 +220,8 @@ impl Apps {
                 let opened = tokio::time::Instant::now();
                 let mut socket = socket;
                 // Behind a balancer, the client is who its header names; a balancer's own
-                // connection (`LOCAL`: a health check) is the balancer.
+                // connection (`LOCAL`: a health check), or one it can't name (`UNSPEC`), is the
+                // balancer.
                 let ip = if !proxied {
                     peer
                 } else {
@@ -309,10 +310,11 @@ fn proxy_v2_len(head: &[u8; 16]) -> std::result::Result<usize, &'static str> {
     if len > 1024 { Err("too long") } else { Ok(len) }
 }
 
-/// The client's address a PROXY v2 header names (TCP over IPv4 or IPv6); none for `LOCAL`.
+/// The client's address a PROXY v2 header names (TCP over IPv4 or IPv6); none for `LOCAL`, and
+/// for `PROXY` with `UNSPEC` (the spec: the connection's own address is the one to use).
 fn proxy_v2_client(head: &[u8; 16], rest: &[u8]) -> std::result::Result<Option<IpAddr>, &'static str> {
     match (head[12] & 0x0f, head[13]) {
-        (0, _) => Ok(None),
+        (0, _) | (1, 0x00) => Ok(None),
         (1, 0x11) if rest.len() >= 12 => Ok(Some(IpAddr::from(<[u8; 4]>::try_from(&rest[..4]).unwrap_or_default()))),
         (1, 0x21) if rest.len() >= 36 => Ok(Some(IpAddr::from(<[u8; 16]>::try_from(&rest[..16]).unwrap_or_default()))),
         (1, _) => Err("not TCP over IPv4 or IPv6"),
@@ -1057,8 +1059,10 @@ mod tests {
         v6[..16].copy_from_slice(&"2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets());
         let (h, rest) = header(1, 0x21, &v6);
         assert_eq!(super::proxy_v2_client(&h, &rest), Ok(Some("2001:db8::7".parse().unwrap())));
-        // A health check: the balancer itself.
+        // A health check, and a proxied connection of an unknown family: the balancer itself.
         let (h, rest) = header(0, 0, &[]);
+        assert_eq!(super::proxy_v2_client(&h, &rest), Ok(None));
+        let (h, rest) = header(1, 0, &[]);
         assert_eq!(super::proxy_v2_client(&h, &rest), Ok(None));
         // A client's own banner isn't a header; nor is a UNIX socket's.
         assert!(super::proxy_v2_len(b"SSH-2.0-OpenSSH_").is_err());
