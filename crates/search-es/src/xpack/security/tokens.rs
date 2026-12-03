@@ -58,17 +58,22 @@ pub fn authenticate_bearer(cluster: &Cluster, value: &str) -> EsResult<Principal
     Ok(p)
 }
 
-fn realm_of(name: &str) -> (&'static str, &'static str) {
+/// A stored user's realm: a configured realm (`jwt`) keeps its own name, never becoming the
+/// native user of the same name.
+fn realm_of(name: &str, ty: Option<&str>) -> (std::borrow::Cow<'static, str>, &'static str) {
+    if ty == Some(super::jwt::TYPE) && !name.is_empty() {
+        return (name.to_string().into(), super::jwt::TYPE);
+    }
     match name {
-        "reserved" => ("reserved", "reserved"),
-        "default_file" => ("default_file", "file"),
-        "_es_api_key" => ("_es_api_key", "_es_api_key"),
-        _ => ("default_native", "native"),
+        "reserved" => ("reserved".into(), "reserved"),
+        "default_file" => ("default_file".into(), "file"),
+        "_es_api_key" => ("_es_api_key".into(), "_es_api_key"),
+        _ => ("default_native".into(), "native"),
     }
 }
 
 fn principal_from_user(u: &Value) -> Principal {
-    let (realm_name, realm_type) = realm_of(u.get("realm").and_then(Value::as_str).unwrap_or("default_native"));
+    let (realm_name, realm_type) = realm_of(u.get("realm").and_then(Value::as_str).unwrap_or("default_native"), u.get("realm_type").and_then(Value::as_str));
     Principal {
         username: u.get("username").map(Value::to_es_string).unwrap_or_default(),
         roles: u.get("roles").and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default(),
@@ -78,6 +83,7 @@ fn principal_from_user(u: &Value) -> Principal {
         realm_name,
         realm_type,
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::Realm,
     }
 }
@@ -89,7 +95,8 @@ fn stored_user(p: &Principal) -> Value {
         "full_name" => p.full_name.clone(),
         "email" => p.email.clone(),
         "metadata" => p.metadata.clone(),
-        "realm" => p.realm_name,
+        "realm" => &*p.realm_name,
+        "realm_type" => p.realm_type,
     }
 }
 
@@ -321,9 +328,10 @@ fn authenticate_service_token(cluster: &Cluster, value: &str) -> EsResult<Princi
         full_name: Value::from(format!("Service account - {account}")),
         email: Value::Null,
         metadata: obj! { "_elastic_service_account" => true },
-        realm_name: "_service_account",
+        realm_name: std::borrow::Cow::Borrowed("_service_account"),
         realm_type: "_service_account",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ServiceAccount { token: name.to_string(), file },
     })
 }
@@ -489,7 +497,7 @@ pub async fn activate_profile(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut user = Map::new();
     user.insert("username".into(), p.username.clone().into());
     user.insert("roles".into(), Value::Arr(p.roles.iter().map(Value::from).collect()));
-    user.insert("realm_name".into(), p.realm_name.into());
+    user.insert("realm_name".into(), (&*p.realm_name).into());
     if !p.full_name.is_null() {
         user.insert("full_name".into(), p.full_name.clone());
     }
@@ -499,7 +507,7 @@ pub async fn activate_profile(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let doc = ctx
         .cluster
         .update(move |st| {
-            let u = profile_uid(st, &p.username, p.realm_name)?;
+            let u = profile_uid(st, &p.username, &p.realm_name)?;
             let existing = st.metadata.xpack.get(PROFILES, &u).cloned();
             let seq = existing.as_ref().and_then(|e| e.get("seq_no")).and_then(Value::as_i64).map_or(0, |s| s + 1);
             let doc = obj! {
@@ -660,9 +668,10 @@ pub fn has_privileges_profile(ctx: &Ctx) -> EsResult<Reply> {
             full_name: Value::Null,
             email: Value::Null,
             metadata: Value::object(),
-            realm_name: "default_native",
+            realm_name: std::borrow::Cow::Borrowed("default_native"),
             realm_type: "native",
             authenticating: None,
+            mapped_from: None,
             kind: AuthKind::Realm,
         };
         let (all, ..) = super::users::check_privileges(&file, &st, &principal, &privs)?;

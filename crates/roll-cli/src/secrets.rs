@@ -8,6 +8,7 @@ mod repo;
 #[cfg(windows)]
 pub mod service;
 
+use crate::login::RollAuth as _;
 use crate::Api;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -1808,6 +1809,12 @@ pub enum SshCasCmd {
         principals: Vec<String>,
         #[arg(long)]
         ttl_minutes: Option<u64>,
+        /// Only from these addresses (CIDRs; repeat it): the certificate's source-address option.
+        #[arg(long = "source-address")]
+        source_address: Vec<String>,
+        /// The one command it runs: the certificate's force-command option.
+        #[arg(long)]
+        force_command: Option<String>,
     },
     Rm { id: String },
 }
@@ -3478,7 +3485,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let mut req = c.api.http.get(url);
             if let Some(k) = &c.api.bearer().await? {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let res = req.send().await?;
             let status = res.status();
@@ -4193,10 +4200,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("{}", s(&v["certificate"]));
                 eprintln!("sshd: HostCertificate <this file>; clients: {}", s(&v["known_hosts"]));
             }
-            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes } => {
+            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes, source_address, force_command } => {
                 let line = read_public_key(&public_key)?.0;
                 let ca = ca_named(&c, &id, "ssh-cas").await?;
-                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes }))).await?;
+                let body = json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes, "source_address": source_address, "force_command": force_command });
+                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
@@ -5743,7 +5751,7 @@ fn import_body(text: &str, path: &str, overwrite: bool, request: bool) -> anyhow
 async fn text_of(api: &Api, path: &str) -> anyhow::Result<String> {
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.bearer().await? {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await?;
     let status = res.status();

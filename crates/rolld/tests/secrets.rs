@@ -645,6 +645,338 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
 }
 
+/// A data copy that follows its source (roll apps' `data copy --follow`), end to end: a plain
+/// `postgres:18` with `wal_level = logical` copied into a roll database on a real compute, whose
+/// subscription then streams the rows written after the copy. The compute has no route out: the
+/// subscription dials the source (published on this host's address) through the one relay
+/// pg-control makes for it, gone once the follow ends or is refused. The subscription is roll's: the
+/// app's role can't read its connection (the source's password, which holds a quote and a
+/// backslash here) or alter it. A cutover sets the target's sequence past the source's rows and
+/// leaves no slot or publication on the source; a cancel of a second follow leaves no slot there
+/// and no subscription on the target. A source that publishes a table the subscription must
+/// never write is refused, leaving nothing on either side: one it calls `pg_catalog.pg_authid`
+/// (made with `allow_system_table_mods`; 18 refuses it as the subscription is made, as 16 and 17
+/// didn't), and one the target has as the superuser's (roll's own check of the tables it took).
+/// From a Postgres 16 source with the same fake catalog, a follow into a Postgres 16 or 17 database
+/// is refused before anything is subscribed (16 and 17 would take the real `pg_authid`), and one
+/// into 18 is refused by Postgres.
+/// All the while, a `pg_read_all_stats` login watching `pg_stat_activity` never sees the source's
+/// password, and neither does the compute's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot() {
+    if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: its computes, the source and the copy's tools run in Docker (ROLL_SECRETS_DOCKER=1)");
+        return;
+    }
+    let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string())).unwrap();
+    // The service's containers and network, and the source, removed by name whatever happens.
+    struct Gone(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Option<(String, String)>>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            for name in self.0.lock().unwrap().iter() {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            let Some((service, network)) = self.1.lock().unwrap().take() else { return };
+            let mut names: Vec<String> = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={service}"), "--format", "{{.Names}}"]).split_whitespace().map(String::from).collect();
+            names.extend(docker(&["network", "inspect", &network, "-f", "{{range .Containers}}{{.Name}} {{end}}"]).split_whitespace().map(String::from));
+            for name in names.iter().filter(|n| n.starts_with("roll-")) {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            docker(&["network", "rm", &network]);
+        }
+    }
+    let gone = Gone(Default::default(), Default::default());
+    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "postgres,apps,search", true, &[("ROLL_APPS_ALLOW_PRIVATE", "1")], "/v1/info").await;
+    let p = Project::new(&r).await;
+    let (r, project) = (&r, p.id.as_str());
+
+    // The target: a roll database on a compute, which has no route out: its subscription dials
+    // the source through a relay pg-control makes for it.
+    let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
+    let target = pg["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{target}"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let main = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap().clone();
+    let (endpoint, target_url) = (main["endpoint"]["id"].as_str().unwrap().to_string(), main["connection_uri"].as_str().unwrap().to_string());
+    assert!(pg_connects(&target_url, Duration::from_secs(90)).await, "the compute starts");
+
+    // The source: plain Postgres somewhere else, its password a quote and a backslash, dialed at
+    // this host's own address on a port Docker publishes (a container reaches one there, with a
+    // route out; never one on loopback). The host's address, without sending a packet:
+    let host_ip = {
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.connect("1.1.1.1:53").unwrap();
+        udp.local_addr().unwrap().ip()
+    };
+    let published = |name: &str| format!("{host_ip}:{}", docker(&["port", name, "5432/tcp"]).1.lines().next().unwrap().rsplit(':').next().unwrap());
+    let src = format!("roll-copyfollow-src-{}", std::process::id());
+    gone.0.lock().unwrap().push(src.clone());
+    let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 18).unwrap().1;
+    // Over TLS (a follow's subscription always is, `sslmode=require` when the URL says nothing),
+    // on a self-signed certificate: `require` doesn't check it.
+    let tls = rcgen::generate_simple_self_signed(vec!["source.test".into()]).unwrap();
+    let (cert, key) = (format!("ROLL_TLS_CERT={}", tls.cert.pem()), format!("ROLL_TLS_KEY={}", tls.signing_key.serialize_pem()));
+    let start = r#"mkdir /tls && printf '%s\n' "$ROLL_TLS_CERT" > /tls/cert.pem && printf '%s\n' "$ROLL_TLS_KEY" > /tls/key.pem && chown -R postgres /tls && chmod 600 /tls/key.pem && exec docker-entrypoint.sh postgres -c wal_level=logical -c ssl=on -c ssl_cert_file=/tls/cert.pem -c ssl_key_file=/tls/key.pem"#;
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", "-e", &cert, "-e", &key, "--entrypoint", "sh", image, "-c", start]);
+    assert!(ok, "the source starts: {err}");
+    let src_at = published(&src);
+    let on_source_in = |db: &str, sql: &str| {
+        let (ok, out, err) = docker(&["exec", &src, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+        assert!(ok, "{sql}: {err}");
+        out
+    };
+    let on_source = |sql: &str| on_source_in("postgres", sql);
+    let began = Instant::now();
+    while !docker(&["exec", &src, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the source never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    on_source("CREATE TABLE orders (id bigserial PRIMARY KEY, note text); INSERT INTO orders (note) SELECT 'before ' || g FROM generate_series(1, 3) g");
+
+    // A service linked to the target, deployed (the copy's containers run on its network).
+    let svc = r
+        .post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w", "memory_mb": 256, "cpu": 0.5 }, "links": [{ "kind": "postgres", "ref": target }] }))
+        .await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let network = format!("roll-apps-net-{}-production", project.strip_prefix("prj_").unwrap_or(project));
+    *gone.1.lock().unwrap() = Some((id.clone(), network.clone()));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let settle = |deploy: String| {
+        let env = env.clone();
+        async move {
+            let began = Instant::now();
+            loop {
+                let d = r.get(&format!("{env}/deploys/{deploy}")).await;
+                match d["status"].as_str().unwrap_or_default() {
+                    "active" => break,
+                    "queued" | "building" | "deploying" => assert!(began.elapsed() < Duration::from_secs(240), "the deploy never ended: {d}"),
+                    _ => panic!("the deploy failed: {d}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    settle(svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string()).await;
+    let source_url = format!("postgres://postgres:pw%27%5Cx9@{src_at}/postgres");
+    r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": source_url }, "seal": ["OLD_DATABASE_URL"] }))).await;
+    let follow = || {
+        let env = env.clone();
+        async move {
+            let job = r.post(&format!("{env}/data/copy"), json!({ "from_var": "OLD_DATABASE_URL", "follow": true })).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    let log = log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
+                    assert_eq!(j["status"], "succeeded", "{j}\n{log}");
+                    assert!(log.contains("following: ") && !log.contains("pw'"), "{log}");
+                    break job;
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    // The target's relays out (pg-control labels each with the database's project).
+    let relays = || docker(&["ps", "-aq", "--filter", "label=roll.egress", "--filter", &format!("label=roll.project={target}")]).1.lines().count();
+    let count = |sql: &'static str| {
+        let url = target_url.clone();
+        async move { pg_rows(&url, sql).await.ok().and_then(|r| r.first().and_then(|r| r.first()).cloned()).unwrap_or_default() }
+    };
+
+    // From here a login with pg_read_all_stats (what any read-only grant has) watches every
+    // session's statement on the target, as fast as it can, until the last follow is done.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE ROLE roll_stats_watch LOGIN PASSWORD 'watch-pw-1' IN ROLE pg_read_all_stats" })).await;
+    let mut watch_url = url::Url::parse(&target_url).unwrap();
+    watch_url.set_username("roll_stats_watch").unwrap();
+    watch_url.set_password(Some("watch-pw-1")).unwrap();
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let (url, watching) = (watch_url.to_string(), watching.clone());
+        tokio::spawn(async move {
+            let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("the watcher signs in");
+            tokio::spawn(conn);
+            let (mut seen, mut polls) = (Vec::new(), 0u64);
+            while watching.load(std::sync::atomic::Ordering::SeqCst) {
+                for m in client.simple_query("SELECT query FROM pg_catalog.pg_stat_activity WHERE pid <> pg_catalog.pg_backend_pid()").await.expect("the watcher reads pg_stat_activity") {
+                    if let tokio_postgres::SimpleQueryMessage::Row(row) = m
+                        && let Some(q) = row.get(0)
+                        && (q.contains("pw'") || q.contains("CONNECTION"))
+                    {
+                        seen.push(q.to_string());
+                    }
+                }
+                polls += 1;
+            }
+            (seen, polls)
+        })
+    };
+
+    // The copy, then the rows written after it arrive on the target.
+    let job = follow().await;
+    on_source("INSERT INTO orders (note) VALUES ('after 1'), ('after 2')");
+    let began = Instant::now();
+    while count("SELECT count(*) FROM orders").await != "5" {
+        assert!(began.elapsed() < Duration::from_secs(60), "the rows written after the copy never arrived: {}", r.get(&format!("{env}/data/copy/{job}")).await);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let f = r.get(&format!("{env}/data/copy/{job}")).await;
+    assert!(f["state"] == "following" && f["lag"]["worker"] == true, "{f}");
+    assert_eq!(relays(), 1, "the subscription dials out through one relay");
+    // Over TLS: the source's sender for it is on an encrypted connection.
+    assert_eq!(on_source("SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FROM pg_stat_replication r JOIN pg_stat_ssl s USING (pid)"), "1 1", "the subscription dials with sslmode=require");
+    // The subscription is roll's: the link's own role can't read its connection or change it.
+    let link_url = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).unwrap().to_string();
+    let name = f["subscription"].as_str().unwrap().to_string();
+    let read = pg_rows(&link_url, "SELECT subconninfo FROM pg_subscription").await.unwrap_err().to_string();
+    assert!(read.contains("permission denied") || read.contains("db error"), "{read}");
+    let alter = pg_rows(&link_url, &format!("ALTER SUBSCRIPTION {name} DISABLE")).await;
+    assert!(alter.is_err(), "the app's role altered roll's subscription");
+
+    // The cutover: every step, the sequence past the source's rows, nothing left on the source.
+    let out = r.post(&format!("{env}/data/copy/{job}/cutover"), json!({ "timeout_s": 60 })).await;
+    let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "source_quiet", "ended", "redeployed", "serving"]), "{out}");
+    assert_eq!(count("SELECT nextval('orders_id_seq')").await, "6", "the sequence is set past the source's last row");
+    assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
+    assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+    assert_eq!(relays(), 0, "no relay out is left once the follow ends");
+
+    // A second follow (into the target emptied again), canceled: no slot on the source, no
+    // subscription on the target.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "DROP TABLE orders" })).await;
+    let job = follow().await;
+    assert_eq!(on_source("SELECT count(*) FROM pg_replication_slots"), "1");
+    let out = r.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{job}"), None).await;
+    assert_eq!(out["ended"], true, "{out}");
+    assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
+    assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+    assert_eq!(relays(), 0, "no relay out is left once the follow ends");
+
+    // A follow the target refuses to subscribe: the copy fails saying why, no subscription is
+    // left on the target, and the source's slot goes as the copy ends.
+    let refused_from = |host: String, db: &'static str, link: Option<String>| {
+        let env = env.clone();
+        let url = format!("postgres://postgres:pw%27%5Cx9@{host}/{db}");
+        async move {
+            r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": url }, "seal": ["OLD_DATABASE_URL"] }))).await;
+            let mut body = json!({ "from_var": "OLD_DATABASE_URL", "follow": true, "into_existing": true });
+            if let Some(link) = link {
+                body["link"] = json!(link);
+            }
+            let job = r.post(&format!("{env}/data/copy"), body).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    let log = log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
+                    assert!(j["status"] == "failed" && log.contains("couldn't subscribe to the source") && !log.contains("following: ") && !log.contains("pw'"), "{j}\n{log}");
+                    // Its end (the subscription, its relay out, the source's slot) finishes after
+                    // the job does; until the follow is forgotten another copy waits (409).
+                    let forgot = Instant::now();
+                    while r.http.get(format!("{}{env}/data/copy/{job}", r.api)).bearer_auth(TOKEN).send().await.unwrap().status() != reqwest::StatusCode::NOT_FOUND {
+                        assert!(forgot.elapsed() < Duration::from_secs(120), "the refused follow was never forgotten: {log}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    break log;
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    let refused = |db: &'static str| refused_from(src_at.clone(), db, Some(target.clone()));
+    let nothing_left = async |out: &str| {
+        assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0", "{out}");
+        let began = Instant::now();
+        while on_source("SELECT count(*) FROM pg_replication_slots") != "0" {
+            assert!(began.elapsed() < Duration::from_secs(60), "the source's slot was never dropped: {out}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    // A table it calls pg_catalog.pg_authid (the real one renamed, in a database of its own):
+    // published, so the subscription would write the target's role catalog as its owner, the
+    // bootstrap superuser. 18 refuses it as the subscription is made.
+    on_source("CREATE DATABASE cat");
+    on_source_in("cat", "SET allow_system_table_mods = on; ALTER TABLE pg_catalog.pg_authid RENAME TO pg_authid_real; CREATE TABLE pg_catalog.pg_authid (oid oid PRIMARY KEY, rolsuper bool); INSERT INTO pg_catalog.pg_authid VALUES (10, true)");
+    let log = refused("cat").await;
+    assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
+    nothing_left(&log).await;
+    // A table the target has as the superuser's: the source's is an extension's member, so the
+    // dump leaves it out and the target's own (made by the operator's SQL, as the superuser)
+    // stays. The subscription takes it, and roll's check refuses before it's enabled.
+    on_source("CREATE DATABASE own");
+    on_source_in("own", "CREATE EXTENSION pg_trgm; CREATE TABLE audit (id int PRIMARY KEY, v text); ALTER EXTENSION pg_trgm ADD TABLE audit; CREATE TABLE items (id int PRIMARY KEY)");
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE public.audit (id int PRIMARY KEY, v text)" })).await;
+    let log = refused("own").await;
+    assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
+    nothing_left(&log).await;
+
+    // The same fake pg_authid on a Postgres 16 source. Into a Postgres 16 or 17 database (the
+    // service's other links), whose CREATE SUBSCRIPTION would take the real catalog: refused
+    // before anything is subscribed. Into 18: Postgres refuses it.
+    let mut olds = Vec::new();
+    for (x, v) in [(1, 16), (2, 17)] {
+        let old = r.post("/v1/projects", json!({ "name": format!("olddb{v}"), "pg_version": v })).await["id"].as_str().unwrap().to_string();
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{old}"), Some(json!({ "x": x, "y": 0 }))).await;
+        let old_url = r.get(&format!("/v1/projects/{old}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap()["connection_uri"].as_str().unwrap().to_string();
+        assert!(pg_connects(&old_url, Duration::from_secs(90)).await, "the {v} compute starts");
+        r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({}))).await;
+        olds.push((v, old, old_url));
+    }
+    let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
+    gone.0.lock().unwrap().push(src16.clone());
+    let image16 = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 16).unwrap().1;
+    // On TLS too: into 18 the subscription is made, and it would fail on SSL before Postgres
+    // looked at the publication's tables.
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", "-e", &cert, "-e", &key, "--entrypoint", "sh", image16, "-c", start]);
+    assert!(ok, "the 16 source starts: {err}");
+    let src16_at = published(&src16);
+    let on_src16 = |db: &str, sql: &str| {
+        let (ok, out, err) = docker(&["exec", &src16, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+        assert!(ok, "{sql}: {err}");
+        out
+    };
+    let began = Instant::now();
+    while !docker(&["exec", &src16, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the 16 source never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    on_src16("postgres", "CREATE DATABASE cat");
+    on_src16("cat", "SET allow_system_table_mods = on; ALTER TABLE pg_catalog.pg_authid RENAME TO pg_authid_real; CREATE TABLE pg_catalog.pg_authid (oid oid PRIMARY KEY, rolsuper bool); INSERT INTO pg_catalog.pg_authid VALUES (10, true)");
+    let slots16_gone = async |out: &str| {
+        let began = Instant::now();
+        while on_src16("postgres", "SELECT count(*) FROM pg_replication_slots") != "0" {
+            assert!(began.elapsed() < Duration::from_secs(60), "the 16 source's slot was never dropped: {out}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    for (v, old, old_url) in &olds {
+        let log = refused_from(src16_at.clone(), "cat", Some(old.clone())).await;
+        assert!(log.contains(&format!("runs Postgres {v}")) && log.contains("only into Postgres 18 or later"), "{log}");
+        assert_eq!(pg_rows(old_url, "SELECT count(*)::text FROM pg_subscription").await.unwrap(), vec![vec!["0".to_string()]], "{log}");
+        slots16_gone(&log).await;
+    }
+    let log = refused_from(src16_at.clone(), "cat", Some(target.clone())).await;
+    assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
+    nothing_left(&log).await;
+    slots16_gone(&log).await;
+    assert_eq!(relays(), 0, "a refused subscription leaves no relay out");
+
+    // Five subscriptions made into it (three refused, two of them failing in Postgres): the
+    // password never showed.
+    watching.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (seen, polls) = watcher.await.unwrap();
+    assert!(seen.is_empty() && polls > 100, "pg_stat_activity showed the source's connection ({polls} reads): {seen:?}");
+    let (_, out, err) = docker(&["logs", &format!("roll-{endpoint}")]);
+    assert!(!out.contains("pw'") && !err.contains("pw'"), "the compute's log holds the source's connection");
+
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
+}
+
 /// Whether `SELECT 1` runs over `url` within `patience` (a compute may still be starting).
 async fn pg_connects(url: &str, patience: Duration) -> bool {
     let started = Instant::now();

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { previewsApi, type ProjectNote } from "@/lib/previews-api";
 import { Connecting } from "../ui";
+import { MentionText } from "./preview-mentions";
 import { errorText, previewOf, since } from "./previews-common";
 
 /** Notes a page of the project's holds. */
@@ -86,7 +87,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
       {notes && notes.length > 0 && (
         <ul className="mt-3 overflow-hidden rounded-xl border border-line-2 bg-panel inset-shadow-highlight" aria-label="Open notes">
           {notes.map((n) => (
-            <NoteRow key={`${n.preview}:${n.id}`} note={n} open={open?.preview === n.preview && open.note === n.id} onOpen={() => onOpen(n)} />
+            <NoteRow key={`${n.preview}:${n.id}`} note={n} project={projectId} open={open?.preview === n.preview && open.note === n.id} onOpen={() => onOpen(n)} />
           ))}
         </ul>
       )}
@@ -103,7 +104,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
   );
 }
 
-function NoteRow({ note: n, open, onOpen }: { note: ProjectNote; open: boolean; onOpen: () => void }) {
+function NoteRow({ note: n, project, open, onOpen }: { note: ProjectNote; project: string; open: boolean; onOpen: () => void }) {
   const first = n.note.split("\n").find((l) => l.trim()) ?? "";
   const answers = n.replies.length;
   return (
@@ -116,7 +117,9 @@ function NoteRow({ note: n, open, onOpen }: { note: ProjectNote; open: boolean; 
       />
       <div className="pointer-events-none relative px-3 py-2.5">
         <div className="flex items-center gap-2 text-[13px]">
-          <span className="min-w-0 truncate font-medium text-soft">{first}</span>
+          <span className="min-w-0 truncate font-medium text-soft">
+            <MentionText text={first} project={n.outside ? undefined : project} />
+          </span>
           {n.unanswered && (
             <span className="shrink-0 rounded border border-accent/40 px-1 text-[10.5px] text-accent" title="Nobody but its author has said anything under it yet">
               unanswered
