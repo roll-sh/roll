@@ -1139,6 +1139,9 @@
         "Authorization": "Basic ZXNtLXJvOkVzbS1wYXNzLTEyMzQh",
         "Content-Type": "application/x-ndjson"
       },
+      "mask": [
+        "total"
+      ],
       "status": 200,
       "response": {
         "responses": [

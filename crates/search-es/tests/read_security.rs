@@ -631,14 +631,14 @@ async fn a_private_tenant_is_its_users_alone() {
     assert_eq!((s, indices), (200, vec![".kibana_3555933_team_1".to_string()]), "{}", v.to_json());
     let (s, v) = as_user("sec", None, "GET", "/.kibana_96737_ann/_doc/config:1", "").await;
     assert_eq!(s, 200, "the security admin: {}", v.to_json());
-    // A deleted user's private index stays closed.
-    let (s, v) = call_as(&c, "DELETE", "/_plugins/_security/api/internalusers/ann", "", None).await;
-    assert_eq!(s, 200, "{}", v.to_json());
-    let (s, v) = as_user("kib", None, "GET", "/.kibana_96737_ann_1/_doc/config:1", "").await;
-    assert_eq!(s, 403, "a deleted user's index: {}", v.to_json());
     // User `crew`'s private tenant would be tenant `crew`'s index: refused both ways.
     let (s, v) = as_user("crew", Some("__user__"), "PUT", "/.kibana/_doc/config:1", doc).await;
     assert_eq!(s, 403, "{}", v.to_json());
     let (s, v) = as_user("ann", Some("crew"), "PUT", "/.kibana/_doc/config:1", doc).await;
     assert_eq!(s, 403, "{}", v.to_json());
+    // A deleted user's private index stays closed.
+    let (s, v) = call_as(&c, "DELETE", "/_plugins/_security/api/internalusers/ann", "", None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = as_user("kib", None, "GET", "/.kibana_96737_ann_1/_doc/config:1", "").await;
+    assert_eq!(s, 403, "a deleted user's index: {}", v.to_json());
 }
