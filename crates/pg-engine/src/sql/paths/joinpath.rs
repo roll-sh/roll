@@ -7743,6 +7743,11 @@ impl Search<'_, '_, '_> {
                             .then(|| joins::hash_table_size(inner.rows, inner.width, &self.g).0),
                         hash_inner: (*method == JoinMethod::Hash).then_some((inner.rows, inner.width)),
                         hash_bucket: *bucket,
+                        hash_carried: if *method == JoinMethod::Hash && !swapped {
+                            (0..rl.len()).filter(|&i| self.needed_above(rl[i], inner.set)).collect()
+                        } else {
+                            Vec::new()
+                        },
                         outer_first: *method == JoinMethod::Hash && outer.startup < inner.total,
                         memoize: match &inner.node {
                             JNode::Memoize {
@@ -7756,6 +7761,7 @@ impl Search<'_, '_, '_> {
                                 binary: *binary,
                                 singlerow: *singlerow,
                                 rescan: *rescan,
+                                tlist: Some((0..rl.len()).filter(|&i| self.needed_above(rl[i], inner.set)).collect()),
                             }),
                             _ => None,
                         },

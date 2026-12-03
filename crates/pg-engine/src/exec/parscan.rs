@@ -546,6 +546,29 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
+        // (The source's next rows straight into an empty `b`: when none of them is passed over
+        // and no displaced row comes before one of them, they are `b`'s as they are. A table's
+        // displaced rows are few (TPC-H part: 84 of 200,000), and every row of every batch
+        // was compared with the next of them and pushed again. Else they are taken one at a
+        // time, below.)
+        if b.is_empty() && self.batch.remaining() == 0 && !self.done {
+            self.inner.fill(b, max)?;
+            let (Some(first), Some(last)) = ((!b.is_empty()).then(|| b.key(0)), b.last_key()) else {
+                self.done = true;
+                return self.fill(b, max);
+            };
+            // (A displaced row the snapshot doesn't see isn't met.)
+            while self.skip.get(self.at.0).is_some_and(|s| s.as_slice() < first) {
+                self.at.0 += 1;
+            }
+            let passed = self.skip.get(self.at.0).is_some_and(|s| s.as_slice() <= last);
+            let put = matches!(self.put.get(self.at.1), Some((_, Some(a), ..)) if a.as_slice() <= last);
+            if !passed && !put {
+                return Ok(());
+            }
+            std::mem::swap(b, &mut self.batch);
+            b.clear();
+        }
         let target = b.len() + max;
         while b.len() < target {
             if self.batch.remaining() == 0 && !self.done {
@@ -1916,6 +1939,41 @@ impl<'c> Reader<'c> {
         Some(Ok(start..start + n))
     }
 
+    /// `next_row` of a reader of column blocks' rows without `Pre` (storage format 5,
+    /// `run_rows_cols`): the row's key, and a row of a column block decoded from its columns
+    /// into `out` (`Decode::row_cols`; None), never made; any other row's bytes.
+    fn next_col_row(&mut self, d: &Decode, out: &mut Row, scratch: &mut Vec<u8>) -> Option<Result<(&[u8], Option<&[u8]>)>> {
+        if self.left == 0 {
+            return None;
+        }
+        let Source::Fill(f) = &mut *self.src else { return None };
+        let l = self.lazy.as_deref_mut()?;
+        if self.batch.remaining() == 0 {
+            Self::credit(&mut self.want, &self.passed, None);
+            self.batch.clear();
+            let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
+            if l.placed() {
+                log_gaps(l, &mut self.want);
+            }
+            if let Err(e) = r {
+                return Some(Err(e));
+            }
+            if self.batch.is_empty() {
+                self.done = true;
+                return None;
+            }
+        }
+        let i = self.batch.pos();
+        Self::credit(&mut self.want, &self.passed, Some(i));
+        self.left -= 1;
+        self.batch.advance();
+        let key = self.batch.key(i);
+        Some(match l.row_of(i) {
+            Some((blk, row)) => d.row_cols(key, blk, row, out, scratch).map(|_| (key, None)),
+            None => Ok((key, Some(self.batch.get(i).1))),
+        })
+    }
+
     fn next_row(&mut self) -> Option<Result<(&[u8], &[u8])>> {
         self.next_row_with(None, &mut 0, &mut false)
     }
@@ -2264,6 +2322,30 @@ fn dense_rows(store: &crate::storage::Store, keys: &[&[u8]], ts: u64, rows: &mut
 }
 
 impl Decode {
+    /// `row_with` (`need`'s columns) of row `row` of column block `blk` (storage format 5),
+    /// decoded from the block's columns (`ColDir::decoded`) into `out`, never made into a row's
+    /// bytes: a column the row was stored without as its `missing` value.
+    fn row_cols(&self, key: &[u8], blk: &crate::storage::sst::Block, row: u32, out: &mut Row, scratch: &mut Vec<u8>) -> Result<()> {
+        let dir = blk.col_dir().expect("a column block");
+        let data = &blk.data()[..];
+        let (ncols, stored) = (self.missing.len(), dir.ncols as usize);
+        let need = self.need.as_deref();
+        out.clear();
+        out.reserve(ncols + 1 + self.extra.len() + super::pipe::spare(&self.stages, 0));
+        for i in 0..ncols {
+            let needed = need.is_none_or(|n| n.get(i).copied().unwrap_or(false));
+            out.push(match (needed, i < stored) {
+                (false, _) => Value::Null,
+                (true, true) => dir.decoded(data, i, row as usize, scratch)?,
+                (true, false) => self.missing[i].clone().unwrap_or(Value::Null),
+            });
+        }
+        if self.with_key {
+            out.push(Value::Bytea(Arc::from(key)));
+        }
+        Ok(())
+    }
+
     pub(super) fn row(&self, key: &[u8], bytes: &[u8]) -> Result<Row> {
         self.row_with(key, bytes, self.need.as_ref())
     }
@@ -2345,6 +2427,9 @@ impl Decode {
     /// give them all; else the row as `row` makes it (the executor's thread evaluates them).
     /// `row` was decoded without the `raw` columns when `need_raw` is set: their distances
     /// come from the stored bytes (an out-of-line value's read through `lazy`'s reader).
+    /// (Inlined in each caller: `run_rows`' code as before format 5's `run_rows_cols` called
+    /// it too, which left it out of line: TPC-H q14 +0.5% with the switch off.)
+    #[inline(always)]
     fn with_extra(&self, key: &[u8], bytes: &[u8], mut row: Row, done: bool, lazy: &LazyBuf) -> Result<Row> {
         let data = match self.need_raw {
             Some(_) => Some(super::scan::row_data(bytes)?),
@@ -2724,6 +2809,87 @@ fn run_job<'d>(
 
 /// `run_job` over any run of rows (an inline scan's slice of a chunk).
 #[allow(clippy::too_many_arguments)]
+/// Rows of column blocks `run_rows_cols` decoded from their columns (tests check it ran).
+pub static COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `run_rows_cols` takes a scan's rows: nothing read from a row's bytes but its
+/// columns (no filter, no bounded sort, not an index-only scan's entries, no distance read
+/// from the stored bytes: values computed over the row, a hash join's build keys, come from
+/// its columns, `Decode::with_extra`).
+fn cols_rows_fit(d: &Decode) -> bool {
+    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+}
+
+/// `run_rows` of a scan of column blocks (storage format 5) without batch kernels (`Pre`), its
+/// rows read as they are (`cols_rows_fit`): a row of a column block decoded from the block's
+/// columns (`Reader::next_col_row`) where `run_rows` would make it whole and decode it again;
+/// the stages, the batches sent and the rows counted as `run_rows` has them.
+#[cold]
+#[inline(never)]
+fn run_rows_cols(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &dyn Fn() -> bool, scratch: &mut super::pipe::Scratch, lazy: &mut LazyBuf) -> bool {
+    let mut batch = Vec::with_capacity(BATCH);
+    let (mut read, mut n, mut err) = (0u32, 0u32, None);
+    let fill_passed = scan.passed();
+    let mask = d.need.as_ref();
+    let mut buf = Vec::new();
+    loop {
+        let mut row = Vec::new();
+        let got = match scan.next_col_row(d, &mut row, &mut buf) {
+            Some(r) => r,
+            None => break,
+        };
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        read += 1 + fill_passed.take() as u32;
+        let made = got.and_then(|(key, bytes)| {
+            let row = match bytes {
+                None => {
+                    COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    row
+                }
+                Some(bytes) => lazy.splice(key, bytes, mask.map(|m| &m[..])).and_then(|b| d.row_with(key, &b, mask))?,
+            };
+            // (`need_raw` unset: the values computed read the row alone, not its bytes.)
+            match d.extra.is_empty() {
+                true => Ok(row),
+                false => d.with_extra(key, &[], row, true, lazy),
+            }
+        });
+        let row = match made {
+            Ok(r) => r,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        };
+        let to_batch: &mut dyn FnMut(super::pipe::Joined, u8) = &mut |r, lvl| batch.push((r.into_row(), lvl, true, std::mem::take(&mut read)));
+        if d.stages.is_empty() {
+            batch.push((row, 0, true, std::mem::take(&mut read)));
+        } else {
+            super::pipe::run_stages(&d.stages, 0, row, scratch, to_batch);
+        }
+        if batch.len() >= BATCH && out.send(Msg::Rows(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))).is_err() {
+            return false;
+        }
+    }
+    if !d.stages.is_empty() {
+        super::pipe::drain(&d.stages, scratch, &mut |r, lvl| batch.push((r.into_row(), lvl, true, std::mem::take(&mut read))));
+    }
+    if !batch.is_empty() && out.send(Msg::Rows(batch)).is_err() {
+        return false;
+    }
+    scan.credit_all();
+    read += fill_passed.take() as u32;
+    scratch.flush(&d.stages);
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(read, 0),
+    });
+    true
+}
+
 fn run_rows<'d>(
     scan: &mut Reader<'_>,
     out: Sender<Msg>,
@@ -2763,6 +2929,10 @@ fn run_rows<'d>(
             true => Pre::new(d, None),
             false => None,
         };
+        // (Rows of column blocks no batch kernel reads, nothing computed over: their own loop.)
+        if pre.is_none() && scan.lazy.is_some() && cols_rows_fit(d) {
+            return run_rows_cols(scan, out, d, stopped, scratch, lazy);
+        }
         let mut dropped = 0u32;
         let mut passed = false;
         let fill_passed = scan.passed();

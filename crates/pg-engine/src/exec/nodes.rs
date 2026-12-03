@@ -84,14 +84,180 @@ pub fn open_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx) -> Re
 /// An Aggregate's input, opened with the columns its groups and aggregates read (as its
 /// node opens it, and as a rescan opens it again when the input can't rescan itself).
 pub(super) fn open_agg_input(input: &Arc<Plan>, groups: &[Expr], aggs: &[crate::sql::plan::AggCall], ctx: &ExecCtx) -> Result<BoxNode> {
-    let need = (|| {
-        let mut ex: Vec<&Expr> = groups.iter().collect();
-        for a in aggs {
-            ex.extend(super::need::agg_exprs(a)?);
+    open_need(input, agg_input_need(groups, aggs), ctx)
+}
+
+/// The columns an Aggregate's groups and aggregates read of its input (None: all).
+fn agg_input_need(groups: &[Expr], aggs: &[crate::sql::plan::AggCall]) -> Option<Vec<bool>> {
+    let mut ex: Vec<&Expr> = groups.iter().collect();
+    for a in aggs {
+        ex.extend(super::need::agg_exprs(a)?);
+    }
+    super::need::of(ex)
+}
+
+/// `node`, the input of the aggregation `agg` (its plan) opened by `open_agg_input` and about
+/// to be read to its end: as a `WholeScan` when it is an index scan under an enclosing row
+/// (a correlated SubPlan's aggregate over an index scan), else as it is.
+pub(super) fn whole_scan(agg: Option<&Plan>, node: BoxNode, ctx: &ExecCtx) -> BoxNode {
+    use crate::sql::plan::Access;
+    let Some(Plan::Agg { input, groups, aggs, .. }) = agg else { return node };
+    let Plan::Scan(s) = &**input else { return node };
+    if !matches!(s.access, Access::Index { .. }) || s.index.is_none() || ctx.outer.borrow().is_empty() || ctx.instrumented() {
+        return node;
+    }
+    Box::new(WholeScan {
+        scan: node,
+        plan: input.clone(),
+        need: agg_input_need(groups, aggs),
+        run: 0,
+        scan_run: 0,
+        lk: None,
+        left: 0,
+        got: Vec::new(),
+        rows: Vec::new(),
+        at: None,
+        started: false,
+        width: s.table.columns.len(),
+    })
+}
+
+/// An aggregate's input that is an index scan under an enclosing row, run again for each
+/// (a correlated SubPlan's: TPC-H q20's sum over lineitem by l_partkey and l_suppkey, 8,332
+/// runs of 7 rows): from its second run on, a plain scan by equality with the enclosing
+/// row's values reads its index entries, its rows and its filter as a nested loop's lookup
+/// reads an outer row's (`Lookup::batch` of one outer row, the enclosing row: the entries
+/// where the last level holds them, the rows by one sorted multi-get, the filter over the
+/// stored values, only the columns read decoded), where the scan node's rescan binds its
+/// ranges, opens its iterators and fetches again. The aggregate reads every row of a run, so
+/// the scan's rows, their order and its counts are the scan node's. The first run is the
+/// scan node's own (its scan is counted as it opens), and so is a run the lookup leaves (a
+/// value a kernel leaves to `eval`, a key with more rows than a batch holds), and every run
+/// of a scan a lookup can't read (`Lookup::new`).
+struct WholeScan {
+    scan: BoxNode,
+    plan: Arc<Plan>,
+    need: Option<Vec<bool>>,
+    /// The runs before this one, and the run `scan` was opened or last rescanned for.
+    run: u64,
+    scan_run: u64,
+    /// The lookup and its scratch, made at the second run (None inside: not a scan a lookup
+    /// reads), and the runs it left to `scan` one after another (after a few: every run).
+    lk: Option<Option<Box<(super::lookup::Lookup, super::lookup::LookupScratch)>>>,
+    left: u32,
+    got: Vec<super::lookup::Got>,
+    /// This run's rows (the table's columns a row) and the next one's place (None: the run
+    /// is `scan`'s).
+    rows: Vec<Value>,
+    at: Option<usize>,
+    started: bool,
+    width: usize,
+}
+
+impl WholeScan {
+    /// The lookup for the scan under the enclosing row as it is now: that row's values are
+    /// the lookup's outer row (`Outer(1, k)`: its column `k`).
+    fn lookup(&self, ctx: &ExecCtx) -> Result<Option<Box<(super::lookup::Lookup, super::lookup::LookupScratch)>>> {
+        let Plan::Scan(s) = &*self.plan else { return Ok(None) };
+        let Some(frame) = ctx.outer.borrow().last().cloned() else { return Ok(None) };
+        let nleft = frame.len();
+        // (Each value's type, as the scan's conditions read it.)
+        let mut types: Vec<Option<crate::types::DataType>> = vec![None; nleft];
+        let mut note = |e: &Expr| {
+            e.walk(&mut |x| {
+                if let Expr::Outer(1, k, t) = x
+                    && let Some(slot) = types.get_mut(*k)
+                {
+                    *slot = Some(t.clone());
+                }
+            })
+        };
+        if let Some((_, b)) = &s.index {
+            b.eq.iter().for_each(&mut note);
         }
-        super::need::of(ex)
-    })();
-    open_need(input, need, ctx)
+        s.filter.iter().for_each(&mut note);
+        let params: Vec<Expr> =
+            types.into_iter().enumerate().map(|(k, t)| Expr::Col(k, t.unwrap_or(crate::types::DataType::Text))).collect();
+        let keep = self.need.as_ref().map(|n| {
+            let mut k = vec![false; nleft];
+            k.extend(n.iter().copied());
+            k.resize(nleft + self.width, false);
+            k.into_boxed_slice()
+        });
+        let lk = super::lookup::Lookup::new(JoinKind::Inner, &self.plan, &params, None, nleft, self.width, keep, ctx)?;
+        Ok(lk.filter(|l| l.batches()).map(|l| {
+            let mut sc = super::lookup::LookupScratch::default();
+            sc.bound(AHEAD_ENTRIES);
+            super::lookup::note_serial();
+            Box::new((l, sc))
+        }))
+    }
+
+    /// This run's rows read by the lookup into `rows` (false: the run is `scan`'s).
+    fn looked_up(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        use super::lookup::Got;
+        if self.lk.is_none() {
+            self.lk = Some(self.lookup(ctx)?);
+        }
+        let Some(Some(b)) = &mut self.lk else { return Ok(false) };
+        let (lk, sc) = &mut **b;
+        let Some(frame) = ctx.outer.borrow().last().cloned() else { return Ok(false) };
+        lk.batch(std::slice::from_ref(&*frame), &mut self.got, &mut self.rows, sc, None);
+        if matches!(self.got.first(), Some(Got::Rows(..))) {
+            lk.take_counts(sc);
+            lk.flush(ctx);
+            self.left = 0;
+            return Ok(true);
+        }
+        lk.drop_counts(sc);
+        super::pipe::truncate_row(&mut self.rows, 0);
+        // (Left run after run: a scan the lookup can't decide.)
+        self.left += 1;
+        if self.left >= 8 {
+            self.lk = Some(None);
+        }
+        Ok(false)
+    }
+}
+
+impl Node for WholeScan {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if !self.started {
+            self.started = true;
+            self.at = None;
+            if self.run > 0 && self.looked_up(ctx)? {
+                self.at = Some(0);
+            } else if self.scan_run != self.run {
+                if !self.scan.rescan(ctx)? {
+                    self.scan = open_need(&self.plan, self.need.clone(), ctx)?;
+                }
+                self.scan_run = self.run;
+            }
+        }
+        match self.at {
+            None => self.scan.next(ctx),
+            Some(at) if at >= self.rows.len() => Ok(None),
+            Some(at) => {
+                self.at = Some(at + self.width);
+                Ok(Some(self.rows[at..at + self.width].iter_mut().map(|v| std::mem::replace(v, Value::Null)).collect()))
+            }
+        }
+    }
+
+    /// (Read again under the enclosing row pushed now: what `next` reads first.)
+    fn rescan(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+        self.run += 1;
+        self.started = false;
+        Ok(true)
+    }
+
+    fn can_rescan(&self) -> bool {
+        true
+    }
+
+    fn read_whole(&mut self, ctx: &ExecCtx) {
+        self.scan.read_whole(ctx);
+    }
 }
 
 /// An UPDATE's node: a postgres_fdw statement sent whole, or ModifyTable's. (Out of
@@ -679,6 +845,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                         key: Arc::as_ptr(plan) as usize + 1,
                         cache: HashMap::default(),
                         binary: m.binary,
+                        tlist: m.tlist.clone(),
                         lru: Default::default(),
                         stamp: 0,
                         mem: 0,
@@ -3570,6 +3737,9 @@ struct IncrSortNode {
     batch: std::vec::IntoIter<(Vec<Value>, Row)>,
     /// A prefix group past work_mem sorted as tuplesort sorts it then (`IncrSpill`).
     spill: Option<Box<IncrSpill>>,
+    /// Its tuples' column types and the columns they have (None: all), to count the sorts'
+    /// memory under EXPLAIN ANALYZE (`pgsort::IncrMem`); None: a sort nothing shows.
+    tup: Option<(Vec<crate::types::DataType>, Option<Vec<bool>>)>,
 }
 
 /// An Incremental Sort's prefix groups past work_mem (not with a bound): a group is counted
@@ -3654,7 +3824,16 @@ impl IncrSortNode {
         let mut cf = super::pgsort::Cmp::new(&mut full);
         let mut cs = super::pgsort::Cmp::new(&mut suffix);
         let mut stats = super::pgsort::IncrStats::default();
-        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats);
+        // (Under EXPLAIN ANALYZE: each sort's memory, from its tuples' lengths.)
+        let tup = self.tup.as_ref().filter(|_| ctx.instrumented());
+        let len = tup.map(|(types, mask)| {
+            move |t: &(Vec<Value>, Row)| super::workmem::minimal_tuple_len_of(&t.1, types, mask.as_deref(), ctx)
+        });
+        if len.is_some() {
+            self.sorter.mem.allowed = super::workmem::work_mem(ctx);
+        }
+        let len = len.as_ref().map(|f| f as &dyn Fn(&(Vec<Value>, Row)) -> i64);
+        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len);
         if let Some(e) = read_err.or(err).or(cf.err).or(cs.err) {
             return Err(e);
         }
@@ -3672,6 +3851,8 @@ impl IncrSortNode {
                 st.incr.methods[g] |= stats.methods[g];
                 st.incr.kept_total[g] += stats.kept_total[g];
                 st.incr.kept_max[g] = st.incr.kept_max[g].max(stats.kept_max[g]);
+                st.incr.mem_total[g] += stats.mem_total[g];
+                st.incr.mem_max[g] = st.incr.mem_max[g].max(stats.mem_max[g]);
             }
         });
         if batch.is_none()
@@ -4020,6 +4201,7 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         sorter: super::pgsort::IncrSort::new(None),
         batch: Vec::new().into_iter(),
         spill: None,
+        tup: None,
     })
 }
 
@@ -4031,6 +4213,8 @@ impl SortNode {
             return Box::new(self);
         }
         let mut sorter = super::pgsort::IncrSort::new(self.bound);
+        sorter.mem.aset = self.bound.is_some();
+        let tup = Some((self.types.clone(), self.mask.clone()));
         let spill = self.bound.is_none().then(|| {
             sorter.check_first = IncrSpill::FIRST;
             Box::new(IncrSpill {
@@ -4052,6 +4236,7 @@ impl SortNode {
             sorter,
             batch: Vec::new().into_iter(),
             spill,
+            tup,
         })
     }
 
@@ -5790,6 +5975,8 @@ struct Memoize {
     cache: HashMap<Vec<Value>, (Rc<Vec<Row>>, u64, u64)>,
     /// Cache Mode: binary: keys equal only bit for bit (-0.0 isn't 0.0).
     binary: bool,
+    /// The cached tuples' columns (`plan::Memo::tlist`; None: the whole row).
+    tlist: Option<Vec<usize>>,
     /// The entries by last use (oldest first), the bytes they take and hash_mem's limit:
     /// past it the least recently used go (cache_reduce_memory).
     lru: std::collections::BTreeMap<u64, Vec<Value>>,
@@ -5899,6 +6086,11 @@ struct Ahead {
     /// left so one after another (after a few: the rest of the join).
     serial: bool,
     left: u32,
+    /// An outer row at a time (`Lookup::rows`): a unique key of a small table, whose rows the
+    /// lookup keeps by key (`Lookup::batches` false: a batch's sorts and searches would cost
+    /// more than they save; TPC-H q02's SubPlan looks up 4 suppliers and their nations a
+    /// run, 1,309 runs).
+    rowwise: bool,
 }
 
 /// Whether running `p` shows in nothing but its rows, its errors and its scans' counts
@@ -6245,6 +6437,8 @@ impl NestLoopNode {
         let (rows, node) = ctx.temp_cleanup.run(|| {
             ctx.statement(|| {
                 let mut n = open_need(&self.right_plan, need, ctx)?;
+                // (Collected: read to its end.)
+                n.read_whole(ctx);
                 let mut out = Vec::new();
                 while let Some(r) = n.next(ctx)? {
                     out.push(r);
@@ -6310,7 +6504,13 @@ impl NestLoopNode {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
                 let mut bytes = (24 + 24 + minimal_len(&k, ctx)) as u64;
                 for r in rows.iter() {
-                    bytes += (16 + minimal_len(r, ctx)) as u64;
+                    bytes += 16 + match &m.tlist {
+                        Some(t) => {
+                            let vals: Vec<Value> = t.iter().filter_map(|&c| r.get(c).cloned()).collect();
+                            minimal_len(&vals, ctx)
+                        }
+                        None => minimal_len(r, ctx),
+                    } as u64;
                 }
                 // (Over the limit: the least recently used entries go first.)
                 m.mem += bytes;
@@ -6394,6 +6594,7 @@ impl NestLoopNode {
         ctx.temp_cleanup.run(|| {
             ctx.statement(|| {
                 let mut node = open_need(&plan, need.clone(), ctx)?;
+                node.read_whole(ctx);
                 let types = crate::sql::paths::analyzejoins::col_types(&plan);
                 let allowed = super::workmem::work_mem(ctx);
                 // (One row's tuple in every `SAMPLE`, times `SAMPLE`; near work_mem the store
@@ -6466,11 +6667,12 @@ impl NestLoopNode {
         )?;
         // (The inner rows a batch's values hold: the scan's own columns.)
         let table_wide = matches!(&*self.right_plan, Plan::Scan(s) if s.table.columns.len() == self.nright);
-        if let Some(lk) = lk.filter(|l| l.batches() && table_wide) {
+        if let Some(lk) = lk.filter(|_| table_wide) {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
             super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
+                rowwise: !lk.batches(),
                 lk: Box::new(lk),
                 sc,
                 ls: Vec::new(),
@@ -6561,7 +6763,15 @@ impl NestLoopNode {
             if a.ls.is_empty() {
                 return Ok(AheadStep::Outer(None));
             }
-            a.lk.batch(&a.ls, &mut a.got, &mut a.rows, &mut a.sc, None);
+            if a.rowwise {
+                a.got.clear();
+                a.got.push(match a.lk.rows(&a.ls[0], &mut a.rows, &mut a.sc) {
+                    true => Got::Rows(0, a.rows.len() as u32),
+                    false => Got::Left,
+                });
+            } else {
+                a.lk.batch(&a.ls, &mut a.got, &mut a.rows, &mut a.sc, None);
+            }
             if a.got.iter().any(|g| matches!(g, Got::Left)) {
                 a.lk.drop_counts(&mut a.sc);
                 super::pipe::truncate_row(&mut a.rows, 0);
@@ -6573,7 +6783,7 @@ impl NestLoopNode {
             // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
             // this one's.)
             let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
-            a.size = (AHEAD_ROWS / per).clamp(1, AHEAD_MAX);
+            a.size = if a.rowwise { 1 } else { (AHEAD_ROWS / per).clamp(1, AHEAD_MAX) };
             a.lk.take_counts(&mut a.sc);
             a.lk.flush(ctx);
         }
@@ -7048,6 +7258,8 @@ struct HashJoinNode {
     /// condition: they come first in the Hash's tuple (the relation's reltarget lists the
     /// target list's columns before the join clauses').
     above: Option<Box<[bool]>>,
+    /// The inner columns the Hash's target list has beside those (`JoinMeta::hash_carried`).
+    carried: Vec<usize>,
     left_plan: Arc<Plan>,
     batching: Option<Box<Batching>>,
 }
@@ -7210,6 +7422,7 @@ impl HashJoinNode {
         HashJoinNode {
             keep: join_keep(need, cond.as_ref(), nleft + nright),
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
+            carried: meta.hash_carried.clone(),
             lnorm,
             rnorm,
             level: super::pipe::ALL,
@@ -7347,6 +7560,12 @@ impl HashJoinNode {
         inner.resize(self.nright.max(inner.len()), false);
         if !self.rkeys.iter().all(|e| super::need::mark(e, &mut inner)) {
             return None;
+        }
+        // (The Hash's target list has them too: `JoinMeta::hash_carried`.)
+        for &c in &self.carried {
+            if let Some(x) = inner.get_mut(c) {
+                *x = true;
+            }
         }
         Some(inner)
     }

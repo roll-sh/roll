@@ -6330,9 +6330,247 @@ struct BulkDelete {
     none: Vec<bool>,
     /// The TOAST relation is locked (`sizing::deleted_rows`).
     toast_locked: std::cell::Cell<bool>,
+    /// How much a tuple of the table may be past its stored row's bytes, when its column types
+    /// bound that (`toast_gone`).
+    slack: Option<usize>,
     /// The batch: each row's key and stored bytes, one after the other, and where each ends.
     buf: Vec<u8>,
     ends: Vec<(u32, u32)>,
+    /// Its deletions so far.
+    dels: BulkDels,
+}
+
+/// A bulk DELETE's deletions of one keyspace (its table's rows, or one index's entries): the
+/// keys one after the other, and where each ends.
+#[derive(Default)]
+struct Dels {
+    buf: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl Dels {
+    fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&e| {
+            let k = &self.buf[start..e as usize];
+            start = e as usize;
+            k
+        })
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.ends.clear();
+    }
+}
+
+/// One index's entries a bulk DELETE deletes (`BulkDels`).
+struct IxDels {
+    bix: BoundIndex,
+    /// Its keys are integer columns: made from a stored row's values in place (`BulkDels::
+    /// ints`), each column's place in `BulkDels::read` with its direction and NULLs' place.
+    ints: Option<Vec<(usize, bool, bool)>>,
+    dels: Dels,
+}
+
+/// A bulk DELETE's deletions of its rows and their index entries, kept apart by keyspace
+/// until they go in (`put`): the rows' keys in the order the scan read them (the table's
+/// key order: not sorted again), each index's sorted by itself, all of them then one sorted
+/// list (`Txn::put_sorted_deletes`), where the transaction's list of deferred deletes took a
+/// copy of each and sorted them all together. An index whose keys are integer columns has
+/// its entries' keys made from the stored row's bytes, without decoding the row.
+struct BulkDels {
+    rows: Dels,
+    /// The table's indexes that store entries, by their ids (their keys' order).
+    ixs: Vec<IxDels>,
+    /// The columns the integer keys read, in order, and their values in the row at hand.
+    read: Vec<usize>,
+    vals: Vec<i64>,
+    /// Their size as `Txn::defer_entry_delete` counts it.
+    bytes: usize,
+}
+
+impl BulkDels {
+    fn of(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> BulkDels {
+        let mut ixs: Vec<IxDels> = Vec::new();
+        let mut read: Vec<usize> = Vec::new();
+        for bix in indexes {
+            // (`delete_index_entries`' indexes.)
+            if !super::scan::stores_entries(bix)
+                || (!crate::ext::index_am::builtin_method(&bix.index.method)
+                    && crate::ext::index_am::routine_by_name(&ctx.catalog(), &bix.index.method).is_some())
+            {
+                continue;
+            }
+            let int_col = |k: &Expr| match k {
+                Expr::Col(i, _) if matches!(t.columns.get(*i).map(|c| &c.ty), Some(DataType::Int2 | DataType::Int4 | DataType::Int8)) => Some(*i),
+                _ => None,
+            };
+            let ints = (bix.predicate.is_none()
+                && bix.keys.len() == bix.index.columns.len()
+                && bix.colls.iter().all(Option::is_none)
+                && bix.index.columns.iter().all(|c| c.opclass < crate::catalog::FIRST_USER_OID)
+                && bix.keys.iter().all(|k| int_col(k).is_some()))
+            .then(|| bix.keys.iter().filter_map(int_col).collect::<Vec<usize>>());
+            if let Some(cols) = &ints {
+                read.extend(cols);
+            }
+            ixs.push(IxDels {
+                bix: bix.clone(),
+                ints: ints.map(|cols| cols.into_iter().zip(&bix.index.columns).map(|(c, ic)| (c, ic.desc, ic.nulls_first)).collect()),
+                dels: Dels::default(),
+            });
+        }
+        read.sort_unstable();
+        read.dedup();
+        for ix in &mut ixs {
+            for c in ix.ints.iter_mut().flatten() {
+                c.0 = read.binary_search(&c.0).expect("a column read");
+            }
+        }
+        ixs.sort_by_key(|ix| ix.bix.index.id);
+        BulkDels {
+            rows: Dels::default(),
+            ixs,
+            vals: vec![0; read.len()],
+            read,
+            bytes: 0,
+        }
+    }
+
+    /// The integer columns `read` of stored row `bytes` into `vals`: false when one isn't an
+    /// integer there (a NULL, a numeric of a column whose type changed, a column added since).
+    fn ints(&mut self, bytes: &[u8]) -> Result<bool> {
+        if self.read.is_empty() {
+            return Ok(true);
+        }
+        let data = super::scan::row_data(bytes)?;
+        let mut pos = 0;
+        let n = crate::storage::sst::get_varint(data, &mut pos)? as usize;
+        let mut col = 0;
+        for (j, &c) in self.read.iter().enumerate() {
+            if c >= n {
+                return Ok(false);
+            }
+            while col < c {
+                crate::storage::cols::skip(data, &mut pos)?;
+                col += 1;
+            }
+            match super::kernel::stored_int(data, pos) {
+                Some(Some(v)) => self.vals[j] = v,
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Row `key` and its index entries deleted: its stored bytes `bytes`, or its values `old`
+    /// (`need`'s columns decoded, made when an index needs them).
+    fn delete(&mut self, t: &Table, key: &[u8], bytes: &[u8], need: &[bool], old: Option<&[Value]>, ctx: &ExecCtx) -> Result<()> {
+        if old.is_none() {
+            self.rows.buf.extend_from_slice(key);
+            self.rows.ends.push(self.rows.buf.len() as u32);
+            self.bytes += key.len() + 32;
+        }
+        let ints = old.is_none() && self.ints(bytes)?;
+        let mut decoded: Option<Vec<Value>> = None;
+        for ix in &mut self.ixs {
+            let start = ix.dels.buf.len();
+            let out = &mut ix.dels.buf;
+            let put = match (&ix.ints, ints) {
+                (Some(cols), true) => {
+                    crate::storage::keys::put_u32(out, t.oid);
+                    crate::storage::keys::put_u32(out, ix.bix.index.id);
+                    for &(j, desc, nulls_first) in cols {
+                        crate::storage::keys::encode_index_value(out, &Value::Int8(self.vals[j]), desc, nulls_first, None);
+                    }
+                    out.extend_from_slice(&key[8..]);
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut k = Vec::new();
+                        put_entry_key(&mut k, t, &ix.bix, &super::scan::decode_table_row_need(t, bytes, need)?, key, ctx)?;
+                        assert_eq!(&out[start..], &k[..], "an index entry's key made from the stored row");
+                    }
+                    true
+                }
+                _ => {
+                    let row = match old {
+                        Some(row) => row,
+                        None => decoded.get_or_insert(super::scan::decode_table_row_need(t, bytes, need)?),
+                    };
+                    put_entry_key(out, t, &ix.bix, row, key, ctx)?
+                }
+            };
+            if put {
+                ix.dels.ends.push(out.len() as u32);
+                self.bytes += out.len() - start + 32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Its deletions go in, as the transaction's deferred deletes would (`Txn::
+    /// put_sorted_deletes`).
+    fn put(&mut self, ctx: &ExecCtx) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let mut keys: Vec<&[u8]> = Vec::with_capacity(self.rows.ends.len() + self.ixs.iter().map(|ix| ix.dels.ends.len()).sum::<usize>());
+        keys.extend(self.rows.keys());
+        // (Rows a table too small to be read in key order gave in heap order: `next_heap_ordered`.)
+        if !keys.is_sorted() {
+            crate::txn::sort_by_key_after(&mut keys, 8, |k| k);
+        }
+        for ix in &self.ixs {
+            let mut ks: Vec<&[u8]> = ix.dels.keys().collect();
+            // (An index in the table's key order, one on a column the rows were loaded in.)
+            if !ks.is_sorted() {
+                crate::txn::sort_by_key_after(&mut ks, 8, |k| k);
+            }
+            keys.extend(ks);
+        }
+        let r = ctx.txn.borrow_mut().put_sorted_deletes(keys, self.bytes);
+        self.rows.clear();
+        for ix in &mut self.ixs {
+            ix.dels.clear();
+        }
+        self.bytes = 0;
+        r
+    }
+}
+
+/// Index `bix`'s entry key for row `row` (stored under `dkey`), as `delete_index_entries`
+/// deletes it, appended to `out`: false when the row has none there (its predicate).
+fn put_entry_key(out: &mut Vec<u8>, t: &Table, bix: &BoundIndex, row: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<bool> {
+    if bix.keys.iter().all(|k| matches!(k, Expr::Col(i, _) if *i < row.len()))
+        && bix.index.columns.iter().all(|c| c.opclass < crate::catalog::FIRST_USER_OID)
+    {
+        if let Some(p) = &bix.predicate
+            && !eval_bool(p, row, ctx)?
+        {
+            return Ok(false);
+        }
+        let vals = bix.keys.iter().map(|k| match k {
+            Expr::Col(i, _) => &row[*i],
+            _ => unreachable!(),
+        });
+        super::scan::index_entry_key_of(out, t, &bix.index, vals, dkey, &bix.colls);
+        return Ok(true);
+    }
+    match index_values(bix, row, ctx)? {
+        Some(vals) => {
+            out.extend_from_slice(&index_entry_key(t, &bix.index, &vals, dkey, &bix.colls));
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// `BulkDelete::row` of its batch `buf`, `ends`.
+fn row_at<'a>(buf: &'a [u8], ends: &[(u32, u32)], i: usize) -> (&'a [u8], &'a [u8]) {
+    let start = if i == 0 { 0 } else { ends[i - 1].1 as usize };
+    let (k, e) = ends[i];
+    (&buf[start..k as usize], &buf[k as usize..e as usize])
 }
 
 /// The rows a bulk DELETE's batch takes.
@@ -6372,13 +6610,35 @@ impl BulkDelete {
                 }
             }
         }
+        // (Types whose tuple's bytes a stored row's bound, each at most 16 more: a fixed size of
+        // up to 8 bytes and its alignment, or a string's 4-byte length and alignment over its
+        // stored tag and length.)
+        let bounded = t.columns.iter().all(|c| {
+            matches!(
+                c.ty,
+                DataType::Bool
+                    | DataType::Int2
+                    | DataType::Int4
+                    | DataType::Int8
+                    | DataType::Float4
+                    | DataType::Float8
+                    | DataType::Date
+                    | DataType::Timestamp(_)
+                    | DataType::Timestamptz(_)
+                    | DataType::Text
+                    | DataType::Varchar(_)
+            )
+        });
+        let n = t.columns.len();
         Some(BulkDelete {
             need,
+            slack: bounded.then_some(32 + n.div_ceil(8) + 16 * n),
             types: t.columns.iter().map(|c| c.ty.clone()).collect(),
             none: vec![false; t.columns.len()],
             toast_locked: std::cell::Cell::new(false),
             buf: Vec::new(),
             ends: Vec::with_capacity(BULK_DELETE_BATCH),
+            dels: BulkDels::of(t, &plan.indexes, ctx),
         })
     }
 
@@ -6391,9 +6651,7 @@ impl BulkDelete {
 
     /// Row `i`'s key and stored bytes.
     fn row(&self, i: usize) -> (&[u8], &[u8]) {
-        let start = if i == 0 { 0 } else { self.ends[i - 1].1 as usize };
-        let (k, e) = self.ends[i];
-        (&self.buf[start..k as usize], &self.buf[k as usize..e as usize])
+        row_at(&self.buf, &self.ends, i)
     }
 
     fn clear(&mut self) {
@@ -6405,6 +6663,19 @@ impl BulkDelete {
     /// sized from its stored bytes where they size it: under the threshold, none did).
     fn toast_gone(&self, t: &Table, bytes: &[u8], ctx: &ExecCtx) -> Result<bool> {
         let data = super::scan::row_data(bytes)?;
+        // (A row with every value in line and every column stored, its tuple under the
+        // threshold by its bytes alone: not sized value by value.)
+        if let Some(slack) = self.slack
+            && bytes.len() + slack <= super::sizing::TOAST_THRESHOLD
+            && !crate::storage::toast::has_external(bytes)
+            && crate::storage::sst::get_varint(data, &mut 0).is_ok_and(|n| n as usize >= self.types.len())
+        {
+            debug_assert!(
+                crate::storage::row::stored_tuple_len_with(data, &self.types, &self.none, |_, _, _| true)
+                    .is_none_or(|len| len <= bytes.len() + self.slack.unwrap_or(0))
+            );
+            return Ok(false);
+        }
         // (`toast::encode` keeps a value whose encoding is under 128 bytes in line.)
         let fits = |_: usize, _: u8, bytes: usize| bytes < 128;
         if crate::storage::row::stored_tuple_len_with(data, &self.types, &self.none, fits)
@@ -6618,6 +6889,7 @@ impl DeleteNode {
         match r? {
             Some(()) => {
                 self.delete_batch(&mut bulk, &rewriting, ctx)?;
+                bulk.dels.put(ctx)?;
                 if let Some(w) = rewriting.into_inner() {
                     self.rewrite = w.finish();
                 }
@@ -6714,8 +6986,9 @@ impl DeleteNode {
         // once the batch's rows are locked.)
         let logged = crate::repl::log::logs_delete(&t, ctx);
         let mut next_newer = newer.iter().peekable();
+        let BulkDelete { buf, ends, dels, need, .. } = &mut *bulk;
         for (j, &i) in gone.iter().enumerate() {
-            let (key, bytes) = bulk.row(i);
+            let (key, bytes) = row_at(buf, ends, i);
             let fresh = match next_newer.peek() {
                 Some((at, fresh)) if *at == j => {
                     next_newer.next();
@@ -6723,26 +6996,20 @@ impl DeleteNode {
                 }
                 _ => None,
             };
-            let decoded;
-            let old: &[Value] = match fresh {
-                Some(f) => f,
-                None => {
-                    decoded = super::scan::decode_table_row_need(&t, bytes, &bulk.need)?;
-                    &decoded
-                }
-            };
             // (A row as stored has nothing out of line; a newer version may.)
-            match fresh {
-                Some(f) => super::toast::delete_row(key.to_vec(), Some(f), &mut ctx.txn.borrow_mut(), true)?,
-                None => ctx.txn.borrow_mut().defer_entry_delete_with(|k| k.extend_from_slice(key))?,
+            if let Some(f) = fresh {
+                super::toast::delete_row(key.to_vec(), Some(f), &mut ctx.txn.borrow_mut(), true)?;
             }
+            dels.delete(&t, key, bytes, need, fresh.map(|f| &f[..]), ctx)?;
             if logged {
                 match fresh {
                     Some(f) => crate::repl::log::delete(&t, f, ctx)?,
                     None => crate::repl::log::delete(&t, &decode_table_row(&t, bytes)?, ctx)?,
                 }
             }
-            delete_index_entries(&t, indexes, old, key, true, ctx)?;
+        }
+        if dels.bytes >= ctx.txn.borrow().entry_deletes_run_bytes() {
+            dels.put(ctx)?;
         }
         match self.uncounted.iter_mut().find(|u| u.0 == t.oid) {
             Some(u) => u.1 += gone.len() as i64,

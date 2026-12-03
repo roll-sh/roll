@@ -487,6 +487,7 @@ fn probe_keys_read_from_an_index_inner() {
     // columns, `Scan::pass_keys`): the same rows, and every row counted as read still.
     s.query("VACUUM bigk").unwrap();
     let blocks = || pg_engine::exec::parscan::KEYED_BLOCK_PASSED.load(Relaxed);
+    let col_rows = || pg_engine::exec::parscan::COL_ROWS.load(Relaxed);
     let (b0, st0) = (blocks(), keyed_stats(&mut s));
     s.query("SET max_parallel_workers_per_gather = 0").unwrap();
     let serial2 = run(&mut s);
@@ -499,6 +500,18 @@ fn probe_keys_read_from_an_index_inner() {
     }
     let (z, a, b) = (n(&st0), n(&st1), n(&st2));
     assert_eq!((b[0] - a[0], b[1] - a[1]), (a[0] - z[0], a[1] - z[1]), "after VACUUM: {st0} {st1} {st2}");
+    // A scan no batch kernel reads, its rows sent on as they are (a hash join's build side, as
+    // TPC-H q14's part): in a store writing column blocks, each decoded from the blocks'
+    // columns (`run_rows_cols`), never made.
+    const BUILT: &str = "SELECT count(*), sum(a.id::bigint), sum(b.u::bigint), max(b.s) FROM bigk a JOIN bigk b ON a.id = b.id";
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let serial_built = out(&mut s, BUILT);
+    s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+    let c1 = col_rows();
+    assert_eq!(out(&mut s, BUILT), serial_built, "{BUILT}");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(col_rows() > c1 + 400_000, "rows decoded from the blocks' columns: {}", col_rows() - c1);
+    }
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(blocks() > b0 + 3 * 300_000, "rows passed over by key columns: {}", blocks() - b0);
     }

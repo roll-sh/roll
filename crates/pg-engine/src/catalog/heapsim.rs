@@ -1026,6 +1026,10 @@ impl Drop for HintsHandle {
     }
 }
 
+/// A heap's rows that inserts alone put out of key order (`sizing::displaced_inserts`): each
+/// one's key, its place in heap order and the key of the run row after it there.
+pub type Displaced = Vec<(Vec<u8>, u64, Option<Vec<u8>>)>;
+
 #[derive(Debug, Default)]
 pub struct Heap {
     pages: Vec<Page>,
@@ -1074,6 +1078,11 @@ pub struct Heap {
     left: std::collections::VecDeque<u32>,
     /// Versions written and rows deleted or rekeyed so far (`writes`).
     writes: u64,
+    /// `sizing::displaced_inserts`' answer for the heap as it was (`displaced_sig`), kept
+    /// for the scans after: each sequential scan of a table whose rows a COPY put out of key
+    /// order listed every key in heap order and found the longest rising run again (TPC-H
+    /// part's 200,000 keys, a scan of q02, q14, q16, q17, q19 and q20 each).
+    displaced: parking_lot::Mutex<Option<([u64; 6], Option<std::sync::Arc<Displaced>>)>>,
 }
 
 impl Heap {
@@ -1534,6 +1543,26 @@ impl Heap {
         }
         out.sort_unstable_by_key(|x| x.0);
         out
+    }
+
+    /// What `inserted_in_heap_order` reads of the heap, as numbers: while they hold, it gives
+    /// the same keys in the same order (a version written, a row deleted or rekeyed moves
+    /// `writes`; a version removed, `versions`; pages cut off, their count).
+    fn displaced_sig(&self) -> [u64; 6] {
+        let k = &self.keys;
+        [self.writes, self.versions as u64, k.len() as u64, k.rows() as u64, self.pending.len() as u64, self.pages.len() as u64]
+    }
+
+    /// The displaced rows kept by `keep_displaced` for the heap as it is now (None: none
+    /// kept; None inside: the model can't name them).
+    pub fn displaced_kept(&self) -> Option<Option<std::sync::Arc<Displaced>>> {
+        let sig = self.displaced_sig();
+        self.displaced.lock().as_ref().filter(|(s, _)| *s == sig).map(|(_, d)| d.clone())
+    }
+
+    /// `displaced_kept`'s answer from now on, while the heap stays as it is.
+    pub fn keep_displaced(&self, d: Option<std::sync::Arc<Displaced>>) {
+        *self.displaced.lock() = Some((self.displaced_sig(), d));
     }
 
     /// Every row's key in heap (TID) order, when each row has one version: nothing updated,
@@ -3206,6 +3235,34 @@ mod tests {
             h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
             assert_visible_count(&h, 3);
         }
+    }
+
+    /// The displaced rows kept for a heap (`keep_displaced`) are its answer while nothing
+    /// `inserted_in_heap_order` reads has changed: gone with a row inserted, a row deleted,
+    /// and again once VACUUM has removed the deleted row's version.
+    #[test]
+    fn kept_displaced_rows_go_with_a_change() {
+        let xids = Xids::new(10, |_| {});
+        let mut h = Heap::new(100);
+        let mut mode = InsertMode::single();
+        for k in [b"a", b"b", b"c"] {
+            h.insert(k, 100, 0, 0, &mut mode);
+        }
+        assert!(h.displaced_kept().is_none());
+        let rows = std::sync::Arc::new(vec![(b"b".to_vec(), 1u64, Some(b"c".to_vec()))]);
+        h.keep_displaced(Some(rows.clone()));
+        assert_eq!(h.displaced_kept(), Some(Some(rows.clone())));
+        h.insert(b"d", 100, 0, 0, &mut mode);
+        assert!(h.displaced_kept().is_none(), "after an insert");
+        h.keep_displaced(None);
+        assert_eq!(h.displaced_kept(), Some(None));
+        let xid = xids.assign();
+        h.delete(b"b", xid, &Vis::new(&xids));
+        assert!(h.displaced_kept().is_none(), "after a delete");
+        h.keep_displaced(None);
+        xids.finish(xid, true);
+        h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
+        assert!(h.displaced_kept().is_none(), "after VACUUM");
     }
 
     /// Rows updated HOT again and again on one page, pruned between: each row's chain root
