@@ -1625,7 +1625,7 @@ async fn restore_in_place_keeps_the_endpoint() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     drop(c);
 
-    let backup = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good)).await.unwrap();
+    let backup = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good), None).await.unwrap();
     assert!(backup.name.starts_with("main_old_"), "backup branch {}", backup.name);
     // The point has no such role: made again, same password, owning the table.
     let a = h.connect_as(&role.id, role.app_password.as_deref().unwrap(), &db.ep.id).await.expect("the owner role logs in after a restore to before it was made");
@@ -1651,11 +1651,17 @@ async fn restore_in_place_keeps_the_endpoint() {
     c.batch_execute("TRUNCATE t").await.unwrap();
     flush(&h, &c, &db.branch.id).await;
     drop(c);
-    let target = Target::Lsn { timeline: Some(2), lsn: after_insert };
-    h.control.restore_branch(&db.project.id, &db.branch.id, target).await.unwrap();
+    // Its backup named by the caller (roll apps' rollback with its data), and asked again with the
+    // same name (a lost answer): the same backup, holding the branch from before the first try.
+    let target = || Target::Lsn { timeline: Some(2), lsn: after_insert };
+    let kept = h.control.restore_branch(&db.project.id, &db.branch.id, target(), Some("before-retry")).await.unwrap();
+    let again = h.control.restore_branch(&db.project.id, &db.branch.id, target(), Some("before-retry")).await.unwrap();
+    assert_eq!((kept.name.as_str(), &again.id), ("before-retry", &kept.id));
     let c = h.connect(&db, &db.ep.id).await;
     assert_eq!(count(&c, "SELECT count(*) FROM t").await, 301);
-    assert_eq!(timeline(&c).await, 3);
+    assert_eq!(timeline(&c).await, 4);
+    let b = h.connect(&db, &h.primary(&kept).id).await;
+    assert_eq!(count(&b, "SELECT count(*) FROM t").await, 0, "the backup holds the truncated branch");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

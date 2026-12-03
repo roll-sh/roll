@@ -1087,6 +1087,17 @@ pub enum AppsCmd {
         /// Put a build live that never was (one held at ready) during a deploy freeze.
         #[arg(long = "override")]
         override_freeze: bool,
+        /// Also rewind the linked roll Postgres and Redis to before the deploy that replaced it
+        /// (Heroku's `pg:rollback`), with your own rights on each; what they hold now is kept as
+        /// a branch or archive. The environment is in maintenance meanwhile.
+        #[arg(long)]
+        data: bool,
+        /// With --data: list each database and the time it would go back to; change nothing.
+        #[arg(long, requires = "data")]
+        dry_run: bool,
+        /// With --data: don't ask first (needed without a terminal).
+        #[arg(long, short = 'y', requires = "data")]
+        yes: bool,
     },
     /// Variables: list (masked), `--reveal`, or change with `KEY=value` and `-u KEY`.
     Vars {
@@ -3015,6 +3026,87 @@ fn traces_together(lines: &[Value]) -> Vec<&Value> {
 }
 
 /// Follow a deployment's build and rollout, then say how it ended.
+/// One database of a rollback with its data, as a line: `postgres main (branch br_…) back to
+/// <time>, LSN 0/16B3748`.
+fn rewind_line(d: &Value) -> String {
+    let branch = d["branch"].as_str().map(|b| format!(" (branch {b})")).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let at = d["at"].as_i64().and_then(|at| chrono::DateTime::from_timestamp(at, 0).map(|t| (at, t))).map_or_else(String::new, |(at, t)| format!(" back to {} ({})", t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S"), ago(now - at * 1000)));
+    let lsn = d["lsn"].as_str().map(|l| format!(", LSN {l}")).unwrap_or_default();
+    format!("{} {}{branch}{at}{lsn}", s(&d["kind"]), s(&d["ref"]))
+}
+
+/// `roll apps rollback --data`: what would rewind (the dry run), asked on a terminal unless
+/// `--yes`, then the rollback followed to its end.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_with_data(api: &Api, svc: &Value, env: &str, path: &str, keep_variables: bool, dry_run: bool, yes: bool, json_out: bool) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let plan = api.post(path, json!({ "keep_variables": keep_variables, "data": true, "dry_run": true })).await?;
+    if dry_run && json_out {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    eprintln!("rolling back to {} rewinds (to before {}):", s(&plan["to"]), s(&plan["points_of"]));
+    for d in plan["databases"].as_array().into_iter().flatten() {
+        let why = match (d["unrewindable"].as_str(), d["allowed"].as_bool()) {
+            (Some(why), _) => format!(": can't ({why})"),
+            (None, Some(false)) => ": you may not rewind it".to_string(),
+            _ => String::new(),
+        };
+        eprintln!("  {}{why}", rewind_line(d));
+    }
+    if dry_run {
+        return Ok(());
+    }
+    if plan["ready"] != true {
+        bail!("not rolled back: not every database can be rewound by you (above); roll back without --data, or ask someone who may");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("this rewinds the databases above and drops what they got since (kept as a branch or archive): pass --yes to go ahead");
+        }
+        eprint!("The environment goes into maintenance, these are rewound and what they got since is kept aside. Go ahead? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut typed = String::new();
+        std::io::stdin().lock().read_line(&mut typed)?;
+        if !matches!(typed.trim(), "y" | "Y" | "yes") {
+            bail!("not rolled back");
+        }
+    }
+    let started = api.post(path, json!({ "keep_variables": keep_variables, "data": true })).await?;
+    let status = format!("{}/data-rollback", env_path(svc, env));
+    let mut seen = String::new();
+    let d = loop {
+        let d = api.get(&status).await?;
+        if d["id"] != started["id"] {
+            bail!("another rollback with its data took its place: roll apps rollback is shown by GET {status}");
+        }
+        let state = s(&d["state"]);
+        if !json_out && state != seen {
+            eprintln!("{state}");
+            seen = state.clone();
+        }
+        if state == "done" || state == "failed" {
+            break d;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+    } else {
+        for x in d["databases"].as_array().into_iter().flatten() {
+            eprintln!("  {}: {}{}", rewind_line(x), s(&x["state"]), x["kept"].as_str().map(|k| format!(", what it held is kept as {k}")).unwrap_or_default());
+        }
+    }
+    if d["state"] == "failed" {
+        bail!("the rollback with its data failed: {}", s(&d["error"]));
+    }
+    if !json_out {
+        println!("rolled back to {} with its data ({})", s(&d["to"]), s(&d["deployment"]));
+    }
+    Ok(())
+}
+
 async fn watch(api: &Api, svc: &Value, env: &str, dep: &Value) -> anyhow::Result<()> {
     let base = format!("{}/deploys/{}", env_path(svc, env), enc(&s(&dep["id"])));
     follow(api, &format!("{base}/logs?follow=1&tail=1000")).await?;
@@ -5548,13 +5640,16 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Rollback { deployment, target, keep_variables, override_freeze } => {
+        AppsCmd::Rollback { deployment, target, keep_variables, override_freeze, data, dry_run, yes } => {
             let svc = service(api, &target).await?;
             // No id: the server picks the one before what's live, walking back through rollbacks.
             let path = match &deployment {
                 Some(d) => format!("{}/deploys/{}/rollback", env_path(&svc, &target.env), enc(d)),
                 None => format!("{}/rollback", env_path(&svc, &target.env)),
             };
+            if data {
+                return rollback_with_data(api, &svc, &target.env, &path, keep_variables, dry_run, yes, json_out).await;
+            }
             let dep = overriding(api, override_freeze).post(&path, json!({ "keep_variables": keep_variables })).await?;
             if deployment.is_none() && !json_out {
                 eprintln!("rolling back to {}", s(&dep["rollback_of"]));

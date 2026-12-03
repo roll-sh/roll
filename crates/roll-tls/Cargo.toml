@@ -1,0 +1,16 @@
+[package]
+name = "roll-tls"
+description = "The rustls crypto provider every part of roll uses: each caller's own in an ordinary build, rustls' FIPS provider on aws-lc-rs's FIPS 140-3 module in a FIPS build (rolld's and roll's `fips` feature), and the FIPS check at startup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# rustls and aws-lc-rs on aws-lc's FIPS module: building it needs CMake and Go (docs/secrets.md,
+# "A FIPS build"). An ordinary build never builds it.
+fips = ["tokio-rustls/fips", "dep:aws-lc-rs", "aws-lc-rs/fips"]
+
+[dependencies]
+tokio-rustls.workspace = true
+aws-lc-rs = { workspace = true, optional = true }

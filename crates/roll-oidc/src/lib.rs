@@ -777,6 +777,14 @@ impl Window {
     }
 }
 
+/// Whether a GitHub Actions token is a `pull_request_target` run's under rule `claims` that don't
+/// name `event_name`. Such a run is the base repository's workflow started by anyone's pull
+/// request (a fork's too) with the repository's own permissions, so a rule that names only the
+/// repository never takes one; naming the claim (`event_name: "*"`, or that event) does.
+pub fn unasked_pull_request_target(issuer: &str, jwt: &Jwt<'_>, claims: &BTreeMap<String, String>) -> bool {
+    issuer.trim_end_matches('/').starts_with(GITHUB_ACTIONS) && jwt.str("event_name") == Some("pull_request_target") && !claims.keys().any(|k| k == "event_name" || k == "/event_name")
+}
+
 /// Whether `text` matches `pattern`, where `*` stands for any run of characters (none too). No
 /// other wildcards; linear in practice (the classic two-pointer match, no recursion).
 pub fn wildcard(pattern: &str, text: &str) -> bool {
@@ -924,6 +932,19 @@ mod tests {
         assert!(!t.matches("/groups/01", "team-web") && !t.matches("/ref/0", "*"), "no leading zeros; a string has no elements");
         // Escapes: ~1 is /, ~0 is ~; anything else after ~ names nothing.
         assert!(t.matches("/a~1b/c~0d", "x") && !t.matches("/a/b/c~d", "x") && !t.matches("/a~2b/c~0d", "x"));
+    }
+
+    /// A `pull_request_target` run (a fork's pull request starting the base repo's workflow) is
+    /// taken only by a rule that names `event_name`.
+    #[test]
+    fn a_pull_request_target_run_is_taken_only_when_asked_for() {
+        let gh = "https://token.actions.githubusercontent.com";
+        let t = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "pull_request_target" }));
+        assert!(super::unasked_pull_request_target(gh, &t, &rules(&[("/repository_id", "1")])));
+        assert!(!super::unasked_pull_request_target(gh, &t, &rules(&[("event_name", "*")])));
+        assert!(!super::unasked_pull_request_target("https://gitlab.com", &t, &rules(&[])));
+        let push = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "push" }));
+        assert!(!super::unasked_pull_request_target(gh, &push, &rules(&[])));
     }
 
     #[test]

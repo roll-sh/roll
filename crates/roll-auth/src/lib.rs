@@ -42,7 +42,7 @@ pub mod roles;
 pub mod scope;
 pub mod totp;
 
-pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, McpConnection, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -880,7 +880,11 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     if acting.is_some() && gate.sessions.is_none() {
         return error(StatusCode::FORBIDDEN, "roll has no accounts here to act for a person with", "no_accounts");
     }
+    // A public route's request is nobody's: its session isn't looked up (a plain form's POST
+    // from a signed-in person, such as an unsubscribe page's, carries no CSRF header, and isn't
+    // held to the person's networks or second factor either).
     if !authorization
+        && !public
         && let Some(sessions) = &gate.sessions
     {
         let session = match &acting {

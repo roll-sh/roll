@@ -81,7 +81,7 @@ impl Transport {
 
     /// Load certificates and keys. Fails on unreadable files, so a misconfigured node doesn't start.
     pub fn new(purpose: &'static str, config: &TransportConfig) -> anyhow::Result<Arc<Transport>> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = roll_tls::provider(rustls::crypto::aws_lc_rs::default_provider);
         let acceptor = match (&config.tls_cert, &config.tls_key) {
             (Some(cert), Some(key)) => {
                 let chain = CertificateDer::pem_file_iter(cert)
