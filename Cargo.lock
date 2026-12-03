@@ -105,6 +105,7 @@ dependencies = [
  "pg-storage",
  "rand 0.8.8",
  "reqwest",
+ "roll-tls",
  "rusqlite",
  "rustls-native-certs",
  "serde",
@@ -384,6 +385,7 @@ dependencies = [
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
+ "roll-tls",
  "roll-workspace",
  "russh",
  "rustls-native-certs",
@@ -751,11 +753,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-lc-fips-sys"
+version = "0.14.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005"
+dependencies = [
+ "bindgen 0.73.2",
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+ "regex",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
 dependencies = [
+ "aws-lc-fips-sys",
  "aws-lc-sys",
  "zeroize",
 ]
@@ -1606,6 +1624,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags",
+ "cexpr",
+ "clang-sys",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash",
+ "shlex 2.0.1",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2248,6 +2285,7 @@ dependencies = [
  "bytes",
  "futures",
  "parking_lot",
+ "roll-tls",
  "rusqlite",
  "rustls-native-certs",
  "tempfile",
@@ -5095,7 +5133,7 @@ version = "0.38.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "cc",
  "pkg-config",
  "vcpkg",
@@ -5595,6 +5633,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "regex",
+ "roll-tls",
  "rusqlite",
  "rustls-native-certs",
  "serde",
@@ -6016,6 +6055,7 @@ dependencies = [
  "futures",
  "lz4_flex 0.11.6",
  "rcgen",
+ "roll-tls",
  "rustls-native-certs",
  "snap",
  "thiserror 2.0.21",
@@ -6046,6 +6086,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "roll-tls",
  "scylla",
  "serde",
  "serde_json",
@@ -7123,6 +7164,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a65843dfefbafd3c879c683306959a6de478443ffe9c9adf02f5976432402d7"
 
 [[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7727,6 +7778,7 @@ dependencies = [
  "redis-engine",
  "redis-proto",
  "reqwest",
+ "roll-tls",
  "serde",
  "serde_json",
  "tokio",
@@ -8032,6 +8084,7 @@ dependencies = [
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-secrets-wrap",
+ "roll-tls",
  "roll-workspace",
  "rustls-pemfile",
  "rustyline",
@@ -8125,6 +8178,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roll-dns-update",
+ "roll-tls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8179,6 +8233,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "roll-net",
+ "roll-tls",
  "rustls-native-certs",
  "rustls-pemfile",
  "tempfile",
@@ -8304,6 +8359,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -8387,6 +8443,14 @@ dependencies = [
  "tokio",
  "urlencoding",
  "zeroize",
+]
+
+[[package]]
+name = "roll-tls"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "tokio-rustls 0.26.6",
 ]
 
 [[package]]
@@ -8501,6 +8565,7 @@ dependencies = [
  "roll-previews",
  "roll-secrets",
  "roll-secrets-wrap",
+ "roll-tls",
  "roll-workspace",
  "rsa 0.9.10",
  "rusqlite",
@@ -9450,6 +9515,7 @@ dependencies = [
  "regex-syntax",
  "reqwest",
  "roll-net",
+ "roll-tls",
  "rsa 0.9.10",
  "rustls-native-certs",
  "ryu",
@@ -9545,6 +9611,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "roll-tls",
  "search-codec",
  "search-embed",
  "search-es",
@@ -10203,6 +10270,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-tls",
  "rustls-pemfile",
  "serde",
  "serde_json",

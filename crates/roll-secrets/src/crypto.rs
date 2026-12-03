@@ -527,6 +527,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_and_a_fips_build_open_each_others_keys_and_values() {
+        // Sealed by an ordinary build (RustCrypto) under a fake deployment key: a FIPS build
+        // (aws-lc's module) derives the same key id and audit MAC, opens the data key and the value,
+        // and fingerprints the value the same; what it seals opens again.
+        let keys = Keyring::new("fake-deployment-key-for-vectors-0123456789", None).unwrap();
+        assert_eq!((keys.current_id(), keys.audit_mac(b"head").as_str()), ("64bcd3529c36", "yyaf1jhFXBO4HNL6O8BHFx-ktrNHJR_eefPBJWDhhWA"));
+        let (dek, resealed) = keys.open_dek("prj_vector", "v1:SFhD9Tf5tslM82s2qqzoxGhF7uj172OHZ6ehhM9n+/ykN2wdXCbN4MOzuHifhXsTETKSf0FnAqP5mVae").unwrap();
+        assert!(resealed.is_none());
+        let aad = value_aad("prj_vector", "sec_vector", 1);
+        let sealed = STANDARD.decode("YL57p90wcpBA5Bjw8TDg30wZFqnKR9YtiwdHqkGgkZqYMK6VEwDz+IpzxaBY").unwrap();
+        assert_eq!(dek.open(&aad, &sealed).unwrap().expose(), "fake-vector-value");
+        assert_eq!(dek.fingerprint("fake-vector-value"), "8a3418cb879f4a95");
+        assert!(dek.open(&value_aad("prj_vector", "sec_vector", 2), &sealed).is_err());
+        let again = dek.seal(&aad, &Value::new("fake-vector-value"));
+        assert_ne!(again, sealed, "a fresh nonce every time");
+        assert_eq!(dek.open(&aad, &again).unwrap().expose(), "fake-vector-value");
+        assert!(keys.audit_mac_ok(b"head", "yyaf1jhFXBO4HNL6O8BHFx-ktrNHJR_eefPBJWDhhWA"));
+    }
+
+    #[test]
     fn values_are_bound_to_their_row_and_keys_rotate() {
         assert!(Keyring::new("short", None).is_err());
         let old = Keyring::new(&"a".repeat(32), None).unwrap();
