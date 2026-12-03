@@ -469,12 +469,32 @@ struct CredentialsBody {
     user: Option<String>,
 }
 
-/// `POST /v1/queues/vhosts/{vhost}/credentials`: issue (or rotate) the vhost's own user.
-async fn issue_credentials(State(c): State<AppState>, Path(name): Path<String>, body: Option<Json<CredentialsBody>>) -> ApiResult {
+/// `POST /v1/queues/vhosts/{vhost}/credentials`: issue (or rotate) the vhost's own user, or
+/// `user`. The answer is a credential (`reveal`), and a new password for a user that exists cuts
+/// every client still using the old one, as `PUT /v1/queues/users/{name}` does: `admin`. The gate
+/// asks `admin` when the body names a user and `reveal` otherwise; whether the vhost's own user
+/// exists yet only this knows, so a grant shows both through `Capable`. The operator carries no
+/// grant. Checked before anything changes.
+async fn issue_credentials(
+    State(c): State<AppState>,
+    Path(name): Path<String>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+    body: Option<Json<CredentialsBody>>,
+) -> ApiResult {
     if !c.broker.vhost_exists(&name) {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
     }
     let user = body.and_then(|b| b.0.user).unwrap_or_else(|| name.clone());
+    if grant.is_some() {
+        let has = |a| capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
+        if !has(roll_auth::scope::Action::Reveal) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, format!("a password for '{}' is a credential: it needs reveal allowed on vhost '{name}'", user.trim())));
+        }
+        if c.broker.user(user.trim()).is_some() && !has(roll_auth::scope::Action::Admin) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, format!("user '{}' exists: a new password cuts its clients, so it needs admin allowed on vhost '{name}' as well as reveal", user.trim())));
+        }
+    }
     Ok(Json(provision_user(&c, &name, &user).await?))
 }
 
