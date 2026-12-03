@@ -1806,9 +1806,10 @@ Then:
 - item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
-- **app search without a designed mapping** (gap 8, in progress on `feature/search-app-preset`: the
-  `app` preset in the CLI, the new-index editor, `/v1/search` and MCP, a search application a
-  browser key calls once, guides/app-search.md);
+- **app search without a designed mapping** (gap 8; #1683, gated, in review: the `app` preset in
+  the CLI, the new-index editor, `/v1/search` and MCP, a search application a browser key calls
+  once, guides/app-search.md; a wildcard highlight now skips non-text fields as Elasticsearch's
+  does);
 - the review's other gaps, in its order: a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
