@@ -102,6 +102,8 @@ impl Secrets {
         let from = match n.from {
             Some(f) => {
                 let path = names::path(&f.path)?;
+                // A malformed key would never meet a key cut-off (`cutoff.rs`) that ends the share.
+                names::key(&f.key)?;
                 caller.need(Action::Reveal, &Scope::at(project, &f.environment, &path))?;
                 Some(ShareFrom { environment: f.environment, path, key: f.key })
             }
