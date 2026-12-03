@@ -800,7 +800,7 @@ async fn a_pinned_tool_is_curated_without_unpinning() {
     // The operator reads both: the upstream's own definition beside what was said instead.
     let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     let search = pinned(&seen, "search");
-    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false, "action": null, "resource_arg": null }), Some("Search issues"), Some("offered")), "{search}");
+    assert_eq!((&search["curation"], search["pinned"]["description"].as_str(), search["state"].as_str()), (&json!({ "alias": "find", "description": "Find issues by keyword.", "hidden": false, "action": null, "resource_arg": null, "constraints": {} }), Some("Search issues"), Some("offered")), "{search}");
 
     // A rule names the upstream's own tool name, so a rename neither widens nor narrows a token:
     // the reader's rule on `search` lists and calls it as `find`, and the upstream is sent `search`.
