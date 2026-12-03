@@ -856,6 +856,11 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   cluster). The query runs as a principal scoped to them, and every
   index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
   there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
+- Judgment lists are indices (`roll-judgments-<name>`): `…/judgments/{name}` and its
+  `_from_clicks` are about that index (the catalogue's `index_named`), so
+  `{id: "cl_1", index: "roll-judgments-shop-*"}` manages the shop's lists; `…/judgments` filters by
+  index and answers the lists the decision reaches. `_from_clicks` also needs an allowed read of
+  its body's `index` (`roll_auth::OtherIndex`), as `evaluate` does of a stored list's.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
@@ -1506,8 +1511,19 @@ not a second system:
   session grant with its rules (the role's product rules in that environment or all of them, never
   a workspace rule) until `until` (`for` from the approval): read on every request, never cached,
   lapsing on every node with nothing to revoke. A request only it allowed carries
-  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`). The person's
-  tokens and MCP clients reach it too, within their own rules. A guardrail refuses it as any rule.
+  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`, `approval`).
+  A guardrail refuses it as any rule.
+- **Who it reaches (D19):** the person's sessions and `roll login`'s connection (OAuth client
+  `roll-cli`), within its rules. Any other token of theirs (`rlt_…`, another `rlo_…` client, an
+  agent's) acts within their standing rules: `/v1/access/check`, roll MCP's tool listing and roll
+  secrets' `Within` (`Grants::try_within`) all read the same. An agent that needs more asks with
+  its own access request.
+- Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
+  button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
+  under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
+  renewal never goes past it. Each start and end leaves an `elevation.start` / `elevation.end` row
+  in the project's roll secrets chain, from a durable outbox (`Access::on_elevation`); an end also
+  re-checks what the person made.
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
   policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
