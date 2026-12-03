@@ -2834,88 +2834,6 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
-## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes (2026-12-03, agent 362)
-
-HANDOFF "Analytic CPU, round 24, second part" has what changed and why. Lane C,
-`~/.cache/a362/bench/pair22.sh`. G user instructions of the server's cgroup, plain dist: **b1**
-origin's `994a7bb2b5` (sha256 `76958fde...`), **n3c** the last row's group alone on it (sha256
-`88bf6c77...`), **n3d** with the groups' order by bytes and the one lookup (sha256
-`2dd6f655...`). The commit handed in adds the fix of the key a group shows (HANDOFF): off q16's
-path (a boolean an aggregation node; its keys show alike), not built again for a pair.
-
-| query | b1 | n3c | % | b1 | n3d | % |
-|---|---:|---:|---:|---:|---:|---:|
-| q16 | 2.171 | 2.107 | -2.96 | 2.171 | 2.034 | -6.31 |
-| q11 | 0.638 | 0.641 | +0.50 | 0.637 | 0.642 | +0.66 |
-| q13 | 3.869 | 3.882 | +0.34 | 3.859 | 3.873 | +0.37 |
-| the other 19, each | | | -0.15 to +0.11 | | | -0.03 to +0.15 |
-| the 22 | 72.090 | 72.046 | -0.06 | 72.080 | 71.976 | -0.14 |
-
-One pair each (2026-12-03 12:14 and 15:32 UTC), result hashes and row counts equal; foreign load
-on the server CPUs 1.8 / 2.2 and 1.2 / 1.7 cores, 5.2 and 3.8 on the lane (`lane.sh`). q13's count
-on b1 over six passes: 3.849-3.882.
-
-## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (2026-12-03, agent 362)
-
-HANDOFF "Analytic CPU, round 24" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
-359's standing harness copied: `tpch.sh` a copy of the SF1 load, a warm-up pass, then each query in
-its own perf stat window; `pair22.sh` two arms in one hold; `cmp22.py`). G user instructions of the
-server's cgroup, plain dist (`tools/dist.sh`): **b0** origin's `02ea0b529c` (sha256
-`244c3fee...`), **n1c** the candidate's code on it (sha256 `239c72d5...`). TPC-H SF1 loaded by b0
-(`l0=0`, 59 files in the last level). The shipped (PGO) pair follows the hand-in.
-
-| query | b0 | n1c | % | b0 (n1c first) | n1c | % |
-|---|---:|---:|---:|---:|---:|---:|
-| q01 | 7.395 | 6.238 | -15.65 | 7.395 | 6.238 | -15.65 |
-| q15 | 1.122 | 1.110 | -1.11 | 1.122 | 1.110 | -1.09 |
-| q18 | 14.994 | 14.809 | -1.23 | 14.980 | 14.814 | -1.11 |
-| q13 | 3.859 | 3.862 | +0.08 | 3.858 | 3.850 | -0.22 |
-| q14 | 1.336 | 1.342 | +0.51 | 1.343 | 1.343 | -0.02 |
-| the other 17, each | | | -0.08 to +0.11 | | | |
-| the 22 | 71.879 | 70.541 | -1.86 | 71.874 | 70.536 | -1.86 |
-
-Two pairs, one hold each (2026-12-03 10:17-10:21 UTC), the second with the candidate first; every
-result hash and row count equal. Foreign load on the server CPUs 1.05 / 2.47 and 1.70 / 2.95 cores
-(the harness), 4.8 and 5.9 on the lane's 8 CPUs (`lane.sh`): instruction counts only. q14's and
-q13's counts move by 0.5% and 0.9% between runs of one binary (b0: 1.336 / 1.343, 3.849 / 3.882
-over five passes). Peak anon+shmem of the pass 1,608 / 1,602 MB.
-
-The same on origin's `994a7bb2b5`, the head handed in on (**b1** sha256 `76958fde...`, **n1d** the
-candidate's commit, sha256 `7598c1b7...`, its numeric lane without the arm the one-pass read left
-unreachable; one pair, 2026-12-03 11:46 UTC, 2.8 / 2.1 foreign cores on the server CPUs):
-
-| query | b1 | n1d | % |
-|---|---:|---:|---:|
-| q01 | 7.395 | 6.259 | -15.37 |
-| q15 | 1.122 | 1.110 | -1.04 |
-| q18 | 14.980 | 14.806 | -1.16 |
-| q11 | 0.637 | 0.639 | +0.27 |
-| q14 | 1.336 | 1.342 | +0.46 |
-| the other 17, each | | | -0.19 to +0.07 |
-| the 22 | 72.074 | 70.757 | -1.83 |
-
-Hashes and row counts equal. Reads (b1 / n1d, one pair each; the code is not on their paths):
-select-only, 8 clients 36,139 / 35,719 user instructions a read at 69.9k / 70.1k tps (lane A, 1.0 /
-1.2 foreign cores on the server CPUs); the 100-row range 302,264 / 297,161 at 28.0k / 23.9k tps
-(lane B, 0.1 / 0.7): level within what a read's count moves with the load.
-
-Where q01's instructions go (G a run; `perf record -e instructions:upp -c 4000003`, 6 and 5 runs,
-self time):
-
-| part | b0 7.395 | n1c 6.238 |
-|---|---:|---:|
-| `Pre::decode` (format 4's column decode) | 2.95 | 2.97 |
-| `Block::run_rows_to` | 0.79 | 0.79 |
-| `Lanes::eval` | 0.95 | 0.83 |
-| `Partials::batch_run` and its loops | 2.01 | 0.93 |
-| of it: the keys' packed words | 0.99 | 0.49 (`pack_bytes1`) |
-| of it: the lanes' sums | 0.49 | 0.14 (`lane_sums64`) |
-| of it: groups, slots, counts, the rest | 0.53 | 0.30 |
-| the filter (`VB::eval`), `partial_chunk` | 0.34 | 0.34 |
-
-The candidate's earlier forms, one pair each against b0 (2026-12-02, 6.5-7 foreign cores on the
-lane): n1 q01 6.720 (-9.1%), the 22 -1.02%; n1b q01 6.566 (-11.2%), q18 -1.05%, the 22 -1.37%.
-
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on
@@ -2981,6 +2899,28 @@ between requests), the point select's two pairs cross, and the change is in no r
 and batch files). The range read's pairs both have c2 the slower-run arm; not read as a change.
 
 `tools/crash-binary.py` on c2 (seed 1, 7 rounds): ok.
+
+## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes (2026-12-03, agent 362)
+
+HANDOFF "Analytic CPU, round 24, second part" has what changed and why. Lane C,
+`~/.cache/a362/bench/pair22.sh`. G user instructions of the server's cgroup, plain dist: **b1**
+origin's `994a7bb2b5` (sha256 `76958fde...`), **n3c** the last row's group alone on it (sha256
+`88bf6c77...`), **n3d** with the groups' order by bytes and the one lookup (sha256
+`2dd6f655...`). The commit handed in adds the fix of the key a group shows (HANDOFF): off q16's
+path (a boolean an aggregation node; its keys show alike), not built again for a pair. Quick-check
+with the checked build ran on the commit handed in (its code and golden on `994a7bb2b5`).
+
+| query | b1 | n3c | % | b1 | n3d | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q16 | 2.171 | 2.107 | -2.96 | 2.171 | 2.034 | -6.31 |
+| q11 | 0.638 | 0.641 | +0.50 | 0.637 | 0.642 | +0.66 |
+| q13 | 3.869 | 3.882 | +0.34 | 3.859 | 3.873 | +0.37 |
+| the other 19, each | | | -0.15 to +0.11 | | | -0.03 to +0.15 |
+| the 22 | 72.090 | 72.046 | -0.06 | 72.080 | 71.976 | -0.14 |
+
+One pair each (2026-12-03 12:14 and 15:32 UTC), result hashes and row counts equal; foreign load
+on the server CPUs 1.8 / 2.2 and 1.2 / 1.7 cores, 5.2 and 3.8 on the lane (`lane.sh`). q13's count
+on b1 over six passes: 3.849-3.882.
 
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (2026-12-02, agent 360)
 

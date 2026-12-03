@@ -25299,12 +25299,58 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
-## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes; the key a group shows under a hashed DISTINCT aggregate (`cand/a362-3`, on `cand/a362`; agent 362)
+## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
 
-`cand/a362-3`: one code commit on `cand/a362` (it depends on it only for these sections' place:
-the code is `exec/agg.rs` alone, measured on origin's `994a7bb2b5`) and this section; BENCH
-"Analytic CPU, round 24, second part" has the tables. q16 of the rows behind (1.83 G against
-pgrust's 1.79 in "Standing, 2026-12-01").
+BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry
+six columns of supplier and nation (s_acctbal, s_name, n_name, s_address, s_phone, s_comment) beside partsupp's
+two, 80 rows a supplier, and with 4 MB of work_mem the Hash runs in 8 batches: seven rows of eight are written to
+a batch file and read back. 359's profile had 0.383 G of q02 there. On cand/a360's code, landed (`cand/a360-2`, on origin's `e99c3ae8a2`).
+
+**What changed** (`exec/hashjoin.rs`, `exec/workmem.rs`, `exec/nodes.rs`).
+
+- **`hashjoin::Lead`** (in `Files`, used by `Files::save` for inner rows). The leading values of the last inner
+  row written to a batch file are kept with their encoding; a row that has the same ones (`same_value`: the same
+  allocation of a string or a numeric, as a joined row's copies of its outer row's values are; equal integers and
+  dates; two NULLs) copies those bytes and encodes the rest. The values tracked settle by themselves: a place that
+  differs in two rows running ends the tracked values there (a nested loop's inner columns), a place that differs
+  once starts a new run (the next outer row). Rows that share nothing are written by `put_tagged_row` from the
+  third on, as before. The file's bytes are `put_tagged_row`'s for every row (unit test
+  `lead_rows_are_put_tagged_rows`): what PostgreSQL's file would hold is counted from the tuple length as before.
+- **`workmem::OrderLen`** (`HashJoinNode::build_hashed`). Every build row's MinimalTuple length is counted for
+  the table's memory (`minimal_tuple_len_order`: a numeric's digits, a char(n)'s padding, each row). The same
+  rule keeps the tuple's data bytes after each tracked leading column of the Hash's target list, and counts on
+  from there (`data_len_from`, `data_len`'s loop from an offset). The lengths are `minimal_tuple_len_order`'s for
+  every row (unit test `order_len_is_each_rows_minimal_tuple_len`), so Buckets, Batches and Memory Usage are
+  unchanged.
+
+**What was not done** (the brief's wording: supplier and nation columns kept out of the build rows, fetched for the
+500 matches only). The Hash's tuples are sized, batched and reported with those columns in them (PostgreSQL's
+plan has them in the Hash's target list: its Batches: 8 and Memory Usage follow from their width), so the rows the
+engine holds could leave them out only by keeping the lengths as if they were there and fetching them again
+after the probe, through a second read of supplier and nation that the plan doesn't have and the scan counts
+would have to hide. The cost that was there to take is the encoding and the sizing of the same six values 80
+times a supplier, and that is what the two caches take; the rows read back from a batch file are decoded as
+before.
+
+**Measured** (BENCH has the tables; plain dist c1 = cand/a360's code on `cf831a2d92`, c2 = this on it). The 22, two
+passes each: q02 1.9484 -> 1.8167 G (-6.76%), the others -0.10 to +0.20% but q14 +0.63% (its passes' spread, no
+hash join over a nested loop there), the 22 71.998 -> 71.897 G (-0.14%), hashes equal. q02 alternated on a lane at
+7.3 foreign cores of 8: instructions -6.73%, cycles -7.5% in one order and level in the other. q02's, q11's and q20's
+statistics rows and EXPLAIN ANALYZE as origin's at three work_mem settings. Point select and range read level
+within the lanes' load. `crash-binary.py` (seed 1, 7 rounds) ok. `quick-check.sh` with `QC_CHECKED=1` on the code rebased (`912e3a582e`, its tree the code
+here): all ok, 433 tests in 12 binaries in both builds, regress 51,148 / 51,150 with none newly differing, isolation
+1,647 / 1,648, pg_dump 14,609.
+
+**Left.** The rows read back from a batch file are decoded whole, the six shared values again for each row
+(`RowReader::read_tagged_row`); a reader that remembered the last row's leading bytes could share the values the
+way `Lead` shares their encoding. The merged-profile PGO pair.
+
+## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes; the key a group shows under a hashed DISTINCT aggregate (`cand/a362-3`, agent 362)
+
+`cand/a362-3`: one code commit on origin's `994a7bb2b5` (`exec/agg.rs` and a golden; independent of
+`cand/a362`, whose section "Analytic CPU, round 24" is the first part and has the ranked list's
+place) and this section; BENCH "Analytic CPU, round 24, second part" has the tables. q16 of the
+rows behind (1.83 G against pgrust's 1.79 in "Standing, 2026-12-01").
 
 **Where q16's connection thread went** (plain dist, 2.17 G a run; 0.61 on the connection thread,
 the rest the index-only scan of partsupp and the probe on the scan threads, `exec/parscan.rs` and
@@ -25351,14 +25397,15 @@ changes. Golden `a362_group_runs` (PostgreSQL 18.6): three such queries, with ru
 group, bpchar and float and date and NULL keys, a join's rows by outer row, ordered aggregates,
 hash tables in and past work_mem.
 
-**Found and not fixed: a spilled HashAggregate's group order.** The same recording: `SET work_mem =
-'64kB'; SELECT string_agg(k::text, ',') FROM (SELECT id / 2 AS k, count(*) FROM a362_g GROUP BY 1)
-t` (3,005 rows, 1,503 groups) gives the groups in another order on roll than on PostgreSQL 18.6
-(md5 `abf38644...` against `f17c3252...`; the counts and sums equal; the base the same). The plan
-defines no order there, and `a132_hashagg_spill`'s cases match, so it is one the model of the
-spilled batches (`exec/hashspill.rs`) does not cover (the key is an expression: the planner's group
-estimate sets the table's first size and the partitions); the golden holds the query with its
-groups ordered. Not looked into further.
+**Seen again, not new: a spilled HashAggregate's group order.** The same recording: at `work_mem =
+'64kB'` a HashAggregate with an aggregate over 3,005 rows (`SELECT id, count(*) ... GROUP BY id`;
+by `id / 2` too) gives its groups in another order than PostgreSQL 18.6: the same batches (5), 137
+kB of memory reported against 129. At 128 kB, with 1,500 groups, or without an aggregate the orders
+are equal (`~/.cache/a362/bench/sql/spill2.sql`, `runs/spill2-{pg,b1}.txt`; the base the same).
+This is the limit `a132_hashagg_spill` states in its header (the model of nodeAgg's memory is
+"within a block or two of PostgreSQL's", its results compared ordered): the table goes into spill
+mode a few groups apart. The plan defines no order there; the new golden holds that query with its
+groups ordered. Who takes the model further: 8 kB is one block of the 137.
 
 **Dropped.** (1) The first eight DISTINCT values of a group in a list searched by comparison
 instead of a hash set: -3.02% with it against -2.96% without (within a run's noise);
@@ -25376,151 +25423,6 @@ and build its base from one SHA written down.
 **Left in q16** (2.03 G): the scan threads 1.55 (the index-only scan's entries made rows before the
 probe drops 85% of them: round 22-23's item 3, `exec/parscan.rs`); on the connection thread the
 aggregation 0.20, the hash join's step and build 0.09, the Sort of 18,314 result rows 0.03.
-
-## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (`cand/a362`, agent 362)
-
-`cand/a362`: one code commit on origin's `994a7bb2b5` and this section; BENCH "Analytic CPU, round
-24" has the tables. From the brief's list of rows behind that nobody owned ("Standing, 2026-12-01":
-q01 7.36 G against pgrust's 6.76); the ranked list of all five rows is in "Bulk writes, round 33"
-(`cand/a362-2`).
-
-**Where q01 went** (plain dist `02ea0b529c`, 7.395 G; `perf record -e instructions:upp -c
-4000003`, 6 runs, self time): `Pre::decode` 2.95 G (format 4's column decode, agent 356's),
-`Partials::batch_run` 2.01, `Lanes::eval` 0.95, `Block::run_rows_to` 0.79, the filter 0.21. q01
-aggregates 5.92 M of lineitem's 6 M rows into 4 groups by two `char(1)` columns, eight aggregates
-over five numeric lanes: `batch_run` cost 340 instructions a row. By address (the dist binary has
-no line tables: the samples' addresses against `objdump`):
-- the group keys' packed words (`packed_run`) 0.99 G: for each of the two key columns each row
-  loaded the column's vectors' pointers and lengths again from the stack, bounds-checked the
-  buffer list for the row's string, ran `trim_spaces`' byte loop on a one-byte string and folded
-  the bytes in a loop: 84 instructions a row and column;
-- the lanes' sums (`run_sums`) 0.49 G: `acc[s * na + i] += v as i128` was a multiply, a bounds
-  check against a length reloaded from the stack, and a 128-bit add through memory, 16
-  instructions a row and lane, for 64-bit values;
-- the rows' groups (`run_packed`) and slots 0.3 G: the 32-entry direct-mapped lookup with its
-  vectors on the stack, a push a row.
-
-**What changed** (`exec/partial.rs`, `exec/vector.rs`). The loops are functions of their own over
-slices (`#[inline(never)]`: inlined into `batch_run`, whose frame holds forty live values, they
-spill again), and do less a row:
-- `pack_fixed` / `pack_bytes`: a key column's step of `packed_run`; the string buffer is looked up
-  where it changes (a batch's strings lie in a block's buffer or two).
-- `pack_bytes1`: a column of one-byte strings (a flag column: `char(1)`, a one-letter `text`)
-  whose rows' keys so far all have one length goes in at one shift, with no branch a row: the tests
-  (a NULL, a length other than one, a bpchar's blank, which packs as the empty string) are OR-ed
-  together and looked at after the pass; when one fired the rows' words are put back (their bytes
-  past the common length cleared) and the column is packed a row at a time as before. `packed_run`
-  tracks the common length (`uniform`) and fills the lengths before the first column packed a row
-  at a time, and at the end.
-- `seen_groups`: rows take their groups from the batch's direct-mapped keys until one is not
-  there; that row goes to `packed_miss` (the three maps and the new groups, the old loop's body
-  after its fast path, out of line), then the pass goes on.
-- `assign_slots`, `count_slots`: the slots and a slot's rows.
-- `run_sums` holds the batch's sums and counts by aggregate, then slot (an aggregate's are one
-  slice, copied whole for count(*) and for a second aggregate of one lane); `run_commit` and the
-  words spec read them so. `best` (min / max rows) is as it was.
-- `lane_sums64`: the lanes held in 64 bits whose sum over the batch stays in 64 bits (the lane's
-  bound times the batch's rows under 2^63; up to 8 lanes, each lane once) are added a row at a
-  time, side by side: the row's slot read once, `N` adds into a row of `N` (a const-generic loop
-  for 1 to 8 lanes), then each slot widened into the i128 sums. Other lanes (wide, or a bound too
-  large) go through `lane_sums` into the i128 sums as before.
-- `vector::node_lane`: a numeric column without a NULL among the batch's rows made three passes
-  (any NULL, the values with their scales and 64-bit fit, the bound); it is one. With a NULL the
-  second arm runs as before.
-
-**Why the results are the same.** Every value is computed as before, in another order of loops:
-the packed word of a one-byte string is `pack_bytes`' (kind 8, length 1, the byte), a blank or
-empty or NULL one takes the old path; the sums are exact integers within the bounds `batch_run`
-checks before (`l.bound * rows < 2^120`; the 64-bit sums by `< 2^63`), so their order of addition
-does not show; the groups are numbered in the order their first rows come, by the same maps. The
-conditions that send a batch to the row path are unchanged. `parallel_scan::
-vector_batches_match_rows` compares 120 random aggregations of a 40,000-row table between the
-batch path and the row path (and the serial plan): its table now has a `char(1)` column (letters,
-a blank, NULL) and a `text` column of one-byte and empty strings among the group keys, and every
-fourth query groups by three keys (keys past a packed word).
-
-**Measured** (TPC-H SF1, lane C, user instructions of the server's cgroup, plain dist; BENCH):
-q01 7.395 -> 6.238 G (-15.6%, both pairs to the digit), q18 -1.1 / -1.2% (its `sum(l_quantity)` by
-`l_orderkey` through `lane_sums64` and the one-pass lane), q15 -1.1%, every other query within
-0.11% (q14 +0.5% / -0.0%: its count moves 0.5% between runs of one binary), the 22 -1.86%; result
-hashes equal. `batch_run` and its loops 2.01 -> 0.93 G a run (157 instructions a row), `Lanes::
-eval` 0.95 -> 0.83. On `994a7bb2b5`, the commit handed in: q01 7.395 -> 6.259 G (-15.4%), the 22
--1.83%, point select and the 100-row range level. pgrust's q01 in the standing is 6.76 G (its
-shipped build) and roll's shipped build read q01 at the plain build's count (7.36 against 7.39), so
-the row should turn; the pair on the shipped build follows the hand-in.
-
-**How it went.** Three builds: (n1) the one-byte fast path and the per-aggregate slices inside
-`batch_run`, the miss path out of line: q01 -9.1%; the profile showed the loops still reloading
-from the stack; (n1b) the loops out of line and the one-pass lane: -11.2%, `pack_bytes` then 0.71
-G (a branch on the string's length and the trim flag a row); (n1c) `pack_bytes1` and the lanes side
-by side: -15.6%; (n1d, handed in) n1c without `node_lane`'s old no-NULL arm, which the one-pass
-read had left unreachable: -15.4% on the new head.
-
-**q08 and q19 by plan part** (the same profiles with LBR call graphs, plain dist `02ea0b529c`, G a
-run, inclusive; for their owners: nothing of either is in sorting, aggregation or the index
-build). q08 1.19 G: the three lookup joins on the scan threads 0.44 (`Lookup::batch`; `multi_get`
-0.20 of it), the hash build of the region's 30,091 customers on the connection thread 0.17
-(`bitmap_keys` 0.14, `bitmap_rows` 0.11 inside it), the nested loops' steps there 0.16, part's
-scan through the heap model 0.11 (`DisplacedFill` 0.08, `sizing::displaced_inserts` 0.03), the
-planner 0.07 (`Planner::plan_joins_with`: an eight-table join planned for every execution through
-the simple protocol), the sort and the GroupAggregate under 0.01. q19 0.46 G: lineitem's scan 0.37
-(`Pre::decode` 0.20, the filter `VB::eval` 0.12), the lookup of part 0.11, part's rows through the
-heap model 0.12 (`DisplacedFill` 0.08 on the scan threads, `displaced_inserts` 0.04), the one sum
-0.02. Against PostgreSQL's 0.93 and 0.40 the gaps are 0.10 and 0.02 G on the shipped build: q08's
-is within what the heap model's scan of part and the planning cost together; the run-time swap to
-PostgreSQL's plan stays ruled out (round 22-23: it would count `customer_pkey` scans).
-
-**Left in q01** (6.24 G): `Pre::decode` 2.97 G and `Block::run_rows_to` 0.79 (format 4's column
-decode and block walk: 630 instructions a row; format 5's q01 is -29%, agent 356's), `Lanes::eval`
-0.83 (140 a row for five lanes: `(1 - l_discount)`, the two products, their bounds), `pack_bytes1`
-0.49 (41 a row and column: each row's (buffer, start, end) and NULL flag through the selection; a
-key column dictionary-coded in the block would give the word without the string), the filter 0.20.
-
-## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
-
-BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry
-six columns of supplier and nation (s_acctbal, s_name, n_name, s_address, s_phone, s_comment) beside partsupp's
-two, 80 rows a supplier, and with 4 MB of work_mem the Hash runs in 8 batches: seven rows of eight are written to
-a batch file and read back. 359's profile had 0.383 G of q02 there. On cand/a360's code, landed (`cand/a360-2`, on origin's `e99c3ae8a2`).
-
-**What changed** (`exec/hashjoin.rs`, `exec/workmem.rs`, `exec/nodes.rs`).
-
-- **`hashjoin::Lead`** (in `Files`, used by `Files::save` for inner rows). The leading values of the last inner
-  row written to a batch file are kept with their encoding; a row that has the same ones (`same_value`: the same
-  allocation of a string or a numeric, as a joined row's copies of its outer row's values are; equal integers and
-  dates; two NULLs) copies those bytes and encodes the rest. The values tracked settle by themselves: a place that
-  differs in two rows running ends the tracked values there (a nested loop's inner columns), a place that differs
-  once starts a new run (the next outer row). Rows that share nothing are written by `put_tagged_row` from the
-  third on, as before. The file's bytes are `put_tagged_row`'s for every row (unit test
-  `lead_rows_are_put_tagged_rows`): what PostgreSQL's file would hold is counted from the tuple length as before.
-- **`workmem::OrderLen`** (`HashJoinNode::build_hashed`). Every build row's MinimalTuple length is counted for
-  the table's memory (`minimal_tuple_len_order`: a numeric's digits, a char(n)'s padding, each row). The same
-  rule keeps the tuple's data bytes after each tracked leading column of the Hash's target list, and counts on
-  from there (`data_len_from`, `data_len`'s loop from an offset). The lengths are `minimal_tuple_len_order`'s for
-  every row (unit test `order_len_is_each_rows_minimal_tuple_len`), so Buckets, Batches and Memory Usage are
-  unchanged.
-
-**What was not done** (the brief's wording: supplier and nation columns kept out of the build rows, fetched for the
-500 matches only). The Hash's tuples are sized, batched and reported with those columns in them (PostgreSQL's
-plan has them in the Hash's target list: its Batches: 8 and Memory Usage follow from their width), so the rows the
-engine holds could leave them out only by keeping the lengths as if they were there and fetching them again
-after the probe, through a second read of supplier and nation that the plan doesn't have and the scan counts
-would have to hide. The cost that was there to take is the encoding and the sizing of the same six values 80
-times a supplier, and that is what the two caches take; the rows read back from a batch file are decoded as
-before.
-
-**Measured** (BENCH has the tables; plain dist c1 = cand/a360's code on `cf831a2d92`, c2 = this on it). The 22, two
-passes each: q02 1.9484 -> 1.8167 G (-6.76%), the others -0.10 to +0.20% but q14 +0.63% (its passes' spread, no
-hash join over a nested loop there), the 22 71.998 -> 71.897 G (-0.14%), hashes equal. q02 alternated on a lane at
-7.3 foreign cores of 8: instructions -6.73%, cycles -7.5% in one order and level in the other. q02's, q11's and q20's
-statistics rows and EXPLAIN ANALYZE as origin's at three work_mem settings. Point select and range read level
-within the lanes' load. `crash-binary.py` (seed 1, 7 rounds) ok. `quick-check.sh` with `QC_CHECKED=1` on the code rebased (`912e3a582e`, its tree the code
-here): all ok, 433 tests in 12 binaries in both builds, regress 51,148 / 51,150 with none newly differing, isolation
-1,647 / 1,648, pg_dump 14,609.
-
-**Left.** The rows read back from a batch file are decoded whole, the six shared values again for each row
-(`RowReader::read_tagged_row`); a reader that remembered the last row's leading bytes could share the values the
-way `Lead` shares their encoding. The merged-profile PGO pair.
 
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (agent 360)
 
