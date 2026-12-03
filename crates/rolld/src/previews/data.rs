@@ -2693,10 +2693,10 @@ mod tests {
     /// on past the copied ids; masking applies to the subset; and the `WHERE` ran as a role that
     /// only reads: the app role's function it calls, which tries to make the role a superuser
     /// (after `RESET ROLE` too), couldn't. The connection strings name no login (roll's hosted
-    /// fleet), so both sides sign in as roles of the subset's own. A `citext` key is followed by
-    /// its own equality (case-insensitive), and a materialized view is refreshed once the rows are
-    /// masked. A rule that fails says its SQLSTATE, never a value. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints
-    /// what the subset and a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
+    /// fleet, where the proxy refuses the superuser's), so both sides sign in as roles of the
+    /// subset's own, and those roles are gone after. A materialized view is refreshed once the
+    /// rows are masked. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints what the subset and
+    /// a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
     /// `cargo test -p rolld --bin rolld subset_on_real_postgres -- --ignored`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs Docker"]
@@ -2725,11 +2725,6 @@ mod tests {
                  CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
                  CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
                  CREATE TABLE notes (id serial PRIMARY KEY, body text);
-                 CREATE EXTENSION citext;
-                 CREATE TABLE handles (handle citext PRIMARY KEY);
-                 CREATE TABLE posts (id serial PRIMARY KEY, author citext NOT NULL REFERENCES handles);
-                 INSERT INTO handles SELECT 'Person' || i FROM generate_series(1, 100) i;
-                 INSERT INTO posts (author) SELECT 'PERSON' || (1 + i % 100) FROM generate_series(1, 1000) i;
                  INSERT INTO countries SELECT 'c' || i, 'Country ' || i FROM generate_series(1, 50) i;
                  INSERT INTO categories (parent_id, name) SELECT CASE WHEN i > 1 THEN i - 1 END, 'cat ' || i FROM generate_series(1, 50) i;
                  INSERT INTO products (category_id, name) SELECT 1 + i % 50, 'product ' || i FROM generate_series(1, {products}) i;
@@ -2770,13 +2765,13 @@ mod tests {
         let count = async |db: &tokio_postgres::Client, t: &str| rows(db, &format!("SELECT count(*) FROM {t}")).await[0][0].parse::<i64>().unwrap();
         // Every foreign key holds: each one dropped and added again checks every row.
         let fks = rows(&branch, "SELECT conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 ORDER BY 1, 2").await;
-        assert_eq!(fks.len(), 9, "{fks:?}");
+        assert_eq!(fks.len(), 8, "{fks:?}");
         for fk in &fks {
             let check = format!("BEGIN; ALTER TABLE {0} DROP CONSTRAINT {1}; ALTER TABLE {0} ADD CONSTRAINT {1} {2}; ROLLBACK", fk[0], fk[1], fk[2]);
             branch.batch_execute(&check).await.unwrap_or_else(|e| panic!("{} {} doesn't hold in the subset: {}", fk[0], fk[2], e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
         }
         let mut kept = 0;
-        for t in ["countries", "categories", "products", "customers", "orders", "order_items", "events", "notes", "handles", "posts"] {
+        for t in ["countries", "categories", "products", "customers", "orders", "order_items", "events", "notes"] {
             kept += count(&branch, t).await;
         }
         // The `WHERE`'s orders, all of them, with all their items; 10% (and what they need) of the rest.
@@ -2788,7 +2783,6 @@ mod tests {
         assert!(kept_customers < customers, "{kept_customers} of {customers} customers: not a subset");
         assert!(count(&branch, "events").await > 0 && count(&branch, "events").await < orders / 2);
         assert_eq!(count(&branch, "categories").await, 50, "a kept category's parents, up to the root");
-        assert!(count(&branch, "posts").await > 0 && count(&branch, "handles").await < 100, "a share of the posts, and only the handles they name");
         // Sequences go on past the copied rows.
         let next = rows(&branch, "INSERT INTO customers (email) VALUES ('new@example.invalid') RETURNING id::text").await[0][0].parse::<i64>().unwrap();
         assert!(next >= customers, "customers' sequence starts again at {next}");
@@ -2799,9 +2793,10 @@ mod tests {
         // The view the parent has populated, refreshed from the masked rows.
         assert_eq!(count(&branch, "customer_emails").await, kept_customers);
         assert_eq!(rows(&branch, "SELECT count(*) FROM customer_emails WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
-        // The `WHERE` ran as a role that only reads, and its role went.
+        // The `WHERE` ran as a role that only reads, and the subset's roles went.
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, "SELECT rolsuper::text FROM pg_roles WHERE rolname = 'app'").await, [["false"]], "the WHERE's function ran as a superuser");
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
         drop(su);
 
         // What it cost, against a full copy (`RPV_SUBSET_SCALE`, `--nocapture`).
@@ -2833,12 +2828,61 @@ mod tests {
             size[0][0]
         );
         drop((full, admin));
+    }
 
-        // A rule that fails says where, and its SQLSTATE, never the value Postgres's message names.
+    /// A [`Postgres18`] (container `rpv-subset-<test>-<pid>`) whose database `parent` holds what
+    /// `setup` makes, and previews' Postgres adapter in front of it ([`fake_pg_control_for_subset`]).
+    async fn subset_parent(test: &str, setup: &str) -> (Postgres18, super::Postgres) {
+        let server = Postgres18::start_named(format!("rpv-subset-{test}-{}", std::process::id())).await;
+        server.parent(setup).await;
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await), super::Su::Route);
+        (server, pg)
+    }
+
+    /// A `citext` key is followed by its own equality (case-insensitive, as the key is), never
+    /// pg_catalog's `=`, which compares it as text: posts that spell their author in capitals
+    /// keep the handles they name, so the foreign key holds. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_follows_a_citext_key_by_its_own_equality() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "citext",
+            "CREATE EXTENSION citext;
+             CREATE TABLE handles (handle citext PRIMARY KEY);
+             CREATE TABLE posts (id serial PRIMARY KEY, author citext NOT NULL REFERENCES handles);
+             INSERT INTO handles SELECT 'Person' || i FROM generate_series(1, 100) i;
+             INSERT INTO posts (author) SELECT 'PERSON' || (1 + i % 100) FROM generate_series(1, 1000) i;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "percent": 10, "tables": { "public.handles": "none" } })).unwrap();
+        pg.subset("proj", "pv-citext", &rules).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let posts = rows(&branch, "SELECT count(*), count(DISTINCT lower(author::text)) FROM posts").await;
+        assert_ne!(posts[0][0], "0", "a share of the posts");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM handles").await, [[posts[0][1].clone()]], "every handle a kept post names, and no other");
+        branch
+            .batch_execute("BEGIN; ALTER TABLE posts DROP CONSTRAINT posts_author_fkey; ALTER TABLE posts ADD CONSTRAINT posts_author_fkey FOREIGN KEY (author) REFERENCES handles; ROLLBACK")
+            .await
+            .unwrap_or_else(|e| panic!("posts' key to handles doesn't hold in the subset: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+    }
+
+    /// A rule that fails says its table and SQLSTATE, never Postgres's message, which names the
+    /// row's value (`invalid input syntax for type integer: "…"`); the roles the failed subset
+    /// made are gone. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_rule_error_names_no_value() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "error",
+            "CREATE TABLE customers (id serial PRIMARY KEY, email text NOT NULL);
+             INSERT INTO customers (email) SELECT 'person' || i || '@corp.example' FROM generate_series(1, 10) i;",
+        )
+        .await;
         let bad: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.customers": "where email::int > 0" } })).unwrap();
         let failed = format!("{:#}", pg.subset("proj", "pv-bad", &bad).await.expect_err("a rule casting emails to numbers fails"));
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 22P02") && !failed.contains("corp.example"), "{failed}");
-        // Every role a subset made went, the failed one's too.
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
     }
