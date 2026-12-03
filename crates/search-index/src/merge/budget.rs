@@ -525,6 +525,6 @@ mod tests {
         assert_eq!(merge_bytes(1000, 100_000, None, 64 << 20), 100_000 + 16_000);
         // A BP-sized one: the forward index, its arrays, the streams and the doc maps.
         let docs = 1u64 << 18;
-        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20), (512 << 20) + (5 * 64 << 20) + 44 * (1 << 18));
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20), (512 << 20) + ((5 * 64) << 20) + 44 * (1 << 18));
     }
 }
