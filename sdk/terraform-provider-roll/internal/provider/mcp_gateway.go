@@ -16,7 +16,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -31,19 +30,19 @@ import (
 //
 // A pin names the definition hash a person reviewed (`roll mcp upstream show` prints it): roll
 // pins it only while the upstream still lists that definition, and a tool with findings only with
-// the findings digest acknowledged. When the upstream changes a definition the plan shows the
-// hash it lists now, and applying the old one is refused: a person reads it again.
+// the findings digest acknowledged. When the upstream changes a definition, roll holds the tool:
+// the plan pins it again, and applying the old hash is refused until a person reads it again.
 
 func upstreamPath(id string) string { return "/v1/mcp/upstreams/" + url.PathEscape(id) }
 
 // upstreamView is GET /v1/mcp/upstreams/{id}: the upstream read again now, with its pins.
 type upstreamView struct {
-	Reachable bool                `json:"reachable"`
-	Error     *string             `json:"error"`
-	Tools     []pinnedView        `json:"tools"`
-	Unpinned  []unpinnedView      `json:"unpinned"`
-	Prompts   []pinnedView        `json:"prompts"`
-	Resources []pinnedView        `json:"resources"`
+	Reachable bool           `json:"reachable"`
+	Error     *string        `json:"error"`
+	Tools     []pinnedView   `json:"tools"`
+	Unpinned  []unpinnedView `json:"unpinned"`
+	Prompts   []pinnedView   `json:"prompts"`
+	Resources []pinnedView   `json:"resources"`
 }
 
 type pinnedView struct {
@@ -118,7 +117,7 @@ func (r *mcpPinsResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 			NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{"hash": hash}}}
 	}
 	resp.Schema = schema.Schema{
-		Description: "Which of an upstream's tools, prompts and resources roll offers, each pinned by the definition hash a person reviewed (docs/mcp.md, \"Pinned definitions\" and \"As code\"). Applying it is a review: roll pins exactly these, each only if the upstream still lists that definition, and a tool whose definition has findings only with its findings digest acknowledged. When the upstream changes a definition the plan shows the hash it lists now, and applying the reviewed one is refused until a person reads it again. Destroying it pins nothing: none of the upstream's tools is offered.",
+		Description: "Which of an upstream's tools, prompts and resources roll offers, each pinned by the definition hash a person reviewed (docs/mcp.md, \"Pinned definitions\" and \"As code\"). Applying it is a review: roll pins exactly these, each only if the upstream still lists that definition, and a tool whose definition has findings only with its findings digest acknowledged. When the upstream changes a definition, roll holds the tool (offers it to nobody): the plan pins it again, applying the reviewed hash is refused, and unpinned shows the hash it lists now for a person to read and put in the configuration. Destroying it pins nothing: none of the upstream's tools is offered.",
 		Attributes: map[string]schema.Attribute{
 			"id":       schema.StringAttribute{Computed: true, Description: "The upstream's id.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"upstream": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "The upstream (mcpu_…)."},
@@ -129,8 +128,8 @@ func (r *mcpPinsResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				}}},
 			"prompts":   items("prompts"),
 			"resources": items("resources"),
-			"unpinned": schema.MapAttribute{Computed: true, ElementType: types.StringType, PlanModifiers: []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
-				Description: "What the upstream lists that isn't pinned, by name: its hash now (a new tool, prompt or resource to review)."},
+			"unpinned": schema.MapAttribute{Computed: true, ElementType: types.StringType,
+				Description: "What the upstream lists that isn't offered, by name: its hash now. A new tool, prompt or resource, or one that changed since its pin was reviewed (held: it's out of tools, prompts or resources until it's pinned again)."},
 		},
 	}
 }
@@ -217,9 +216,10 @@ func (r *mcpPinsResource) pin(ctx context.Context, m *mcpPinsModel, d *diag.Diag
 	r.fill(ctx, m, d)
 }
 
-// fill reads the pins back: each one's hash, or the hash the upstream lists now when it changed
-// (so the plan shows it), and none for one it no longer lists. An upstream that can't be read
-// leaves what was pinned.
+// fill reads the pins back: what's offered, by the hash it was pinned with. One that changed at
+// the upstream or is gone is held, offered to nobody, so it's left out (the plan pins it again,
+// and roll refuses the old hash); `unpinned` has the hash it lists now. An upstream that can't be
+// read leaves what was pinned.
 func (r *mcpPinsResource) fill(ctx context.Context, m *mcpPinsModel, d *diag.Diagnostics) bool {
 	v, err := readUpstream(ctx, r.c, m.Upstream.ValueString())
 	if notFound(err) {
@@ -229,14 +229,10 @@ func (r *mcpPinsResource) fill(ctx context.Context, m *mcpPinsModel, d *diag.Dia
 		accessDenied(d, "reading the upstream", gatewayOwner, err)
 		return true
 	}
+	// Offered (or roll couldn't read the upstream to tell): its pin. Held because it changed or
+	// is gone: it's offered to nobody, so it isn't in the state, and the plan pins it again.
 	now := func(p pinnedView) (string, bool) {
-		switch {
-		case p.State == "offered" || p.Held == "unreachable":
-			return p.Hash, true
-		case p.Held == "changed":
-			return p.NowHash, true
-		}
-		return "", false
+		return p.Hash, p.State == "offered" || p.Held == "unreachable"
 	}
 	imported := m.Tools == nil && m.Prompts == nil && m.Resources == nil && m.Unpinned.IsNull()
 	if m.Tools != nil || (imported && len(v.Tools) > 0) {
@@ -273,6 +269,13 @@ func (r *mcpPinsResource) fill(ctx context.Context, m *mcpPinsModel, d *diag.Dia
 	for _, u := range v.Unpinned {
 		if u.Reason == "new" {
 			unpinned[u.Name] = u.NowHash
+		}
+	}
+	for _, kind := range []string{"tool", "prompt", "resource"} {
+		for _, p := range v.of(kind) {
+			if p.Held == "changed" {
+				unpinned[p.Name] = p.NowHash
+			}
 		}
 	}
 	mv, diags := types.MapValueFrom(ctx, types.StringType, unpinned)
@@ -361,16 +364,16 @@ func (r *mcpCurationResource) Schema(_ context.Context, _ resource.SchemaRequest
 	resp.Schema = schema.Schema{
 		Description: "How one pinned tool (or prompt, or resource) of an upstream is offered, without unpinning it (docs/mcp.md, \"Curating\" and \"Argument constraints\"): listed under another name, described in your words, hidden, decided as a stricter action, one argument marked as what a call is about, and named argument constraint sets that a rule `within` one reaches. Rules always name the upstream's own tool name. It's kept beside the pin, so reviewing the tool again keeps it; it needs the tool pinned (depend on its roll_mcp_upstream_pins). Destroying it clears every field.",
 		Attributes: map[string]schema.Attribute{
-			"id":          schema.StringAttribute{Computed: true, Description: "<upstream>/<name>, or <upstream>/<kind>/<name> for a prompt or a resource.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"upstream":    schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "The upstream (mcpu_…)."},
-			"kind":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("tool"), PlanModifiers: replace, Validators: []validator.String{stringvalidator.OneOf("tool", "prompt", "resource")}, Description: "tool (the default), prompt or resource: a prompt's or a resource's curation is its alias and hidden alone."},
-			"name":        schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "Its own name at the upstream, never an alias."},
-			"alias":       schema.StringAttribute{Optional: true, Description: "Listed as <upstream>__<alias> instead of its own name."},
-			"description": schema.StringAttribute{Optional: true, Description: "Your description (at most 2 KiB), shown to models instead of the upstream's."},
-			"hidden":      schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "Pinned, and offered to nobody."},
-			"action":      schema.StringAttribute{Optional: true, Validators: []validator.String{stringvalidator.OneOf("write", "delete")}, Description: "Decide its calls as this action when it's stricter than its annotations gave it (never a looser one: roll refuses that)."},
+			"id":           schema.StringAttribute{Computed: true, Description: "<upstream>/<name>, or <upstream>/<kind>/<name> for a prompt or a resource.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"upstream":     schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "The upstream (mcpu_…)."},
+			"kind":         schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("tool"), PlanModifiers: replace, Validators: []validator.String{stringvalidator.OneOf("tool", "prompt", "resource")}, Description: "tool (the default), prompt or resource: a prompt's or a resource's curation is its alias and hidden alone."},
+			"name":         schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "Its own name at the upstream, never an alias."},
+			"alias":        schema.StringAttribute{Optional: true, Description: "Listed as <upstream>__<alias> instead of its own name."},
+			"description":  schema.StringAttribute{Optional: true, Description: "Your description (at most 2 KiB), shown to models instead of the upstream's."},
+			"hidden":       schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "Pinned, and offered to nobody."},
+			"action":       schema.StringAttribute{Optional: true, Validators: []validator.String{stringvalidator.OneOf("write", "delete")}, Description: "Decide its calls as this action when it's stricter than its annotations gave it (never a looser one: roll refuses that)."},
 			"resource_arg": schema.StringAttribute{Optional: true, Description: "The one string argument a call is about (`repo`), so a rule can name the values a token may call it for."},
-			"constraints": schema.StringAttribute{Optional: true, Description: "Its argument constraint sets as JSON (jsonencode), `{\"<set>\": {\"<argument>\": {one_of?, min?, max?, glob?, absent?}}}`: a rule `within` a set reaches only calls that meet it, and a guardrail `outside` one refuses the ones that don't."},
+			"constraints":  schema.StringAttribute{Optional: true, Description: "Its argument constraint sets as JSON (jsonencode), `{\"<set>\": {\"<argument>\": {one_of?, min?, max?, glob?, absent?}}}`: a rule `within` a set reaches only calls that meet it, and a guardrail `outside` one refuses the ones that don't."},
 		},
 	}
 }
