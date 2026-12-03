@@ -663,6 +663,8 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // computes, stay with it.)
             let (old_wk, old_phv) = (meta.written_kind, (meta.phv_eval, meta.phv_join));
             let old_written = meta.ec_written;
+            // (And that it is JOIN syntax, which join_collapse_limit asks about.)
+            let old_explicit = (meta.explicit, meta.from_top);
             let (lcoll, rcoll) = (|c: usize| output_collation(&left, c), |c: usize| output_collation(&right, c));
             let mut rewrites = Vec::new();
             // (A LATERAL subquery left for the group to pull up, or the join tree of one:
@@ -755,6 +757,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 meta.kept = kept;
                 meta.written_kind = old_wk;
                 meta.ec_written = old_written;
+                (meta.explicit, meta.from_top) = old_explicit;
                 (meta.phv_eval, meta.phv_join) = old_phv;
                 (meta.lateral_sub, meta.lateral_held, meta.lateral_flat) = old_lat;
                 if old_bound != 0 && !rewritten {
