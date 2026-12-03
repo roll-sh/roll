@@ -26138,7 +26138,9 @@ keys a comparison (0.09 G); the final Sort 0.03.
   (`AggNode::run`'s `last`). The comparison is the table's own (`groups[g].0 == key`, the values'
   equality; under a normalised key equal values normalise alike), the model of PostgreSQL's hash
   table still sees every row (`hashed.lookup`), and a table past hash_mem treats the row as a found
-  group, as it was. `last` starts empty for each batch of spilled rows.
+  group, as it was. `last` starts empty for each batch of spilled rows. It is tried on the input's
+  first 1,024 rows (`LAST_TRIED`) and kept only where one row in eight or more was such a one (the
+  follow-up commit; below).
 - **The groups' order under a DISTINCT or ordered aggregate** (`group_order`): by the keys'
   order-preserving bytes where every key encodes (`fastsort::order_with`, what a Sort node's rows
   use), which is the quicksort's order whenever no two groups' keys compare equal; where two do
@@ -26147,9 +26149,18 @@ keys a comparison (0.09 G); the final Sort 0.03.
 
 **Measured** (TPC-H SF1, plain dist on `994a7bb2b5`, lane C, user instructions): q16 2.171 -> 2.034 G
 (-6.3%); the last row's group alone -2.96% (n3c), the order and the one lookup the rest (n3d). The
-22 -0.14%; q11 +0.5 to +0.7% (0.004 G, in both forms: 32,400 rows in 29,818 groups, a key
-comparison a row that fails) and q13 +0.4% (inside its run-to-run range, 3.849-3.882 on one
-binary); every other query within 0.15%; hashes equal. The pair on the shipped build follows.
+22 -0.14%; q11 +0.5 to +0.7% and q13 +0.4% in both forms; every other query within 0.15%; hashes
+equal.
+
+**q13 on the shipped build, and the try made to stop.** The merged-profile PGO pair of the four
+candidates together (BENCH) read q13 +0.71% and +1.22% (3.396 -> 3.420, 3.415 -> 3.457 G), the
+plain pairs' +0.4% larger there. q13's inner aggregation takes 1.5 million joined rows by
+customer in orders' order: no row is of the row before's group, and each paid the key comparison
+(about 20 instructions; q11's 32,400 the same). The second commit of this candidate counts the
+try's hits over the input's first 1,024 rows and gives it up under one in eight (q16: about five
+in six). Plain dist, two pairs in both orders (n3f): q16 -6.17 / -6.22%, q13 -0.89 / +0.25%, q11
++0.33 / +0.07%, the 22 -0.20 / -0.16%. The shipped pair was not built again for it: its q13 is
+the first form's; the other three candidates' numbers there do not depend on it.
 
 **The key a group shows under a hashed DISTINCT aggregate: a difference from PostgreSQL 18.6 the
 new golden found, fixed here.** Recording `a362_group_runs` on PostgreSQL 18.6, `SELECT n,
