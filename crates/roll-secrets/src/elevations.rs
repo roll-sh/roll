@@ -38,7 +38,7 @@ impl Secrets {
             return Ok(());
         }
         let at = e.environment.map(|env| format!(" in {env}")).unwrap_or_default();
-        let until = chrono::DateTime::from_timestamp_millis(e.until).map_or_else(|| e.until.to_string(), |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let until = crate::deleted::utc(e.until);
         let reason: String = e.reason.chars().filter(|c| !c.is_control()).take(500).collect();
         let (action, summary) = match &e.ended {
             None => ("elevation.start", format!("{} elevated to {}{at} until {until} ({}), approved by {}: {reason}", e.user, e.role, e.id, e.approved_by.join(", "))),
