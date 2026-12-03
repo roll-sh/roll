@@ -85,6 +85,14 @@ pub trait Brancher: Send + Sync {
         anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
     }
 
+    /// Once a [`Self::subset`] branch's rows are final (masked, when its rules mask any): make
+    /// what the product derives from rows, from those rows only (Postgres refreshes the
+    /// materialized views its parent has populated, never before masking, which would run each
+    /// view's query over the rows as they were).
+    async fn settle(&self, _parent: &str, _branch: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Make `branch` the parent's current state again. Its ref may be new.
     async fn reset(&self, parent: &str, branch: &str, kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
@@ -813,6 +821,11 @@ pub struct Target {
     /// With `access_token` or `signed_in`: the project's bypass secret's SHA-256 (hex), which
     /// opens it for automation too (`x-roll-preview-bypass`).
     pub bypass_sha256: Option<String>,
+    /// With `access_token` or `signed_in`, on a trusted preview: the project's `bypass_issuers`,
+    /// each subject resolved for this preview (GitHub's default: its repo's mirror; a rule that
+    /// resolves to none left out). A backend whose own gate serves it (roll apps) lets CI's token
+    /// in by them (`x-roll-preview-oidc`), as the runtime's gate does.
+    pub bypass_issuers: Vec<crate::settings::BypassIssuer>,
     /// The SHA-256 (hex) of the key its preview's services call each other with
     /// (`ROLL_PREVIEW_KEY`, sent in `x-roll-preview-key`; [`crate::store::Store::service_key`]): a
     /// backend whose own gate serves it (roll apps) lets a request carrying it in, as the
@@ -868,6 +881,8 @@ impl Target {
         }
         a["key_sha256"] = json!(self.key_sha256);
         a["untrusted"] = json!(self.untrusted);
+        // Always sent (none clears what the backend holds).
+        a["bypass_issuers"] = json!(self.bypass_issuers);
         // Its webhook URLs (roll apps' gate: that path only, `?roll_hook=`, no cookie).
         if !self.webhooks.is_empty() {
             a["webhooks"] = json!(self.webhooks.iter().map(|(path, hash)| json!({ "path": path, "token_sha256": hash })).collect::<Vec<_>>());

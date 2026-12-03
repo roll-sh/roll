@@ -1272,6 +1272,13 @@ mod tests {
         assert_eq!(said, [crate::settings::OIDC_NO_IDS, crate::settings::OIDC_NO_MIRROR]);
         *mirror.lock() = linked(Some((42, 7)));
         assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 200, "the ids known again");
+        // roll apps' gate checks a rule as written: it's sent with the same ids as exact claims,
+        // or not at all, and a default rule leaves room for them among roll-oidc's claims.
+        let sent = rule(None).resolved(linked(Some((42, 7))).as_ref()).unwrap();
+        assert_eq!((sent.subject.as_deref(), sent.claims.get("/repository_id").map(String::as_str), sent.claims.get("/repository_owner_id").map(String::as_str)), (Some("repo:acme/web:*"), Some("42"), Some("7")));
+        assert!(rule(None).resolved(linked(None).as_ref()).is_none() && rule(None).resolved(None).is_none());
+        let crowded = crate::settings::BypassIssuer { claims: (0..roll_oidc::MAX_CLAIMS - 1).map(|i| (format!("c{i}"), "x".to_string())).collect(), ..rule(None) };
+        assert!(Settings { bypass_issuers: vec![crowded], ..Default::default() }.check().is_err(), "no room for the ids");
         // A fork's preview never opens to it, as it never does to the bypass secret.
         store.update(&row.id, |r| r.trusted = false).unwrap();
         assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a fork's preview");

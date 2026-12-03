@@ -977,6 +977,22 @@ impl BypassIssuer {
     }
 }
 
+impl BypassIssuer {
+    /// The rule as it stands on a preview of a repo whose connected GitHub mirror is `github`,
+    /// for a gate that checks it as written (roll apps'): [`BypassIssuer::identity`]'s subject,
+    /// and under GitHub's default the repo's and owner's ids as exact claims (`/repository_id`,
+    /// `/repository_owner_id`). `None`: it opens nothing there.
+    pub fn resolved(&self, github: Option<&crate::ports::GithubRepo>) -> Option<BypassIssuer> {
+        let id = self.identity(github).ok()?;
+        let mut claims = self.claims.clone();
+        if let Some((repo, owner)) = id.github_ids {
+            claims.insert("/repository_id".into(), repo.to_string());
+            claims.insert("/repository_owner_id".into(), owner.to_string());
+        }
+        Some(BypassIssuer { subject: Some(id.subject), claims, ..self.clone() })
+    }
+}
+
 /// Why a token GitHub signed didn't open a preview by a rule with no subject: no mirror.
 pub const OIDC_NO_MIRROR: &str = "CI's OIDC token wasn't let in: a bypass_issuers rule with no subject takes only the GitHub repository this preview's repo mirrors, and it has no connected GitHub mirror (connect it to GitHub again, or give the rule a subject)";
 /// ... a mirror connected before roll kept GitHub's ids for it.
@@ -1501,10 +1517,11 @@ impl Settings {
                 return bad(usage());
             }
             // A shared issuer's subject names one tenant (roll-oidc's rule, never optional): the
-            // default names the preview's own repo, checked as one.
+            // default names the preview's own repo, checked as one, with the ids it's pinned to
+            // counted among its claims, as roll apps' gate is sent it.
             let mirror = crate::ports::GithubRepo { full_name: "owner/repo".into(), ids: Some((1, 1)) };
-            let subject = b.identity(Some(&mirror)).map(|i| i.subject).unwrap_or_default();
-            if let Err(why) = roll_oidc::check_identity(&b.issuer, &subject, &b.claims) {
+            let r = b.resolved(Some(&mirror)).unwrap_or_else(|| b.clone());
+            if let Err(why) = roll_oidc::check_identity(&r.issuer, r.subject.as_deref().unwrap_or_default(), &r.claims) {
                 return bad(format!("bypass_issuers: {why}"));
             }
         }
