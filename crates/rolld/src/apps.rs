@@ -485,6 +485,20 @@ impl RollResources {
         .await
     }
 
+    /// A followed copy's target: the project's main endpoint and its server's major version.
+    /// None: the project, its main branch or its endpoint is gone.
+    async fn follow_target(&self, r#ref: &str) -> anyhow::Result<Option<(Arc<pg_control::Control>, String, u32)>> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let r = r#ref.to_string();
+        blocking(move || {
+            let Some(project) = c.store.project(&r)? else { return Ok(None) };
+            let Some(main) = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()) else { return Ok(None) };
+            let Some(ep) = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()) else { return Ok(None) };
+            Ok(Some((c, ep.id, project.pg_version)))
+        })
+        .await
+    }
+
     /// roll previews' branch adapter for a link's kind: its own role for a Postgres branch (never
     /// the project's superuser), a parent check before adopting or deleting a name, the product's
     /// owner reached through the API.
@@ -561,12 +575,109 @@ struct Provided {
     issued: Vec<String>,
 }
 
+/// The connection a followed copy's subscription dials its source with, through `relay`
+/// (`RollResources::copy_subscribe`): always TLS (pg-control's `subscriptions::sslmode`). A
+/// source named by a host name is dialed as that name at the relay's address, so TLS checks (and
+/// SNI names) the real server; one named by an address, by the relay's name.
+fn follow_conninfo(source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<String> {
+    let named = source.host.trim_start_matches('[').trim_end_matches(']');
+    // `prefer` would fall back to plain text across the internet.
+    let sslmode = pg_control::subscriptions::sslmode(&source.sslmode).map_err(|e| anyhow::anyhow!(e))?;
+    let addr = relay.addr.to_string();
+    let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", sslmode), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
+    if named.parse::<std::net::IpAddr>().is_err() {
+        parts.extend([("host", named), ("hostaddr", addr.as_str())]);
+    } else {
+        parts.push(("host", relay.host.as_str()));
+    }
+    if !source.options.is_empty() {
+        parts.push(("options", source.options.as_str()));
+    }
+    // Verified against the server's own roots: there's no file of the tenant's on it.
+    if matches!(sslmode, "verify-ca" | "verify-full") {
+        parts.push(("sslrootcert", "system"));
+    }
+    pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// A roll tasks tenant's API under rolld's (the default tenant's is rolld's own `/v1/tasks`).
 fn tasks_prefix(tenant: &str) -> String {
     if tenant == "default" { String::new() } else { format!("/t/{}", urlencoding::encode(tenant)) }
 }
 
 impl RollResources {
+    /// The relay out the subscription `name` on `endpoint` (`ref`'s) dials `source` through,
+    /// running (`Control::open_egress`): it forwards to the address the copy checked, else (one
+    /// of roll's own, or private addresses allowed) the host's name resolved here. pg-control
+    /// checks it again.
+    async fn follow_relay(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<pg_control::Egress> {
+        let named = source.host.trim_start_matches('[').trim_end_matches(']');
+        let ip = match (source.hostaddr.parse::<std::net::IpAddr>(), named.parse::<std::net::IpAddr>()) {
+            (Ok(ip), _) | (_, Ok(ip)) => ip,
+            _ => {
+                let mut found: Vec<SocketAddr> = tokio::net::lookup_host((named, source.port)).await.map_err(|_| anyhow::anyhow!("the source's host didn't resolve"))?.collect();
+                found.sort_by_key(|a| !a.is_ipv4());
+                found.first().map(|a| a.ip()).ok_or_else(|| anyhow::anyhow!("the source's host didn't resolve"))?
+            }
+        };
+        let (c2, e) = (c.clone(), endpoint.to_string());
+        let project = blocking(move || Ok(c2.endpoint_or_404(&e)?.project_id)).await?;
+        c.open_egress(&project, name, SocketAddr::new(ip, source.port), source.allow_private).await.map_err(|e| anyhow::anyhow!("the source can't be followed from postgres {ref}: {e}"))
+    }
+
+    /// The subscription `name` made on `endpoint` (`ref`'s), dialing the source through `relay`
+    /// ([`Resources::copy_subscribe`]): disabled, its tables checked, then enabled.
+    #[allow(clippy::too_many_arguments)]
+    async fn subscribe_through(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<()> {
+        let endpoint = endpoint.to_string();
+        let conninfo = follow_conninfo(source, relay)?;
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let make = pg_control::subscriptions::create_sql(name, publication, &conninfo).map_err(|e| anyhow::anyhow!(e))?;
+        // One a try before this left goes first: a subscription's name is the database's once.
+        let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Its own batch goes first on the session: a statement is reported (pg_stat_activity) and
+        // logged whole before any SET beside it runs.
+        c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &make).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        // Disabled until the tables it took are the app's own; whatever goes wrong from here, it goes.
+        let checked = async {
+            let refused = pg_control::subscriptions::refused_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            let rows: Vec<Vec<Option<String>>> = c.query(&endpoint, &refused, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?.into_iter().flat_map(|r| r.rows).filter(|r| r.len() == 4).collect();
+            if !rows.is_empty() {
+                // The target's own names, shown only as far as they're plain.
+                let plain = |v: &Option<String>| v.as_deref().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(63).collect::<String>();
+                let named: Vec<String> = rows
+                    .iter()
+                    .take(3)
+                    .map(|r| {
+                        let whose = match (r[2].as_deref(), r[3].as_deref()) {
+                            (_, Some("true")) => "a superuser's".to_string(),
+                            (None, _) => "no role's".to_string(),
+                            _ => format!("{}'s", plain(&r[2])),
+                        };
+                        format!("{}.{} ({whose})", plain(&r[0]), plain(&r[1]))
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "the source publishes {}{} that postgres {ref} has as a system table or as a role's other than the ones that own the app's tables, which a subscription must never write: publish only the app's tables (CREATE PUBLICATION … FOR TABLE …, then --publication)",
+                    named.join(", "),
+                    if rows.len() > 3 { ", …" } else { "" }
+                );
+            }
+            // roll never runs REFRESH PUBLICATION: the tables checked above are all it ever writes.
+            let enable = pg_control::subscriptions::enable_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            c.query(&endpoint, &enable, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        if let Err(e) = checked.await {
+            if let Err(dropped) = c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await {
+                warn!(endpoint = %endpoint, subscription = name, error = %dropped, "dropping a refused subscription");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+
     /// A tasks tenant's own call as the operator: its JSON answer, or why not (a tenant that
     /// isn't there is an error naming it).
     async fn tasks_call(&self, method: axum::http::Method, path: String, body: Option<serde_json::Value>) -> anyhow::Result<serde_json::Value> {
@@ -810,6 +921,110 @@ impl Resources for RollResources {
         let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
         let (internal, handle) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?);
         blocking(move || crate::secrets::postgres_end_copy_role(&internal, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// A followed copy's subscription (roll apps' `data copy --follow`): made as the project's
+    /// superuser through pg-control's internal path (`SqlAs::Internal`, its SQL starting with
+    /// `NO_TRIGGERS`), so it's roll's, never the app's role's: that role can't read its
+    /// connection (the source's password: `pg_subscription.subconninfo` is a superuser's to read
+    /// on 16, 17 and 18) or alter it. Computes have no route out: the subscription dials a relay
+    /// pg-control makes for it on the project's network (`Control::open_egress`), which forwards
+    /// to the one address the copy checked (`hostaddr`; with private addresses allowed, local
+    /// development, the host's name resolved here), an IP literal. A source named by a host
+    /// name is dialed as that name at the relay's address (`host`, `hostaddr`), so TLS checks
+    /// and names the real server; one named by an address, by the relay's name. The relay goes
+    /// with the subscription. Nothing here logs the connection, and an error never holds the
+    /// password.
+    ///
+    /// Only into Postgres 18 or later, and only onto the app's own tables: it's made disabled,
+    /// and refused (dropped) if the source publishes a table the target has as a system one or
+    /// as anyone's but the roles that own the app's objects (pg-control's `subscriptions`
+    /// module says why), then enabled. roll never refreshes its publication.
+    async fn copy_subscribe(&self, kind: LinkKind, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<()> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, version) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        anyhow::ensure!(
+            version >= 18,
+            "postgres {ref} runs Postgres {version}, and a copy follows its source only into Postgres 18 or later (before 18 a source could have the subscription write the system catalogs): copy once instead (without --follow), with the old app in maintenance"
+        );
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
+        let made = self.subscribe_through(&c, &endpoint, r#ref, name, publication, source, &relay).await;
+        if made.is_err()
+            && let Err(e) = c.close_egress(name).await
+        {
+            warn!(subscription = name, error = %e, "removing a relay out");
+        }
+        made
+    }
+
+    /// The relay out the subscription `name` dials through, opened again (made if it's gone), and
+    /// the subscription pointed at it again where its address moved (a relay made anew, its
+    /// old address taken, or one from before relays' addresses were fixed): `ALTER SUBSCRIPTION … CONNECTION`, after the same QUIET batch as
+    /// at create time. Whether the connection changed.
+    async fn copy_redial(&self, kind: LinkKind, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<bool> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(false);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(false) };
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
+        let sql = pg_control::subscriptions::redial_sql(name, &follow_conninfo(source, &relay)?).map_err(|e| anyhow::anyhow!(e))?;
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let results = c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &sql).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        Ok(results.into_iter().flat_map(|r| r.rows).any(|r| r.len() == 1 && r[0].as_deref() == Some("true")))
+    }
+
+    async fn copy_unsubscribe(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let Some(c) = self.postgres.clone() else { return Ok(()) };
+        // A database that's gone took its subscription with it.
+        if let Some((c, endpoint, _)) = self.follow_target(r#ref).await? {
+            let sql = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+                Ok(_) | Err(pg_control::control::ControlError::NotFound(_)) => {}
+                Err(e) => anyhow::bail!("{e}"),
+            }
+        }
+        // Then its relay out, with nothing left to use it.
+        c.close_egress(name).await.map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    async fn copy_subscription(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Subscription>> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(None);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(None) };
+        let sql = pg_control::subscriptions::state_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        let rows: Vec<Vec<Option<String>>> = match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+            Ok(results) => results.into_iter().flat_map(|r| r.rows).collect(),
+            Err(pg_control::control::ControlError::NotFound(_)) => return Ok(None),
+            Err(e) => anyhow::bail!("{e}"),
+        };
+        let Some(row) = rows.into_iter().find(|r| r.len() == 7) else { return Ok(None) };
+        let int = |i: usize| row[i].as_deref().and_then(|v| v.parse::<i64>().ok());
+        Ok(Some(apps_control::integrations::Subscription {
+            enabled: row[0].as_deref() == Some("true"),
+            worker: row[1].as_deref() == Some("true"),
+            received_lsn: row[2].clone(),
+            applied_lsn: row[3].clone(),
+            behind_bytes: int(4),
+            last_message_at: int(5).map(|s| s * 1000),
+            apply_errors: int(6).unwrap_or(0),
+        }))
+    }
+
+    async fn copy_sequences(&self, kind: LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<apps_control::integrations::SequencesSet> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, _) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        let results = c.query(&endpoint, &pg_control::subscriptions::setval_sql(values), pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let row = results.into_iter().flat_map(|r| r.rows).rfind(|r| r.len() == 3).ok_or_else(|| anyhow::anyhow!("postgres {ref} didn't say what it set"))?;
+        let int = |i: usize| row[i].as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Ok(apps_control::integrations::SequencesSet {
+            set: int(0),
+            skipped: int(1),
+            skipped_names: row[2].as_deref().unwrap_or("").split(", ").filter(|n| !n.is_empty()).map(str::to_string).collect(),
+        })
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
@@ -1209,6 +1424,8 @@ pub async fn start(
     // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it), after what a probe of a
     // process stopped mid-probe left is removed.
     runtime.check_node().await?;
+    // Swept for relays out once apps is up.
+    let relays_of = postgres.clone();
     let deps = Deps {
         runtime,
         builder,
@@ -1247,6 +1464,18 @@ pub async fn start(
         c.on_github_event(Arc::new(move |event: &str, body: &[u8]| a.github_event(event, body)));
     }
     apps.start();
+    // Relays out a process before this left for subscriptions no follow holds any more.
+    if let Some(pg) = relays_of {
+        let a = apps.clone();
+        tokio::spawn(async move {
+            let keep = move |id: &str| a.store.copy_follows().map_or(true, |all| all.iter().any(|f| f.name == id));
+            match pg.sweep_egress(&keep).await {
+                Ok(0) => {}
+                Ok(n) => info!(removed = n, "postgres: relays out no followed copy holds, removed"),
+                Err(e) => warn!(error = %e, "postgres: relays out couldn't be swept"),
+            }
+        });
+    }
     if on_docker && !apps_control::runtime::docker::available().await {
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
