@@ -601,8 +601,8 @@ pub async fn step_up_view(State(a): S, ext: Extensions, axum::extract::Path(id):
     Ok(Json(json!({ "id": id, "connection": { "id": g.id, "name": g.name, "client_id": g.client.as_ref().map(|c| c.id.clone()) }, "rule": rule, "waits_for_admin": waits, "ends": capped })))
 }
 
-/// A metadata document is fetched at most this often (it's kept between).
-const METADATA_TTL_MS: i64 = 3600 * 1000;
+/// A metadata document is fetched at most this often (it's kept between; `Config::metadata_ttl`).
+pub(crate) const METADATA_TTL_MS: i64 = 3600 * 1000;
 /// A metadata document's size, at most.
 const METADATA_MAX: usize = 64 << 10;
 
@@ -620,7 +620,7 @@ pub async fn known_client(a: &Arc<Access>, id: &str) -> crate::Result<Option<cra
         return Err(Error::BadRequest("roll's own address isn't a client".into()));
     }
     if let Some(c) = &stored
-        && code_sql::now_ms() - c.created_at < METADATA_TTL_MS
+        && code_sql::now_ms() - c.created_at < a.config.metadata_ttl.as_millis() as i64
     {
         return Ok(stored);
     }

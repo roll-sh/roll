@@ -2207,6 +2207,64 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+### When a client changes
+
+An OAuth connection is held for its person when its client says it's something other than what they
+consented to (Permit's agent interrogation; `roll_access::client_change`): the agent was updated,
+moved its redirects, or changed its keys or its look.
+
+- **What's compared.** When a person consents, the connection remembers what its client said it
+  was. For a client known by its metadata document, that's the document's `client_name`,
+  `client_uri`, `redirect_uris`, `logo_uri`, `policy_uri`, `tos_uri`, `jwks_uri`, `jwks`,
+  `token_endpoint_auth_method`, `software_id` and `software_version`. A key set, or any value
+  longer than 2,000 characters, is kept as its hash. For a registered client, it's the name, URI,
+  redirect URIs, `software_id` and `software_version` (RFC 7591), which its id carries. A
+  connection made before this was kept remembers its client's name, URI and redirects, and takes
+  the rest the first time roll reads the client again unchanged.
+- **When roll sees the client.** roll compares when it reads a client's metadata document again:
+  at a consent, or a refresh once the copy roll keeps is an hour old. It also compares when a
+  registered client updates its registration (RFC 7592: `PUT
+  /v1/access/oauth/register/{client_id}` with the `registration_access_token` its registration
+  answered). A registered client's id is its registration, so a registration that says something
+  new is a new client, and its person consents to it anyway. Only a kept client, one a person has
+  consented to, can be updated. A document roll can't read at a refresh leaves the copy it has.
+- **Held.** The connection's access tokens get `401 client_changed`, with the fields that changed
+  and `approval`, the approval its person decides. They also carry `WWW-Authenticate: Bearer
+  error="invalid_token"`, so an MCP client refreshes. Its refresh is answered `400
+  client_changed` with the same approval, and the refresh token isn't spent. roll asks once per
+  version of the client: a new approval, mailed to its person (to the admins for the operator's
+  own connection) and posted where approvals go. It waits a day, and the next use after that asks
+  again. The connection can't step up while it's held.
+- **Deciding.** The connection's own person, or an admin, approves or denies it on the approvals
+  page, from chat, or through the approvals API and tools. The approval shows each field that
+  changed with what it was and what it is now. Approving takes the client as it is now into the
+  connection (the approval is `used`), and its tokens and its kept refresh token work again. An
+  approval about a version the client has since moved on from is refused (409), and the next use
+  asks about the new one. Denying revokes the connection. Neither is remembered, and roll's
+  approval rules (two-person approvals) don't cover it: this is the person's own consent again,
+  not a request.
+- **Audit.** The ask, and the person's decision (`allow` or `revoke`), are rows of source
+  `oauth` with method `CLIENT`. Their `args` hold `changed`, the field names only, and `by` for
+  the decision. Never a value.
+- **The token's page.** A held connection's grant carries `client_changed: {fields, was, now}`,
+  public metadata only. The dashboard shows "Changed since you consented" with each field's old
+  and new value, and a link to the approval.
+
+Decided 2026-12-03 (safest):
+
+- **Ask, never revoke on its own.** A client update is usually legitimate (a new release), and a
+  revoke would leave the person to sign in again for nothing.
+- **Only public metadata is shown**: field names, and values from the client's own metadata
+  document or registration. Never a secret, and never a value that isn't in public metadata.
+- **`software_version` counts.** That's "the agent was updated", and the person approves once per
+  version.
+- **`logo_uri` or `policy_uri` alone still asks**, since a client could swap its identity's look.
+- **Holding doesn't revoke the refresh token.** The refresh token works again after approval.
+- **A registration access token is derived from the client's id** (under the key every node shares,
+  so registration still stores nothing) and doesn't rotate. All it lets anyone do is change what
+  the client says it is, which holds its connections for their people. It's no more than
+  registering a lookalike client would give.
+
 ### Who can do X
 
 `GET /v1/access/reach?product=&resource=&action=` (`roll token who-can <product> <resource>
@@ -2546,7 +2604,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
-| `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas") |
+| `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |
 | `PATCH /v1/access/tokens/{id}` | access admin | `{name?, rules?, expires_at?, ip_allow?, rate_per_minute?}`: narrow or widen (within the caller's own); `rate_per_minute: null` takes the limit off |
 | `DELETE /v1/access/tokens/{id}` | access admin | revoke, at once |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
@@ -2582,6 +2640,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |
 | `GET /v1/access/oauth/clients` | access read | MCP clients with a live connection |
+| `GET`, `PUT /v1/access/oauth/register/{client_id}` | public (the client's `registration_access_token`) | RFC 7592: read or update a registered client's registration (`PUT` takes all of it, as registration does; its id stays). A client nobody has consented to yet registers again instead (400). A change holds its connections ("When a client changes"); 401 for a wrong token or another client's |
 | `GET /v1/access/oauth/clients/{id}` | access read | a registered client (the consent screen shows it); only the operator's lookups fetch a metadata document |
 | `POST /v1/access/oauth/authorize` | operator | the consent screen's answer: `{client_id, redirect_uri, code_challenge, state, resource, name, rules, expires_at?}` → `{redirect}` |
 | `POST /v1/access/oauth/device_authorization` | public | RFC 8628: `client_id`, `scope` (form) → `{device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}`; 10 a minute per network |

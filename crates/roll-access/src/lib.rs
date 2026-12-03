@@ -314,6 +314,9 @@ pub struct Config {
     /// Fetch MCP clients' metadata documents from private addresses and over http (local
     /// development and tests only; `ROLL_ACCESS_METADATA_ALLOW_PRIVATE`).
     pub metadata_allow_private: bool,
+    /// How long a client's metadata document is kept before it's read again (an hour; tests
+    /// shorten it).
+    pub metadata_ttl: std::time::Duration,
     /// Where GitHub's secret scanning keys are fetched from (tests point it elsewhere).
     pub github_keys_url: String,
     /// How often a device signing in may poll (RFC 8628's `interval`; tests shorten it).
@@ -336,6 +339,7 @@ impl Default for Config {
             approval_wait: std::time::Duration::from_secs(55),
             refresh_grace: std::time::Duration::from_millis(store::REFRESH_GRACE_MS as u64),
             metadata_allow_private: false,
+            metadata_ttl: std::time::Duration::from_millis(oauth::METADATA_TTL_MS as u64),
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
