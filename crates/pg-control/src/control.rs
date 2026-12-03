@@ -24,6 +24,8 @@ pub enum ControlError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Forbidden(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -114,7 +116,7 @@ impl Control {
             };
         }
         let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?).await?;
+        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?;
         let objects = Objects::new(&config.storage)?;
         let control = Arc::new(Self {
             config,

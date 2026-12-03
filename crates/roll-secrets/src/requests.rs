@@ -441,17 +441,19 @@ impl Secrets {
             Ok::<_, Error>((env, r))
         })?;
         let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))?;
-        let wanted = |o: &StoredOp| only.is_none_or(|(path, key)| o.path == path && o.key == key);
-        if !ops.iter().any(wanted) {
+        // A personal value's op (a request opened before they stopped taking one) is its
+        // person's alone: left out for anyone else, as `shown_items` leaves its item out, and
+        // before `only` is asked, so a 404 and an empty answer tell nobody else's op apart.
+        let mine = |o: &StoredOp| o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner();
+        let wanted = |o: &StoredOp| mine(o) && only.is_none_or(|(path, key)| o.path == path && o.key == key);
+        if ops.is_empty() || (only.is_some() && !ops.iter().any(wanted)) {
             return Err(Error::NotFound(format!("{id} doesn't change {}", only.map(|(_, k)| k).unwrap_or("anything"))));
         }
         for o in ops.iter().filter(|o| wanted(o)) {
             caller.need(Action::Reveal, &Scope::at(project, slug, &o.path))?;
         }
         let mut out = Vec::with_capacity(ops.len());
-        // A personal value's op (a request opened before they stopped taking one) is its
-        // person's alone: left out for anyone else, as `shown_items` leaves its item out.
-        for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o) && (o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner())) {
+        for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o)) {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key).
@@ -677,7 +679,7 @@ impl Secrets {
                 "open"
             };
             c.execute("UPDATE requests SET reviews = ?, state = ? WHERE id = ?", params![json(&reviews), state, id])?;
-            let (action, summary) = (format!("request.{}", v.verdict), format!("{}d {id}", v.verdict.trim_end_matches('e')));
+            let (action, summary) = (format!("request.{}", v.verdict), format!("{}d {id}", v.verdict));
             // Decided once its state moves: an approval that leaves it waiting on more isn't.
             match state {
                 "open" => audit::record(c, self.keys()?, project, caller, &action, Some(slug), Some(&r.path), &[], &summary, now)?,
