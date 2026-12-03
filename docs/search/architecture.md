@@ -112,25 +112,53 @@ server.
 6. **Merges** (tiered policy, Lucene's defaults) run in the background only while a shard is
    being written. Merged segments are reordered (bipartite graph partitioning) when
    `index.sort` is not set, which shrinks postings and speeds up queries.
-   - **Threads.** A persistent shard with merges to do always runs one at a time on a thread of
-     its own. Merges beside that one (up to `clamp(cores / 2, 1, 4)` at once per shard,
-     Elasticsearch's `max_thread_count` default) each borrow an extra thread from the node's
-     pool of `cores / 2` (`search_index::merge::budget`; `--merge-threads` on search-dev) and
-     give it back when they end. Workers start only when merges queue up, so a shard indexed
-     slowly still merges on one thread.
-   - **Fairness.** The pool is split evenly, rounding up, at each level of owner → cluster →
-     shard among those with a merge running: with two owners merging, neither holds more than
-     half the extra threads, however many clusters it has. A share is checked when a merge
-     starts and never taken away mid-merge: when a second owner starts merging, the first's extra
-     threads stop after their current merge. A cluster without an owner (the operator's, a
-     project's) is an owner of its own.
-   - **Memory** stays bounded per merge (64 MiB in memory, the rest spilled to the shard's
-     directory), so the node's merge memory is bounded by one merge per merging shard plus the
-     pool.
+   - **Threads.** A persistent shard with merges to do runs one on its *own* thread. At most
+     `cores - cores / 2` shards hold one at once on a node; a shard past that waits for the next
+     to free up. Merges beside a shard's own one (up to `clamp(cores / 2, 1, 4)` at once per
+     shard, Elasticsearch's `max_thread_count` default) each take a *pool* thread from the
+     node's `cores / 2` (`search_index::merge::budget`; `--merge-threads` on search-dev, 0 for one
+     merge thread per shard). When the own merge ends first, a pool merge becomes the own one and
+     its pool thread goes back. A merge's fan-out (BP reordering's and HNSW graph building's
+     threads, up to 8) beyond its own thread is borrowed from the pool too, and a merge on a pool
+     thread fans out to none, so a node runs at most `cores` merge threads, as Elasticsearch 9.1's
+     merge pool. Workers start only when merges queue up, so a shard indexed slowly merges on one
+     thread.
+   - **Fairness.** The pool is split evenly, rounding up, at each level of payer → tenant →
+     cluster → shard among those with a merge running. The payer is the person a cluster counts
+     toward (its owner, else who made it in a project; per-person caps and usage count the
+     same), the tenant its project, else that person; the operator's clusters are payers of
+     their own. With two people merging, neither holds more than half the pool, however many
+     projects and clusters each has. Own threads past the node's cap go to the waiting shard
+     whose payer holds the fewest. A share is checked when a merge or fan-out starts and never
+     taken away mid-merge: when a second person starts merging, the first one's pool threads stop
+     after their current merge, so a newcomer waits at most one merge (a large one: minutes of BP
+     and writing).
+   - **Memory.** A merge reserves what it may hold before it starts
+     (`search_index::merge::budget::merge_bytes`): when it BP-reorders (2^18 documents and more),
+     BP's forward index (up to 512 MiB) and about 28 bytes a document; up to 64 MiB in each of
+     the five spill streams a segment writer grows side by side, never more than the data it
+     writes; and 16 bytes a document of doc maps. That is about 0.8 GiB for a merge of 2^18 log
+     documents, and up to about 2.2 GiB for the largest (5 GB, about 33M documents). A pool merge
+     starts only while every running merge's reservation and its own fit in an eighth of the
+     node's memory budget; own and forced merges always start, and count. The reservations count
+     with their cluster's resident memory against the node's memory budget, so the budget's
+     unloads see them, and an unload stops them (below). A node's merge memory is therefore at
+     most `own threads × 2.2 GiB` for own merges plus an eighth of its budget for pool merges.
+   - **Unloads** stop a cluster's merges without waiting: none starts, running ones abort at
+     their next write and give back their threads and memory, and nothing they produce is
+     installed; the unload commits the segments as they are. The same happens when the last
+     handle to a shard drops. A merge that panics fails alone: its segments, threads and memory
+     come back, and the shard keeps merging.
+   - **`_forcemerge`** runs on the request's thread, at most `max(1, cores / 8)` at once per node
+     (Elasticsearch's `force_merge` pool), reserving its memory and borrowing its fan-out like
+     any merge.
+   - **Billing.** Merges aren't metered: their CPU and memory are roll's cost (about a third of
+     indexing CPU when merges keep up: 105 µs a document against 68 on one thread,
+     docs/benchmarks/search.md, "Merge threads"). The fairness rule bounds how much of a node any
+     one person's indexing drives. Whether to bill them is a pricing decision still open.
    - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
      only a flush's commit (segments, live docs and the checkpoint captured in one critical
-     section) makes it durable in the manifest. `_forcemerge` runs its merges on the request's
-     thread, outside the pool.
+     section) makes it durable in the manifest.
 
 ## Read path
 

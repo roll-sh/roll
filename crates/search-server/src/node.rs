@@ -2146,6 +2146,10 @@ impl Node {
                 }
             }
         }
+        // Their running merges' memory counts too, and an unload gives it back (it stops them).
+        for (l, r) in sizes.iter_mut() {
+            *r += persist::merge_bytes(&l.cluster);
+        }
         let mut evicted = Vec::new();
         // One budget: what the clusters and the node's embedding model (its batches included)
         // hold resident leaves the rest to requests.

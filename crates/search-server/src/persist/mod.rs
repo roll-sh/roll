@@ -2123,8 +2123,15 @@ pub fn resident_bytes(cluster: &Cluster) -> u64 {
         .flat_map(|ie| ie.shards.iter())
         .map(|se| {
             let s = se.shard.stats();
-            // Running merges count with what they reserved from the node's merge budget.
-            s.buffer_bytes + s.segment_memory_bytes + s.segment_heap_bytes + s.version_map_bytes + s.merges_memory_bytes
+            s.buffer_bytes + s.segment_memory_bytes + s.segment_heap_bytes + s.version_map_bytes
         })
         .sum()
+}
+
+/// What a loaded cluster's running merges reserved from the node's merge budget
+/// (`search_index::merge::budget::merge_bytes`): held while they run, given back when they end or
+/// the cluster unloads. Counted against the node's memory budget, never billed (merges are roll's
+/// cost) nor against the cluster's own `max_resident_bytes` (a commit doesn't free it).
+pub fn merge_bytes(cluster: &Cluster) -> u64 {
+    cluster.engine.indices_snapshot().iter().flat_map(|ie| ie.shards.iter()).map(|se| se.shard.stats().merges_memory_bytes).sum()
 }

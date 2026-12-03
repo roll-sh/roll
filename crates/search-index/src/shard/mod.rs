@@ -2830,7 +2830,9 @@ fn merge_worker(weak: Weak<Inner>) {
             m.reserved += bytes;
             RunningMerge { shard: shard.clone(), bytes, group: Some(job), extra: extra && share.is_some() }
         };
-        job.run();
+        // `run_merge` turns a merge's panic into its error; this covers the bookkeeping around it,
+        // so the worker lives on (the guard gives everything back during the unwind).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
         // More work may have appeared (the merged segment can join a new tier).
         let _ = shard.queue_more_merges();
         shard.inner.merge_done.notify_all();

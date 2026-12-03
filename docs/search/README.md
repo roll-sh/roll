@@ -1690,6 +1690,13 @@ them, else roll's estimate (rag.md, "Metering"), taken each pass like requests, 
 unloaded in between. Prices are AWS list prices in `crates/search-control/src/pricing.rs`, each
 with its source.
 
+Background merges aren't metered: neither their CPU nor the memory they reserve is billed (the
+resident size above leaves it out). They are roll's cost. When merges keep up with sustained
+indexing they take about a third of the indexing CPU: 105 µs a document against 68 on one merge
+thread (docs/benchmarks/search.md, "Merge threads"). What bounds how much of a node one person
+drives is the merge budget's fairness rule (architecture.md, "Write path"). Whether merges
+should be billed is a pricing decision that is still open.
+
 ## Tests
 
 ```sh
@@ -1772,9 +1779,10 @@ Then:
   one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
   docs/s a shard):
   - persistent shards merging on more than one thread, with a fleet fairness rule: in review
-    (#1677: a node pool of `cores / 2` extra threads beside each merging shard's own, split by
-    owner, cluster and shard; docs/search/architecture.md, "Write path"; at 1 GiB, 21–50
-    segments against 308–461 on one thread);
+    (#1677: a node pool of `cores / 2` threads beside each merging shard's own, split by payer,
+    tenant, cluster and shard, with merge memory reserved and own threads capped per node;
+    docs/search/architecture.md, "Write path"; at 1 GiB, 14–50 segments against 308–461 on one
+    thread);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
   - `search-dev`'s node budget from the cgroup's `memory.max`;
