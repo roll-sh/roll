@@ -133,7 +133,8 @@ impl NodeMetrics {
         m
     }
 
-    /// The host's memory (bytes; 0 when unknown), whatever the node reports.
+    /// The host's memory (bytes; 0 when unknown), whatever the node reports: the process's
+    /// cgroup `memory.max` when that is lower (a container, a unit with `MemoryMax`).
     pub fn host_memory() -> i64 {
         Self::host().mem_total
     }
@@ -156,6 +157,39 @@ mod linux {
         line[key.len()..].split_whitespace().next()?.parse::<i64>().ok().map(|kb| kb * 1024)
     }
 
+    /// The process's cgroup v2 path, from `/proc/self/cgroup` (`0::/path`; none on cgroup v1).
+    fn cgroup_path(own: &str) -> Option<&str> {
+        own.lines().find_map(|l| l.strip_prefix("0::"))
+    }
+
+    /// A `memory.max` (or `memory.current`): bytes, `None` for `max` or anything unreadable.
+    fn cgroup_bytes(text: &str) -> Option<i64> {
+        text.trim().parse::<i64>().ok().filter(|b| *b > 0)
+    }
+
+    /// The lowest `memory.max` from the process's cgroup up through its ancestors (a parent's
+    /// limit holds its children too), with that cgroup's `memory.current`. `None`: no limit.
+    fn cgroup_memory(root: &std::path::Path, own: &str) -> Option<(i64, i64)> {
+        let path = cgroup_path(own)?.trim_matches('/');
+        let mut dir = root.to_path_buf();
+        let mut found = None;
+        let mut visit = |dir: &std::path::Path| {
+            let limit = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|t| cgroup_bytes(&t));
+            if let Some(limit) = limit
+                && found.is_none_or(|(l, _)| limit < l)
+            {
+                let used = std::fs::read_to_string(dir.join("memory.current")).ok().and_then(|t| cgroup_bytes(&t)).unwrap_or(0);
+                found = Some((limit, used));
+            }
+        };
+        visit(&dir);
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != "." && *p != "..") {
+            dir.push(part);
+            visit(&dir);
+        }
+        found
+    }
+
     pub fn fill(m: &mut NodeMetrics) {
         if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
             m.rss = kb_field(&s, "VmRSS:").unwrap_or(0);
@@ -164,8 +198,17 @@ mod linux {
         if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
             m.mem_total = kb_field(&s, "MemTotal:").unwrap_or(0);
             m.mem_free = kb_field(&s, "MemAvailable:").or_else(|| kb_field(&s, "MemFree:")).unwrap_or(0);
-            m.mem_used = (m.mem_total - m.mem_free).max(0);
         }
+        // In a container (or a systemd unit with `MemoryMax`), the memory is the cgroup's, as a
+        // container-aware JVM reports it to Elasticsearch: the node's budget and heap follow.
+        if let Ok(own) = std::fs::read_to_string("/proc/self/cgroup")
+            && let Some((limit, used)) = cgroup_memory(std::path::Path::new("/sys/fs/cgroup"), &own)
+            && (m.mem_total == 0 || limit < m.mem_total)
+        {
+            m.mem_total = limit;
+            m.mem_free = m.mem_free.min((limit - used).max(0));
+        }
+        m.mem_used = (m.mem_total - m.mem_free).max(0);
         if let Ok(s) = std::fs::read_to_string("/proc/loadavg") {
             let mut it = s.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0));
             m.load = [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)];
@@ -202,6 +245,32 @@ mod linux {
                 m.disk_free = st.f_bfree as i64 * f;
                 m.disk_avail = st.f_bavail as i64 * f;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_lowest_cgroup_memory_max_up_the_tree_is_the_limit() {
+            assert_eq!(super::cgroup_path("0::/system.slice/search.service\n"), Some("/system.slice/search.service"));
+            assert_eq!(super::cgroup_path("12:memory:/docker/ab\n0::/\n"), Some("/"));
+            assert_eq!(super::cgroup_path("4:memory:/docker/ab\n"), None, "cgroup v1");
+            assert_eq!(super::cgroup_bytes("max\n"), None);
+            assert_eq!(super::cgroup_bytes("8589934592\n"), Some(8 << 30));
+
+            let root = std::env::temp_dir().join(format!("roll-cgroup-test-{}", std::process::id()));
+            let leaf = root.join("user.slice/run.scope");
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(root.join("user.slice/memory.max"), "8589934592\n").unwrap();
+            std::fs::write(root.join("user.slice/memory.current"), "1073741824\n").unwrap();
+            std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+            std::fs::write(leaf.join("memory.current"), "4096\n").unwrap();
+            // The root cgroup has no memory.max; the leaf's `max` defers to its parent's 8 GiB.
+            assert_eq!(super::cgroup_memory(&root, "0::/user.slice/run.scope\n"), Some((8 << 30, 1 << 30)));
+            std::fs::write(leaf.join("memory.max"), "2147483648\n").unwrap();
+            assert_eq!(super::cgroup_memory(&root, "0::/user.slice/run.scope\n"), Some((2 << 30, 4096)));
+            assert_eq!(super::cgroup_memory(&root, "0::/\n"), None, "the root has no limit");
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 }

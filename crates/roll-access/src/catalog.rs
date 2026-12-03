@@ -82,6 +82,9 @@ pub struct Row {
     /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`). An upstream MCP server's `{tool}`
     /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
+    /// What goes before [`Row::index`]'s value to make the index's name (search's judgment
+    /// lists: `{name}` is index `roll-judgments-<name>`).
+    pub index_prefix: &'static str,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
     pub filters_itself: bool,
@@ -361,7 +364,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -465,6 +468,12 @@ impl Row {
     }
     const fn index(mut self, param: &'static str) -> Row {
         self.index = Some(param);
+        self
+    }
+    /// [`Row::index`] for a route whose parameter names the index under a prefix.
+    const fn index_named(mut self, param: &'static str, prefix: &'static str) -> Row {
+        self.index = Some(param);
+        self.index_prefix = prefix;
         self
     }
     const fn copies_from(mut self, from: CopyFrom) -> Row {
@@ -1264,6 +1273,8 @@ const SEARCH_SECRETS: &[&str] = &["password"];
 const PREVIEW: &[&str] = &["share_url"];
 
 const PG: &[&str] = &["id"];
+/// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).
+const JUDGMENTS: &str = "roll-judgments-";
 const REPO: &[&str] = &["owner", "repo"];
 
 static ROWS: &[Row] = &[
@@ -1754,14 +1765,16 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
-    // Judgment lists are indices of the cluster (`roll-judgments-<name>`); their routes name no
-    // index, so they're for a grant on the whole cluster.
-    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")),
-    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")),
-    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")),
-    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")),
-    // Reads the index's click analytics and writes the list.
-    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")),
+    // Judgment lists are indices of the cluster (`roll-judgments-<name>`): a list's routes are
+    // about its index, so a rule can grant some of a cluster's lists (`"index":
+    // "roll-judgments-shop-*"`); the list of lists answers those the grant reaches.
+    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")).filters_index(),
+    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    // Writes the list; reading the body's `index`'s click analytics needs read there too, which
+    // the product asks (`roll_auth::OtherIndex`).
+    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
     row("GET", "/v1/search/clusters/{id}/query_rules", "search", R, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", W, one(PG, "cluster")),
@@ -2049,6 +2062,8 @@ static ROWS: &[Row] = &[
     // secret comes back once, so making one is reveal (Slack and Discord ones are write).
     // A project's spend limits: at the hard limit the whole project pauses, so setting one is admin.
     row("GET", "/v1/apps/projects/{project}/limits", "apps", R, one(&["project"], "project")),
+    // A project's audit log: who changed what, never a value (variables by name).
+    row("GET", "/v1/apps/projects/{project}/activity", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/usage", "apps", R, one(&["project"], "project")),
     row("PUT", "/v1/apps/projects/{project}/limits", "apps", ADMIN, one(&["project"], "project")),
     // Which images may run (signed ones): a supply-chain policy, an admin's call; reading it is read.
