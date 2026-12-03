@@ -3322,8 +3322,9 @@ impl Store {
                     return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                 }
             }
-            // Its key isn't kept for the one answered: that one's message may differ, and a
-            // landing read again asks this again.
+            // The key is kept for the one answered too: it says only that this landing was
+            // handled, so a landing read again after a crash (the follower's cursor is saved per
+            // page) answers it, never queueing this revision again over a newer one.
             if follows && d.revision.is_some() {
                 let newest = c
                     .query_row(
@@ -3333,6 +3334,9 @@ impl Store {
                     )
                     .optional()?;
                 if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                    if let Some(k) = key {
+                        c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                    }
                     return Ok((have, false));
                 }
             }
@@ -7459,6 +7463,26 @@ mod tests {
         assert!(s.queue_deliveries(&[], &held, &[], 2, 4).unwrap());
         s.defer_held(3, i64::MAX).unwrap();
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
+    }
+
+    /// A landing matched by the deploy already in flight, then a newer landing, then both read
+    /// again (a crash before the follower saved its cursor): nothing is queued again, and the
+    /// newer revision stays the newest.
+    #[test]
+    fn a_landing_read_again_never_queues_an_older_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
+        let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
+        let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).unwrap();
+        assert_eq!(queue("landing:5", "x"), (x.clone(), false));
+        let (y, made) = queue("landing:6", "y");
+        assert!(made);
+        assert_eq!(queue("landing:5", "x"), (x, false), "read again: answered, not queued over y");
+        assert_eq!(queue("landing:6", "y"), (y.clone(), false));
+        let newest: String = s.db.query_row("SELECT id FROM deployments WHERE status = 'queued'", params![], |r| r.get(0)).unwrap();
+        assert_eq!(newest, y.id);
     }
 
     #[test]
