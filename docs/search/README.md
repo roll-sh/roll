@@ -1723,8 +1723,8 @@ to its answer being durable (a search's `block_in_place` included), the blocking
 runs on, the search pool's segment slices, and a refresh's buffer writes. Regions nest without
 counting a nanosecond twice, so a request that calls another cluster in process charges each its
 own share; so does work a request hands to a task of its own and doesn't wait for (a by-query
-run with `wait_for_completion=false`, a snapshot restore, a relevance experiment), and the thread
-that deeply nested input continues on. Not counted: background merges and flushes, scheduled
+run with `wait_for_completion=false`, a snapshot restore, a relevance experiment), the thread
+that deeply nested input continues on, and the blocking thread an OTLP request is decoded on. Not counted: background merges and flushes, scheduled
 jobs (watches, transforms, ILM, connector syncs), the embedding pool (billed as inference), a
 streamed answer's body after the first byte, a script's compile thread, and gzip of a request or an
 answer (bounded by the body limit, `max_body_mb`, and the answer's size). The meter keeps a
@@ -1791,7 +1791,9 @@ placed on. At the cap:
   syncs) stop with it; nothing wakes it for its jobs, or loads it as always-on, until the cap lifts.
 - A credential only a loaded cluster could check is checked, while it sleeps, against the
   cluster's own API keys as the node that unloaded it at the cap kept them (their records with
-  each secret's hash, from the unload until it loads again: keys change only while it's loaded):
+  each secret's hash, from the unload until it loads again: keys change only while it's loaded;
+  dropped when it's deleted or handed to another node, and checked only against the same
+  cluster's id, so a name taken again after a delete never meets the old cluster's keys):
   one of its valid keys gets the 429 with the cap's reason. Anything else (a wrong key, a native
   user's password, a derived key, a token, or a key on a node of a fleet that didn't unload it)
   is answered as for a cluster that doesn't exist (401): no cap, id or amount.

@@ -477,10 +477,13 @@ pub struct Node {
     /// by [`Loaded::id`].
     unmetered_cpu: Mutex<HashMap<String, u64>>,
     /// What verifies the own API keys of clusters unloaded here at their spend cap
-    /// (`search_es::xpack::security::api_keys::KeyRecords`), by name: a key of the cluster's
-    /// gets the cap's 429 while it sleeps, anyone else a missing cluster's 401. Kept from the
-    /// unload until the cluster loads again (its keys change only while it's loaded).
-    capped_keys: Mutex<HashMap<String, search_es::xpack::security::api_keys::KeyRecords>>,
+    /// (`search_es::xpack::security::api_keys::KeyRecords`), by name with the catalog id they
+    /// belong to: a key of the cluster's gets the cap's 429 while it sleeps, anyone else a missing
+    /// cluster's 401. Kept only for a capped cluster that sleeps here: from its unload until it
+    /// loads again (its keys change only while it's loaded), and never past its delete or a hand
+    /// over (the next owner keeps its own). Consulted only for the same catalog id, so a name
+    /// taken again after a delete never meets the old cluster's keys.
+    capped_keys: Mutex<HashMap<String, (Option<String>, search_es::xpack::security::api_keys::KeyRecords)>>,
     /// Observations of unloaded instances not handed on yet ([`Node::take_observations`]), by
     /// [`Loaded::id`].
     unobserved: Mutex<HashMap<String, Observed>>,
@@ -1549,6 +1552,8 @@ impl Node {
                 return Err(e);
             }
         };
+        // Loaded: its keys are the live cluster's again.
+        self.capped_keys.lock().remove(&name);
         self.hooks.loaded(&cluster).await;
         *cluster.config.http_settings.write() = http_settings(&spec);
         let permits = spec.max_in_flight.max(1);
@@ -1855,9 +1860,11 @@ impl Node {
         self.hooks.unloading(&loaded.cluster).await;
         // Failed logins the node refuses while it sleeps are recorded as it last asked.
         self.audit.remember(name, loaded.spec().catalog_id.as_deref(), search_es::xpack::security::audit::snapshot(&loaded.cluster));
-        // At its spend cap, its own keys are still told why it refuses them while it sleeps.
-        match loaded.spec().spend_capped.is_some().then(|| search_es::xpack::security::api_keys::KeyRecords::of(&loaded.cluster)).flatten() {
-            Some(k) => self.capped_keys.lock().insert(name.to_string(), k),
+        // At its spend cap, its own keys are still told why it refuses them while it sleeps here
+        // (not when it's handed to another node, which keeps its own).
+        let spec = loaded.spec();
+        match (spec.spend_capped.is_some() && why != HANDED_OVER).then(|| search_es::xpack::security::api_keys::KeyRecords::of(&loaded.cluster)).flatten() {
+            Some(k) => self.capped_keys.lock().insert(name.to_string(), (spec.catalog_id.clone(), k)),
             None => self.capped_keys.lock().remove(name),
         };
         if flush
@@ -2046,6 +2053,7 @@ impl Node {
     /// Deletes a cluster's data (unloading it first, without flushing).
     pub async fn delete_cluster(&self, name: &str) -> anyhow::Result<()> {
         self.force_unload(name).await;
+        self.capped_keys.lock().remove(name);
         self.audit.forget(name).await;
         self.stores.delete(name).await
     }
@@ -2199,6 +2207,12 @@ impl Node {
         self.unmetered_tokens.lock().remove(id);
         self.unmetered_cpu.lock().remove(id);
         self.unobserved.lock().remove(id);
+        self.capped_keys.lock().retain(|_, (cid, _)| cid.as_deref() != Some(id));
+    }
+
+    /// How many capped clusters' keys this node keeps (`capped_keys`): tests.
+    pub fn capped_keys_held(&self) -> usize {
+        self.capped_keys.lock().len()
     }
 
     /// Applies memory budgets: commits clusters over their own `max_resident_bytes` (moving
@@ -2646,7 +2660,12 @@ impl Node {
         // cluster checks are verified against its own API keys as it was unloaded at the cap
         // (`capped_keys`); any other is unverified here.
         let verified = !via_native
-            || (spec.spend_capped.is_some() && native.as_deref().is_some_and(|h| self.capped_keys.lock().get(name).is_some_and(|k| k.verifies(h))));
+            || (spec.spend_capped.is_some()
+                && native.as_deref().is_some_and(|h| {
+                    // Cloned out of the lock (two `Arc`s): the hash is checked without holding it.
+                    let kept = self.capped_keys.lock().get(name).filter(|(cid, _)| *cid == spec.catalog_id).map(|(_, k)| k.clone());
+                    kept.is_some_and(|k| k.verifies(h))
+                }));
         spend_cap(&spec, req, origin, link.is_some(), verified, failed)?;
         let dialect = spec.dialect;
         loop {

@@ -903,7 +903,8 @@ where
 /// `GET /` and the `_cat` listings (but `_cat/count`, a query), getting documents by id, indices'
 /// and data streams' metadata, settings, mappings, templates, aliases and stats, cluster health,
 /// state and settings, nodes' info and stats, tasks, the security plugin's reads, snapshots and
-/// repositories, synonyms sets, query rulesets, pipelines, lifecycle policies.
+/// repositories, synonyms sets, query rulesets, pipelines, lifecycle policies; on OpenSearch the
+/// security plugin's reads (users, roles, mappings, account) and ISM policies.
 pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
     if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
         return false;
@@ -920,8 +921,10 @@ pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
         "nodes.info", "nodes.stats", "tasks.get", "tasks.list", "security.authenticate",
         "snapshot.status", "ingest.get_pipeline", "ilm.get_lifecycle", "ilm.get_status",
         "slm.get_lifecycle", "slm.get_stats", "slm.get_status", "query_rules.list_rulesets",
+        // OpenSearch's: ISM policies, and (with the prefix below) the security plugin's reads.
+        "ism.get_policy", "ism.get_policies", "ism.explain",
     ];
-    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_"];
+    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_", "plugins_security."];
     (name.starts_with("cat.") && name != "cat.count")
         || EXACT.contains(&name)
         || (PREFIXES.iter().any(|p| name.starts_with(p)) && name != "security.get_token")

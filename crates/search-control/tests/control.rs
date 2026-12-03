@@ -1265,6 +1265,7 @@ async fn cost_follows_use() {
     assert!(!v.to_string().contains("spend") && !v.to_string().contains(&heavy), "{v}");
     let wrong = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}@heavy:nope", k["id"].as_str().unwrap()));
     assert_eq!((with_key(&key).await, with_key(&wrong).await), (429, 401));
+    assert_eq!(e.control.node.capped_keys_held(), 1);
     assert!(e.control.node.get_loaded("heavy").is_none());
     // The console and the control plane's writes are refused alike; its reads still answer.
     let r = e.post(&format!("/v1/search/clusters/{heavy}/request"), json!({ "method": "GET", "path": "/docs/_search" })).await;
@@ -1292,6 +1293,15 @@ async fn cost_follows_use() {
     let after = e.get("/v1/search/usage").await;
     assert!(after["total"]["month_usd"].as_f64().unwrap() >= before, "{before} {after}");
     assert!(after["clusters"].as_array().unwrap().iter().any(|r| r["cluster_id"] == cheap.as_str() && r["deleted_at"].is_i64()), "{after}");
+
+    // The keys a capped cluster's node keeps go when it loads, and when it's deleted.
+    assert_eq!(e.control.node.capped_keys_held(), 0, "loading it again dropped them");
+    let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{heavy}"), Some(json!({ "spend_cap_usd": 1e-12 }))).await;
+    assert!(s == 200 && v["spend_capped_at"].is_i64(), "{s} {v}");
+    assert_eq!(e.control.node.capped_keys_held(), 1);
+    assert_eq!(e.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{heavy}"), None).await.0, 200);
+    assert_eq!(e.control.node.capped_keys_held(), 0);
+    assert_eq!(with_key(&key).await, 401);
 }
 
 /// Work a request sends to the background (`wait_for_completion=false`) is charged like the same
