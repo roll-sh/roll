@@ -1590,7 +1590,7 @@ pub async fn http::serve_with(listener, node, opts, Shutdown, handler: Fn(Reques
     -> Result<()>;   // serve_until's listener (TLS, PROXY header, client addresses, the HTTP/1.1 and HTTP/2 limits and timeouts:
                      // H2_MAX_STREAMS, MAX_HEADER_SIZE, H2_HEADER_TABLE, H2_MAX_FRAME, H2_WINDOW, H2_PENDING_RESETS, H2_ERROR_RESETS,
                      // H2_SEND_BUFFER, IDLE_TIMEOUT), each request answered by `handler` (a fleet node's front)
-pub async fn http::read_whole(body, max) -> Result<Bytes, StatusCode>;   // a body within BODY_IDLE_TIMEOUT / BODY_TIMEOUT (408 if slower, else 400)
+pub async fn http::read_whole(body, max, charged) -> Result<Bytes, StatusCode>;   // a body of at most max, in a buffer of charged bytes, within BODY_IDLE_TIMEOUT / BODY_TIMEOUT (408 if slower, else 400)
 // Node::cancel_tasks() -> usize: cancels every cancellable task of the loaded clusters (also at the start of Node::shutdown)
 // lease::{Leases (acquire(cluster, node, ttl) -> Result<Result<epoch, Owner>>, renew, renew_many(&[(cluster, epoch)], node, ttl) -> Vec<bool>
 //   /* the renewer's one round trip per period for every held lease; default loops over renew */, release, owner),

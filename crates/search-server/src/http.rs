@@ -719,12 +719,13 @@ async fn read_body<B: RequestBody>(
     max: usize,
     (idle, total): (Duration, Duration),
     declared: Option<u64>,
+    seed: usize,
     reserve: &mut (dyn FnMut(usize) -> Result<(), Rejected> + Send),
 ) -> Result<Bytes, BodyError> {
     let mut body = Limited::new(body, max);
     let deadline = tokio::time::Instant::now() + total;
-    // Never sized from the peer's word alone: a declared length only seeds the first step.
-    let mut out = bytes::BytesMut::with_capacity(declared.map_or(0, |n| (n as usize).min(INLINE_CODEC_BYTES)));
+    // `seed`: the buffer's first size, never more than the caller has charged for it.
+    let mut out = bytes::BytesMut::with_capacity(seed.min(max));
     loop {
         let next = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + idle), body.frame()).await;
         match next {
@@ -760,11 +761,13 @@ pub async fn serve_request<B: RequestBody>(node: Arc<Node>, req: Request<B>, ori
 
 /// Reads a whole request body of at most `max` bytes as this node's REST port reads one: within
 /// [`BODY_IDLE_TIMEOUT`] between chunks and [`BODY_TIMEOUT`] overall (a fleet node's front,
-/// before it forwards a request it may have to send again). `Err`: the status to answer with,
-/// 408 if the client was too slow, else 400.
-pub async fn read_whole<B: RequestBody>(body: B, max: usize) -> Result<Bytes, StatusCode> {
+/// before it forwards a request it may have to send again). `charged`: the length its caller
+/// set aside for it (its declared length), the buffer's size, so a body that keeps its word is
+/// never grown past it by doubling. `Err`: the status to answer with, 408 if the client was too
+/// slow, else 400.
+pub async fn read_whole<B: RequestBody>(body: B, max: usize, charged: usize) -> Result<Bytes, StatusCode> {
     let declared = body.size_hint().exact();
-    read_body(body, max, (BODY_IDLE_TIMEOUT, BODY_TIMEOUT), declared, &mut |_| Ok(())).await.map_err(|e| match e {
+    read_body(body, max, (BODY_IDLE_TIMEOUT, BODY_TIMEOUT), declared, charged, &mut |_| Ok(())).await.map_err(|e| match e {
         BodyError::TimedOut => StatusCode::REQUEST_TIMEOUT,
         BodyError::TooLong | BodyError::Broken | BodyError::OverBudget(_) => StatusCode::BAD_REQUEST,
     })
@@ -947,7 +950,8 @@ async fn answer<B: RequestBody>(
     let read = {
         let es = &es;
         let lease = &mut lease;
-        read_body(req.into_body(), max, timeouts, declared, &mut |n| lease.reserve_more(es, n)).await
+        let seed = declared.map_or(0, |n| (n as usize).min(INLINE_CODEC_BYTES));
+        read_body(req.into_body(), max, timeouts, declared, seed, &mut |n| lease.reserve_more(es, n)).await
     };
     let body = match read {
         Ok(b) => b,

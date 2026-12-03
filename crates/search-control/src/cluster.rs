@@ -313,10 +313,10 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
         // No length and not chunked: no body.
         None => (!parts.headers.contains_key(axum::http::header::TRANSFER_ENCODING)).then_some(0),
     };
-    let kept = declared.and_then(|n| c.front_bodies.clone().try_acquire_many_owned(n as u32).ok());
+    let kept = declared.and_then(|n| Some((n, c.front_bodies.clone().try_acquire_many_owned(n as u32).ok()?)));
     let (body, _kept) = match kept {
         // Read as a node alone reads a body, within its timeouts.
-        Some(permit) => match search_server::http::read_whole(body, REPLAY_BYTES).await {
+        Some((n, permit)) => match search_server::http::read_whole(body, n, n).await {
             Ok(b) => (b, permit),
             Err(status) => return status.into_response(),
         },
