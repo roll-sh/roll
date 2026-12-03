@@ -298,6 +298,12 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Signed in"), "{out:?}");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(home.path().join("roll/logins.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    // Its tokens are bound to a key of its own (DPoP, RFC 9449), kept with them: the access token
+    // alone, as a bearer token, opens nothing.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("roll/logins.json")).unwrap()).unwrap();
+    assert!(kept[&api]["dpop_key"].is_string(), "{kept}");
+    let alone = http.get(format!("{api}/v1/projects")).bearer_auth(kept[&api]["access_token"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!(alone.status(), 401);
 
     // No token set: commands use the login, within its rules, and whoami says it's the login's
     // (or, with the operator's token set too, that the login loses to it: gh auth status).
@@ -320,6 +326,7 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     assert!(bare(&["db", "list"]).output().unwrap().status.success());
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert!(after[&api]["access_token"].as_str().unwrap() != before && after[&api]["expires_at"].as_i64().unwrap() > 0);
+    assert_eq!(after[&api]["dpop_key"], saved[&api]["dpop_key"], "a refresh keeps the key");
 
     // Signing out revokes the connection, not just this machine's copy, and says so in its log.
     assert!(bare(&["logout"]).output().unwrap().status.success());
@@ -353,4 +360,6 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     let out = tokio::task::spawn_blocking(move || login.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Signed in"), "{out:?}");
     assert!(bare(&["db", "list"]).output().unwrap().status.success());
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("roll/logins.json")).unwrap()).unwrap();
+    assert!(kept[&api]["dpop_key"].is_string(), "a device's login is bound too: {kept}");
 }

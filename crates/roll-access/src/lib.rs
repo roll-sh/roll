@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod checkup;
 pub mod constraints;
 pub mod decided;
+pub mod dpop;
 pub mod elevation;
 pub mod evaluate;
 pub mod flow;
@@ -187,6 +188,7 @@ mod policy_tests {
                 temporary: vec![],
                 ask_otherwise: false,
                 mcp_only: false,
+                dpop_jkt: None,
                 consented: false,
                 taint: Default::default(),
             };
@@ -725,6 +727,8 @@ pub struct Access {
     pub(crate) device_starts: std::sync::Mutex<Window>,
     /// Wrong device codes entered lately, per caller: a user code is short, so guessing is bounded.
     pub(crate) device_guesses: std::sync::Mutex<Window>,
+    /// DPoP proofs seen lately, per token, on this node (a `jti` works once).
+    pub(crate) dpop_seen: dpop::Seen,
     /// The token policy as last read (`policy_now`).
     policy_cache: std::sync::Mutex<Option<(std::time::Instant, Policy)>>,
     /// A product's own cap on the lifetime of tokens whose rules reach it (rolld: roll secrets'
@@ -752,7 +756,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
