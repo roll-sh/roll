@@ -451,11 +451,11 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **What else every page carries.** The agents store comes with the sidebar's agents row and
-   brings the model gateway's client (`agents-gateway.ts`, 13 KiB minified), automations, Linear
-   and integrations; the sidebar and Home lists (`workspace-resources`) bring search's relevance
-   tooling (5 KiB) and whole product clients for a list call each. Measure each with
-   `review-1203/w` (`tools/srcdiff.cjs`), and load what only a settings page or a tab uses with it.
+2. **What else every page carries.** The agents client brings automations', Linear's and
+   integrations' clients (about 12 KiB minified; their decoders may be what the stream needs), and
+   `search-api` brings search's relevance tooling (`search-analytics` → `search-relevance`,
+   `emptyDraft`; 5 KiB) once #1683 and #1604, which edit those files, land. Measure with
+   `review-1203/w` (`tools/srcdiff.cjs`) and load what only a settings page or a tab uses with it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -565,6 +565,9 @@ Looked at and fixed on 2026-12-02:
   live in `lib/repo-server.ts` now and loaders import them with `await import()`; a test fails on
   `createServerFn` in a route. 4 KiB a page (Home 416 KiB); seroval stays, the router's hydration
   needs it (#1717).
+- The agents client every page needs built the model gateway's relay API from `agents-gateway.ts`,
+  whose other 650 lines (settings presets, checks, usage maths) serve only the gateway's screens:
+  the 19-line factory has a module of its own now (`agents-gateway-api.ts`). Home 418 KiB (#1722).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
