@@ -7,6 +7,7 @@ import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
 import { FolderDeploy } from "./folder-deploy";
+import { RollbackConfirm } from "./rollback-confirm";
 
 /** The API's page of deployments. */
 const PAGE = 100;
@@ -70,6 +71,8 @@ export function Deployments({
   // A rollback brings its variables back as they were (Heroku's, Railway's), unless they're kept
   // as they are now: after a leaked secret's rotation, the old value must not come back.
   const [keepVars, setKeepVars] = useState(false);
+  // The deployment whose rollback confirm is open (what rolls back, and its data with it).
+  const [confirming, setConfirming] = useState<string | null>(null);
   // Pages past the newest 100, loaded on asking (the newest keep refreshing above them).
   const [older, setOlder] = useState<Deployment[]>([]);
   const [more, setMore] = useState<"idle" | "loading" | "done">("idle");
@@ -256,27 +259,32 @@ export function Deployments({
                         <Check className="size-3.5" /> Approve
                       </button>
                     )}
-                    {!active && !isPending(d.status) && !waiting && d.image && !d.pruned_at && d.status !== "removed" && (
+                    {!active && !isPending(d.status) && !waiting && d.image && !d.pruned_at && d.status !== "removed" && d.status === "ready" && (
                       <SureButton
-                        className={`${btn} ${d.status === "ready" ? "" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"}`}
+                        className={btn}
                         disabled={runner.busy !== null}
-                        sure={d.status === "ready" ? `Sure? Put it live in ${env.name}` : `Sure? Roll ${env.name} back`}
+                        sure={`Sure? Put it live in ${env.name}`}
                         onSure={() => runner.run(`rollback:${d.id}`, () => appsApi.rollback(service, env.name, d.id, keepVars))}
-                        title={d.status === "ready" ? "Run this deployment's image, without a build" : keepVars ? "Run this deployment's image and settings again, without a build, with today's variables (the volume stays)" : "Run this deployment's image and settings again, without a build, with its variables as they were then (the volume stays)"}
+                        title="Run this deployment's image, without a build"
                       >
-                        {d.status === "ready" ? (
-                          <>
-                            <Rocket className="size-3.5" /> Put live
-                          </>
-                        ) : (
-                          <>
-                            <RotateCcw className="size-3.5" /> Roll back
-                          </>
-                        )}
+                        <Rocket className="size-3.5" /> Put live
                       </SureButton>
+                    )}
+                    {!active && !isPending(d.status) && !waiting && d.image && !d.pruned_at && d.status !== "removed" && d.status !== "ready" && (
+                      <button
+                        type="button"
+                        className={`${btn} ${confirming === d.id ? "" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"}`}
+                        disabled={runner.busy !== null}
+                        aria-expanded={confirming === d.id}
+                        onClick={() => setConfirming(confirming === d.id ? null : d.id)}
+                        title={keepVars ? "Run this deployment's image and settings again, without a build, with today's variables (the volume stays)" : "Run this deployment's image and settings again, without a build, with its variables as they were then (the volume stays)"}
+                      >
+                        <RotateCcw className="size-3.5" /> Roll back
+                      </button>
                     )}
                   </div>
                 </div>
+                {confirming === d.id && <RollbackConfirm service={service} env={env.name} d={d} keepVars={keepVars} runner={runner} onClose={() => setConfirming(null)} />}
               </li>
             );
           })}
