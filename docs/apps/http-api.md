@@ -294,8 +294,8 @@ points of the first deployment after `dep` that recorded them. `dry_run: true` a
 `dep` that never went live; 403 naming each database whose restore route the caller may not call
 (`POST /v1/projects/{id}/branches/{branch}/restore`, `POST /v1/redis/databases/{id}/restore`:
 `delete` on the database, as roll-access decides the caller's own request, never roll apps'
-rights); 409 naming each database that can't be rewound (no restore point, unlinked, or past its
-product's history window), when the environment links none, when no later deployment recorded
+rights); 409 naming each database that can't be rewound (no restore point, unlinked, past its
+product's history window, or used by another environment or service too, which it names), when the environment links none, when no later deployment recorded
 restore points, or while another of the environment's goes (`stale`). Then 202 `DataRollback`: it
 goes on in the background on the service's owner (maintenance on, paused and its schedules off;
 each rewind; the image's rollback; what it stopped started again), resumed there after a crash;

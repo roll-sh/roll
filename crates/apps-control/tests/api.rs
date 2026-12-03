@@ -7480,8 +7480,8 @@ fn lsn_timeline(kind: apps_control::model::LinkKind) -> Option<u32> {
 
 /// The data rolled back with the code: each deployment records where its linked Postgres and
 /// Redis were before its pre-deploy; a rollback with its data to the one before lists them (dry
-/// run), is refused before anything changes when the caller lacks the right on one, and
-/// otherwise stops what writes (maintenance, paused, schedules off; deploys and a resume refused
+/// run), is refused before anything changes when the caller lacks the right on one or another
+/// service uses one too, and otherwise stops what writes (maintenance, paused, schedules off; deploys and a resume refused
 /// meanwhile), rewinds each database as the caller, rolls the image back and starts again what
 /// it stopped, each step in the audit log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7521,6 +7521,13 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     assert_eq!(call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.0, StatusCode::NOT_FOUND);
     let env = w.apps.store.environment(&id, "production").unwrap();
     assert_eq!((env.maintenance, env.active.as_deref()), (None, d2["id"].as_str()));
+    // A database another service uses too is refused, naming it: rewinding it would rewind theirs.
+    let (other, _) = image_service(&w, "neighbour", json!({"port": 80})).await;
+    let other = other["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{other}/links/postgres/main"), Some(json!({}))).await.0, StatusCode::OK);
+    let (st, e) = as_person("usr_ada", format!("{base}/rollback"), json!({"data": true})).await;
+    assert!(st == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("neighbour/production uses it too"), "{st} {e}");
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{other}/links/postgres/main"), None).await.0, StatusCode::NO_CONTENT);
     // Ada may: each database rewound as her, then the image, then out of maintenance.
     REWIND_HOLD.store(true, Ordering::SeqCst);
     let (st, r) = as_person("usr_ada", format!("{base}/deploys/{}/rollback", d1["id"].as_str().unwrap()), json!({"data": true})).await;

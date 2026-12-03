@@ -3670,7 +3670,10 @@ the data") rewinds the environment's linked roll Postgres and Redis too.
   restore route: roll-access decides it as it would the caller's own request
   (`Access::acting_may`: the catalogue's row for the route, the caller's grant or session now).
   The restore routes are `delete` on the database (a rewind drops what came since), so a rule
-  that only writes doesn't reach them. Otherwise it's refused (403 naming what the caller lacks,
+  that only writes doesn't reach them. A database another environment or service uses too (its
+  main branch, linked by one without data of its own; previews aside) can't be rewound: the 409
+  names who, since rewinding it would rewind their data and stop none of their writers. Give the
+  environment data of its own (`data: "branch"`) first. Otherwise it's refused (403 naming what the caller lacks,
   409 naming what can't be rewound), and `dry_run: true` lists the same without asking: each
   database, the time it goes back to, whether the caller may. A preview's data is roll previews'
   (400), and one never live has no data of its time (400).

@@ -6548,6 +6548,20 @@ impl Store {
         Ok(())
     }
 
+    /// Who else uses a linked resource's main branch (a roll Postgres project, a Redis database)
+    /// than `service`'s environment `env`: every other environment linking it that has no data of
+    /// its own (`data: "branch"`), of any service, previews aside (theirs is roll previews' branch).
+    /// `<service name>/<environment>`, sorted.
+    pub fn sharing(&self, kind: LinkKind, r#ref: &str, service: &str, env: &str) -> Result<Vec<String>> {
+        Ok(self.db.query(
+            "SELECT s.name || '/' || e.name FROM links l JOIN environments e ON e.service = l.service JOIN services s ON s.id = l.service \
+             WHERE l.kind = ? AND l.ref = ? AND e.ephemeral = 0 AND NOT (e.service = ? AND e.name = ?) \
+             AND NOT EXISTS (SELECT 1 FROM env_data d WHERE d.service = e.service AND d.env = e.name) ORDER BY 1",
+            params![kind.as_str(), r#ref, service, env],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The environment's branches of its linked databases.
     pub fn env_branches(&self, service: &str, env: &str) -> Result<Vec<(LinkKind, String, crate::integrations::Minted)>> {
         let rows: Vec<(String, String, String, String)> = self.db.query("SELECT kind, ref, kept, vars FROM env_branches WHERE service = ? AND env = ? ORDER BY kind, ref", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;

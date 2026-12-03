@@ -11,7 +11,10 @@
 //!   before anything after that deployment could change it. Before anything changes, every
 //!   database must be rewindable (recorded, still linked, inside its product's history) and the
 //!   caller must be allowed its product's restore route ([`Resources::may_rewind`]: roll-access
-//!   decides it as it would the caller's own request); otherwise it's refused, naming each.
+//!   decides it as it would the caller's own request); otherwise it's refused, naming each. A
+//!   database another environment or service uses too (its main branch, linked by one without
+//!   data of its own) is refused, naming who: rewinding it would rewind their data, and stop none
+//!   of their writers.
 //! - **Steps**, each kept before the next ([`DataRollback`]) and each in the audit log:
 //!   - Nothing of the environment's writes to its databases, as a data copy's cutover stops it
 //!     (`crate::data_follow`): maintenance on, its instances paused (workers, in-process jobs,
@@ -164,13 +167,31 @@ impl Apps {
         let Some((points_of, points)) = self.db(move |s| s.restore_points_after(&sid, &e, after)).await? else {
             return Err(Error::Conflict(format!("no deployment after {to} recorded where its databases were, so there's nothing to rewind them to: roll back without data")));
         };
-        let sid = service.to_string();
-        let links = self.db(move |s| s.links(&sid)).await?;
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (links, own) = self
+            .db(move |s| {
+                // The environment's own branches' ids (`data: "branch"`), as record_restore_points reads them.
+                let own: Vec<String> = match s.env_data(&sid, &e)? {
+                    true => s.env_branches(&sid, &e)?.into_iter().filter_map(|(_, _, m)| serde_json::from_str::<Value>(&m.kept).ok().and_then(|k| k["id"].as_str().map(str::to_string))).collect(),
+                    false => Vec::new(),
+                };
+                Ok((s.links(&sid)?, own))
+            })
+            .await?;
         let mut databases = Vec::new();
         for p in points {
+            // Its main branch (none of its own): whoever else links it without data of their own.
+            let sharing = match p.branch.as_ref().is_some_and(|b| own.contains(b)) {
+                true => Vec::new(),
+                false => {
+                    let (kind, r, sid, e) = (p.kind, p.r#ref.clone(), service.to_string(), env.to_string());
+                    self.db(move |s| s.sharing(kind, &r, &sid, &e)).await?
+                }
+            };
             let unrewindable = match &p.error {
                 Some(why) => Some(format!("its restore point wasn't recorded ({why})")),
                 None if !links.iter().any(|(k, r, _)| *k == p.kind && *r == p.r#ref) => Some("it isn't linked any more".into()),
+                None if !sharing.is_empty() => Some(format!("{} use{} it too, and rewinding it would rewind their data as well: give {env} data of its own (data: \"branch\") or roll back without data", sharing.join(", "), if sharing.len() == 1 { "s" } else { "" })),
                 None => self.deps.resources.rewindable(&p).await.err().map(|e| format!("{e:#}")),
             };
             let allowed = self.deps.resources.may_rewind(who, &p).await;
