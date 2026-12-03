@@ -6450,7 +6450,9 @@ on the node that wrote it (the service's owner): a `system` line whose text is t
 never a value), its environment `""` when the entry is the service's own (`audit.deleted`,
 `audit.git_login.set`). It's a drain, so it's best effort. A notification target that asks for the
 `audit` event gets the same entries through the event log, durably (retries, the delivery log),
-as a webhook's JSON or a chat message ("alice@… did variables {…}"). PagerDuty and Opsgenie
+as a webhook's JSON or a chat message or mail that names what changed and never its values
+("alice@… did settings (allow_ips, routes). What changed is in the audit log.": an email target
+can reach members the audit log answers 403). PagerDuty and Opsgenie
 never get them: nobody gets paged for a change. `a_log_drain_gets_the_runtime_output_signed`.
 
 A preview's services that roll's own runtime runs (roll previews' `roll.toml` services, not
