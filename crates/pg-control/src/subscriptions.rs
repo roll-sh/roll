@@ -26,7 +26,7 @@
 //!   reports no statement in `pg_stat_activity` (`track_activities`, which any read-only grant's
 //!   `pg_read_all_stats` reads), logs none, an error's included (`log_statement`,
 //!   `log_min_error_statement`, `log_min_duration_statement`), and `pg_stat_statements` keeps no
-//!   utility statement of it. Those are [`QUIET`], sent as a batch of its own before
+//!   utility statement of it. Those are [`FIRST`] ([`QUIET`] and a minute's timeout), sent as a batch of its own before
 //!   [`create_sql`] on the same session (`Control::query_internal_after`): a simple query is
 //!   reported and logged whole before a `SET` in it runs.
 //! - **It takes the slot the copy made** (`create_slot = false`) and copies no rows
@@ -103,11 +103,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What runs on the session before [`create_sql`], as a batch of its own: `pg_stat_activity`
-/// doesn't show the statement that names the source's password, no line of the server's log
-/// holds it, an error's neither, `pg_stat_statements` keeps none of it, and a source that never
-/// answers can't hold the session past a minute.
-pub const QUIET: &str = "SET track_activities = off; SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET log_min_duration_statement = -1; SET pg_stat_statements.track_utility = off; SET statement_timeout = '60s';";
+pub use crate::roles::QUIET;
+
+/// The batch [`create_sql`] (it names the password) and the connection's change run after:
+/// [`QUIET`], and a source that never answers can't hold the session past a minute.
+pub const FIRST: &str = concat!(crate::roles::quiet!(), " SET statement_timeout = '60s';");
 
 /// The subscription `name` to `publication`, connecting with `conninfo` ([`conninfo`]), on the
 /// slot of the same name the copy made, from where that slot's snapshot left off, disabled until
@@ -165,7 +165,7 @@ pub fn enable_sql(name: &str) -> Result<String, String> {
 
 /// The subscription `name` dialing with `conninfo` ([`conninfo`]) where it dials with anything
 /// else (its relay out came back at another address): one row, whether it changed. Runs after
-/// [`QUIET`], as [`create_sql`] does (it names the password). Nothing when it isn't there.
+/// [`FIRST`], as [`create_sql`] does (it names the password). Nothing when it isn't there.
 pub fn redial_sql(name: &str, conninfo: &str) -> Result<String, String> {
     if !plain_name(name) {
         return Err("a subscription's name is lowercase letters, digits and _".into());
@@ -293,11 +293,12 @@ mod tests {
     #[test]
     fn the_quiet_settings_are_a_batch_before_the_one_with_the_password() {
         for set in ["track_activities = off", "log_statement = 'none'", "log_min_error_statement = 'panic'", "log_min_duration_statement = -1", "track_utility = off", "statement_timeout = '60s'"] {
-            assert!(QUIET.contains(&format!("SET {set}")) || QUIET.contains(&format!("SET pg_stat_statements.{set}")), "{set}");
+            assert!(FIRST.contains(&format!("SET {set}")) || FIRST.contains(&format!("SET pg_stat_statements.{set}")), "{set}");
         }
+        assert!(FIRST.starts_with(QUIET) && !QUIET.contains("statement_timeout"));
         let c = conninfo(&[("host", "db.example.com"), ("password", "s3cr3t-pw")]).unwrap();
         let sql = create_sql("roll_copy_abc", "roll_copy_abc", &c).unwrap();
-        assert!(sql.contains("s3cr3t-pw") && !QUIET.contains("s3cr3t") && !QUIET.contains("CONNECTION"));
+        assert!(sql.contains("s3cr3t-pw") && !FIRST.contains("s3cr3t") && !FIRST.contains("CONNECTION"));
         assert!(!sql.contains("track_activities") && !sql.contains("log_statement"), "{sql}");
     }
 
