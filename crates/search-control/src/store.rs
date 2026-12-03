@@ -1158,7 +1158,7 @@ impl Store {
                 }
             };
             if let Some(t) = newest {
-                x.execute("DELETE FROM search_node_history WHERE seen_at < ?1", params![t - 30 * 86_400])?;
+                x.execute("DELETE FROM search_node_history WHERE seen_at < ?1", params![t - (30 * 86_400).max(fresh_s)])?;
             }
             x.execute(
                 "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",

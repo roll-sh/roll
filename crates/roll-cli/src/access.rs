@@ -784,6 +784,34 @@ pub enum Mcp {
         #[arg(long)]
         all_tools: bool,
     },
+    /// Adopt the agents' other MCP servers here (Claude Code, Cursor, VS Code, Codex, Claude
+    /// Desktop) as roll's gateway upstreams, then put roll's server in their place. Lists what it
+    /// would register first; a credential found in a file moves only when you confirm it.
+    Adopt {
+        /// Only these clients (default: every one with a file here).
+        #[arg(long = "client", value_enum)]
+        clients: Vec<Client>,
+        /// Say what would be registered without registering or changing anything (the default
+        /// without a terminal, unless --yes).
+        #[arg(long)]
+        dry_run: bool,
+        /// Register every adoptable server and rewrite the files, without asking (a credential
+        /// still moves only with --move-credential).
+        #[arg(long)]
+        yes: bool,
+        /// Register them in this workspace project (prj_…); a stdio package runs on roll apps there.
+        #[arg(long)]
+        project: Option<String>,
+        /// Move this server's credential (its name in the file; repeat it) to roll, sealed, as its
+        /// upstream's. Read from the file, never the command line.
+        #[arg(long = "move-credential", value_name = "SERVER")]
+        move_credentials: Vec<String>,
+    },
+    /// Managed settings that hold an MCP client to roll's server alone.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// Requests waiting for your approval (--all: decided ones too).
     Approvals {
         #[arg(long)]
@@ -862,6 +890,19 @@ pub enum Mcp {
         action: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PolicyCmd {
+    /// Write the managed settings that allow roll's server alone, in the client's documented
+    /// format, to stdout (or a new file): an admin deploys them (docs/mcp.md says where).
+    Export {
+        #[arg(long = "for", value_enum)]
+        client: crate::mcp_adopt::PolicyClient,
+        /// A new file to write instead of stdout (never a system path).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
 }
 
@@ -1693,7 +1734,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
 }
 
 /// The MCP server's URL for an API base.
-fn server(api: &str) -> String {
+pub(crate) fn server(api: &str) -> String {
     format!("{}/v1/mcp", api.trim_end_matches('/'))
 }
 
@@ -1841,6 +1882,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
             }
         }
+        Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
+            let url = |client: Client| with_mode(&server(&api.base), &[], false, tool_limit(client).is_some(), false);
+            let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
+            return crate::mcp_adopt::adopt(api, json_out, a, url).await;
+        }
+        Mcp::Policy { cmd: PolicyCmd::Export { client, out } } => return crate::mcp_adopt::export(client, &server(&api.base), out),
         Mcp::Approvals { all } => {
             let path = if all { "/v1/access/approvals" } else { "/v1/access/approvals?state=pending" };
             let list = api.get(path).await?;
