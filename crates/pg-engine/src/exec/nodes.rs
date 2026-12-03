@@ -3045,19 +3045,16 @@ impl ProjectNode {
         if self.topk.is_none()
             && self.plain.is_none()
             && !ctx.instrumented()
-            && !narrow_project_off()
             && let Some(need) = super::need::of(self.exprs.iter())
         {
             let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
             let n = Narrow { cols, width: need.len() };
             let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
-            tracing::warn!("a360 TEMPORARY narrow: cols {:?} of {} mapped {}", n.cols, need.len(), mapped.is_some());
             // (Not when they read every column up to their last: nothing before it to leave out.)
             if n.cols.len() < need.len()
                 && let Some(mapped) = mapped
                 && self.input.project_columns(&n.cols, ctx)
             {
-                tracing::warn!("a360 TEMPORARY narrow: taken");
                 self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
                 self.moves = project_moves(&self.exprs);
             }
@@ -6142,12 +6139,6 @@ fn plan_silent(p: &Plan) -> bool {
         es.iter().any(|e| user_call(e)) || crate::sql::explain::plan_inputs(p).iter().any(|c| user_calls(c))
     }
     !crate::sql::explain::plan_observable(p) && !user_calls(p)
-}
-
-/// (TEMPORARY, a360's measuring: ROLL_NARROW_PROJECT=0 turns `ProjectNode::plain` off.)
-fn narrow_project_off() -> bool {
-    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("ROLL_NARROW_PROJECT").is_ok_and(|v| v == "0"))
 }
 
 /// What `NestLoopNode::ahead_step` gives: a joined row, or the next outer row to join the
