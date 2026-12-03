@@ -580,6 +580,8 @@ export type Ca = {
   domains: string[];
   allow_ip: boolean;
   max_days: number;
+  /** The environments it links in, each by its own writers; absent: any, by the whole project's writers. */
+  environments?: string[];
   created_at: number;
   created_by: string;
 };
@@ -590,7 +592,7 @@ export type AcmeSettings = { directory: string; pre_authorize: boolean; challeng
 /** A new binding and its HMAC key (base64url), shown this once. */
 export type NewAcmeKey = AcmeBinding & { key_id: string; hmac_key: string; directory: string };
 /** A project's SSH CA: the principals it signs for, and its public key for servers' TrustedUserCAKeys. */
-export type SshCa = { id: string; name: string; public_key: string; principals: string[]; max_hours: number; host_domains?: string[]; max_host_days: number; known_hosts?: string; created_at: number; created_by: string };
+export type SshCa = { id: string; name: string; public_key: string; principals: string[]; max_hours: number; host_domains?: string[]; max_host_days: number; environments?: string[]; known_hosts?: string; created_at: number; created_by: string };
 /** A person's own key certified by an SSH CA (`POST …/ssh-cas/{id}/sign-user`). */
 export type UserCertificate = { certificate: string; serial: string; principals: string[]; valid_before: number };
 /** A server's host key signed by an SSH CA (`POST …/ssh-cas/{id}/sign-host`). */
