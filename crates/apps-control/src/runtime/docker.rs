@@ -1663,7 +1663,7 @@ impl Runtime for Docker {
             for line in listed.lines() {
                 let Some((name, created)) = line.split_once('\t') else { continue };
                 let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
-                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_within(created, chrono::Duration::minutes(10)) {
+                if !orphan_builder(builder, &theirs, &builders, created) {
                     continue;
                 }
                 let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
@@ -2030,6 +2030,13 @@ const CLI_ENV: [&str; 8] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOC
 
 /// Whether a network `docker network ls` says was made at `created` (`2026-11-20
 /// 22:53:33.596282026 +0100 CET`) is younger than `age`, or its age can't be read.
+/// Whether the sweep may remove `builder` (made at `created`, as `docker ps` prints it): one of
+/// this runtime's kind (`theirs` is the prefix), of no project in the store, and older than ten
+/// minutes (a younger one may be a build's that hasn't started yet).
+fn orphan_builder(builder: &str, theirs: &str, ours: &std::collections::HashSet<String>, created: &str) -> bool {
+    builder.starts_with(theirs) && !ours.contains(builder) && !made_within(created, chrono::Duration::minutes(10))
+}
+
 fn made_within(created: &str, age: chrono::Duration) -> bool {
     let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
     made.is_none_or(|m| chrono::Utc::now().signed_duration_since(m) < age)
@@ -2397,6 +2404,17 @@ impl Builder for DockerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_builder_sweep_removes_only_old_builders_of_no_project() {
+        let at = |ago: i64| format!("{} CET", (chrono::Utc::now() - chrono::Duration::minutes(ago)).format("%Y-%m-%d %H:%M:%S %z"));
+        let theirs = open_builder_name("");
+        let ours: std::collections::HashSet<String> = [open_builder_name("prj_live")].into();
+        assert!(orphan_builder(&open_builder_name("prj_gone"), &theirs, &ours, &at(60)));
+        assert!(!orphan_builder(&open_builder_name("prj_gone"), &theirs, &ours, &at(2)), "a new one may be a build's starting");
+        assert!(!orphan_builder(&open_builder_name("prj_live"), &theirs, &ours, &at(60)));
+        assert!(!orphan_builder("someone-elses", &theirs, &ours, &at(60)));
+    }
 
     #[test]
     fn an_instance_config_carries_values_verbatim_and_publishes_only_on_loopback() {
