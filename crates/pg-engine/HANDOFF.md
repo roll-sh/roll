@@ -24994,6 +24994,87 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them: Hash, Memoize, Incremental Sort, tuplestores (agent 361)
+
+The coordinator's follow-up to "The join search PostgreSQL 18.6 makes": that section's "Found, not fixed" (a Hash's
+`Memory Usage: 73kB` where PostgreSQL shows 79kB), then a sweep of the memory / storage lines roll prints under
+EXPLAIN ANALYZE against a PostgreSQL 18.6 of my own (`a361-pg`, same tables and statistics). cand/a361-2, on
+origin's `81ea4461b1`.
+
+**The sweep.** `~/.cache/a361/mem.sql`: 76 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)`
+over the probe tables (hash joins of one batch and several, sorts in memory / top-N / on disk / incremental, sorts
+under merge joins and grouped aggregates, hashed aggregates in memory and spilled, set operations, Memoize in and
+past its memory, Materialize, CTE scans, a recursive union, window aggregates, bitmap scans), each compared with
+PostgreSQL's output line for line (`memdiff.py`). Before: 20 of 76 differed. Now: 10, listed under "Left".
+
+**What changed.**
+
+- **A Hash's tuples have its target list's columns** (`JoinMeta::hash_carried`, `HashJoinNode::inner_cols`). The
+  executor's table had the inner columns the join and the nodes above read. PostgreSQL's Hash has its input's
+  target list, the inner relation's reltarget, and that carries an equivalence class's member column up to the
+  join of all the class's relations (add_vars_to_targetlist over ec_relids) though no clause there reads it: in
+  `x JOIN (o JOIN f ON f.k = o.k) ON f.k = x.id % 400` the Hash over the nested loop has `o.k, f.id, f.k`
+  (EXPLAIN VERBOSE's Output, which roll already printed so), 44 bytes a tuple where roll counted 40. The planner
+  passes the columns (`needed_above` of the inner relation, what the plan's width already counted) and the table
+  holds them: the tuple lengths, so `Memory Usage`, and with them the batches a table past hash_mem takes.
+- **A Memoize's cached tuples have the inner plan's target list** (`plan::Memo::tlist`). roll counted the inner
+  scan's whole rows (CACHE_TUPLE_BYTES of a three-column tuple where the scan returns one column or none): 4 kB
+  for 3, 25 for 21, 219 for 211 in the sweep.
+- **An Incremental Sort's sorts** (`pgsort::IncrMem`, `workmem::SortMem::begin_batch`). The lines were a formula
+  over the rows kept. Now each sort is counted as tuplesort counts it and reported as tuplesort_get_stats reports
+  it after the group: `maxSpace`, the most any sort of that tuplesort took so far, which tuplesort_reset keeps; a
+  sort after the first has its tuples only (availMem starts at allowedMem again, and a memtuples array still at
+  its first size is not counted again; one a sort grew is freed, allocated anew and counted). Tuples are bump
+  context chunks (MAXALIGN of t_len), aset chunks when the node is bounded (TUPLESORT_ALLOWBOUNDED). Counted only
+  under EXPLAIN ANALYZE.
+- **A tuplestore's file is what is on disk** (`workmem::StoreMem::read_back`, `Tuplestore::read_from_start`).
+  tuplestore_updatemax reads BufFileSize, the physical file: the BufFile's last buffer is not in it until it
+  fills (a block) or the store is read at a place before it (a seek flushes it). A CTE scan read as it is filled
+  showed every byte put (1,053 kB) where PostgreSQL shows whole blocks (1,048 kB); a Materialize rescanned by a
+  nested loop reads from its start, so shows every byte, as before (its figures are now taken at each rescan:
+  `MaterialNode::rescan`).
+- **"Rows Removed by ...: 0"** (`explain::removed`). show_instrumentation_count prints the line whenever the
+  count is above zero, though it rounds to 0 a loop (a recursive union's WorkTable Scan filter removing one row
+  in 2,000 loops). roll left the line out.
+
+**Tests.** `tests/sql/a361_explain_memory.sql` (golden, recorded from PostgreSQL 18.6): the Hash over the nested
+loop with VERBOSE, three Memoize shapes, three Incremental Sorts (one bounded), a CTE scan on disk, a Materialize
+on disk read back, the recursive union's line.
+
+**Gates.** The 22 TPC-H queries' EXPLAIN with costs on the SF1 data: all 582 lines the base's. Plain dist pair b2
+(origin `1208de4439`) against n2 (this change on it), the 22 two passes each, b2 / n2 / n2 / b2: 70.709 -> 70.699 G
+user instructions (-0.02%), result hashes equal in every pass, peak memory level (BENCH has the table). Point
+select (pgbench -S, 8 clients, two alternated pairs, every cell with L0 empty): 36,098 / 36,575 -> 36,167 / 36,394
+user instructions a read, level, the pairs cross. The passes ran at 0.5-1.5 foreign cores on the servers' CPUs, the
+cells at 0.7-1.7 (one pass and one cell within the 1.0 a counted pair may have): instructions only.
+`quick-check.sh` with `QC_CHECKED=1` on this code before its rebase onto `1208de4439` (two storage commits, no
+file of this change): all ok, 461 tests in 15 binaries in both builds, regress 51,148 / 51,150 with none newly
+differing, isolation 1,647 / 1,648, pg_dump 14,609, clippy with no new warning; run again on cand/a361-3's head,
+which contains it (that section). `crash-binary.py` on n2 (seed 1, 7 rounds): ok.
+
+`exec/nodes.rs` (agent 360's) has four small edits for this: `HashJoinNode::carried`, the Memoize's `tlist`,
+`IncrSortNode::tup` with the tuples' lengths passed to the sorter, `MaterialNode::key` and its rescan's figures.
+
+**Left** (the sweep's ten that still differ; none is a regression of this change):
+
+- **A grouped aggregate's Sort** (3 cases: `GROUP BY` with hashing off, `count(DISTINCT)`, a hashed aggregate
+  that falls back to sorting past work_mem). The executor's grouping sorts for itself, so no tuplesort is counted
+  for the Sort node EXPLAIN shows, and its line is the old formula (`rows * (width + 40) / 1024 + 1`: 860 kB
+  where PostgreSQL's datum sort of one int4 column shows 769 kB; 235 for 310; on disk 831 for 792). The fix is to
+  count the aggregate's sort with `SortMem` over its tuples (a single by-value column is a datum sort: no tuple
+  memory) and record it for the Sort node, as `window.rs` does for a window's sort.
+- **A hashed aggregate with by-reference transition values** (`max(text)`, `min(text)`: 1,425 kB for 1,681, a
+  difference of exactly one 256 kB block of the transition-value context), and **a spilled one** (137 kB for
+  129, one 8 kB block). `workmem::HashAggMem` models the contexts' blocks; these two are a block off.
+- **A merge join's inner side** (3 cases, rows and storage rather than memory): its Sort's `actual rows` (the
+  rows the merge join fetched, fewer than the input when the join ends early: 165 for roll's 20,000; more with
+  mark and restore re-reading: 10,984 for 3,000), and a Materialize under it, which PostgreSQL keeps trimmed
+  to the mark (`Storage: Memory  Maximum Storage: 17kB`, `actual rows=9248`) where roll shows the whole input
+  stored (`Disk 36kB`, `rows=3000`).
+- **"Rows Removed by Join Filter" of a hash join** (1 case): counted for nested loops only.
+- One plan difference unrelated to memory: a LATERAL `count(*)` subquery whose output nothing reads, under Memoize:
+  PostgreSQL plans a Result under a Subquery Scan (the unused aggregate gone), roll still aggregates over the scan.
+
 ## The join search PostgreSQL 18.6 makes: hash sides, joinlists, more than eight items, the genetic optimizer (agent 361)
 
 Planner compatibility, not performance: the plans EXPLAIN shows, the executed plans, the rows' order where the plan
