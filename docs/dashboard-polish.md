@@ -581,7 +581,7 @@ Looked at and fixed on 2026-12-02:
   in both themes found nothing new. A project's notification targets offered 44 events as one
   run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
   uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
-  and an event no group lists yet shows under Other (#1745).
+  and an event no group lists yet shows under Other (#1747).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
