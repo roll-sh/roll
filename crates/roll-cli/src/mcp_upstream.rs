@@ -68,6 +68,19 @@ pub enum Upstream {
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
     Limits(Limits),
+    /// The upstream's hook: an https endpoint of yours that roll asks before each call is sent
+    /// and again about its answer, which allows, refuses or redacts it (docs/mcp.md, "Hooks").
+    /// Setting it prints its signing secret, once. Without a flag, what it is.
+    Hook {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// Where roll POSTs each call (https). Setting it again makes a new secret.
+        #[arg(long, conflicts_with = "off")]
+        url: Option<String>,
+        /// Take it off: calls go unhooked from the next one.
+        #[arg(long)]
+        off: bool,
+    },
     /// Whether people signed in to roll through an enterprise SSO connection get their token at
     /// an `oauth` upstream through it, with no Connect (Enterprise-Managed Authorization; the
     /// operator's). Without a flag, what it is.
@@ -501,6 +514,9 @@ fn print_stats(st: &Value) {
         _ => String::new(),
     };
     println!("calls (last {} min, this node): {}, {} tool errors, {} unreachable, {} limited{took}", n("window_minutes"), n("calls"), n("tool_errors"), n("unreachable"), n("limited"));
+    if n("hook_denied") + n("hook_failed") + n("hook_redacted") > 0 {
+        println!("its hook (since this node started): {} refused, {} failed (so refused), {} redacted", n("hook_denied"), n("hook_failed"), n("hook_redacted"));
+    }
     if let (Some(at), Some(e)) = (st["last_error_at"].as_i64(), st["last_error"].as_object()) {
         let why = e.get("upstream_text").or_else(|| e.get("text")).map(cell).unwrap_or_default();
         let whose = if e.get("outside") == Some(&Value::Bool(true)) { ", in its own words" } else { "" };
@@ -530,6 +546,9 @@ fn print_upstream(d: &Value) {
     }
     if d["limits"].is_object() {
         println!("limits: {}", limits_text(&d["limits"]));
+    }
+    if let Some(h) = d["hook"].as_object() {
+        println!("hook: {} (before each call, and on its answer)", cell(&h["origin"]));
     }
     if d["stats"].is_object() {
         print_stats(&d["stats"]);
@@ -965,6 +984,38 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 "none" => "no limits".to_string(),
                 said => said.to_string(),
             });
+        }
+        Upstream::Hook { upstream, url, off } => {
+            let id = s(&find(api, &upstream).await?["id"]);
+            let path = format!("{}/hook", at(&id));
+            let (up, secret) = match (url, off) {
+                (Some(url), _) => {
+                    let set = api.call(reqwest::Method::PUT, &path, Some(json!({ "url": url }))).await?;
+                    let secret = s(&set["secret"]);
+                    (json!({ "id": set["upstream"], "name": set["name"], "hook": set["hook"] }), Some(secret))
+                }
+                (None, true) => {
+                    api.call(reqwest::Method::DELETE, &path, None).await?;
+                    (find(api, &id).await?, None)
+                }
+                (None, false) => (find(api, &id).await?, None),
+            };
+            if json_out {
+                let mut v = json!({ "upstream": up["id"], "name": up["name"], "hook": up["hook"] });
+                if let Some(secret) = &secret {
+                    v["secret"] = json!(secret);
+                }
+                println!("{}", json_text(&v));
+                return Ok(());
+            }
+            match up["hook"].as_object() {
+                Some(h) => println!("{}: every call is checked by the hook at {} first, and its answer after (set {} by {})", cell(&up["name"]), cell(&h["origin"]), h.get("set_at").and_then(Value::as_i64).map_or_else(String::new, |t| crate::ago(t / 1000)), h.get("set_by").map(cell).unwrap_or_default()),
+                None => println!("{}: no hook", cell(&up["name"])),
+            }
+            if let Some(secret) = secret {
+                // A secret roll made, shown this once: verify each request's webhook-signature with it.
+                println!("signing secret (shown once; requests carry webhook-id, webhook-timestamp and webhook-signature): {}", line(&secret));
+            }
         }
         Upstream::Ema { upstream, ema_connection, off } => {
             let up = match (ema_connection, off) {

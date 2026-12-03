@@ -76,6 +76,8 @@ Repo = {
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   github: null | {installation_id, owner, repo, url,
                   default_branch_protected: bool | null,
+                  repository_id?: number, repository_owner_id?: number /* GitHub's ids, kept when connected
+                    (or from a delivery of the link's installation); absent on links from before */,
                   mirror: {state: "ok" | "pending" | "error" | "paused", last_push_at: number | null,
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
