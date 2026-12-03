@@ -136,6 +136,24 @@ pub struct Docker {
     oci_runtime: Option<String>,
     /// What the metadata probe found ([`Runtime::check_node`]).
     metadata: Arc<Mutex<MetadataEndpoint>>,
+    /// Where every network it makes takes its subnet (`ROLL_APPS_NETWORKS`; [`super::subnets`]).
+    networks: super::subnets::NetworkPool,
+    /// `sh.roll.apps.home=<dir>` on every network it makes: this home's, told from another
+    /// rolld's on the same host (and pruned at start when nothing is on them).
+    home_label: String,
+}
+
+/// The label naming the rolld home a network was made by.
+pub const HOME_LABEL: &str = "sh.roll.apps.home";
+
+/// A network `name` on a free `/size` of `pool`, labelled `home_label`, with `args` (labels,
+/// options) before its name. "already exists" is the caller's to judge.
+async fn create_network(pool: &super::subnets::NetworkPool, home_label: &str, name: &str, size: u8, args: &[&str]) -> anyhow::Result<()> {
+    super::subnets::create(pool, size, super::subnets::used, |subnet| async move {
+        let base = ["network", "create", "--subnet", subnet.as_str(), "--label", home_label];
+        docker(&[&base[..], args, &[name]].concat()).await.map(drop)
+    })
+    .await
 }
 
 /// Whether a second container can join a container's network namespace under `runtime` and
@@ -382,7 +400,30 @@ impl Docker {
         let private = std::env::var("ROLL_APPS_EGRESS_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
-        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+        let home_label = format!("{HOME_LABEL}={}", scratch.parent().unwrap_or(&scratch).display());
+        let networks = super::subnets::NETWORKS;
+        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)), networks, home_label }
+    }
+
+    /// Its networks' subnets from `pool` (`ROLL_APPS_NETWORKS`) instead of `10.252.0.0/16`.
+    pub fn with_networks(mut self, pool: super::subnets::NetworkPool) -> Docker {
+        self.networks = pool;
+        self
+    }
+
+    /// Networks of this home's with nothing on them, older than five minutes (a newer one may be
+    /// a deploy's that hasn't made its instances yet), and their relays: an environment gone while
+    /// rolld was down, a sandbox's or a test's left behind. Never the node's build network (every
+    /// rolld on the host shares it), nor another home's.
+    async fn prune_networks(&self) {
+        let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={}", self.home_label), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
+        for line in listed.lines() {
+            let Some((name, created)) = line.split_once('\t') else { continue };
+            if name == OPEN_BUILD_NETWORK || made_within(created, chrono::Duration::minutes(5)) {
+                continue;
+            }
+            self.remove_network(name).await;
+        }
     }
 
     /// A build network with no route out and no address of the host's on it (Docker 28's
@@ -394,7 +435,9 @@ impl Docker {
     async fn isolated_build(&self, network: &str, label: &str, key: &str, builder: &str) -> anyhow::Result<Option<super::BuildEgress>> {
         let Some(proxies) = &self.egress else { return Ok(None) };
         if docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await.is_err() {
-            let made = docker(&["network", "create", "--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated", network]).await;
+            let size = if network == OPEN_BUILD_NETWORK { super::subnets::BUILDS } else { super::subnets::SMALL };
+            let args = ["--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
+            let made = create_network(&self.networks, &self.home_label, network, size, &args).await;
             if let Err(e) = made
                 && !e.to_string().contains("already exists")
             {
@@ -795,6 +838,8 @@ impl Runtime for Docker {
         if *self.metadata.lock() != MetadataEndpoint::Checking {
             remove_probes().await;
         }
+        super::subnets::check(&self.networks).await?;
+        self.prune_networks().await;
         if let Some(want) = &self.oci_runtime {
             // `GET /info`'s `Runtimes`: the names the daemon was configured with.
             match docker(&["info", "--format", "{{json .Runtimes}}"]).await {
@@ -814,9 +859,9 @@ impl Runtime for Docker {
         }
         // In the background: the probe's image may need pulling, and nothing waits on it.
         *self.metadata.lock() = MetadataEndpoint::Checking;
-        let (slot, runtime) = (self.metadata.clone(), self.oci_runtime.clone());
+        let (slot, runtime, pool, home) = (self.metadata.clone(), self.oci_runtime.clone(), self.networks, self.home_label.clone());
         tokio::spawn(async move {
-            let found = metadata_verdict(metadata_probe(runtime.as_deref()).await);
+            let found = metadata_verdict(metadata_probe(runtime.as_deref(), &pool, &home).await);
             *slot.lock() = found;
         });
         Ok(())
@@ -1186,7 +1231,7 @@ impl Runtime for Docker {
             return Ok(());
         }
         let label = format!("{LABEL}={service}");
-        let mut args = vec!["network", "create", "--label", &label];
+        let mut args = vec!["--label", &label];
         if closed {
             args.push("--internal");
         }
@@ -1196,8 +1241,12 @@ impl Runtime for Docker {
         if closed && self.netns && self.ingress.is_some() {
             args.extend(["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"]);
         }
-        args.push(name);
-        match docker(&args).await {
+        // An environment's (open or closed) holds its services' instances; a sandbox's own and a
+        // peer's way out one container each.
+        let (open, shut) = (crate::network_name("", ""), crate::closed_network_name("", ""));
+        let environment = name.starts_with(open.strip_suffix('-').unwrap_or(&open)) || name.starts_with(shut.strip_suffix('.').unwrap_or(&shut));
+        let size = if environment { super::subnets::ENVIRONMENT } else { super::subnets::SMALL };
+        match create_network(&self.networks, &self.home_label, name, size, &args).await {
             Ok(_) => Ok(()),
             // Another wake made it meanwhile.
             Err(e) if e.to_string().contains("already exists") => Ok(()),
@@ -1614,7 +1663,7 @@ impl Runtime for Docker {
             for line in listed.lines() {
                 let Some((name, created)) = line.split_once('\t') else { continue };
                 let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
-                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_before(created, 10) {
+                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_within(created, chrono::Duration::minutes(10)) {
                     continue;
                 }
                 let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
@@ -1632,9 +1681,8 @@ impl Runtime for Docker {
             if !name.starts_with(&prefix) || ours.contains(name) {
                 continue;
             }
-            // One made in the last ten minutes may be a build's that hasn't started its proxy
-            // yet.
-            if !made_before(created, 10) {
+            // One made in the last ten minutes may be a build's that hasn't started its proxy yet.
+            if made_within(created, chrono::Duration::minutes(10)) {
                 continue;
             }
             match docker(&["ps", "--filter", &format!("network={name}"), "--format", "{{.Names}}"]).await {
@@ -1954,14 +2002,21 @@ async fn write_private(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()
 /// where its configuration is, nothing a build's variables could set.
 const CLI_ENV: [&str; 8] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"];
 
+/// Whether a network `docker network ls` says was made at `created` (`2026-11-20
+/// 22:53:33.596282026 +0100 CET`) is younger than `age`, or its age can't be read.
+fn made_within(created: &str, age: chrono::Duration) -> bool {
+    let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
+    made.is_none_or(|m| chrono::Utc::now().signed_duration_since(m) < age)
+}
+
 /// A project's closed builds' network, and the name of their builder on it.
 pub fn build_network_name(project: &str) -> String {
     format!("{}build-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
 }
 
 /// The node's build network: every build but a closed environment's runs on it, each project's
-/// on a builder of its own ([`open_builder_name`]). One network for all of them, so builds use
-/// one of the host's address pools, never one a project. Never a project's (no `-` after it,
+/// on a builder of its own ([`open_builder_name`]). One network for all of them, a /22 of
+/// `ROLL_APPS_NETWORKS` ([`super::subnets::BUILDS`]: a running builder a project). Never a project's (no `-` after it,
 /// and no `project` label: the sweep of closed builds' networks never takes it).
 pub const OPEN_BUILD_NETWORK: &str = "roll-apps-build";
 
@@ -2010,12 +2065,6 @@ async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<Stri
     Some(others.filter_map(|(_, ip)| ip.split('/').next().filter(|ip| !ip.is_empty())).map(|ip| format!("http://{ip}:{}", super::egress::PORT)).collect())
 }
 
-/// Whether Docker's `CreatedAt` (`2026-11-20 22:53:33.596282026 +0100 CET`, a container's
-/// without the fraction) is more than `minutes` ago; not when it can't be read.
-fn made_before(created: &str, minutes: i64) -> bool {
-    let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
-    made.is_some_and(|m| chrono::Utc::now().signed_duration_since(m) >= chrono::Duration::minutes(minutes))
-}
 
 /// The BuildKit that runs a build's builder: the one the daemon's own builds use.
 const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
@@ -2076,10 +2125,10 @@ wait"#;
 /// environment's is. Both are named `roll-apps-probe-<random>`, labelled `sh.roll.apps=probe`,
 /// and removed whatever happened: the container by Docker as it exits (`--rm`), and what a
 /// process that stopped mid-probe left by the next [`Runtime::check_node`] ([`remove_probes`]).
-async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
+async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPool, home_label: &str) -> anyhow::Result<bool> {
     let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
     let label = format!("{LABEL}=probe");
-    docker(&["network", "create", "--label", &label, &name]).await.context("the probe's network")?;
+    create_network(pool, home_label, &name, super::subnets::SMALL, &["--label", &label]).await.context("the probe's network")?;
     let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
     let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
     args.extend(runtime_args);
