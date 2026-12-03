@@ -1,5 +1,6 @@
 //! Addresses for the Docker networks roll makes per resource (a Postgres project's computes, a
-//! roll apps environment, a preview's services): a /26 each from a range of the product's own
+//! roll apps environment, a preview's services): a /26 each ([`Pool::free`] for other sizes) from a
+//! range of the product's own
 //! (Postgres `10.251.0.0/16`, apps `10.252.0.0/16`, previews `10.253.0.0/16`). Docker's default
 //! pools are shared by every network on the host and hold about 30, each a /16 or /20, so
 //! networks taken from them ran out for everyone (2026-12-02). No I/O: each product lists the
@@ -38,13 +39,25 @@ impl Pool {
     /// nodes making one resource's network try the same subnet, and Docker lets only one of them
     /// have it. `None`: the range is full.
     pub fn free_for(&self, key: &str, used: &[(u32, u8)]) -> Option<String> {
-        let first = key.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % self.slots();
-        (0..self.slots()).map(|i| self.base + (((first + i) % self.slots()) << (32 - PREFIX))).find_map(|start| {
+        self.free(PREFIX, Some(key), used)
+    }
+
+    /// [`Pool::free_for`] for a network of another size (`/size`, from the range's own length to
+    /// /30): from where `key` hashes to, or with no key the lowest free one, so networks of mixed
+    /// sizes pack from the range's start instead of small ones breaking up the blocks big ones
+    /// need (roll apps: an environment's /24, the build network's /22, a sandbox's /27).
+    pub fn free(&self, size: u8, key: Option<&str>, used: &[(u32, u8)]) -> Option<String> {
+        if size < self.prefix || size > 30 {
+            return None;
+        }
+        let slots = 1u32 << (size - self.prefix);
+        let first = key.map_or(0, |k| k.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % slots);
+        (0..slots).map(|i| self.base + (((first + i) % slots) << (32 - size))).find_map(|start| {
             let free = used.iter().all(|&(u, len)| {
-                let m = mask(len.min(PREFIX));
+                let m = mask(len.min(size));
                 start & m != u & m
             });
-            free.then(|| format!("{}/{PREFIX}", Ipv4Addr::from(start)))
+            free.then(|| format!("{}/{size}", Ipv4Addr::from(start)))
         })
     }
 }
@@ -114,5 +127,20 @@ mod tests {
         for bad in ["10.251.0.1/16", "10.251.0.0/27", "10.0.0.0/7", "fd00::/64", "10.251.0.0"] {
             assert!(bad.parse::<Pool>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn without_a_key_blocks_of_mixed_sizes_pack_from_the_start() {
+        let p = Pool::of([10, 252, 0, 0], 16);
+        assert_eq!(p.free(PREFIX, Some("prj_a"), &[]), p.free_for("prj_a", &[]));
+        assert_eq!(p.free(24, None, &[]).as_deref(), Some("10.252.0.0/24"));
+        let small = cidr(&p.free(27, None, &[]).unwrap()).unwrap();
+        assert_eq!(p.free(24, None, &[small]).as_deref(), Some("10.252.1.0/24"));
+        assert_eq!(p.free(27, None, &[small]).as_deref(), Some("10.252.0.32/27"));
+        assert_eq!(p.free(22, None, &[cidr("10.252.0.0/20").unwrap()]).as_deref(), Some("10.252.16.0/22"));
+        let all_but_last: Vec<(u32, u8)> = (0..255).map(|i| (u32::from_be_bytes([10, 252, i, 0]), 24)).collect();
+        assert_eq!(p.free(24, None, &all_but_last).as_deref(), Some("10.252.255.0/24"), "the range's last block");
+        assert_eq!(p.free(27, None, &[cidr("10.252.0.0/16").unwrap()]), None);
+        assert_eq!(p.free(8, None, &[]), None, "a block wider than the range");
     }
 }

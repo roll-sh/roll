@@ -22,7 +22,9 @@ describe("ThreadNode", () => {
       </>,
       h,
     );
-    const card = screen.getByRole("button", { name: "Thread Fix the flaky queue test" });
+    // The button that opens the card, and the card round it.
+    const open = screen.getByRole("button", { name: "Thread Fix the flaky queue test" });
+    const card = open.closest<HTMLElement>("[data-drag]")!;
     // Waiting on you is its requests here: the pill says so, the line says what's asked, and how many.
     expect(within(card).getByRole("img", { name: "Pending approval" })).toBeInTheDocument();
     expect(within(card).getByText("Run `cargo test -p code-control`")).toBeInTheDocument();
@@ -36,7 +38,7 @@ describe("ThreadNode", () => {
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menuitem", { name: "Rename…" })).toBeNull());
     // From the keyboard on a Mac, which has no menu key: "." on the focused card.
-    card.focus();
+    open.focus();
     await userEvent.keyboard(".");
     await userEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
     const title = await screen.findByRole("textbox", { name: "Title" });

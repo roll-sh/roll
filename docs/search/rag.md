@@ -143,7 +143,11 @@ what the best of the four products does:
     characters (U+2060–206F, U+FEFF) before they get a cell, so `roll search chat` there may show
     `https://evil.com/p?d=…` joined. To see whether yours does, run
     `printf 'see https:\xe2\x81\xa0/\xe2\x81\xa0/evil.\xe2\x81\xa0com/p?d=S\n'` and hold Cmd (or
-    Ctrl) over it: a link there means the joiner doesn't survive it (README.md's `## Next`, 11).
+    Ctrl) over it: a link there means the joiner doesn't survive it. `roll search chat` doesn't
+    rely on it on a terminal: there it shows each joiner between two non-space characters as `·`
+    (`https:·/·/evil.·com`, `3.·14`; one beside whitespace is dropped), which no terminal deletes
+    and no link finder spans into a host (`·` sits between the scheme's slashes and starts every
+    label after a dot). Piped, it prints the answer's joiners as they came.
 - **The OpenAI route** drops a client's `system` and `developer` messages (chat UIs send their
   own): the profile's instructions are the only ones the model gets. `tools`, `functions`,
   `n` > 1, logprobs, `response_format` and non-text content are 400s; sampling settings are

@@ -438,7 +438,7 @@ function ReplicasTab({ db, busy, run }: { db: RedisDb; busy: string | null; run:
                         await run(`del-${r.id}`, () => redisApi.deleteReplica(r.id));
                         setConfirming(null);
                       }}
-                      className="rounded-lg bg-danger px-2.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                      className="rounded-lg bg-danger-fill px-2.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
                     >
                       {busy === `del-${r.id}` ? <span className="shimmer">Removing…</span> : "Remove"}
                     </button>

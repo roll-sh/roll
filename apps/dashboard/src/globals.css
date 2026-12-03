@@ -36,6 +36,9 @@
   --accent: #4c8dff;
   --ok: #3ddc84;
   --danger: #ff3b30;
+  /* A solid red button's fill, under white text: light mode's red in both themes (5:1; #ff3b30 is
+     3.5:1, short of AA for 12-13 px labels). */
+  --danger-fill: #d61c11;
   --font-geist-sans: "Geist Variable", "Geist Fallback";
   --font-geist-mono: "Geist Mono Variable", "Geist Mono Fallback";
   color-scheme: dark;
@@ -72,6 +75,7 @@
   --color-accent: var(--accent);
   --color-ok: var(--ok);
   --color-danger: var(--danger);
+  --color-danger-fill: var(--danger-fill);
   --color-raised: var(--raised);
   --color-message: var(--message);
   --color-outline: var(--outline);

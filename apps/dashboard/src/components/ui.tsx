@@ -13,7 +13,7 @@ export const btn =
 export const primary =
   "inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-fg px-3 py-1.5 text-[13px] font-medium text-bg transition hover:opacity-85 disabled:opacity-50";
 export const danger =
-  "inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-danger px-3 py-1.5 text-[13px] font-medium text-white transition hover:opacity-85 disabled:opacity-40";
+  "inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-danger-fill px-3 py-1.5 text-[13px] font-medium text-white transition hover:opacity-85 disabled:opacity-40";
 export const input =
   "rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[13px] outline-none transition placeholder:text-subtle focus:border-line-2";
 export const panel = "min-w-0 rounded-xl border border-line bg-panel";

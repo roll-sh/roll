@@ -7623,6 +7623,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
+ "regex",
  "reqwest",
  "roll-access",
  "roll-auth",

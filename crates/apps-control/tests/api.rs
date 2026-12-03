@@ -11757,3 +11757,53 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
 }
+
+/// A project's audit log (Vercel's, Render's team audit logs): its own changes (drains, limits)
+/// and every service's in one listing, newest first, a page at a time; a plain setting before and
+/// after, a variable only by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"min_instances": 2}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"API_KEY": "sk-very-secret"}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let base = format!("/v1/apps/projects/{}", w.project);
+    let (st, d) = call(&w.api, "POST", &format!("{base}/drains"), Some(json!({"url": "http://127.0.0.1:9/logs", "headers": {"DD-API-KEY": "k-123"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{d}");
+    let (st, _) = call(&w.api, "PUT", &format!("{base}/limits"), Some(json!({"alert_usd": 50, "hard_usd": 100}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, log) = call(&w.api, "GET", &format!("{base}/activity"), None).await;
+    assert_eq!(st, StatusCode::OK, "{log}");
+    let entries = log.as_array().unwrap();
+    let kinds: Vec<&str> = entries.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in ["audit.limits", "audit.drain.added", "audit.variables", "audit.settings"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(entries.windows(2).all(|p| p[0]["seq"].as_i64() > p[1]["seq"].as_i64()), "newest first");
+    let settings = entries.iter().find(|e| e["kind"] == "audit.settings").unwrap();
+    assert_eq!(settings["service"], id, "a service's entry is in its project's listing");
+    assert!(settings["data"]["changes"].as_array().unwrap().contains(&json!({"key": "run.min_instances", "before": 0, "after": 2})), "{settings}");
+    let limits = entries.iter().find(|e| e["kind"] == "audit.limits").unwrap();
+    assert!(limits["data"]["changes"].as_array().unwrap().contains(&json!({"key": "hard_usd", "before": null, "after": 100.0})), "{limits}");
+    let text = log.to_string();
+    assert!(text.contains("API_KEY") && !text.contains("sk-very-secret"), "a variable by name only");
+    assert!(!text.contains("k-123") && !text.contains("/logs"), "a drain's header value and URL path never");
+
+    // Narrowed and paged: one service's, one kind's, then older than the newest.
+    let (_, only) = call(&w.api, "GET", &format!("{base}/activity?action=drain"), None).await;
+    assert_eq!(only.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["audit.drain.added"]);
+    let (_, mine) = call(&w.api, "GET", &format!("{base}/activity?service={id}"), None).await;
+    assert!(mine.as_array().unwrap().iter().all(|e| e["service"] == id) && !mine.as_array().unwrap().is_empty(), "{mine}");
+    let (_, page) = call(&w.api, "GET", &format!("{base}/activity?limit=1"), None).await;
+    let newest = page[0]["seq"].as_i64().unwrap();
+    let (_, next) = call(&w.api, "GET", &format!("{base}/activity?limit=1&before={newest}"), None).await;
+    assert_eq!(next[0]["seq"], entries[1]["seq"]);
+    assert_eq!(call(&w.api, "GET", &format!("{base}/activity?action=Drain%25"), None).await.0, StatusCode::BAD_REQUEST);
+    // Another project's listing has none of it.
+    let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
+    assert_eq!(other, json!([]));
+}
