@@ -266,6 +266,10 @@ pub struct ClusterOptions {
     /// Requests per minute all its browser keys may make together; `null`: the node's default.
     #[serde(default, deserialize_with = "present")]
     pub browser_per_minute: Option<Option<i64>>,
+    /// The most a UTC month may cost, in US dollars, before the cluster stops taking billable
+    /// work (`crate::spend`); `null`: no cap (the default).
+    #[serde(default, deserialize_with = "present")]
+    pub spend_cap_usd: Option<Option<f64>>,
     /// The cluster's `reindex.remote.whitelist`: `host:port` patterns (`*` matches any run of
     /// characters) reindex from remote may read, at most [`MAX_WHITELIST`]; `[]`: none.
     pub reindex_whitelist: Option<Vec<String>>,
@@ -595,10 +599,19 @@ enum ResetTo<'a> {
     At { at: i64, made_by: Option<&'a str>, caps: Caps },
 }
 
+/// The longest any node waits between saying its history settings are still its own
+/// ([`Control::refresh_history_windows`]): what the fleet's freshness and a raise's lag are
+/// counted from, whatever each node's `purge_interval`.
+const HISTORY_REFRESH_MAX: Duration = Duration::from_secs(600);
+
+/// How old a reset's mark must be before anything but the reset itself cleans what it left: a
+/// reset still running elsewhere (a node that stalled past its lease) is long over by then.
+const RESET_STALE_MS: i64 = 3_600_000;
+
 /// The storage name of the point-in-time copy a reset to a moment of cluster `id` reads from:
 /// derived from the id, so a reset's leftovers are found again; `_` keeps every cluster off it.
-fn reset_copy(id: &str) -> String {
-    format!("reset_{id}")
+fn reset_copy(id: &str, started_ms: i64) -> String {
+    format!("reset_{id}_{started_ms}")
 }
 
 /// The name of a reset's undo copy of cluster `name`: `<name>-undo-<5 random>`, the name cut
@@ -647,6 +660,7 @@ pub fn spec_for(c: &SearchCluster) -> ClusterSpec {
         }
     });
     spec.catalog_id = Some(c.id.clone());
+    spec.spend_capped = crate::spend::capped_reason(c);
     // What node-wide fairness and the crawler's site limits count by: its tenant.
     spec.owner = c.tenant();
     // Merge fairness's top level: the person it counts toward, so one person's projects share.
@@ -888,6 +902,8 @@ pub struct Usage {
     pub totals: UsageTotals,
     pub stored_bytes: i64,
     pub cost: Cost,
+    /// This UTC month's cost so far (what its spend cap, `crate::spend`, is held to).
+    pub month_usd: f64,
 }
 
 /// A metrics range: which ring it reads (`res`), the step of its points and how many.
@@ -1032,6 +1048,9 @@ pub struct Control {
     pub(crate) alerts: crate::alerts::Alerts,
     /// When each loaded cluster's figures were last read from storage (ms), by catalog id.
     refreshed: Mutex<HashMap<String, i64>>,
+    /// The default window and maximum this node keeps by (seconds): its configuration's, raised
+    /// to what the fleet's catalog recorded ([`Control::refresh_history_windows`]).
+    history_windows: Mutex<(i64, i64)>,
     /// The roll-cluster fleet this node serves clusters in ([`Control::join`]).
     leases: OnceLock<Arc<crate::cluster::ClusterLeases>>,
     /// Resolves snapshot repositories' credential references ([`Control::set_secrets`]).
@@ -1147,6 +1166,7 @@ impl Control {
             hooks.clone(),
         );
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
+        let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
         let control = Arc::new(Self {
             cfg,
             store,
@@ -1163,6 +1183,7 @@ impl Control {
             me: OnceLock::new(),
             alerts,
             refreshed: Mutex::new(HashMap::new()),
+            history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
             secret_refs,
             on_branch: OnceLock::new(),
@@ -1177,16 +1198,23 @@ impl Control {
         grants.set(Arc::downgrade(&control));
         let _ = control.me.set(Arc::downgrade(&control));
         // A node window or maximum raised since the catalog last saw them: clusters whose window
-        // grows keep history only from now less the window they had.
-        let (default, max) = (control.cfg.history_retention.as_secs() as i64, control.history_max_s());
-        match control.store.widen_history(default, max, (now_ms() + 999).div_euclid(1000)).await {
+        // grows keep history only from now less the window they had (plus, on a fleet, the time
+        // other nodes take to read the new one and keep by it too).
+        let (default, max) = (control.cfg.history_retention.as_secs() as i64, control.cfg.history_max.max(control.cfg.history_retention).as_secs() as i64);
+        // On a fleet, a refresh period (other nodes adopt the new window by then) and a minute
+        // of clock skew between nodes.
+        let lag = if control.cfg.catalog.is_some() { HISTORY_REFRESH_MAX.as_secs() as i64 + 60 } else { 0 };
+        let now_s = (now_ms() + 999).div_euclid(1000);
+        match control.store.widen_history(&control.cfg.node_name, default, max, now_s, lag, control.history_fresh_s()).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(clusters = n, "search history windows grew; each keeps history from now on"),
             Err(e) => tracing::warn!(error = %e, "recording the node's history windows failed"),
         }
+        control.refresh_history_windows().await;
         control.start_metering();
         control.start_gc();
         control.start_purges();
+        control.start_history_refresh();
         control.start_always_on();
         control.start_job_wakes();
         control.start_site_rechecks();
@@ -1261,7 +1289,8 @@ impl Control {
     }
 
     async fn wake_for_jobs(&self, c: &SearchCluster) {
-        if self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
+        // At its spend cap its jobs wait (still due) until the cap lifts.
+        if c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
             return;
         }
         if let Some(l) = self.cluster_leases()
@@ -1421,18 +1450,74 @@ impl Control {
 
     /// The longest point-in-time window a cluster may have, seconds.
     pub fn history_max_s(&self) -> i64 {
-        self.cfg.history_max.max(self.cfg.history_retention).as_secs() as i64
+        self.history_windows.lock().1
     }
 
     /// `c`'s point-in-time window, seconds: its own, else the node's default, at most the node's
     /// maximum (lowered since it was set).
     pub fn window_s(&self, c: &SearchCluster) -> i64 {
-        c.history_s.unwrap_or(self.cfg.history_retention.as_secs() as i64).clamp(0, self.history_max_s())
+        self.window_of(c.history_s)
+    }
+
+    /// The window of a cluster whose own is `own` (`None`: the node's default), seconds.
+    fn window_of(&self, own: Option<i64>) -> i64 {
+        let (default, max) = *self.history_windows.lock();
+        own.unwrap_or(default).clamp(0, max)
+    }
+
+    /// Says this node's history settings are still its own and keeps at least the largest of
+    /// every node's from now on ([`Store::fleet_history`]), here and in the store: a node still on
+    /// a shorter configuration never prunes history another node's settings promised. On every
+    /// start, before garbage collection and every purge pass.
+    async fn refresh_history_windows(&self) {
+        let own = (self.cfg.history_retention.as_secs() as i64, self.cfg.history_max.max(self.cfg.history_retention).as_secs() as i64);
+        let now = now();
+        let (default, max) = match self.store.fleet_history(&self.cfg.node_name, own.0, own.1, now, now - self.history_fresh_s()).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the fleet's history settings failed");
+                return;
+            }
+        };
+        let max = max.max(default);
+        *self.history_windows.lock() = (default, max);
+        self.data.set_node_windows(default as u64 * 1000, max as u64 * 1000);
+    }
+
+    /// How often a node says its history settings are still its own ([`Control::refresh_history_windows`]
+    /// runs with every purge pass).
+    /// At most [`HISTORY_REFRESH_MAX`], whatever `purge_interval` says (sooner where it's shorter),
+    /// so the fleet-wide bounds below hold on every node alike.
+    fn history_refresh(&self) -> Duration {
+        self.cfg.purge_interval.unwrap_or(HISTORY_REFRESH_MAX).min(HISTORY_REFRESH_MAX)
+    }
+
+    /// How long a node's recorded settings count after it last said so: the same on every node
+    /// (three of the longest refresh), so no two nodes disagree on who's still in the fleet.
+    fn history_fresh_s(&self) -> i64 {
+        HISTORY_REFRESH_MAX.as_secs() as i64 * 3
+    }
+
+    /// Refuses a moment (`at_ms`) before what `c`'s store still keeps: its oldest retained state,
+    /// when that isn't its first (before its first state it was empty, which is no refusal). A
+    /// state gone while it was read is a retryable 409.
+    async fn check_kept(&self, c: &SearchCluster, at_ms: u64) -> Result<()> {
+        match self.data.history_floor_ms(&c.name).await? {
+            Some(u64::MAX) => Err(ControlError::Conflict(format!("{}'s history moved while it was read; retry", c.name))),
+            Some(floor) if at_ms < floor => Err(ControlError::Invalid(format!(
+                "outside the history kept: the earliest moment {} can be branched or reset to is {}",
+                c.name,
+                floor.div_ceil(1000)
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Tells this node's store `c`'s window before anything here reads or keeps its history.
+    /// Only its own (`history_s`), as its spec gives it: the store applies the node's default
+    /// and maximum, which follow the fleet, so nothing is frozen here.
     fn register_window(&self, c: &SearchCluster) {
-        self.data.set_history_window(&c.name, Some(self.window_s(c) as u64 * 1000));
+        self.data.set_history_window(&c.name, c.history_s.map(|s| s.max(0) as u64 * 1000));
     }
 
     fn apply(mut c: SearchCluster, o: ClusterOptions) -> Result<SearchCluster> {
@@ -1450,6 +1535,9 @@ impl Control {
                 return Err(ControlError::Invalid(format!("browser_per_minute: 1 to {}", search_server::browser::MAX_PER_MINUTE)));
             }
             c.browser_per_minute = v;
+        }
+        if let Some(v) = o.spend_cap_usd {
+            c.spend_cap_usd = crate::spend::check_cap(v)?;
         }
         if let Some(v) = o.flavor {
             c.flavor = v.to_ascii_lowercase();
@@ -1540,6 +1628,8 @@ impl Control {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
             history_s: None,
             expires_at: None,
             kept_bytes: 0,
@@ -1622,8 +1712,9 @@ impl Control {
     /// Loads a cluster that never unloads (`idle_timeout_s` 0) when it isn't loaded anywhere:
     /// it is up from the moment it exists (or the setting changes, or a node starts), not from
     /// its first request. A failure leaves it to wake with that request.
-    async fn open_always_on(&self, c: &SearchCluster) {
-        if c.idle_timeout_s != 0 || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
+    pub(crate) async fn open_always_on(&self, c: &SearchCluster) {
+        // One at its spend cap takes no work: loaded again once the cap lifts.
+        if c.idle_timeout_s != 0 || c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
             return;
         }
         // On a fleet, the node it's placed on loads it (taking its lease).
@@ -1698,6 +1789,8 @@ impl Control {
                 // Its first load marks what it inherits (`search_es::branch`).
                 inherit_pending: true,
                 parent_now: at.is_none(),
+                // A cap of its own, starting at the parent's; reached by its own spending only.
+                spend_capped_at: None,
                 made_by: made_by.filter(|_| p.owner.is_none()).map(str::to_string),
                 // The remotes the parent may read from aren't the branch's.
                 reindex_whitelist: Vec::new(),
@@ -1730,10 +1823,16 @@ impl Control {
             };
             if let Err(e) = r {
                 let msg = e.to_string();
-                // Inside the window every state is retained, so no state at or before the
-                // point means the parent was still empty then.
+                // No state at or before the point: the parent was still empty then, if its first
+                // state is still kept; otherwise that history is gone (400).
                 if !(at.is_some() && msg.contains("has no retained state at or before")) {
                     return Err(if msg.contains("already exists") { ControlError::Conflict(msg) } else { ControlError::Internal(e) });
+                }
+                if let Err(e) = self.check_kept(&p, (at.unwrap_or(0).max(0) as u64).saturating_mul(1000)).await {
+                    if let Err(e2) = self.data.delete_cluster(&c.name).await {
+                        tracing::warn!(cluster = c.name, error = %e2, "removing a refused branch's leftovers failed");
+                    }
+                    return Err(e);
                 }
             }
             if at.is_some()
@@ -1908,10 +2007,11 @@ impl Control {
     /// Unloads `b`, keeps its undo copy and records its reset to `at` ([`Control::reset_at`]).
     ///
     /// The reset is marked on `b`'s row before anything is made ([`Store::set_reset_marker`]:
-    /// when, and the undo copy's name) and unmarked once what it made is either kept or removed,
-    /// so what a crash midway leaves is found and removed ([`Control::clean_reset`]): by the next
-    /// reset of `b`, or the purge sweep once the mark is an hour old. The point-in-time copy has a
-    /// name derived from `b`'s id (`reset_<id>`), which no cluster can have.
+    /// when, in ms, and the undo copy's name) and unmarked once what it made is either kept or
+    /// removed, so what a crash midway leaves is found and removed ([`Control::clean_reset`]): by
+    /// the next reset of `b`, or the purge sweep once the mark is an hour old. The point-in-time
+    /// copy's name comes from `b`'s id and the mark's time (`reset_<id>_<ms>`), which no cluster
+    /// can have, so a clean-up only ever removes the copy of the mark it read.
     async fn reset_inner_at(&self, b: &SearchCluster, at: i64, made_by: Option<&str>, caps: Caps, lease: Option<&roll_cluster::Guard>) -> Result<(search_store::ResetTicket, SearchCluster)> {
         self.settle(&b.name).await;
         if !self.unload_retrying(&b.name, Duration::from_secs(30)).await {
@@ -1923,24 +2023,26 @@ impl Control {
         if lease.is_some_and(|g| !g.is_valid()) {
             return Err(ControlError::Conflict(format!("cluster {} moved to another node; retry", b.name)));
         }
-        // What the store still holds bounds `at` whatever the window says (one that grew since
-        // the history before it was pruned).
+        // The store's cluster states bound `at` whatever the window says (one that grew since the
+        // history before it was pruned). Shards' history is the catalog's floor's to keep
+        // (`history_from`, every node keeping the fleet's window: `refresh_history_windows`).
         let at_ms = (at.max(0) as u64).saturating_mul(1000);
-        if let Some(floor) = self.data.history_floor_ms(&b.name).await?
-            && at_ms < floor
-        {
-            return Err(ControlError::Invalid(format!("outside the history kept: the earliest moment {} can be reset to is {}", b.name, floor.div_ceil(1000))));
-        }
-        if self.data.read_cluster(&b.name).await?.is_some_and(|st| search_es::branch::has_followers(&st.json, dialect(&b.flavor).unwrap_or(Dialect::Elasticsearch)).unwrap_or(true)) {
+        self.check_kept(b, at_ms).await?;
+        let dialect = dialect(&b.flavor).unwrap_or(Dialect::Elasticsearch);
+        if self.data.read_cluster(&b.name).await?.is_some_and(|st| search_es::branch::has_followers(&st.json, dialect).unwrap_or(true)) {
             return Err(ControlError::Invalid(format!("{} has follower indices (cross-cluster replication): unfollow them before resetting it to a moment", b.name)));
         }
-        // A reset a crash left behind is removed first; this one is marked before it makes anything.
-        self.clean_reset(&b.id).await?;
+        // A reset a crash left behind is removed first (this node holds `b`'s operation and lease);
+        // this one is marked before it makes anything.
+        if let Some((started, undo)) = self.store.reset_marker(&b.id).await? {
+            self.clean_reset(&b.id, started, undo.as_deref()).await?;
+        }
         let name = undo_name(&b.name);
-        self.store.set_reset_marker(&b.id, Some((now(), &name))).await?;
+        let started = now_ms().max(1);
+        self.store.set_reset_marker(&b.id, started, &name).await?;
         let undo = self.keep_undo(b, &name, made_by, caps).await;
         let r = match &undo {
-            Ok(_) => self.reset_to_moment(b, at_ms, lease).await,
+            Ok(_) => self.reset_to_moment(b, at_ms, &reset_copy(&b.id, started), lease).await,
             Err(_) => Ok(None),
         };
         let r = match (undo, r) {
@@ -1958,7 +2060,7 @@ impl Control {
         };
         // Its point-in-time copy goes, and an undo copy left without a row; then it's unmarked (a
         // failure leaves the mark for the sweep).
-        if let Err(e) = self.clean_reset(&b.id).await {
+        if let Err(e) = self.clean_reset(&b.id, started, Some(&name)).await {
             tracing::warn!(cluster = b.name, error = %e, "removing what a reset made failed; the sweep retries");
         }
         r
@@ -1973,20 +2075,68 @@ impl Control {
         }
     }
 
-    /// Removes what an unfinished reset to a moment of cluster `id` left ([`Control::reset_inner_at`]'s
-    /// mark): its point-in-time copy, and its undo copy's storage when no cluster row has that
-    /// name (the crash came before the row; while the storage is there no cluster can take the
-    /// name). Then unmarks it. A no-op without a mark.
-    async fn clean_reset(&self, id: &str) -> Result<()> {
-        let Some((_, undo)) = self.store.reset_marker(id).await? else { return Ok(()) };
-        self.data.delete_cluster(&reset_copy(id)).await?;
-        if let Some(u) = undo
-            && !self.store.name_in_use(&u).await?
-        {
-            self.data.delete_cluster(&u).await?;
+    /// Removes what the reset to a moment of cluster `id` marked at `started` (ms) left
+    /// ([`Control::reset_inner_at`]'s mark): its point-in-time copy, and its undo copy `undo`'s
+    /// storage when no cluster row has that name (the crash came before the row; while the
+    /// storage is there no cluster can take the name). Then unmarks it, only if that is still
+    /// its mark. The caller holds the cluster's operation (and on a fleet its lease), or it is
+    /// deleted.
+    async fn clean_reset(&self, id: &str, started: i64, undo: Option<&str>) -> Result<()> {
+        self.data.delete_cluster(&reset_copy(id, started)).await?;
+        // #1559 marked in seconds and named the copy `reset_<id>`: a mark that small is one of
+        // its (ms marks are past 10^12 since 2001).
+        if started < 100_000_000_000 {
+            self.data.delete_cluster(&format!("reset_{id}")).await?;
         }
-        self.store.set_reset_marker(id, None).await?;
+        if let Some(u) = undo
+            && !self.store.name_in_use(u).await?
+        {
+            self.data.delete_cluster(u).await?;
+        }
+        self.store.clear_reset_marker(id, started).await?;
         Ok(())
+    }
+
+    /// The purge sweep's part: what resets marked before `before` (ms) and never finished left
+    /// ([`Control::clean_reset`]), each under its cluster's lease and operation like a reset
+    /// (one held elsewhere, or busy here, is left for a later pass), its mark read again first.
+    async fn sweep_resets(&self, before: i64) -> Result<usize> {
+        let mut cleaned = 0;
+        let mut after: Option<(String, i64)> = None;
+        loop {
+            let page = self.store.stale_resets(before, after.as_ref().map(|(id, t)| (*t, id.as_str()))).await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.clone());
+            for (id, _) in page {
+                // Live: as its owner would run a reset. Deleted: nothing can reset it.
+                let live = self.store.get(&id).await?;
+                let _op = match &live {
+                    Some(c) => match self.operation(c, true, "clean-up") {
+                        Ok(op) => Some(op),
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
+                // One its owner holds is cleaned there, as it loads ([`Control::clean_on_load`]).
+                let _lease = match (&live, self.cluster_leases()) {
+                    (Some(c), Some(l)) => match l.cluster().lease(&crate::cluster::key(&c.name)).await {
+                        Ok(Some(g)) => Some(g),
+                        _ => continue,
+                    },
+                    _ => None,
+                };
+                // Read again under them: a reset that began since has its own, fresh mark.
+                let Some((started, undo)) = self.store.reset_marker(&id).await? else { continue };
+                if started >= before {
+                    continue;
+                }
+                match self.clean_reset(&id, started, undo.as_deref()).await {
+                    Ok(()) => cleaned += 1,
+                    Err(e) => tracing::warn!(cluster = id, error = %e, "removing what an unfinished reset left failed; retried later"),
+                }
+            }
+        }
+        Ok(cleaned)
     }
 
     /// The undo copy of `b`, named `name` ([`Control::reset_at`]): a branch of it as it is now
@@ -2035,24 +2185,23 @@ impl Control {
     /// the reset from it (the recorded reset keeps its own copies of what it applies, so the
     /// caller removes the copy). One still empty at `at` resets to no indices: only when its first
     /// state is still kept and is later than `at`; otherwise that history is gone (400).
-    async fn reset_to_moment(&self, b: &SearchCluster, at_ms: u64, lease: Option<&roll_cluster::Guard>) -> Result<Option<search_store::ResetTicket>> {
-        let then = reset_copy(&b.id);
-        self.data.delete_cluster(&then).await?;
-        match self.data.branch(&b.name, &then, Some(at_ms)).await {
+    async fn reset_to_moment(&self, b: &SearchCluster, at_ms: u64, then: &str, lease: Option<&roll_cluster::Guard>) -> Result<Option<search_store::ResetTicket>> {
+        let dialect = dialect(&b.flavor).unwrap_or(Dialect::Elasticsearch);
+        match self.data.branch(&b.name, then, Some(at_ms)).await {
             Ok(()) => {}
-            Err(e) if e.to_string().contains("has no retained state at or before") => {
-                if let Some(floor) = self.data.history_floor_ms(&b.name).await? {
-                    return Err(ControlError::Invalid(format!("outside the history kept: the earliest moment {} can be reset to is {}", b.name, floor.div_ceil(1000))));
-                }
-            }
+            Err(e) if e.to_string().contains("has no retained state at or before") => self.check_kept(b, at_ms).await?,
             Err(e) => return Err(refused_or_internal(e)),
         }
-        let dialect = dialect(&b.flavor).unwrap_or(Dialect::Elasticsearch);
+        // An index that followed a leader at `at` (unfollowed since) would come back without its
+        // follow cursor, older than `at`.
+        if self.data.read_cluster(then).await?.is_some_and(|st| search_es::branch::has_followers(&st.json, dialect).unwrap_or(true)) {
+            return Err(ControlError::Invalid(format!("{} had follower indices (cross-cluster replication) at that moment: it can't be reset to it", b.name)));
+        }
         let parent = match b.parent_id.as_deref() {
             Some(id) => self.store.live_name(id).await?,
             None => None,
         };
-        let ticket = self.data.begin_reset(&b.name, &then, parent.as_deref(), lease.is_some(), |now, then| search_es::branch::reset_state(now, then, dialect)).await.map_err(refused_or_internal)?;
+        let ticket = self.data.begin_reset(&b.name, then, parent.as_deref(), lease.is_some(), |now, then| search_es::branch::reset_state(now, then, dialect)).await.map_err(refused_or_internal)?;
         if lease.is_some_and(|g| !g.is_valid()) {
             self.data.cancel_reset(&b.name, "the cluster moved to another node").await?;
             return Err(ControlError::Conflict(format!("cluster {} moved to another node; retry", b.name)));
@@ -2202,22 +2351,29 @@ impl Control {
     /// request runs, or as soon as none does; until then it keeps its current ones. Making the
     /// cluster always-on past the owner's `caps.always_on` is refused (409).
     pub async fn update(&self, id: &str, o: ClusterOptions, caps: Caps) -> Result<SearchCluster> {
+        let new_cap = o.spend_cap_usd.is_some();
         self.check_history(&o)?;
-        self.update_with(id, caps, move |c| {
-            // A branch is never protected (one from before the mark may be: it can be opened).
-            if c.parent_id.is_some() && o.protected == Some(true) {
-                return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", c.name)));
-            }
-            let was = self.window_s(c);
-            *c = Self::apply(c.clone(), o)?;
-            // A longer window keeps more from now on; what the shorter one pruned stays gone.
-            if self.window_s(c) > was {
-                let floor = (now_ms() - was * 1000 + 999).div_euclid(1000);
-                c.history_from = Some(c.history_from.map_or(floor, |f| f.max(floor)));
-            }
-            Ok(())
-        })
-        .await
+        let c = self
+            .update_with(id, caps, move |c| {
+                // A branch is never protected (one from before the mark may be: it can be opened).
+                if c.parent_id.is_some() && o.protected == Some(true) {
+                    return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", c.name)));
+                }
+                let was = self.window_s(c);
+                *c = Self::apply(c.clone(), o)?;
+                // A longer window keeps more from now on; what the shorter one pruned stays gone.
+                if self.window_s(c) > was {
+                    let floor = (now_ms() - was * 1000 + 999).div_euclid(1000);
+                    c.history_from = Some(c.history_from.map_or(floor, |f| f.max(floor)));
+                }
+                Ok(())
+            })
+            .await?;
+        if !new_cap {
+            return Ok(c);
+        }
+        // A new cap applies at once: lifted by one above this month's cost, reached by one below.
+        self.recheck_spend_cap(c).await
     }
 
     /// Changes cluster `id` with `f`, which reads and writes the row as it stands under the
@@ -2361,7 +2517,7 @@ impl Control {
         }
     }
 
-    async fn apply_spec_now(&self, name: &str) {
+    pub(crate) async fn apply_spec_now(&self, name: &str) {
         let _g = self.specs.lock().await;
         self.apply_spec(name).await;
     }
@@ -2383,6 +2539,26 @@ impl Control {
         self.apply_spec_now(&name).await;
         if let Some(t) = token {
             self.wakes.finish(&name, t);
+        }
+        tokio::spawn(self.clean_on_load(id));
+    }
+
+    /// What a crash left of a reset of cluster `id` (its mark), removed by its owner as it loads:
+    /// a cluster that stays loaded (always-on, busy) never lets the purge sweep take its lease.
+    /// Under its operation, as a reset; a reset running here (its operation held) is left alone.
+    ///
+    /// Only a mark older than [`RESET_STALE_MS`], as the sweep: a younger one may be a reset still
+    /// running on a node that lost the lease mid-way, whose copies this would delete under it. It
+    /// waits for the next load, the next reset or the sweep.
+    async fn clean_on_load(self: Arc<Self>, id: String) {
+        let Ok(Some((started, undo))) = self.store.reset_marker(&id).await else { return };
+        if started >= now_ms() - RESET_STALE_MS {
+            return;
+        }
+        let Ok(Some(c)) = self.store.get(&id).await else { return };
+        let Ok(_op) = self.operation(&c, true, "clean-up") else { return };
+        if let Err(e) = self.clean_reset(&id, started, undo.as_deref()).await {
+            tracing::warn!(cluster = c.name, error = %e, "removing what an unfinished reset left failed; the sweep retries");
         }
     }
 
@@ -2768,6 +2944,20 @@ impl Control {
         Ok(deleted)
     }
 
+    /// [`Control::refresh_history_windows`] every [`Control::history_refresh`] on every node, whatever
+    /// singletons it holds: its owners prune by the fleet's window, and its record stays fresh.
+    fn start_history_refresh(&self) {
+        let Some(me) = self.me.get().cloned() else { return };
+        tokio::spawn(async move {
+            loop {
+                let Some(every) = me.upgrade().map(|c| c.history_refresh()) else { return };
+                tokio::time::sleep(every).await;
+                let Some(c) = me.upgrade() else { return };
+                c.refresh_history_windows().await;
+            }
+        });
+    }
+
     /// [`Self::purge_deleted`] every `purge_interval`, on one node of a fleet at a time
     /// (`singleton:search-purge`), as garbage collection is placed.
     fn start_purges(&self) {
@@ -2786,15 +2976,10 @@ impl Control {
                     Ok(n) => tracing::info!(purged = n, "purged deleted search clusters"),
                     Err(e) => tracing::warn!(error = %e, "purging deleted search clusters failed"),
                 }
-                match c.store.stale_resets(now() - 3600).await {
-                    Ok(ids) => {
-                        for id in ids {
-                            if let Err(e) = c.clean_reset(&id).await {
-                                tracing::warn!(cluster = id, error = %e, "removing what an unfinished reset left failed; retried later");
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "listing unfinished resets failed"),
+                match c.sweep_resets(now_ms() - RESET_STALE_MS).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(cleaned = n, "removed what unfinished search resets left"),
+                    Err(e) => tracing::warn!(error = %e, "removing what unfinished search resets left failed"),
                 }
                 match c.delete_expired(now()).await {
                     Ok(0) => {}
@@ -2894,17 +3079,32 @@ impl Control {
         self.me.get()?.upgrade()
     }
 
-    pub(crate) async fn call(&self, c: &SearchCluster, mut req: EsRequest) -> EsResponse {
+    /// Billable work at the cluster's spend cap (a search, a write that isn't a delete) is refused
+    /// with 429 by the node, before it wakes, as a client's request is (`crate::spend`); what only
+    /// manages the cluster goes through [`Control::call_unbilled`] instead.
+    pub(crate) async fn call(&self, c: &SearchCluster, req: EsRequest) -> EsResponse {
+        self.call_any(c, req, false).await
+    }
+
+    pub(crate) async fn call_any(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         // Who wrote a repository's references is said only by `put_repository`, never by a
         // request relayed here (the console's headers are the caller's).
         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
-        self.call_as_roll(c, req).await
+        self.call_as_roll(c, req, unbilled).await
     }
 
-    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest) -> EsResponse {
+    /// `unbilled`: the request only manages the cluster, and runs past its spend cap
+    /// ([`search_server::node::UNBILLED_HEADER`], never taken from what a person sent).
+    async fn call_as_roll(&self, c: &SearchCluster, mut req: EsRequest, unbilled: bool) -> EsResponse {
         req.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
+                && !k.eq_ignore_ascii_case(search_server::node::UNBILLED_HEADER)
         });
+        if unbilled {
+            req.headers.push((search_server::node::UNBILLED_HEADER.into(), "true".into()));
+        }
         // Who it is made for, in the cluster's audit entries: the request's caller and address,
         // or roll itself (a job, a call nobody's request made).
         crate::audit::attach(&mut req);
@@ -2967,7 +3167,7 @@ impl Control {
         if let Some(m) = maker {
             req.headers.push((search_es::secret_refs::MAKER_HEADER.into(), m));
         }
-        let resp = self.call_as_roll(&c, req).await;
+        let resp = self.call_as_roll(&c, req, true).await;
         let ct = resp.header("content-type").unwrap_or("application/json").to_string();
         Ok((resp.status, ct, resp.body))
     }
@@ -3007,7 +3207,7 @@ impl Control {
             return self.mint_os_link(&c, &url).await;
         }
         let body = serde_json::to_vec(&json!({ "name": format!("link {owner}"), "role_descriptors": { "roll_link": link_role(None) } })).unwrap_or_default();
-        let resp = self.call(&c, EsRequest::json("POST", "/_security/api_key", body)).await;
+        let resp = self.call_unbilled(&c, EsRequest::json("POST", "/_security/api_key", body)).await;
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let (200, Some(key_id), Some(key)) = (resp.status, v["id"].as_str(), v["api_key"].as_str()) else {
             return Err(ControlError::Internal(anyhow::anyhow!("making a link key of cluster {} failed ({})", c.name, resp.status)));
@@ -3041,7 +3241,7 @@ impl Control {
         let api = "/_plugins/_security/api";
         let data = role.is_some();
         if let Some(role) = role {
-            let role = self.call(c, EsRequest::json("PUT", &format!("{api}/roles/{name}"), serde_json::to_vec(&role).unwrap_or_default())).await;
+            let role = self.call_unbilled(c, EsRequest::json("PUT", &format!("{api}/roles/{name}"), serde_json::to_vec(&role).unwrap_or_default())).await;
             if role.status >= 300 {
                 return Err(ControlError::Internal(anyhow::anyhow!("making a role of cluster {} failed ({})", c.name, role.status)));
             }
@@ -3057,10 +3257,10 @@ impl Control {
         if !attrs.is_empty() {
             user["attributes"] = Value::Object(attrs);
         }
-        let resp = self.call(c, EsRequest::json("PUT", &format!("{api}/internalusers/{name}"), serde_json::to_vec(&user).unwrap_or_default())).await;
+        let resp = self.call_unbilled(c, EsRequest::json("PUT", &format!("{api}/internalusers/{name}"), serde_json::to_vec(&user).unwrap_or_default())).await;
         if resp.status >= 300 {
             if data {
-                let _ = self.call(c, EsRequest::new("DELETE", &format!("{api}/roles/{name}"))).await;
+                let _ = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/roles/{name}"))).await;
             }
             return Err(ControlError::Internal(anyhow::anyhow!("making a user of cluster {} failed ({})", c.name, resp.status)));
         }
@@ -3151,7 +3351,7 @@ impl Control {
             Some(("osuser", name)) => {
                 let api = "/_plugins/_security/api";
                 for path in [format!("{api}/internalusers/{name}"), format!("{api}/roles/{name}")] {
-                    let r = self.call(c, EsRequest::new("DELETE", &path)).await;
+                    let r = self.call_unbilled(c, EsRequest::new("DELETE", &path)).await;
                     if r.status >= 300 && r.status != 404 {
                         return Err(ControlError::Internal(anyhow::anyhow!("removing link user {name} of cluster {} failed ({})", c.name, r.status)));
                     }
@@ -3159,7 +3359,7 @@ impl Control {
                 Ok(())
             }
             Some(("user", user)) => {
-                let r = self.call(c, EsRequest::new("DELETE", &format!("/_security/user/{}", urlencoding::encode(user)))).await;
+                let r = self.call_unbilled(c, EsRequest::new("DELETE", &format!("/_security/user/{}", urlencoding::encode(user)))).await;
                 if r.status < 300 || r.status == 404 { Ok(()) } else { Err(ControlError::Internal(anyhow::anyhow!("removing link user {user} of cluster {} failed ({})", c.name, r.status))) }
             }
             _ => Err(ControlError::Invalid(format!("not a link credential: {kept:?}"))),
@@ -3212,7 +3412,7 @@ impl Control {
         if let Some(s) = expires_in_s {
             body["expiration"] = json!(format!("{s}s"));
         }
-        let resp = self.call(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
+        let resp = self.call_unbilled(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         if resp.status != 200 {
             return Err(ControlError::Internal(anyhow::anyhow!("creating an API key of cluster {} failed ({}): {v}", c.name, resp.status)));
@@ -3265,7 +3465,7 @@ impl Control {
         let os_key = search_es::xpack::security::opensearch::KEY_USER_PREFIXES.iter().any(|p| key_id.starts_with(p));
         if c.flavor == "opensearch" && !os_key {
             // An Elasticsearch key from before the switch: invalidated, no user touched.
-            let r = self.call_as_roll(c, dormant(EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id))))).await;
+            let r = self.call_as_roll(c, dormant(EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))), true).await;
             return match r.status {
                 s if s < 300 => Ok(()),
                 404 => Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name))),
@@ -3277,8 +3477,8 @@ impl Control {
             if !key_id.starts_with(OS_KEY_PREFIX) {
                 return Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name)));
             }
-            let r = self.call(c, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
-            let _ = self.call(c, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
+            let r = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/internalusers/{}", urlencoding::encode(key_id)))).await;
+            let _ = self.call_unbilled(c, EsRequest::new("DELETE", &format!("{api}/roles/{}", urlencoding::encode(key_id)))).await;
             return match r.status {
                 s if s < 300 => Ok(()),
                 404 => Err(ControlError::NotFound(format!("no API key {key_id} on cluster {}", c.name))),
@@ -3288,7 +3488,7 @@ impl Control {
         let body = serde_json::to_vec(&json!({ "ids": [key_id] })).unwrap_or_default();
         let req = EsRequest::json("DELETE", "/_security/api_key", body);
         // An OpenSearch key from before the switch: its user and role go.
-        let resp = if os_key { self.call_as_roll(c, dormant(req)).await } else { self.call(c, req).await };
+        let resp = if os_key { self.call_as_roll(c, dormant(req), true).await } else { self.call_unbilled(c, req).await };
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let revoked = v["invalidated_api_keys"].as_array().is_some_and(|a| a.iter().any(|k| k.as_str() == Some(key_id)));
         match (resp.status, revoked) {
@@ -3406,12 +3606,19 @@ impl Control {
 
     pub async fn usage(&self, id: &str, days: i64) -> Result<Usage> {
         let c = self.get(id).await?;
+        self.usage_by(&c.id, c.created_at, c.stored_bytes, days).await
+    }
+
+    /// Cluster `id`'s usage over the last `days` (it was made at `created_at` and stores
+    /// `stored_bytes` now), with its month so far: also a deleted or purged cluster's.
+    pub(crate) async fn usage_by(&self, id: &str, created_at: i64, stored_bytes: i64, days: i64) -> Result<Usage> {
         let now = now();
         let since = now - days * 86_400;
-        let totals = self.store.usage_since(&c.id, since, now).await?;
-        let hours = (now_ms() as f64 / 1000.0 - since.max(c.created_at) as f64).max(0.0) / 3600.0;
-        let cost = self.cfg.pricing.cost(&totals, hours, c.stored_bytes);
-        Ok(Usage { cluster_id: c.id, days, hours, totals, stored_bytes: c.stored_bytes, cost })
+        let totals = self.store.usage_since(id, since, now).await?;
+        let hours = (now_ms() as f64 / 1000.0 - since.max(created_at) as f64).max(0.0) / 3600.0;
+        let cost = self.cfg.pricing.cost(&totals, hours, stored_bytes);
+        let month_usd = self.month_cost(id, now).await?;
+        Ok(Usage { cluster_id: id.to_string(), days, hours, totals, stored_bytes, cost, month_usd })
     }
 
     fn start_metering(self: &Arc<Self>) {
@@ -3444,12 +3651,13 @@ impl Control {
                 {
                     continue;
                 }
-                // Each cluster's own window, so what its history keeps is collected as it says.
+                // Each cluster's own window, so what its history keeps is collected as it says, and
+                // at least the fleet's default (the node's, refreshed: `start_history_refresh`).
+                c.refresh_history_windows().await;
                 match c.store.history_windows().await {
                     Ok(all) => {
                         for (name, h) in all {
-                            let s = h.unwrap_or(c.cfg.history_retention.as_secs() as i64).clamp(0, c.history_max_s());
-                            c.data.set_history_window(&name, Some(s as u64 * 1000));
+                            c.data.set_history_window(&name, h.map(|s| s.max(0) as u64 * 1000));
                         }
                     }
                     Err(e) => {
@@ -3483,6 +3691,9 @@ impl Control {
         for (id, cpu) in self.node.take_inference_cpu() {
             self.meter.count_inference(&id, cpu);
         }
+        for (id, cpu) in self.node.take_request_cpu() {
+            self.meter.count_request_cpu(&id, cpu);
+        }
         for (id, (input, output)) in self.node.take_tokens() {
             self.meter.count_tokens(&id, input, output);
         }
@@ -3511,6 +3722,10 @@ impl Control {
         Box::pin(self.run_suggestions()).await;
         // After this node's minutes are in the catalog: health alerts, then what they owe (a worker
         // of its own: a tenant's dead webhook never holds up this pass).
+        // Caps after this pass's usage is in the catalog, before the alerts that read it.
+        if let Err(e) = self.enforce_spend_caps().await {
+            tracing::warn!(error = %e, "enforcing search spend caps failed");
+        }
         if let Err(e) = self.evaluate_alerts().await {
             tracing::warn!(error = %e, "evaluating search health alerts failed");
         }
@@ -3732,6 +3947,8 @@ mod tests {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
             history_s: None,
             expires_at: None,
             kept_bytes: 0,

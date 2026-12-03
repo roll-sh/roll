@@ -27,7 +27,8 @@ pub use services::{RollApps, Services};
 
 /// Which products run here (an adapter for each).
 pub struct Products {
-    pub postgres: bool,
+    /// This node's roll Postgres, whose superuser SQL previews runs in process ([`data::Su`]).
+    pub postgres: Option<Arc<pg_control::Control>>,
     pub redis: bool,
     pub nosql: bool,
     pub storage: bool,
@@ -71,6 +72,10 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
         }
         tokio::runtime::Handle::current().block_on(self.accounts.mail_user(&user, subject, text))?;
         Ok(true)
+    }
+
+    fn mentionable(&self, handle: &str, project: &str) -> bool {
+        self.accounts.user_by_handle(handle).ok().flatten().is_some_and(|user| self.maker_reaches(&user, project))
     }
 
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an
@@ -143,8 +148,8 @@ pub fn start(
     }
     let api = Api::new(args.api);
     let mut branchers: Vec<Arc<dyn Brancher>> = Vec::new();
-    if on.postgres {
-        branchers.push(Arc::new(Postgres(api.clone())));
+    if let Some(control) = &on.postgres {
+        branchers.push(Arc::new(Postgres(api.clone(), data::Su::Internal(control.clone()))));
     }
     if on.redis {
         branchers.push(Arc::new(Redis(api.clone())));
@@ -179,6 +184,7 @@ pub fn start(
             warm_max: std::env::var("ROLL_PREVIEWS_WARM_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).min(1000),
             // Each preview's interception socket (keys a fork's preview never holds).
             intercept_dir: Some(home.join("previews").join("intercept")),
+            networks: args.previews_networks,
             // Local development only: a private TLS echo host for the live check.
             intercept_private: intercept_private(),
             ..Default::default()

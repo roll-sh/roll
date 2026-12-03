@@ -25,6 +25,14 @@ export interface Sso {
   allow: string[];
 }
 
+/** An issuer whose CI tokens open a preview (`access.bypass_issuers`, roll previews' rule with its subject resolved). */
+export interface BypassIssuer {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims?: Record<string, string>;
+}
+
 /** What a deploys list is narrowed to. */
 export interface DeployFilter {
   status?: DeployStatus;
@@ -50,6 +58,29 @@ export interface Advice {
   message: string;
   set: EnvironmentPut;
   saving_usd_month?: number;
+}
+
+/**
+ * roll apps' SSH listener (`GET /v1/apps/ssh`; docs/apps/README.md, "Plain SSH, scp and rsync"):
+ * where people's own `ssh`, `scp`, `sftp` and `rsync` reach it (`host`, `port`, `known_hosts`: null
+ * when it's off), and its host key to pin, the same on every node.
+ */
+export interface SshInfo {
+  listening: boolean;
+  host: string | null;
+  port: number | null;
+  /** The host key as an `authorized_keys`-style line: `ssh-ed25519 AAAA…`. */
+  host_key: string;
+  /** `SHA256:…`, as `ssh` prints it on first connecting. */
+  fingerprint: string;
+  known_hosts: string | null;
+}
+
+/** The plain `ssh` command for an environment (its service's id and the environment: a username that never changes). */
+export function sshCommand(info: Pick<SshInfo, "host" | "port">, service: string, env: string, instance?: string): string | null {
+  if (!info.host) return null;
+  const user = [service, env, instance].filter(Boolean).join(".");
+  return `ssh ${info.port && info.port !== 22 ? `-p ${info.port} ` : ""}${user}@${info.host}`;
 }
 
 /** What a service would cost at most (`POST /v1/apps/quote`), in US dollars at roll's prices. */
@@ -182,6 +213,10 @@ export interface Run {
   pre_deploy?: string;
   /** Once before a preview environment is deleted (Heroku's `pr-predestroy`). */
   teardown?: string;
+  /** Another service of the project (its name) this one goes live after: a push's deploy waits at `ready` for the leader's release of the same push. */
+  release_after?: string;
+  /** How long such a deploy waits for its leader (60–21600 s; 1800 when unset). */
+  release_wait_s?: number;
   schedule?: string;
   /** The zone a cron schedule's fields are in (IANA); UTC when unset. */
   timezone?: string;
@@ -745,7 +780,7 @@ export interface EnvironmentPut {
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
   /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean } | null;
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
   /** Creating it: start with this environment's variables. */
   variables_from?: string;
   wait_for_ci?: boolean;
@@ -927,6 +962,8 @@ export interface Environment extends EnvironmentSummary {
   preflight?: string[];
   /** Other services of the project let in with roll's token for this environment. */
   callers?: string[];
+  /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
+  bypass_issuers?: BypassIssuer[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */
@@ -1107,8 +1144,21 @@ export interface Deployment {
   vulnerabilities?: ScanSummary;
   /** Who approved putting it live, where its environment asks for approvals (single GET only). */
   approved_by?: string[];
-  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals. */
+  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals or its leader's release. */
   url?: string | null;
+  /** The leader's release it waits or waited for (`run.release_after`). */
+  release?: Release;
+}
+
+/** A follower's deploy and its leader's deployment of the same push. */
+export interface Release {
+  leader: string;
+  leader_service: string;
+  leader_name: string;
+  /** `waiting` at ready; `released` once the leader went live; `held_by_release` when it failed for it; `ended` canceled or passed over. */
+  state: "waiting" | "released" | "held_by_release" | "ended";
+  /** When it stops waiting (unix ms). */
+  until: number;
 }
 
 export interface Slo {
@@ -1619,6 +1669,24 @@ export interface NotifyTarget {
   secret?: string;
 }
 
+/** A person's own email from a project (`…/notifications/me`): it only narrows what the project's
+ *  email targets send them, never widens it. Nothing set: everything (`updated_at` absent). */
+export interface MyNotifications {
+  /** None of the project's email. */
+  none: boolean;
+  /** Only these of what its targets send; empty: all of it. */
+  events: NotifyEvent[];
+  /** Only these environments' events; empty: every one's (a project's own, spend, come anyway). */
+  environments: string[];
+  updated_at?: number;
+  /** Whether they have a role on the project (only then does its email reach them). */
+  member: boolean;
+  /** Its email targets that reach them now. */
+  targets: NotifyTarget[];
+  /** The names of its services' environments, previews left out: what there is to pick from. */
+  project_environments: string[];
+}
+
 /** Who an email target mails: the project's owners, its admins (and owners), everyone with a
  *  role on it, or who started the deploy (when roll knows their account and they're a member). */
 export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
@@ -1686,6 +1754,10 @@ export type NotifyEvent =
   | "domain.tls_failed"
   | "volume.backup_failed"
   | "volume.full"
+  /** A copy that follows its source is a day from being ended as abandoned. */
+  | "data.copy_expiring"
+  /** A followed copy's end keeps failing to drop the source's slot (data.sql: what to run there). */
+  | "data.copy_slot_left"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
@@ -1696,6 +1768,40 @@ export type NotifyEvent =
   | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
+
+/** A copy that follows its source (docs/apps/http-api.md, `CopyFollow`). */
+export type CopyFollow = {
+  /** The copy's job. */
+  id: string;
+  database: string;
+  state: "copying" | "following" | "cutting_over" | "ending";
+  /** The subscription's and the source's slot's name. */
+  subscription: string;
+  publication: string;
+  made_publication: boolean;
+  started_at: number;
+  following_since: number | null;
+  /** When it's ended as abandoned unless it's cut over or canceled. */
+  ends_at: number | null;
+  lag: {
+    enabled: boolean;
+    worker: boolean;
+    received_lsn: string | null;
+    applied_lsn: string | null;
+    behind_bytes: number | null;
+    last_message_at: number | null;
+    apply_errors: number;
+  } | null;
+  /** What ending it couldn't do, with the SQL to run on the source. */
+  said: string | null;
+};
+
+/** A cutover's answer: each step's outcome, in order, up to the first that failed. */
+export type CopyCutover = {
+  id: string;
+  ok: boolean;
+  steps: { step: "maintenance" | "caught_up" | "sequences" | "source_quiet" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
+};
 
 /** HTML of an environment's own the proxy puts in every page (Netlify's snippet injection). */
 export interface Snippet {
@@ -1713,6 +1819,26 @@ export interface AppEvent {
   deployment: string | null;
   data: Record<string, unknown>;
 }
+
+/** One setting an audit entry says changed (`data.changes`): its value before and after when
+ *  it's plain, only its key when it can hold a secret or is long. */
+export interface AuditChange {
+  key: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+/** What a project's audit log is narrowed to (`GET …/projects/{project}/activity`). */
+export type ProjectActivityQuery = {
+  service?: string;
+  actor?: string;
+  /** A kind without `audit.`; `drain` takes `drain.added` too. */
+  action?: string;
+  /** Older than this entry's `seq`: the next page back. */
+  before?: number;
+  /** 1–200, default 50. */
+  limit?: number;
+};
 
 /** A project's log drain: where its services' runtime output is POSTed (NDJSON). */
 export type DrainSource = "runtime" | "http" | "build" | "audit" | "traces" | "metrics";
@@ -1904,6 +2030,12 @@ export function refused(e: unknown, code: AppsErrorCode): boolean {
   return e instanceof ApiError && e.code === code;
 }
 
+/** Whether rolld's gate refused `e` because roll apps is for roll's admins for now (a signed-in
+ *  person who isn't one): its `code`, never its words. */
+export function isOperatorOnly(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 403 && e.code === "operator_only";
+}
+
 /** A call made with `fetch` here (a body that isn't JSON) refuses as `call` does. */
 function refusal(res: Response, data: { error?: string; code?: unknown } | null): ApiError {
   return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
@@ -1924,6 +2056,8 @@ export const appsApi = {
   overview: () => call<Overview>("GET", "/v1/apps"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
+  /** The SSH listener's address and host key. */
+  sshInfo: () => call<SshInfo>("GET", "/v1/apps/ssh"),
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */
@@ -1987,6 +2121,8 @@ export const appsApi = {
   links: (id: string) => call<Link[]>("GET", `${svc(id)}/links`),
   /** `all`: every kind of event (its timeline), not only what people changed. */
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
+  /** A project's audit log: its own changes and every service's, newest first. */
+  projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
@@ -2034,6 +2170,11 @@ export const appsApi = {
   alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
+  /** The signed-in person's own email from the project (400 for the operator: no person). */
+  myNotifications: (project: string) => call<MyNotifications>("GET", `/v1/apps/projects/${enc(project)}/notifications/me`),
+  /** Replaces it: `{}` is everything again. */
+  setMyNotifications: (project: string, body: { none?: boolean; events?: NotifyEvent[]; environments?: string[] }) =>
+    call<MyNotifications>("PUT", `/v1/apps/projects/${enc(project)}/notifications/me`, body),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),
@@ -2213,7 +2354,14 @@ export const appsApi = {
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
   /** Copy a Postgres database into the linked one, or a Redis into the linked roll Redis (the source's URL says which); the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
-  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string; follow?: boolean; publication?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  /** A copy that follows its source, and how far behind it the target is (`…/data/copy/{copy}`). */
+  dataCopyFollow: (id: string, e: string, copy: string) => call<CopyFollow>("GET", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
+  /** Move the environment onto the database the copy followed into; each step's outcome. */
+  dataCopyCutover: (id: string, e: string, copy: string, body: { timeout_s?: number } = {}) => call<CopyCutover>("POST", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}/cutover`, body),
+  /** Stop a copy that follows its source: its subscription and the source's slot dropped. */
+  dataCopyCancel: (id: string, e: string, copy: string, forget = false) =>
+    call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string; forgotten?: boolean }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}${forget ? "?forget=1" : ""}`),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),
@@ -2380,7 +2528,7 @@ export function deploymentUrl(envUrl: string | null | undefined, deployment: str
 
 export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 
-const STEP_LABEL: Record<string, string> = { build: "Build", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
+const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
 /** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. */
 export function stepDurations(d: Pick<Deployment, "created_at" | "steps">, now = Date.now()): { label: string; ms: number | null }[] {

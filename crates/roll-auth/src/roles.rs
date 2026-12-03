@@ -32,10 +32,7 @@ pub mod decisions {
     /// D9: roll's admin accounts stay the operator in every project, whatever their membership.
     pub const ADMIN_IS_OPERATOR: bool = true;
 
-    // Members v1.1 (docs/members-v1-1.md), D10–D18. Groups (D10–D12, D18) are built; time-boxed
-    // elevation (D13–D17) isn't yet: a session's rules are all standing rules until it is, so
-    // every check that must never count an elevation (`may_grant`, decoys, `role:` approvers)
-    // reads the same grant it reads today.
+    // Members v1.1 (docs/members-v1-1.md), D10–D18, each option (a).
 
     /// D10: a group never holds `owner` (owners stay people, so an identity provider adding
     /// someone to a group can't widen what a project trusts). A group role of `owner` is a 400.
@@ -46,6 +43,50 @@ pub mod decisions {
     pub const PEOPLE_MAKE_GROUPS: bool = false;
     /// D18: SCIM `Groups` is off for each SSO connection until an admin turns it on.
     pub const SCIM_GROUPS_BY_DEFAULT: bool = false;
+    /// D13: time-boxed elevation is off for a project until a project admin enables its policy.
+    pub const ELEVATION_BY_DEFAULT: bool = false;
+    /// D14: approvals an elevation needs, and when it reaches a protected environment (or names
+    /// none, and so reaches every one).
+    pub const ELEVATION_APPROVALS: u8 = 1;
+    pub const ELEVATION_PROTECTED_APPROVALS: u8 = 2;
+    /// D15: roll's admin accounts approve elevations, as the operator everywhere (D9).
+    pub const ELEVATION_ADMINS_APPROVE: bool = true;
+    /// D16: an elevation does the work only. It never decides for others: reviews, accepts,
+    /// `approve-run`, `role:` approvers, members, tokens and decoys read the standing rules.
+    pub const ELEVATION_DECIDES_FOR_OTHERS: bool = false;
+    pub const ELEVATION_SEES_DECOYS: bool = false;
+    /// D17: an elevation's default and longest length, in milliseconds.
+    pub const ELEVATION_DEFAULT_MAX_MS: i64 = 8 * 3_600_000;
+    pub const ELEVATION_MAX_MS: i64 = 24 * 3_600_000;
+    /// D19: a live elevation reaches the person's sessions and `roll login`'s OAuth connection
+    /// (roll's own CLI) only. Their other tokens (`rlt_…`, other `rlo_…` clients, an agent's) act
+    /// within their standing rules: an approver approves a person doing a job, not every
+    /// credential that person handed out. An agent that needs more asks with its own token.
+    pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
+    /// A person's own token (an agent's over MCP, `access_request`) may ask for an elevation for
+    /// them, named on the ask ("asked through token …") so its approvers see it. Since D19 the
+    /// elevation never reaches that token, so asking gains it nothing; their session and `roll
+    /// login` get it once someone else approves. `false`: asking takes their session only.
+    pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
+    /// A token's ask waits, `unconfirmed`, for its person to confirm it in their own session (one
+    /// click in the dashboard; a token is refused) before any approver sees it or is mailed; it
+    /// lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which
+    /// agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's
+    /// yes, and use it. A session's ask doesn't wait.
+    pub const TOKEN_ELEVATION_ASKS_NEED_THE_PERSON: bool = true;
+
+    // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
+    // each the safest option (decided 2026-12-03).
+
+    /// Approving an `ask` for one of these actions in a protected environment needs a fresh
+    /// passkey (or, without one, TOTP) proof bound to that one approval.
+    pub const FRESH_FACTOR_ACTIONS: &[crate::scope::Action] = &[crate::scope::Action::Delete, crate::scope::Action::Deploy, crate::scope::Action::Reveal, crate::scope::Action::Admin];
+    // Who proves it: the person signed in, roll's admins too (being the operator doesn't skip
+    // it); never the operator's token, which has no person to prove one.
+    /// A proof is good for its one approval, within this long of its challenge.
+    pub const FRESH_FACTOR_TTL_MS: i64 = 5 * 60_000;
+    /// A chat button (Slack, Discord) never decides one: it answers with the dashboard's link.
+    pub const FRESH_FACTOR_FROM_CHAT: bool = false;
 }
 
 /// D11's options: who may give a group a role on a project.
@@ -117,12 +158,13 @@ impl Role {
     /// What the role may do to the project's upstream MCP servers (docs/mcp.md, "Gateway"): a call
     /// of a tool is the action it was pinned with, so a viewer calls read-only tools, a developer
     /// also the ones that write, and an admin or owner every one, and registers, reviews, curates
-    /// and removes them. An upstream has no environments and holds no value a role reveals.
+    /// and removes them. An upstream has no environments; what an admin or owner reveals is what
+    /// its recorded calls held (docs/mcp.md, "Recording an upstream's calls"), which they turn on.
     fn mcp(self) -> &'static [Action] {
         match self {
             Role::Viewer => &[Action::Read],
             Role::Developer => &[Action::Read, Action::Write],
-            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin],
+            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin, Action::Reveal],
         }
     }
 }
@@ -142,7 +184,7 @@ fn allow(actions: &[Action]) -> BTreeMap<Action, Effect> {
 }
 
 fn on(product: &str, project: &str, actions: &[Action]) -> Rule {
-    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: allow(actions) }
+    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: allow(actions) }
 }
 
 /// The rules of one membership: the project itself, and each member product in it.
@@ -187,6 +229,20 @@ pub fn weakest_allowed(product: &str, action: Action) -> Option<Role> {
 /// up: a union of rules, so one role through a group and another directly give both).
 pub fn session_scope(memberships: &[Membership]) -> Scope {
     Scope(memberships.iter().flat_map(rules).collect())
+}
+
+/// What an elevation to `role` on `project` gives (docs/members-v1-1.md, "What an elevation
+/// gives"): the role's product rules in every environment, or in `environment` alone, protected or
+/// not. Never a workspace rule, so an elevation never manages the project; and nothing of the MCP
+/// gateway when it names an environment (an upstream has none).
+pub fn elevation_rules(project: &str, role: Role, environment: Option<&str>) -> Vec<Rule> {
+    // A developer's full rule is limited to the environments a membership names: every one here
+    // (or the one asked for), set below.
+    rules(&Membership { project: project.into(), role, environments: Some(Vec::new()) })
+        .into_iter()
+        .filter(|r| r.product != "workspace" && !(environment.is_some() && r.product == "mcp"))
+        .map(|r| Rule { environments: environment.map(|e| vec![e.to_string()]), unprotected: false, ..r })
+        .collect()
 }
 
 /// Whether `granter` may give (or take away) `role` in `project`: the role's rules are covered by
@@ -280,8 +336,20 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Read), Some(Role::Viewer));
             assert_eq!(weakest_allowed("mcp", Action::Write), Some(Role::Developer));
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
-            assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
+            assert_eq!(weakest_allowed("mcp", Action::Reveal), Some(Role::Admin), "an upstream's recorded calls are its admins' to read");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
+        }
+        {
+            // An elevation (docs/members-v1-1.md): the role's product rules, in one environment or
+            // all of them, never the workspace's (it never manages the project).
+            let dev = Scope(elevation_rules("prj_a", Role::Developer, Some("production")));
+            assert_eq!(dev.outcome(&secret("production", true), Action::Reveal), Outcome::Allow);
+            assert_eq!(dev.outcome(&secret("staging", false), Action::Reveal), Outcome::Deny, "only the one asked for");
+            let project = Target::One(Resource { project: Some("prj_a".into()), ..Resource::new("workspace", "prj_a") });
+            let admin = Scope(elevation_rules("prj_a", Role::Admin, None));
+            assert_eq!(admin.outcome(&secret("production", true), Action::Admin), Outcome::Allow, "every environment");
+            assert_eq!(admin.outcome(&project, Action::Read), Outcome::Deny, "no workspace rule");
+            assert!(!may_grant(&admin, "prj_a", Role::Developer, None));
         }
     }
 }

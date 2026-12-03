@@ -55,7 +55,26 @@ export interface Rule {
   hours?: Hours;
   /** At most this many requests a day of each action (UTC days); past it the rule asks a person. Only on actions it allows. */
   quota?: Quota;
+  /** MCP only: only calls of an upstream's tool whose arguments meet the operator's constraint set of this name (docs/mcp.md, "Argument constraints"). */
+  within?: string;
   actions: Partial<Record<Action, Effect>>;
+}
+
+/** A constraint a call's arguments didn't meet: the tool, the set, the argument and the constraint, never the value. */
+export interface Unmet {
+  tool: string;
+  set: string;
+  argument?: string;
+  constraint?: Record<string, unknown>;
+  /** `missing`, `wrong_type`, `given` (it must be absent), `outside`, or `no_such_set`. */
+  failed: string;
+}
+
+/** "amount must meet {"max":500}, and it doesn't (create_refund's set small)". */
+export function unmetText(u: Unmet): string {
+  const how: Record<string, string> = { missing: "it wasn't given", wrong_type: "it isn't of the type it reads", given: "it was given", outside: "it doesn't" };
+  if (!u.argument) return `${u.tool} has no constraint set ${u.set}`;
+  return `${u.argument} must meet ${JSON.stringify(u.constraint ?? {})}, and ${how[u.failed] ?? "it can't be met"} (${u.tool}'s set ${u.set})`;
 }
 
 /** A rule's daily quota (docs/permissions.md, "Quotas"): requests a day per action it allows. */
@@ -177,6 +196,33 @@ export interface Grant {
   temporary?: { rule: Rule; until: number; approval?: string }[];
   /** Its requests over the last day (in the list). */
   activity?: { allowed: number; denied: number; asked: number };
+  /** An OAuth connection held because its client changed since its person consented (docs/permissions.md, "When a client changes"). */
+  client_changed?: ClientChange;
+}
+
+/**
+ * How an OAuth connection's client differs from what its person consented to: each field that
+ * changed, with what it was and is now (absent: not said). Public metadata only; a key set is its hash.
+ */
+export interface ClientChange {
+  fields: string[];
+  was: Record<string, unknown>;
+  now: Record<string, unknown>;
+}
+
+/** A held connection's approval (method `CLIENT`): its client and what changed. Approving keeps the connection, denying revokes it; never remembered. */
+export function clientChange(a: { method?: string; args?: unknown }): (ClientChange & { client: string }) | null {
+  if (a.method !== "CLIENT") return null;
+  const args = (a.args ?? {}) as { client?: unknown; changed?: unknown; was?: unknown; now?: unknown };
+  const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  return { client: String(args.client ?? "its client"), fields: Array.isArray(args.changed) ? args.changed.map(String) : [], was: obj(args.was), now: obj(args.now) };
+}
+
+/** A client field's value as a person reads it: lists one per line, nothing said as "not set". */
+export function clientValue(v: unknown): string {
+  if (v === undefined || v === null) return "not set";
+  if (Array.isArray(v)) return v.map(String).join("\n");
+  return typeof v === "string" ? v : JSON.stringify(v);
 }
 
 export interface NewGrant {
@@ -327,7 +373,14 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
 export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow;
+
+/** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
+export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
+  if (a.method !== "ELEVATE") return null;
+  const args = (a.args ?? {}) as { role?: unknown; for?: unknown; reason?: unknown };
+  return { role: String(args.role ?? ""), for: String(args.for ?? ""), reason: String(args.reason ?? "") };
+}
 
 /** Whether `a` lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
 export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }): boolean {
@@ -341,7 +394,7 @@ export function accessRequest(a: { method?: string; args?: unknown }): { for: st
   return { for: String(args.for ?? ""), reason: String(args.reason ?? "") };
 }
 
-const FOR_LABEL: Record<string, string> = { "15m": "15 minutes", "1h": "an hour", "8h": "8 hours", "1d": "a day" };
+const FOR_LABEL: Record<string, string> = { "15m": "15 minutes", "1h": "an hour", "4h": "4 hours", "8h": "8 hours", "1d": "a day" };
 export const forLabel = (f: string) => FOR_LABEL[f] ?? f;
 
 /** The name an approval records for whoever is looking (`operator`, or a person's `usr_…`). */
@@ -370,6 +423,47 @@ export function gateProgress(a: Pick<Approval, "gates" | "approved_by">): string
 }
 
 export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "used";
+
+export type ElevationRole = "developer" | "admin";
+export type ElevationState = "unconfirmed" | "pending" | "active" | "ended" | "denied" | "expired";
+
+/** What a member asks for (docs/members-v1-1.md, "What a person asks for"). */
+export interface ElevationAsk {
+  project: string;
+  role: ElevationRole;
+  environment?: string;
+  for: "15m" | "1h" | "4h" | "8h" | "1d";
+  reason: string;
+}
+
+/** A time-boxed elevation, as `/v1/access/elevations` answers it. */
+export interface Elevation {
+  id: string;
+  user: string;
+  handle: string;
+  project: string;
+  role: ElevationRole;
+  environment: string | null;
+  for: ElevationAsk["for"];
+  reason: string;
+  summary: string;
+  /** The person's token that asked for them, when one did. */
+  via?: string | null;
+  /** An unconfirmed ask (a token's): where its person confirms it, signed in. */
+  confirm_url?: string | null;
+  state: ElevationState;
+  gates: Gate[];
+  approved_by: string[];
+  created_at: number;
+  expires_at: number | null;
+  decided_by: string | null;
+  denied_why: string | null;
+  granted_at: number | null;
+  until: number | null;
+  ended_at: number | null;
+  ended_by: string | null;
+  ended_why: string | null;
+}
 
 export interface Approval {
   /** The route's own rule a lend's approval covers too (its own action asked as well): approving covers it, remembering keeps it. */
@@ -406,7 +500,19 @@ export interface Approval {
   scope_index?: string | null;
   /** The one secret key a lend's approval is about (its path names another product's route). */
   scope_key?: string | null;
+  /** While pending: approving it takes a fresh passkey or authenticator code, bound to it (delete, deploy, reveal or admin in a protected environment). */
+  fresh_factor_required?: boolean;
+  /** The fresh factor each approver proved (`usr_…` → how), never a code. */
+  fresh_factors?: Record<string, "passkey" | "totp">;
 }
+
+/** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
+export type FactorProof = { passkey: { id: string; credential: Record<string, unknown> } } | { totp: string };
+
+/** How to prove a fresh factor for an approval: a passkey challenge bound to it, or a code from the authenticator app. */
+export type FactorStart =
+  | { factor: "passkey"; passkey: { id: string; publicKey: { challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[]; [k: string]: unknown } } }
+  | { factor: "totp" };
 
 /** Actions that destroy, ship, expose a credential or change who may do what: approve them with care. */
 export const RISKY: Action[] = ["delete", "deploy", "reveal", "admin"];
@@ -471,9 +577,12 @@ export type DecidedBy =
   | { kind: "rule"; index: number; hash: string; text: Rule }
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
+  | { kind: "elevation"; approval?: string; text: Rule }
   | { kind: "ask_otherwise" }
-  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy }
-  | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy };
+  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy; unmet?: Unmet }
+  | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy }
+  | { kind: "unmet"; unmet: Unmet[]; rule?: DecidedBy }
+  | { kind: "hook"; phase: "before" | "after"; outcome: "denied" | "failed" | "redacted"; replaced?: number };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
 export function decidedByText(d: DecidedBy): string {
@@ -484,12 +593,21 @@ export function decidedByText(d: DecidedBy): string {
       return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
     case "session":
       return `Their role: ${describeRule(d.text)}`;
+    case "elevation":
+      return `Their time-boxed elevation${d.approval ? ` (${d.approval})` : ""}: ${describeRule(d.text)}`;
     case "ask_otherwise":
       return "No rule: the token asks for anything else";
     case "never":
-      return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
+      return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.unmet ? ` (${unmetText(d.unmet)})` : ""}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
     case "over_quota":
       return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${decidedByText(d.rule)}`;
+    case "unmet":
+      return `Outside the constraints a rule allows within: ${d.unmet.map(unmetText).join("; ")}. ${d.rule ? decidedByText(d.rule) : "No other rule allowed it"}`;
+    case "hook": {
+      const when = d.phase === "before" ? "before it was sent" : "on its answer";
+      if (d.outcome === "redacted") return `The upstream's hook redacted the answer (${d.replaced ?? 0} replaced)`;
+      return d.outcome === "denied" ? `The upstream's hook refused it ${when}` : `The upstream's hook failed ${when}, so it was refused`;
+    }
   }
 }
 
@@ -594,6 +712,8 @@ export interface Never {
   keys?: string[];
   /** Only requests made through roll's MCP server. */
   agents_only?: boolean;
+  /** MCP only: only calls whose arguments don't meet the tool's constraint set of this name. */
+  outside?: string;
   /** Why, shown in the refusal. */
   reason?: string;
 }
@@ -605,6 +725,7 @@ export function describeNever(n: Never): string {
   if (n.environments?.length) parts.push(`in ${n.environments.join(", ")}`);
   if (n.paths?.length) parts.push(`under ${n.paths.join(", ")}`);
   if (n.keys?.length) parts.push(`keys ${n.keys.join(", ")}`);
+  if (n.outside) parts.push(`outside constraint set ${n.outside}`);
   return `${parts.join(" ")}${n.agents_only ? " (agents only)" : ""}`;
 }
 
@@ -1066,8 +1187,20 @@ export const accessApi = {
   /** The newest approvals, in a state and of one token (`grant`) when given. */
   approvals: (state?: ApprovalState, grant?: string) => call<Approval[]>("GET", `/v1/access/approvals${query({ state, grant })}`),
   /** `remember`: also allow the same action on the same resource for a while, or always. */
-  approve: (id: string, remember?: Remember) => call<Approval>("POST", `${approval(id)}/approve`, remember && remember !== "once" ? { remember } : {}),
+  approve: (id: string, remember?: Remember, proof?: FactorProof) =>
+    call<Approval>("POST", `${approval(id)}/approve`, { ...(remember && remember !== "once" ? { remember } : {}), ...(proof ? { proof } : {}) }),
+  /** Start a fresh second factor for approving `id` (one that takes it): a passkey challenge bound to that approval, or a code. */
+  startFactor: (id: string) => call<FactorStart>("POST", `${approval(id)}/factor`),
   deny: (id: string, reason?: string) => call<Approval>("POST", `${approval(id)}/deny`, { reason }),
+  /** Ask for a time-boxed elevation (a person's session only; docs/members-v1-1.md). */
+  askElevation: (ask: ElevationAsk) => call<Elevation>("POST", "/v1/access/elevations", ask),
+  /** The caller's own elevations, and those they may decide (`mine`: only their own). */
+  elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
+    call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
+  /** End an elevation now, or withdraw one still waiting. */
+  /** Confirm an ask your token made, in your own session: approvers see it from now. */
+  confirmElevation: (id: string) => call<Elevation>("POST", `/v1/access/elevations/${encodeURIComponent(id)}/confirm`),
+  endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
   auditExport: async (f: AuditFilter = {}, format: "csv" | "jsonl" = "csv") => {
@@ -1201,6 +1334,7 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
   if (r.hours) parts.push(`only ${describeHours(r.hours)}`);
   if (r.quota) parts.push(`at most ${Object.entries(r.quota).map(([a, n]) => `${n} ${a}`).join(", ")} a day`);
+  if (r.within) parts.push(`only within constraint set ${r.within}`);
   return parts.join(" · ");
 }
 
@@ -1524,10 +1658,11 @@ const onlyIds = (r: Rule): string[] | null =>
 export function draftOf(rules: Rule[]): Draft | null {
   const d = emptyDraft();
   if (rules.length === 0) return d;
-  // Every rule shares the environments (and hours) and has no paths or `unprotected`; a product's
-  // rule may name its own resources (ids); the others share one place (everything, or one project).
+  // Every rule shares the environments (and hours) and has no paths, `unprotected` or `within` (the
+  // matrix can't hold them, and dropping one would widen the rule); a product's rule may name its
+  // own resources (ids); the others share one place (everything, or one project).
   const envs = (r: Rule) => JSON.stringify([r.environments ?? [], r.hours ?? null]);
-  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length || r.unprotected)) return null;
+  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length || r.unprotected || r.within)) return null;
   d.environments = rules[0].environments ?? [];
   if (rules[0].hours) d.hours = rules[0].hours;
   // One count per action, the same on every rule that allows it.

@@ -13,9 +13,10 @@
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
 //! does in their own words, hide it, make its action stricter than its annotations said, or mark
 //! one of its arguments as its resource (a call is then about `<tool>:<that argument's value>`,
-//! which a rule can name: [`Pinned::resource_value`]). That's kept beside the pin and never in
-//! the definition, so the hash stays the hash of what the upstream lists and the check above is
-//! the same.
+//! which a rule can name: [`Pinned::resource_value`]), or give it argument constraint sets (a
+//! rule reaches only calls within one: [`Pinned::met`], `crate::constraints`). That's kept beside
+//! the pin and never in the definition, so the hash stays the hash of what the upstream lists and
+//! the check above is the same.
 //!
 //! An upstream's `auth` is `shared` (one credential of the operator's, for every caller) or `oauth`
 //! (each signed-in person's own authorization there). A person's tokens are a row of
@@ -116,6 +117,8 @@ pub const ID_PREFIX: &str = "mcpu";
 /// Between an upstream's name and its tool's in the name `/v1/mcp` lists (`github__search`).
 pub const SEPARATOR: &str = "__";
 pub const UPSTREAMS_MAX: i64 = 50;
+/// A stdio server's `url`: `apps://<service>/<environment>`, never one a caller can register.
+pub const STDIO_SCHEME: &str = "apps://";
 /// Tools pinned per upstream, and the size of one definition, at most.
 pub const TOOLS_MAX: usize = 256;
 pub const DEFINITION_MAX: usize = 64 << 10;
@@ -147,6 +150,8 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstream_tools", "curated_action", "TEXT")?;
     // The argument whose value is the resource of a call of it ([`Curation::resource_arg`]).
     db.add_column("mcp_upstream_tools", "resource_arg", "TEXT")?;
+    // Its argument constraint sets ([`Curation::constraints`]), as JSON: NULL is none.
+    db.add_column("mcp_upstream_tools", "constraints", "TEXT")?;
     // The operator's limits on its calls ([`Limits`]): NULL is no limit.
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
     db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
@@ -154,7 +159,32 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")?;
     // A credential that's a `roll://` reference ([`Kept::Ref`]): the reference, and who chose it.
     db.add_column("mcp_upstreams", "cred_ref", "TEXT")?;
-    db.add_column("mcp_upstreams", "cred_maker", "TEXT")
+    db.add_column("mcp_upstreams", "cred_maker", "TEXT")?;
+    // A stdio server run on roll apps ([`Upstream::stdio`]): what runs, and its service.
+    db.add_column("mcp_upstreams", "stdio", "TEXT")?;
+    // Its bridge's bearer (docs/mcp.md, "stdio servers"), sealed: the current one, and the one
+    // before it while a new deployment takes over. Never in COLUMNS: never answered.
+    db.add_column("mcp_upstreams", "bridge_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")?;
+    // Enterprise-Managed Authorization ([`Ema`]): the enterprise sign-in connection people's
+    // tokens come through, and the authorization server it was turned on for.
+    db.add_column("mcp_upstreams", "ema_connection", "TEXT")?;
+    db.add_column("mcp_upstreams", "ema_issuer", "TEXT")?;
+    // How a person's tokens were got (`ema`: through their enterprise sign-in; NULL: Connect),
+    // and for `ema` the roll session whose sign-in they came through.
+    db.add_column("mcp_upstream_connections", "via", "TEXT")?;
+    db.add_column("mcp_upstream_connections", "session_id", "TEXT")?;
+    // The operator's hook on its calls ([`HookView`]; docs/mcp.md, "Hooks"): where it is, its
+    // signing secret sealed to the upstream (never in COLUMNS: never answered), when and by whom.
+    db.add_column("mcp_upstreams", "hook_url", "TEXT")?;
+    db.add_column("mcp_upstreams", "hook_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "hook_at", "INTEGER")?;
+    db.add_column("mcp_upstreams", "hook_by", "TEXT")?;
+    // Its calls recorded ([`crate::recordings`]; docs/mcp.md, "Recording an upstream's calls"):
+    // kept this many days (NULL: off), since when and by whom.
+    db.add_column("mcp_upstreams", "rec_days", "INTEGER")?;
+    db.add_column("mcp_upstreams", "rec_at", "INTEGER")?;
+    db.add_column("mcp_upstreams", "rec_by", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -197,6 +227,21 @@ pub struct OauthView {
     pub client: Option<String>,
     /// The scopes asked for, when the operator chose them.
     pub scopes: Option<String>,
+    /// People signed in to roll through this enterprise connection get their tokens through it,
+    /// with no Connect (Enterprise-Managed Authorization): off unless the operator turned it on.
+    pub ema: Option<Ema>,
+}
+
+/// An `oauth` upstream's Enterprise-Managed Authorization (docs/mcp.md, "Through a person's
+/// enterprise sign-in"): roll asks the connection's identity provider for an ID-JAG for the
+/// upstream's authorization server, pinned when it was turned on, and trades it there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Ema {
+    /// The enterprise sign-in connection (roll accounts' `sso_…`).
+    pub connection: String,
+    /// The upstream's authorization server, as it was when the operator turned this on: an
+    /// ID-JAG is only ever asked for this audience.
+    pub issuer: String,
 }
 
 /// roll's client at an upstream's authorization server, as stored.
@@ -261,15 +306,27 @@ pub struct Connection {
     pub sealed: Option<String>,
     #[serde(skip)]
     pub version: i64,
+    /// `ema`: its token came through the person's enterprise sign-in (no refresh token: the
+    /// exchange runs again when it lapses). `None`: they connected.
+    pub via: Option<String>,
+    /// For `ema`, the roll session whose sign-in it came through: it's used only while that
+    /// session lasts.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Connection {
     pub fn connected(&self) -> bool {
         self.state == "connected" && self.sealed.is_some()
     }
+
+    /// Its token came through the person's enterprise sign-in.
+    pub fn enterprise(&self) -> bool {
+        self.via.as_deref() == Some("ema")
+    }
 }
 
-const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version";
+const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id";
 
 fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
     Ok(Connection {
@@ -286,6 +343,8 @@ fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
         resource: r.get(10)?,
         sealed: r.get(11)?,
         version: r.get(12)?,
+        via: r.get(13)?,
+        session: r.get(14)?,
     })
 }
 
@@ -321,6 +380,32 @@ pub struct Upstream {
     /// It was registered in a project: never deployment-wide, whatever its home is now.
     #[serde(skip)]
     pub in_project: bool,
+    /// A stdio server roll runs on roll apps (docs/mcp.md, "stdio servers"): what runs (`run`,
+    /// `args`), the variable its credential is in (`env`), the hosts it may reach (`hosts`) and
+    /// the apps service it runs as (`service`). The gateway writes it ([`Access::set_upstream_stdio`]);
+    /// its `url` is then `apps://<service>/<environment>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdio: Option<Value>,
+    /// The operator's hook on its calls (docs/mcp.md, "Hooks"), or `None`: off.
+    pub hook: Option<HookView>,
+    /// Its calls recorded (docs/mcp.md, "Recording an upstream's calls"), or `None`: off.
+    pub recording: Option<crate::recordings::RecordingView>,
+}
+
+/// An upstream's hook as an answer shows it: its origin (a path can hold a key, as an upstream's
+/// can), when it was set and by whom, never its secret.
+#[derive(Clone, Debug, Serialize)]
+pub struct HookView {
+    #[serde(rename = "origin", serialize_with = "origin")]
+    pub url: String,
+    pub set_at: i64,
+    pub set_by: String,
+}
+
+/// What a hook's secret is sealed to: its upstream, and that it's a hook's (it opens as no
+/// credential of the same upstream).
+pub fn hook_bound(upstream: &str) -> String {
+    format!("{upstream}\nhook")
 }
 
 impl Upstream {
@@ -331,6 +416,26 @@ impl Upstream {
     pub fn deployment_wide(&self) -> bool {
         !self.in_project && self.project.is_none()
     }
+}
+
+/// What an upstream's hook decided about one call, for its audit row ([`Access::hook_audit`]).
+pub struct HookAudit<'a> {
+    pub upstream: &'a str,
+    /// The tool, prompt or resource, by the upstream's own name.
+    pub name: &'a str,
+    /// The MCP method the call was (`tools/call`, `prompts/get`, …).
+    pub method: &'a str,
+    /// `before` (the call wasn't sent) or `after` (it was, and its answer was looked at).
+    pub phase: &'a str,
+    /// `denied`, `failed` or `redacted`.
+    pub outcome: &'a str,
+    /// For `redacted`: how many replacements were made, in how many strings.
+    pub replaced: Option<(usize, usize)>,
+    pub status: u16,
+    pub grant_id: Option<&'a str>,
+    pub grant_name: Option<&'a str>,
+    pub user: Option<&'a str>,
+    pub duration_ms: i64,
 }
 
 /// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
@@ -367,6 +472,10 @@ impl Limits {
 /// An upstream's address as an answer shows it: scheme, host and port. A path or query can hold a
 /// key (a hosted server's per-user URL), so neither leaves roll once it's registered.
 fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    // A stdio server's is where it runs on roll apps: its service, nothing secret.
+    if url.starts_with(STDIO_SCHEME) {
+        return s.serialize_str(url);
+    }
     s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
 
@@ -458,6 +567,12 @@ impl Pinned {
     /// a string, or isn't one bounded line is refused with these words, never read as "every
     /// value". So is every call when the pin no longer has that argument (nothing a rule named
     /// would be what the tool acts on).
+    /// Which of its constraint sets a call's `arguments` meet ([`crate::constraints::check`]):
+    /// what the gate hands the evaluator, as it hands it the resource argument's value.
+    pub fn met(&self, arguments: &Value) -> roll_auth::scope::Met {
+        crate::constraints::check(&self.name, &self.curation.constraints, arguments)
+    }
+
     pub fn resource_value(&self, arguments: &Value) -> std::result::Result<Option<String>, String> {
         let Some(arg) = &self.curation.resource_arg else { return Ok(None) };
         if !string_argument(&self.definition, arg) {
@@ -496,6 +611,10 @@ pub struct Curation {
     /// `create_issue` with `repo` marked is about `create_issue:<repo>`, so a rule can name some
     /// repositories ([`Pinned::resource_value`]). `None`: a call is about the tool alone.
     pub resource_arg: Option<String>,
+    /// Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument
+    /// constraints"): a rule `within` one reaches only calls that meet it, and a guardrail
+    /// `outside` one refuses the calls that don't. Empty: none.
+    pub constraints: crate::constraints::Constraints,
 }
 
 /// How strict a pinned tool's action is: read, then write, then delete. Nothing else is a tool's
@@ -529,9 +648,16 @@ pub struct Curate {
     pub hidden: Option<bool>,
     pub action: Option<Option<Action>>,
     pub resource_arg: Option<Option<String>>,
+    /// Every set at once: `Some` of an empty map clears them.
+    pub constraints: Option<crate::constraints::Constraints>,
 }
 
-const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg";
+const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints";
+
+/// The constraints column: NULL when there are none.
+fn constraints_text(c: &crate::constraints::Constraints) -> Option<String> {
+    (!c.is_empty()).then(|| serde_json::to_string(c).unwrap_or_default())
+}
 
 /// What else of an upstream's is pinned beside its tools: a prompt (`prompts/list`), or a
 /// resource, which is one URI (`resources/list`) or a template of them (`resources/templates/list`).
@@ -706,8 +832,8 @@ fn item_row(r: &code_sql::Row<'_>) -> code_sql::Result<PinnedItem> {
     })
 }
 
-/// A pin's curation from its five columns (alias, description, hidden, curated_action,
-/// resource_arg), the first at `from`.
+/// A pin's curation from its six columns (alias, description, hidden, curated_action,
+/// resource_arg, constraints), the first at `from`.
 fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
     let action: Option<String> = r.get(from + 3)?;
     Ok(Curation {
@@ -717,10 +843,13 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
         // One that doesn't read holds the tool at the strictest, never at nothing.
         action: action.map(|a| curated_action(&a).unwrap_or(Action::Delete)),
         resource_arg: r.get(from + 4)?,
+        // Sets that don't read are none: a rule within one then reaches nothing, and a guardrail
+        // outside one refuses every call.
+        constraints: r.get::<_, Option<String>>(from + 5)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -730,7 +859,13 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     // A row whose mode doesn't read is the one that sends nobody's credential anywhere.
     let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
     let oauth = match auth {
-        Auth::Oauth => Some(OauthView { issuer: r.get(11)?, client_id: r.get(12)?, client: r.get(13)?, scopes: r.get(14)? }),
+        Auth::Oauth => {
+            let ema = match (r.get::<_, Option<String>>(20)?, r.get::<_, Option<String>>(21)?) {
+                (Some(connection), Some(issuer)) => Some(Ema { connection, issuer }),
+                _ => None,
+            };
+            Some(OauthView { issuer: r.get(11)?, client_id: r.get(12)?, client: r.get(13)?, scopes: r.get(14)?, ema })
+        }
         Auth::Shared => None,
     };
     Ok(Upstream {
@@ -749,6 +884,15 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         // Its home is the workspace's: [`Access::homed`] reads it.
         project: None,
         in_project: r.get::<_, i64>(17)? != 0,
+        stdio: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
+        hook: match (r.get::<_, Option<String>>(22)?, r.get::<_, Option<i64>>(23)?, r.get::<_, Option<String>>(24)?) {
+            (Some(url), Some(set_at), Some(set_by)) => Some(HookView { url, set_at, set_by }),
+            _ => None,
+        },
+        recording: match (r.get::<_, Option<i64>>(25)?, r.get::<_, Option<i64>>(26)?, r.get::<_, Option<String>>(27)?) {
+            (Some(days), Some(set_at), Some(set_by)) => Some(crate::recordings::RecordingView { retention_days: days.clamp(1, i64::from(crate::recordings::RETENTION_MAX)) as u32, set_at, set_by }),
+            _ => None,
+        },
     })
 }
 
@@ -985,6 +1129,100 @@ impl Access {
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
     }
 
+    /// Set an upstream's hook (its URL and its secret, sealed to [`hook_bound`]), or take it off
+    /// (`None`), by id: the upstream as it is then.
+    pub fn set_upstream_hook(&self, id: &str, hook: Option<(&str, &str)>, by: &str) -> Result<Upstream> {
+        let now = self.store.db.now_ms()?;
+        let up = self.store.db.write(|c| {
+            let n = match hook {
+                Some((url, sealed)) => c.execute("UPDATE mcp_upstreams SET hook_url = ?, hook_sealed = ?, hook_at = ?, hook_by = ? WHERE id = ?", params![url, sealed, now, by, id])?,
+                None => c.execute("UPDATE mcp_upstreams SET hook_url = NULL, hook_sealed = NULL, hook_at = NULL, hook_by = NULL WHERE id = ?", [id])?,
+            };
+            if n == 0 {
+                return Err(Error::NotFound(format!("no upstream {id}")));
+            }
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row)?)
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// An upstream's hook as stored, by id: its URL and its sealed secret, or `None` when it has
+    /// none. Read at every call, so a hook taken off counts at the next one.
+    pub fn upstream_hook(&self, id: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = self.store.db.read(|c| c.query_row("SELECT hook_url, hook_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(match row {
+            Some((Some(url), Some(sealed))) => Some((url, sealed)),
+            _ => None,
+        })
+    }
+
+    /// One row of the audit log for what an upstream's hook decided about a call (source
+    /// `gateway`, route `mcp.hook`, `rule: {kind: "hook", …}`): it refused it, it failed (so the
+    /// call was refused), or it redacted the answer, with how much. Never the call's arguments
+    /// or the answer's content.
+    pub fn hook_audit(&self, e: HookAudit<'_>) {
+        let decision = if e.outcome == "redacted" { "allow" } else { "deny" };
+        let args = e.replaced.map(|(replaced, strings)| serde_json::json!({ "hook": "redacted", "replaced": replaced, "strings": strings }));
+        let event = crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: e.grant_id.map(str::to_string),
+            grant_name: e.grant_name.map(str::to_string),
+            source: "gateway".into(),
+            tool: Some(e.name.to_string()),
+            method: e.method.to_string(),
+            route: "mcp.hook".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(e.upstream.to_string()),
+            decision: decision.into(),
+            approval: None,
+            status: e.status,
+            args,
+            ip: None,
+            duration_ms: e.duration_ms,
+            client: None,
+            connection: None,
+            rule: Some(crate::decided::Decided::Hook { phase: e.phase.to_string(), outcome: e.outcome.to_string(), replaced: e.replaced.map(|r| r.0) }),
+            user: e.user.map(str::to_string),
+        };
+        if let Some(event) = self.store.queue_audit(event) {
+            self.store.audit(&event);
+        }
+    }
+
+    /// Where a stdio upstream runs (`url`, `apps://…`) and what it runs (`stdio`), by id: the
+    /// upstream with them.
+    pub fn set_upstream_stdio(&self, id: &str, url: &str, stdio: &Value) -> Result<Upstream> {
+        if !url.starts_with(STDIO_SCHEME) {
+            return Err(Error::Internal("a stdio upstream runs on roll apps".into()));
+        }
+        let up = self.store.db.write(|c| {
+            if c.execute("UPDATE mcp_upstreams SET url = ?, stdio = ? WHERE id = ?", params![url, stdio.to_string(), id])? == 0 {
+                return Err(Error::NotFound(format!("no upstream {id}")));
+            }
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row)?)
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous
+    /// until the next.
+    pub fn set_upstream_bridge(&self, id: &str, sealed: &str) -> Result<()> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET bridge_prev_sealed = bridge_sealed, bridge_sealed = ? WHERE id = ?", params![sealed, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        Ok(())
+    }
+
+    /// A stdio upstream's bridge bearers, sealed: the current one and the previous one (the
+    /// instance still running may have it until its new deployment takes over).
+    pub fn upstream_bridge(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        let got = self.store.db.read(|c| c.query_row("SELECT bridge_sealed, bridge_prev_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        got.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
+    }
+
     /// Remove an upstream, its pins and every person's connection to it, by id: the people whose
     /// connections went with it.
     pub fn delete_upstream(&self, id: &str) -> Result<Vec<String>> {
@@ -994,6 +1232,8 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            // What it recorded goes with it: nobody reads an upstream's records once it's gone.
+            c.execute("DELETE FROM mcp_upstream_recordings WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
         if n == 0 {
@@ -1111,11 +1351,77 @@ impl Access {
             }
             c.execute(
                 "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL)
-                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL",
+                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL, via = NULL, session_id = NULL",
                 params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now],
             )?;
             Ok(())
         })
+    }
+
+    /// A person's token through their enterprise sign-in (session `session`), stored as a
+    /// connection is, over `version` (what was read before the exchange; `None`: there was no
+    /// row). The upstream must still take it from `issuer` through `connection`. False when
+    /// something moved in between (the person connected, or another node stored one first).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_ema(&self, upstream: &str, user: &str, handle: &str, ema: &Ema, resource: &str, sealed: &str, scopes: Option<&str>, expires_at: Option<i64>, session: &str, version: Option<i64>) -> Result<bool> {
+        let now = code_sql::now_ms();
+        self.store.db.write(|c| {
+            let at: Option<(Option<String>, Option<String>, Option<String>)> =
+                c.query_row("SELECT oauth_issuer, ema_connection, ema_issuer FROM mcp_upstreams WHERE id = ? AND auth = 'oauth'", [upstream], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((Some(issuer), Some(connection), Some(ema_issuer))) = at else { return Ok(false) };
+            if issuer != ema.issuer || ema_issuer != ema.issuer || connection != ema.connection {
+                return Ok(false);
+            }
+            let n = match version {
+                None => c.execute(
+                    "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until, via, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL, 'ema', ?) ON CONFLICT (upstream_id, user_id) DO NOTHING",
+                    params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now, session],
+                )?,
+                Some(v) => c.execute(
+                    "UPDATE mcp_upstream_connections SET handle = ?, issuer = ?, resource = ?, sealed = ?, scopes = ?, state = 'connected', why = NULL, expires_at = ?, connected_at = ?, refreshed_at = NULL, version = version + 1, refreshing_until = NULL, via = 'ema', session_id = ? WHERE upstream_id = ? AND user_id = ? AND version = ?",
+                    params![handle, issuer, resource, sealed, scopes, expires_at, now, session, upstream, user, v],
+                )?,
+            };
+            Ok::<_, Error>(n == 1)
+        })
+    }
+
+    /// Turn an `oauth` upstream's Enterprise-Managed Authorization on (`Some`) or off (`None`):
+    /// the people whose tokens came through it before, which go (whatever it's set to now, the
+    /// tokens it made are of the setting that's gone). On, the upstream's authorization server is
+    /// pinned to `ema.issuer` (it must be that one if it had one).
+    pub fn set_ema(&self, id: &str, ema: Option<&Ema>) -> Result<Vec<String>> {
+        self.store.db.write(|c| {
+            let at: Option<(String, Option<String>)> = c.query_row("SELECT auth, oauth_issuer FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((auth, issuer)) = at else { return Err(Error::NotFound(format!("no upstream {id}"))) };
+            if auth != "oauth" {
+                return Err(Error::BadRequest("an enterprise sign-in gets a person's own token: only an upstream with \"auth\": \"oauth\" takes one".into()));
+            }
+            if let Some(e) = ema {
+                if issuer.as_deref().is_some_and(|i| i != e.issuer) {
+                    return Err(Error::Conflict("the upstream names another authorization server than the one it was registered with: an operator registers it again".into()));
+                }
+                c.execute("UPDATE mcp_upstreams SET oauth_issuer = ?, ema_connection = ?, ema_issuer = ? WHERE id = ?", params![e.issuer, e.connection, e.issuer, id])?;
+            } else {
+                c.execute("UPDATE mcp_upstreams SET ema_connection = NULL, ema_issuer = NULL WHERE id = ?", [id])?;
+            }
+            let dropped: Vec<String> = c.query("SELECT user_id FROM mcp_upstream_connections WHERE upstream_id = ? AND via = 'ema' ORDER BY user_id", [id], |r| r.get(0))?;
+            c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ? AND via = 'ema'", [id])?;
+            Ok(dropped)
+        })
+    }
+
+    /// Every upstream whose Enterprise-Managed Authorization goes through `connection`, by id:
+    /// when the connection is removed, they stop (and their people's tokens through it go).
+    pub fn ema_through(&self, connection: &str) -> Result<Vec<String>> {
+        Ok(self.store.db.read(|c| c.query("SELECT id FROM mcp_upstreams WHERE ema_connection = ? ORDER BY id", [connection], |r| r.get(0)))?)
+    }
+
+    /// Drop a person's token through their enterprise sign-in, if it's still the one read at
+    /// `version`: whether it went.
+    pub fn drop_ema(&self, upstream: &str, user: &str, version: i64) -> Result<bool> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ? AND version = ? AND via = 'ema'", params![upstream, user, version])?))?;
+        Ok(n == 1)
     }
 
     /// Hold a connection for a refresh of the tokens read at `version`: false when they moved
@@ -1176,6 +1482,38 @@ impl Access {
     /// One row of the audit log for what happened to a person's connection (source `gateway`):
     /// `what` is `connect`, `disconnect`, `drop` (the operator's) or `reconnect` (its tokens
     /// stopped working); `by` who did it. Never a token.
+    /// An operator's change to one pinned tool that the audit log keeps (its argument
+    /// constraints): `mcp.tool.<what>`, about the tool (`mcpu_…/<tool>`), by whom, with `detail`.
+    pub fn tool_event(&self, what: &str, upstream: &str, tool: &str, by: &str, detail: Value) {
+        let mut args = serde_json::json!({ "tool": tool, "by": by });
+        if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
+            a.extend(d.clone());
+        }
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: Some(by.to_string()).filter(|b| b.starts_with("tok_")),
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: format!("mcp.tool.{what}"),
+            product: Some("mcp".into()),
+            action: Some("admin".into()),
+            resource: Some(format!("{upstream}/{tool}")),
+            decision: "changed".into(),
+            approval: None,
+            status: 200,
+            args: Some(args),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
+            connection: None,
+            rule: None,
+        });
+    }
+
     pub fn connection_event(&self, what: &str, upstream: &str, user: &str, by: &str, detail: Value) {
         let mut args = serde_json::json!({ "user": user, "by": by });
         if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
@@ -1334,7 +1672,7 @@ impl Access {
             if n == 0 {
                 return Err(Error::NotFound(format!("no upstream {id}")));
             }
-            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
+            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg, constraints FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
             let mut out = Vec::with_capacity(pins.len());
             for (p, _) in &pins {
                 let curation = curated.iter().find(|(name, _)| *name == p.name).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -1348,6 +1686,12 @@ impl Access {
                 {
                     return Err(Error::Conflict(format!(
                         "{}'s resource argument is {arg}, which the upstream no longer lists as a string argument of it: clear it first (rules that name its values then reach nothing), or leave the tool unpinned",
+                        p.name
+                    )));
+                }
+                if let Some(why) = crate::constraints::problem(&p.definition, &curation.constraints) {
+                    return Err(Error::Conflict(format!(
+                        "{}'s argument constraints no longer fit what the upstream lists ({why}): change or clear them first (constraints: {{}}), or leave the tool unpinned",
                         p.name
                     )));
                 }
@@ -1368,8 +1712,8 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
                 c.execute(
-                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str), p.curation.resource_arg],
+                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str), p.curation.resource_arg, constraints_text(&p.curation.constraints)],
                 )?;
             }
             Ok(out)
@@ -1382,7 +1726,7 @@ impl Access {
     /// own name or alias. An alias that is the tool's own name is no alias. An action holds the
     /// tool there, and one looser than the pin's own is refused: a curation makes a tool
     /// stricter, never looser. A resource argument is one the pinned tool takes as a string
-    /// ([`string_argument`]).
+    /// ([`string_argument`]). Constraint sets fit the pinned schema ([`crate::constraints::problem`]).
     pub fn curate(&self, id: &str, tool: &str, change: &Curate) -> Result<Pinned> {
         if let Some(Some(alias)) = &change.alias
             && !tool_name_ok(alias)
@@ -1427,6 +1771,12 @@ impl Access {
                 }
                 pin.curation.resource_arg = arg.clone();
             }
+            if let Some(sets) = &change.constraints {
+                if let Some(why) = crate::constraints::problem(&pin.definition, sets) {
+                    return Err(Error::BadRequest(format!("{tool}'s constraints: {why}")));
+                }
+                pin.curation.constraints = sets.clone();
+            }
             if let Some(alias) = &pin.curation.alias {
                 let taken = c.query_row("SELECT 1 FROM mcp_upstream_tools WHERE upstream_id = ? AND name != ? AND (name = ? OR alias = ?)", params![id, tool, alias, alias], |_| Ok(())).optional()?;
                 if taken.is_some() {
@@ -1434,8 +1784,8 @@ impl Access {
                 }
             }
             c.execute(
-                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ?, resource_arg = ? WHERE upstream_id = ? AND name = ?",
-                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), pin.curation.resource_arg, id, tool],
+                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ?, resource_arg = ?, constraints = ? WHERE upstream_id = ? AND name = ?",
+                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), pin.curation.resource_arg, constraints_text(&pin.curation.constraints), id, tool],
             )?;
             Ok(pin)
         })

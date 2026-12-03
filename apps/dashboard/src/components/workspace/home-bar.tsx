@@ -5,7 +5,7 @@ import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { ConnectAgent } from "./connect-agent";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 
 const SHOWN_ICONS = 4;

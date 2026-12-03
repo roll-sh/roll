@@ -74,32 +74,29 @@ export function Card({
     <div
       data-drag
       data-tone={tone}
-      role={onClick ? "button" : undefined}
-      tabIndex={onClick ? 0 : undefined}
-      aria-label={label}
+      // A card that opens is a group of its own controls plus the button that opens it (below): a
+      // button wrapped round buttons reads as one, and the ones inside are never reached.
+      role={!onClick && label ? "group" : undefined}
+      aria-label={onClick ? undefined : label}
       onClick={onClick}
       onContextMenu={onContextMenu}
       {...touch}
-      onKeyDown={
-        onClick
-          ? (e) => {
-              if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
-                e.preventDefault();
-                onClick();
-              }
-            }
-          : undefined
-      }
       data-tint={tint}
       style={{ width, height, ...(tint ? tintStyle(tint) : null) }}
       className={`group/card relative rounded-xl border bg-panel text-[13px] shadow-card inset-shadow-highlight transition-[border-color,box-shadow,opacity] duration-150 ease-out ${border} ${tone === "muted" ? "opacity-60" : ""} ${
-        onClick ? "cursor-pointer hover:shadow-card-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent/70" : "cursor-default"
+        onClick ? "cursor-pointer hover:shadow-card-hover" : "cursor-default"
       } ${onClick && !tone ? "hover:border-line-3" : ""} ${className}`}
     >
       {tint && edge && (
         <span aria-hidden data-edge className="pointer-events-none absolute -inset-px overflow-hidden rounded-[inherit]">
           <span className="absolute inset-y-0 left-0 w-[3px] bg-(--tint)" />
         </span>
+      )}
+      {onClick && (
+        // The card's own button: the canvas's tab stop and arrows land on it, Enter or Space opens the
+        // card (its click reaches the frame's), and a screen reader reads it as one control. It
+        // covers the card for focus and its ring but lets the pointer through to what's inside.
+        <button type="button" data-card-open aria-label={label ?? "Open"} className="pointer-events-none absolute inset-0 rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent/70" />
       )}
       {children}
     </div>

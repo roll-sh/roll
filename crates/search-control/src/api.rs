@@ -67,6 +67,7 @@ pub fn router(control: Arc<Control>) -> Router {
     Router::new()
         .route("/v1/search", get(info))
         .route("/v1/search/clusters", get(list).post(create))
+        .route("/v1/search/usage", get(usage_across))
         .route("/v1/search/clusters/{id}", get(show).patch(update).delete(remove))
         .route("/v1/search/clusters/{id}/branches", get(branches).post(branch))
         .route("/v1/search/clusters/{id}/password", post(rotate))
@@ -709,7 +710,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
     // list as it is kept (networks aren't secrets, and "to what?" is the next question). Every
     // field is named here: a new setting doesn't compile until it is.
-    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups } = &o;
+    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups, spend_cap_usd } = &o;
     let set: Vec<&str> = [
         ("flavor", flavor.is_some()),
         ("idle_timeout_s", idle_timeout_s.is_some()),
@@ -722,6 +723,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
         ("protected", protected.is_some()),
         ("history_s", history_s.is_some()),
         ("expires_at", expires_at.is_some()),
+        ("spend_cap_usd", spend_cap_usd.is_some()),
         // Refused on an update (create only); named so the entry says what was asked.
         ("backups", backups.is_some()),
     ]
@@ -729,7 +731,15 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     .filter_map(|(name, given)| given.then_some(name))
     .collect();
     let allowlist = ip_allowlist.is_some();
+    // The spend cap is money: from what to what goes in the entry of its own.
+    let cap_was = match spend_cap_usd {
+        Some(_) => Some(c.get(&id).await?.spend_cap_usd),
+        None => None,
+    };
     let d = c.update(&id, o, caller.caps(&c)).await?;
+    if let Some(from) = cap_was {
+        crate::audit::note(crate::audit::SPEND_CAP_SET, Some(json!({ "from": from, "to": d.spend_cap_usd, "reached": d.spend_capped_at.is_some() })));
+    }
     if allowlist {
         crate::audit::note(crate::audit::ALLOWLIST_SET, Some(json!({ "ip_allowlist": d.ip_allowlist.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>() })));
     }
@@ -1192,17 +1202,22 @@ const ESQL_PARAMS: &[&str] = &["format", "delimiter", "drop_null_columns"];
 /// (`roll_auth::IndexScope`: the token's index patterns, or every index for one reaching the whole
 /// cluster). The operator's, with no grant, runs as the cluster's own.
 async fn esql(State(c): State<AppState>, Path(id): Path<String>, method: Method, uri: axum::http::Uri, headers: HeaderMap, ext: Extensions, body: Body) -> Result<Response, ControlError> {
-    let scope = match roll_auth::IndexScope::on(&ext) {
-        // No grant's decision: the operator's (or an open daemon's, `Caller::of`) runs as the
-        // cluster's own. A grant or a person without one is refused, never the cluster's own.
-        None if matches!(Caller::of(&ext), Caller::All) && roll_auth::Grant::on(&ext).is_none() => None,
-        None => return Err(ControlError::Forbidden("this route runs only for the operator or a grant the gate decided".into())),
-        Some(roll_auth::IndexScope(None)) => Some("*".to_string()),
-        Some(roll_auth::IndexScope(Some(p))) if p.is_empty() => return Err(ControlError::Forbidden("the grant reaches no index of this cluster".into())),
-        Some(roll_auth::IndexScope(Some(p))) => Some(p.join(",")),
-    };
+    let scope = index_scope(&ext, "*")?;
     let api_path = format!("/v1/search/clusters/{}/esql", urlencoding::encode(&id));
     esql_route(&c, &id, method, api_path, scope, uri.query(), &headers, body).await
+}
+
+/// The indices a `filters_index` route reaches (`roll_auth::IndexScope`): the grant's index
+/// patterns, `whole` for one reaching the whole cluster, `None` for the operator's request with no
+/// grant (the cluster's own). A grant or a person without the gate's decision is refused.
+fn index_scope(ext: &Extensions, whole: &str) -> Result<Option<String>, ControlError> {
+    match roll_auth::IndexScope::on(ext) {
+        None if matches!(Caller::of(ext), Caller::All) && roll_auth::Grant::on(ext).is_none() => Ok(None),
+        None => Err(ControlError::Forbidden("this route runs only for the operator or a grant the gate decided".into())),
+        Some(roll_auth::IndexScope(None)) => Ok(Some(whole.to_string())),
+        Some(roll_auth::IndexScope(Some(p))) if p.is_empty() => Err(ControlError::Forbidden("the grant reaches no index of this cluster".into())),
+        Some(roll_auth::IndexScope(Some(p))) => Ok(Some(p.join(","))),
+    }
 }
 
 /// `POST /v1/search/clusters/{id}/indices/{index}/esql`: as the path's indices (the gate decided
@@ -1312,9 +1327,11 @@ async fn index_evaluate(State(c): State<AppState>, Path((id, index)): Path<(Stri
     Ok(Json(crate::evaluate::answer(&spec, &answers)).into_response())
 }
 
-/// `GET …/judgments`: the cluster's judgment lists ([`crate::judgments`]).
-async fn judgment_lists(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(c.judgment_lists(&id).await?))
+/// `GET …/judgments`: the cluster's judgment lists ([`crate::judgments`]), those whose index the
+/// grant reaches (`roll_auth::IndexScope`).
+async fn judgment_lists(State(c): State<AppState>, Path(id): Path<String>, ext: Extensions) -> ApiResult<Value> {
+    let scope = index_scope(&ext, &crate::judgments::all_lists())?;
+    Ok(Json(c.judgment_lists(&id, scope.as_deref()).await?))
 }
 
 /// `GET …/judgments/{name}`: how the list was built and its judged queries, in `evaluate`'s shape.
@@ -1338,8 +1355,14 @@ async fn judgment_list_put(State(c): State<AppState>, Path((id, name)): Path<(St
 
 /// `POST …/judgments/{name}/_from_clicks`: makes or replaces list `name` from an index's click
 /// analytics (`{index, min_searches?, max_rank?, days?}`, [`crate::judgments::coec`]).
-async fn judgment_list_from_clicks(State(c): State<AppState>, Path((id, name)): Path<(String, String)>, body: bytes::Bytes) -> ApiResult<Value> {
+///
+/// The gate decided the list's index; the clicks are the body's index's, so the caller's decision
+/// must read that index too ([`roll_auth::OtherIndex`]).
+async fn judgment_list_from_clicks(State(c): State<AppState>, Path((id, name)): Path<(String, String)>, ext: Extensions, body: bytes::Bytes) -> ApiResult<Value> {
     let p = crate::judgments::parse_from_clicks(&body).map_err(ControlError::Invalid)?;
+    if !roll_auth::OtherIndex::reaches(&ext, &p.index, roll_auth::scope::Action::Read) {
+        return Err(ControlError::Forbidden(format!("this grant doesn't read [{}], whose clicks the list is built from: allow read on it too (a rule that asks doesn't ask here: it refuses)", p.index)));
+    }
     Ok(Json(c.judgments_from_clicks(&id, &name, &p).await?))
 }
 
@@ -1643,8 +1666,10 @@ async fn prune_parent_browser_keys(State(c): State<AppState>, Path(id): Path<Str
 }
 
 /// `POST /v1/search/clusters/{id}/browser-keys/{key}/rotate`: a derivable browser key's new
-/// signing secret, in this answer only; keys derived under the old one stop working at once.
-async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>) -> ApiResult<Value> {
+/// signing secret, in this answer only; keys derived under the old one stop working at once:
+/// `admin` (the catalogue's row), and `reveal` too for the answer.
+async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>, ext: Extensions) -> ApiResult<Value> {
+    answers_credential(&ext, || format!("a new signing secret of browser key {key} of cluster {id}"))?;
     Ok(Json(c.rotate_browser_key_secret(&id, &key).await?))
 }
 
@@ -1858,6 +1883,35 @@ async fn alert_deliveries(State(c): State<AppState>, Path((id, rule)): Path<(Str
 #[derive(Deserialize)]
 struct UsageQuery {
     days: Option<i64>,
+}
+
+/// `GET /v1/search/usage?days=N`: usage and cost summed over the clusters the caller sees (a
+/// person's own, and their projects' as roll-access decides; every cluster for the operator),
+/// with each cluster's own and its spend cap.
+///
+/// Deleted clusters count too, kept for restoring or purged, for as long as their usage is in
+/// the window. A scoped token's answer has no `total`: the gate narrows `clusters` to what it
+/// reaches after this, and sums of the rest would tell what it may not see.
+async fn usage_across(State(c): State<AppState>, caller: Caller, ext: Extensions, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
+    use crate::spend::Counted;
+    let days = q.days.unwrap_or(30).clamp(1, 366);
+    // A cluster purged before the window, and before this month, costs nothing in it.
+    let now = crate::control::now();
+    let since = (now - days * 86_400).min(crate::store::month_start(now));
+    let counted = match &caller {
+        Caller::All => Counted { live: c.list().await?, deleted: c.store.list_deleted(None).await?, purged: c.store.purged(None, since).await? },
+        Caller::Person(u) => Counted { live: c.store.list_owned(u).await?, deleted: c.store.list_deleted(Some(u)).await?, purged: c.store.purged(Some(u), since).await? },
+        Caller::Member(u, _) => Counted {
+            live: caller.keep(c.list().await?, |c| c).await,
+            deleted: caller.keep(c.store.list_deleted(None).await?, |d| &d.cluster).await,
+            // Gone from every project: a person's own only.
+            purged: c.store.purged(Some(u), since).await?,
+        },
+    };
+    // Any grant's answer is narrowed by the gate after this (a token's, or a person's session or
+    // token), so its sums would count rows it doesn't get.
+    let narrowed = roll_auth::Grant::on(&ext).is_some() || roll_auth::SessionGrant::on(&ext).is_some();
+    Ok(Json(c.usage_across(counted, days, narrowed).await?))
 }
 
 async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<UsageQuery>) -> ApiResult<Usage> {

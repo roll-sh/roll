@@ -366,11 +366,18 @@ impl Drop for Place {
     }
 }
 
-/// OTLP exports one environment unpacks and reads at once on a node, of [`otlp_reads`].
+/// OTLP exports one environment has on a node at once, from the first byte of its body to the
+/// end of its read.
 const OTLP_ENV_READS: usize = 2;
 
-/// OTLP exports a node reads at once: one a CPU, at most 16. Each holds up to 8 MiB as sent,
-/// 8 MiB unpacked and what's kept of it.
+/// OTLP exports whose bodies one project's environments send to a node at once.
+const OTLP_PROJECT_SENDS: usize = 4;
+
+/// The slowest an export's body may come past its first second, in bytes a second.
+const OTLP_MIN_RATE: u64 = 64 << 10;
+
+/// OTLP exports a node unpacks and reads at once, once their bodies are in: one a CPU, at most
+/// 16. Each holds up to 8 MiB as sent, 8 MiB unpacked and what's kept of it.
 pub(crate) fn otlp_reads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
@@ -380,8 +387,8 @@ const OTLP_MAX: usize = 8 << 20;
 
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
-/// response; 503 with `Retry-After` while the node, or the environment on it, reads as many as
-/// it reads at once (an SDK sends it again).
+/// response; 503 with `Retry-After` while the node, the environment or its project on it has as
+/// many as it takes at once (an SDK sends it again); 408 for a body that comes too slowly.
 async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let parts: Vec<String> = req.uri().path()[OTLP.len()..].split('/').map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
     let [id, env, token, v1, signal] = parts.as_slice() else { return (StatusCode::NOT_FOUND, "").into_response() };
@@ -403,23 +410,50 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             if req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > OTLP_MAX as u64) {
                 return too_large();
             }
-            // Places before the body is read: nothing is held in memory past them. A sender gets
-            // half a minute to send its export.
+            // The environment's and its project's places before the body is read, so nothing is
+            // held in memory past them, and the node's once it's in: a slow sender holds only its
+            // own project's.
             let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
-            let Some(_its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
-            let Ok(_reading) = apps.otlp_reads.try_acquire() else { return busy() };
-            let body = match tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(req.into_body(), OTLP_MAX)).await {
-                Ok(Ok(b)) => b,
-                Ok(Err(_)) => return too_large(),
-                Err(_) => return (StatusCode::REQUEST_TIMEOUT, "the export took too long to send").into_response(),
+            let sid = id.clone();
+            let Ok(project) = apps.db(move |s| Ok(s.service(&sid)?.project)).await else { return (StatusCode::NOT_FOUND, "").into_response() };
+            let Some(its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
+            let Some(sending) = Place::take(&apps, |a| &a.otlp_project_sends, project, OTLP_PROJECT_SENDS) else { return busy() };
+            let body = match otlp_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(e) => return e.into_response(),
             };
-            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body).await {
+            drop(sending);
+            let Ok(reading) = apps.otlp_reads.clone().try_acquire_owned() else { return busy() };
+            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body, (its, reading)).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
                 Err(e) => e.into_response(),
             }
         })
         .await
+}
+
+/// An OTLP export's body: at most [`OTLP_MAX`], in at most half a minute, and past its first
+/// second never slower than [`OTLP_MIN_RATE`] (a 408 the moment it falls behind).
+async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
+    use http_body_util::BodyExt;
+    let start = tokio::time::Instant::now();
+    let mut body = http_body_util::Limited::new(body, OTLP_MAX);
+    let mut got = bytes::BytesMut::new();
+    loop {
+        let behind = std::time::Duration::from_secs(1) + std::time::Duration::from_secs_f64(got.len() as f64 / OTLP_MIN_RATE as f64);
+        let by = start + behind.min(std::time::Duration::from_secs(30));
+        match tokio::time::timeout_at(by, body.frame()).await {
+            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the export came too slowly: send it at 64 KiB/s or more, in under 30 s")),
+            Ok(None) => return Ok(got.freeze()),
+            Ok(Some(Err(_))) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB")),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    got.extend_from_slice(&data);
+                }
+            }
+        }
+    }
 }
 
 /// A listener that's one environment's own port (local development without wildcard DNS).
@@ -983,9 +1017,10 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         Err(_) => return Some(page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This environment's access couldn't be checked. Try again in a few seconds.")),
     };
     let preview = env.starts_with("pv-");
+    // A fork's preview: its code registers no service worker, and CI's token never opens it.
+    let fork = preview && (access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some()));
     if preview {
         // A fork's code registers no service worker, whatever else the request carries.
-        let fork = access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some());
         if let Some(r) = crate::preview_gate::no_worker(fork, req) {
             return Some(r);
         }
@@ -1019,6 +1054,15 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     // redirect. The header is roll's, so it never reaches the app (`x-roll-*` is stripped).
     if let (Some(bypass), Some(given)) = (&access.bypass_hash, req.headers().get("x-roll-preview-bypass").and_then(|v| v.to_str().ok()))
         && same(&token_hash(given), bypass)
+    {
+        return None;
+    }
+    // CI's own OIDC token (`x-roll-preview-oidc`) that one of the preview's `bypass_issuers`
+    // takes: in as the bypass secret is, never on a fork's preview. The header is roll's, so it
+    // never reaches the app (`x-roll-*` is stripped).
+    if preview && !fork && !access.bypass_issuers.is_empty()
+        && let Some(token) = req.headers().get(OIDC_HEADER).and_then(|v| v.to_str().ok())
+        && apps.oidc_admits(&access.bypass_issuers, token).await
     {
         return None;
     }
@@ -1268,8 +1312,13 @@ pub(crate) fn host_only(apps: &Apps, name: String) -> String {
 /// Where a preview's snapshots from the team's tests come in ([`snapshot`]).
 pub const SNAPSHOT_PATH: &str = "/__roll/snapshot";
 
+/// The header CI sends its own OIDC token in, for a preview's `bypass_issuers` (roll previews'
+/// `OIDC_HEADER`).
+pub const OIDC_HEADER: &str = "x-roll-preview-oidc";
+
 /// `POST /__roll/snapshot?name=&head=` on a preview: with `x-roll-preview-bypass` matching the
-/// environment's bypass secret, its PNG (at most 2 MiB) to roll previews, with the head the test
+/// environment's bypass secret (or CI's token in `x-roll-preview-oidc` one of its
+/// `bypass_issuers` takes, never on a fork's preview), its PNG (at most 2 MiB) to roll previews, with the head the test
 /// ran against (hex, at most 64 bytes; none or empty is no check, as on roll previews' runtime),
 /// which roll previews refuses unless the preview serves it. Without the hook here or a bypass set
 /// it's a 404, as an app's own path would be.
@@ -1277,10 +1326,19 @@ async fn snapshot(apps: &Arc<Apps>, service: &str, env: &str, req: Request) -> R
     const MAX: usize = 2 << 20;
     let Some(hook) = apps.preview_snapshots.get().cloned() else { return page(StatusCode::NOT_FOUND, "Not found", "There's nothing here.") };
     let (sid, e) = (service.to_string(), env.to_string());
-    let Some(bypass) = apps.db(move |s| s.access(&sid, &e)).await.ok().flatten().and_then(|a| a.bypass_hash) else { return page(StatusCode::NOT_FOUND, "Not found", "There's nothing here.") };
-    let given = req.headers().get("x-roll-preview-bypass").and_then(|v| v.to_str().ok()).map(str::to_string);
-    if !given.is_some_and(|g| same(&token_hash(&g), &bypass)) {
-        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "a snapshot takes the project's bypass secret (x-roll-preview-bypass)" }))).into_response();
+    let Some(access) = apps.db(move |s| s.access(&sid, &e)).await.ok().flatten().filter(|a| a.bypass_hash.is_some() || !a.bypass_issuers.is_empty()) else { return page(StatusCode::NOT_FOUND, "Not found", "There's nothing here.") };
+    let given = req.headers().get("x-roll-preview-bypass").and_then(|v| v.to_str().ok());
+    let by_secret = given.zip(access.bypass_hash.as_deref()).is_some_and(|(g, want)| same(&token_hash(g), want));
+    let token = req.headers().get(OIDC_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let by_token = async {
+        let fork = access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some());
+        match token {
+            Some(token) if !fork && !access.bypass_issuers.is_empty() => apps.oidc_admits(&access.bypass_issuers, &token).await,
+            _ => false,
+        }
+    };
+    if !by_secret && !by_token.await {
+        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "a snapshot takes the project's bypass secret (x-roll-preview-bypass), or CI's OIDC token (x-roll-preview-oidc)" }))).into_response();
     }
     let name = query_value(&req, "name").unwrap_or_default();
     let head = query_value(&req, "head").filter(|h| !h.is_empty());
@@ -1334,14 +1392,18 @@ fn query_value(req: &Request, param: &str) -> Option<String> {
 /// any is taken as a navigation. The same rule as roll previews' gate (`Runtime::top_navigation`).
 pub(crate) fn not_navigated(apps: &Apps, headers: &axum::http::HeaderMap) -> Option<Response> {
     let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
-    let navigation = match (said("sec-fetch-mode"), said("sec-fetch-dest")) {
-        (None, None) => apps.cfg.scheme != "https",
-        (mode, dest) => mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"),
-    };
+    let (mode, dest) = (said("sec-fetch-mode"), said("sec-fetch-dest"));
+    let unsaid = mode.is_none() && dest.is_none();
+    let navigation = if unsaid { apps.cfg.scheme != "https" } else { mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document") };
     if navigation {
         return None;
     }
-    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], "roll lets a browser in from a link only when it opens the link as a page").into_response();
+    let why = if unsaid {
+        "roll lets a browser in from a link only when it opens the link as a page, which a browser says in its Fetch Metadata headers (Sec-Fetch-Mode, Sec-Fetch-Dest) and this request didn't send: open the link in an up-to-date browser, or, for automation, send the project's bypass secret as X-Roll-Preview-Bypass instead of a link"
+    } else {
+        "roll lets a browser in from a link only when it opens the link as a page"
+    };
+    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], why).into_response();
     r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     Some(r)
 }
@@ -2166,8 +2228,8 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             None => page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "Try again in a few seconds."),
         };
     }
-    // roll previews' snapshot from the team's own tests: the project's bypass secret only (on a
-    // public preview too; never a visitor's cookie), a PNG of at most 2 MiB, handed to roll
+    // roll previews' snapshot from the team's own tests: the project's bypass secret or CI's
+    // token only (on a public preview too; never a visitor's cookie), a PNG of at most 2 MiB, handed to roll
     // previews; never the app's.
     if env.starts_with("pv-") && req.uri().path() == SNAPSHOT_PATH && req.method() == axum::http::Method::POST {
         return snapshot(&apps, service, env, req).await;

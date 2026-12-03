@@ -116,6 +116,11 @@ pub struct ClusterSpec {
     /// The cluster's own `reindex.remote.whitelist` (`host:port` patterns); `None`: the node
     /// setting's ([`search_es::Cluster::reindex_whitelist`]).
     pub reindex_whitelist: Option<Vec<String>>,
+    /// The cluster reached its spend cap (the control plane's, `search_control`): why, as clients
+    /// are told. Its data plane then answers 429 with this before authenticating anyone further
+    /// or waking it; only roll's own in-process requests (the control plane's reads) still run.
+    /// `None`: not capped.
+    pub spend_capped: Option<String>,
     /// Its point-in-time window (`None`: the store's, `manifest_retain_ms`): how long its replaced
     /// commit points and states stay ([`search_store::Store::set_history_window`]).
     pub history: Option<Duration>,
@@ -143,6 +148,7 @@ impl ClusterSpec {
             branch_of: None,
             parent: None,
             reindex_whitelist: None,
+            spend_capped: None,
             history: None,
         }
     }

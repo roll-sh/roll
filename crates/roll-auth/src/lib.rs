@@ -35,13 +35,14 @@
 
 pub mod audit;
 pub mod credentials;
+pub mod dpop;
 pub mod lockdown;
 pub mod mcp;
 pub mod roles;
 pub mod scope;
 pub mod totp;
 
-pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, McpConnection, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -96,10 +97,18 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("bearer") && !t.is_empty())
 }
 
-/// A grant's token as a request presents it: `Authorization: Bearer <token>`, or as the password
-/// of `Basic` (what git sends). Only grant tokens are taken from `Basic`.
+/// The token in `Authorization: DPoP <token>` (RFC 9449 7.1): a token bound to a key, whose
+/// request carries a `DPoP` proof the authorizer checks.
+pub fn dpop_bound(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("dpop") && !t.is_empty())
+}
+
+/// A grant's token as a request presents it: `Authorization: Bearer <token>`, `DPoP <token>`
+/// ([`dpop_bound`]), or as the password of `Basic` (what git sends). Only grant tokens are taken
+/// from `Basic`.
 pub fn grant_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(t) = bearer(headers) {
+    if let Some(t) = bearer(headers).or_else(|| dpop_bound(headers)) {
         return Some(t.to_string());
     }
     use base64::Engine;
@@ -378,6 +387,30 @@ pub trait Grants: Send + Sync + 'static {
         let _ = user;
         None
     }
+    /// As [`Grants::try_session`], with only `user`'s standing rules: their own and their groups'
+    /// roles, never a time-boxed elevation (docs/members-v1-1.md, D16). What decides for others
+    /// (a review, a `role:` approver, seeing decoys) asks this. Whatever `try_session` says by
+    /// default.
+    fn try_standing(&self, user: &str) -> Result<Option<Grant>, String> {
+        self.try_session(user)
+    }
+    /// The session grant a person's token `grant` acts within (`Within`) now: their session with
+    /// their live elevations only for a grant an elevation reaches (D19: their sessions and
+    /// `roll login`'s connection), their standing rules for any other. `Ok(None)`: no person
+    /// behind it, or they can't sign in. Whatever `try_session` says by default.
+    fn try_within(&self, grant: &Grant) -> Result<Option<Grant>, String> {
+        match grant.user.as_deref() {
+            Some(user) => self.try_session(user),
+            None => Ok(None),
+        }
+    }
+    /// `user`'s live time-boxed elevations (docs/members-v1-1.md): each one's rules, its end and
+    /// its approval. What a product issues under one (roll secrets' dynamic leases) ends by its
+    /// `until`, decided per check. None by default.
+    fn try_elevations(&self, user: &str) -> Result<Vec<Elevated>, String> {
+        let _ = user;
+        Ok(Vec::new())
+    }
     /// Whose grant `id` is, whether or not it still works: `Some(Some(usr_…))` a person's,
     /// `Some(None)` the operator's, `None` unknown. What a person registered through their token
     /// (a rotator, a sink) is theirs, and acts while they may, after the token ends. Blocking.
@@ -385,6 +418,17 @@ pub trait Grants: Send + Sync + 'static {
         let _ = id;
         None
     }
+}
+
+/// One live time-boxed elevation as a product sees it ([`Grants::try_elevations`]).
+#[derive(Clone, Debug)]
+pub struct Elevated {
+    pub rules: Vec<scope::Rule>,
+    /// Unix ms.
+    pub until: i64,
+    /// Its approval (`apr_…`), and who approved it.
+    pub approval: String,
+    pub by: Vec<String>,
 }
 
 /// The evaluator for scoped tokens (`roll-access`).
@@ -562,6 +606,65 @@ pub trait Sessions: Send + Sync + 'static {
     /// waiting for approval). None without accounts.
     fn admins(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// How `user` proves a fresh second factor bound to `binding` (one approval and the request it
+    /// decides; docs/permissions.md, "A fresh second factor"): a passkey challenge derived from
+    /// it, else their authenticator app, else none. None by default. Never cached.
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> BoxFuture<'a, Result<FreshFactor, String>> {
+        let _ = (user, binding);
+        Box::pin(async { Ok(FreshFactor::None) })
+    }
+    /// Check `user`'s proof for `binding`: the factor it was, or why not (`Ok(Err(..))`, said to
+    /// them). A passkey's challenge must have been made for this binding and is used once; a TOTP
+    /// code's step is used once. Refused by default.
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a FactorProof) -> BoxFuture<'a, Result<Result<Factor, String>, String>> {
+        let _ = (user, binding, proof);
+        Box::pin(async { Ok(Err("roll can't check a second factor here".to_string())) })
+    }
+}
+
+/// How a person proves a fresh second factor ([`Sessions::fresh_factor`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FreshFactor {
+    /// What `navigator.credentials.get` needs (`{id, publicKey}`), its challenge bound.
+    Passkey(serde_json::Value),
+    /// A code from their authenticator app (they have no passkey).
+    Totp,
+    /// Neither: they add one first.
+    None,
+}
+
+/// The factor a fresh proof was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Factor {
+    Passkey,
+    Totp,
+}
+
+impl Factor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Factor::Passkey => "passkey",
+            Factor::Totp => "totp",
+        }
+    }
+}
+
+/// A fresh proof as a request sends it: `{"passkey": {"id": "pkc_…", "credential": {…}}}` or
+/// `{"totp": "123456"}`. Its `Debug` never prints a code.
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum FactorProof {
+    Passkey { id: String, credential: serde_json::Value },
+    Totp(String),
+}
+
+impl fmt::Debug for FactorProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FactorProof::Passkey { id, .. } => write!(f, "Passkey({id})"),
+            FactorProof::Totp(_) => f.write_str("Totp(..)"),
+        }
     }
 }
 

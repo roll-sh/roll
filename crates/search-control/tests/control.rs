@@ -101,6 +101,15 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-operator`: the operator's own token (what rolld's gate marks it with).
+    if req.headers().contains_key("x-test-operator") {
+        req.extensions_mut().insert(roll_auth::Operator);
+    }
+    // `x-test-roll`: a call rolld makes in process for roll's own work (`rolld::secrets::Api`).
+    if req.headers().contains_key("x-test-roll") {
+        req.extensions_mut().insert(roll_auth::Operator);
+        req.extensions_mut().insert(search_control::audit::InProcess);
+    }
     // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
     // request is one roll makes in process, which has nobody's address.
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
@@ -938,6 +947,82 @@ async fn a_cluster_restores_to_a_moment_in_place() {
     assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
 }
 
+/// What a crashed reset to a moment left is swept once its mark is an hour old: its point-in-time
+/// copy (#1559's `reset_<id>` too) and an undo copy made before its row, and the mark is cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_crashed_reset_left_is_swept() {
+    use reqwest::Method;
+    let e = env_with(|c| c.purge_interval = Some(Duration::from_millis(200))).await;
+    let mut left = Vec::new();
+    for (name, legacy) in [("lg", true), ("lh", false)] {
+        let c = e.post("/v1/search/clusters", json!({"name": name})).await;
+        let id = c["id"].as_str().unwrap().to_string();
+        let (u, pw) = creds(&c);
+        assert!(e.es(&u, &pw, Method::PUT, "/a/_doc/1?refresh=true", Some(json!({"v": 1}))).await.0 < 300);
+        e.control.unload(name).await.unwrap();
+        // #1559 marked in seconds and named the copy `reset_<id>`; now ms, `reset_<id>_<ms>`.
+        let started = (search_control::control::now() - 7200) * if legacy { 1 } else { 1000 };
+        let copy = if legacy { format!("reset_{id}") } else { format!("reset_{id}_{started}") };
+        let undo = format!("{name}-undo-zzzzz");
+        for made in [&copy, &undo] {
+            e.control.data.branch(name, made, None).await.unwrap();
+        }
+        e.control.store.set_reset_marker(&id, started, &undo).await.unwrap();
+        left.push((id, copy, undo));
+    }
+    for _ in 0..100 {
+        let mut gone = true;
+        for (id, copy, undo) in &left {
+            gone &= e.control.store.reset_marker(id).await.unwrap().is_none() && !e.control.data.cluster_exists(copy).await.unwrap() && !e.control.data.cluster_exists(undo).await.unwrap();
+        }
+        if gone {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not all of a crashed reset's leftovers were swept");
+}
+
+/// With no purge sweep at all, a crashed reset of a cluster is cleaned by its owner as the
+/// cluster loads, once its mark is an hour old; a younger one (a reset that may still be running
+/// on a node that lost the lease) is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_cleans_a_crashed_reset_as_it_loads() {
+    use reqwest::Method;
+    let e = env_with(|c| c.purge_interval = None).await;
+    let c = e.post("/v1/search/clusters", json!({"name": "ol"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, pw) = creds(&c);
+    assert!(e.es(&u, &pw, Method::PUT, "/a/_doc/1?refresh=true", Some(json!({"v": 1}))).await.0 < 300);
+    let left = async |age_ms: i64| {
+        e.control.unload("ol").await.unwrap();
+        let started = search_control::meter::now_ms() - age_ms;
+        let copy = format!("reset_{id}_{started}");
+        for made in [copy.as_str(), "ol-undo-zzzzz"] {
+            e.control.data.branch("ol", made, None).await.unwrap();
+        }
+        e.control.store.set_reset_marker(&id, started, "ol-undo-zzzzz").await.unwrap();
+        assert!(e.es(&u, &pw, Method::GET, "/a/_count", None).await.0 < 300);
+        copy
+    };
+    // A minute old: left for later.
+    let copy = left(60_000).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(e.control.store.reset_marker(&id).await.unwrap().is_some() && e.control.data.cluster_exists(&copy).await.unwrap());
+    e.control.data.delete_cluster(&copy).await.unwrap();
+    e.control.data.delete_cluster("ol-undo-zzzzz").await.unwrap();
+    // Two hours old: gone with the next load.
+    let copy = left(7_200_000).await;
+    for _ in 0..100 {
+        let seen = (e.control.store.reset_marker(&id).await.unwrap(), e.control.data.cluster_exists(&copy).await.unwrap(), e.control.data.cluster_exists("ol-undo-zzzzz").await.unwrap());
+        if seen == (None, false, false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the owner didn't clean a crashed reset as it loaded");
+}
+
 /// A reset puts a copy's data in the cluster, so the copy's IP allowlist decides the request too,
 /// and a copy with a list of its own needs admin on it (#1539's rule for branches).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -971,6 +1056,13 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     // The operator, from inside: done.
     let (s, v) = reset(OFFICE, None).await;
     assert_eq!(s, 200, "{v}");
+    // rolld's own call in process is roll's, which no list filters; so, for now, is the operator's
+    // token over loopback (roll previews' restore points), but nobody else's from there.
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-roll", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", "127.0.0.1").header("x-test-operator", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(reset("127.0.0.1", None).await.0, 403);
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:
@@ -1143,6 +1235,153 @@ async fn idle_clusters_unload_and_meter_exactly() {
     // Wakes on the next request.
     let (s, v) = e.es(&user, &pw, reqwest::Method::GET, "/i", None).await;
     assert_eq!(s, 200, "{v}");
+}
+
+/// Cost follows use: a request is billed by the CPU it took, a person's usage sums their clusters,
+/// and a cluster at its spend cap answers 429 to its clients until the cap goes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cost_follows_use() {
+    let e = env().await;
+    let mut creds_of = Vec::new();
+    for name in ["cheap", "heavy"] {
+        let c = e.post("/v1/search/clusters", json!({ "name": name })).await;
+        let (user, pw) = creds(&c);
+        for i in 0..10 {
+            let (s, v) = e.es(&user, &pw, reqwest::Method::PUT, &format!("/docs/_doc/{i}?refresh=true"), Some(json!({ "n": i }))).await;
+            assert_eq!(s, 201, "{v}");
+        }
+        creds_of.push((user, pw, c["id"].as_str().unwrap().to_string()));
+    }
+    let [(cu, cp, cheap), (hu, hp, heavy)] = <[_; 2]>::try_from(creds_of).unwrap();
+    assert_eq!(e.es(&cu, &cp, reqwest::Method::GET, "/docs/_count", None).await.0, 200);
+    // Half a million script iterations for each of ten documents.
+    let script = "long s = 0; for (int i = 0; i < 500000; ++i) { s += i; } return s > 0;";
+    let (s, v) = e.es(&hu, &hp, reqwest::Method::POST, "/docs/_search", Some(json!({ "query": { "bool": { "filter": { "script": { "script": { "source": script } } } } } }))).await;
+    assert_eq!((s, v["hits"]["total"]["value"].as_i64()), (200, Some(10)), "{v}");
+    e.control.sample().await.unwrap();
+    let (c, h) = (e.get(&format!("/v1/search/clusters/{cheap}/usage?days=1")).await, e.get(&format!("/v1/search/clusters/{heavy}/usage?days=1")).await);
+    let cpu = |u: &Value| u["request_cpu_seconds"].as_f64().unwrap();
+    assert!(cpu(&c) > 0.0 && cpu(&h) > cpu(&c) * 2.0 && cpu(&h) - cpu(&c) > 0.02, "cheap {c}\nheavy {h}");
+    assert!(h["cost"]["request_cpu_usd"].as_f64().unwrap() > c["cost"]["request_cpu_usd"].as_f64().unwrap());
+
+    // Across clusters: the sums of both, each with its own.
+    let all = e.get("/v1/search/usage?days=1").await;
+    let rows = all["clusters"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["cheap", "heavy"]);
+    assert_eq!(all["total"]["requests"].as_i64(), Some(c["requests"].as_i64().unwrap() + h["requests"].as_i64().unwrap()));
+    let sum = c["cost"]["total_usd"].as_f64().unwrap() + h["cost"]["total_usd"].as_f64().unwrap();
+    assert!((all["total"]["cost_usd"].as_f64().unwrap() - sum).abs() < 1e-12, "{all}");
+    // A scoped token's answer has no sums: the gate narrows its rows after them.
+    let grant = json!([{ "product": "search", "resources": [{ "id": cheap }], "actions": { "read": "allow" } }]).to_string();
+    let r = e.http.get(format!("{}/v1/search/usage?days=1", e.api)).header("x-test-grant", grant).send().await.unwrap();
+    let narrowed: Value = r.json().await.unwrap();
+    assert!(narrowed["total"].is_null(), "{narrowed}");
+
+ // An app's own API key, from before the cap.
+    let (s, k) = e.es(&hu, &hp, reqwest::Method::POST, "/_security/api_key", Some(json!({ "name": "app" }))).await;
+    assert_eq!(s, 200, "{k}");
+    let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}@heavy:{}", k["id"].as_str().unwrap(), k["api_key"].as_str().unwrap()));
+    let with_key = async |k: &str| e.http.get(format!("{}/", e.es)).header("authorization", format!("ApiKey {k}")).send().await.unwrap().status().as_u16();
+    // A cap just above this month so far: the next metering pass after more work reaches it.
+    let month = e.get(&format!("/v1/search/clusters/{heavy}/usage")).await["month_usd"].as_f64().unwrap();
+    let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{heavy}"), Some(json!({ "spend_cap_usd": month * (1.0 + 1e-9) }))).await;
+    assert_eq!((s, &v["spend_capped_at"]), (200, &Value::Null), "{v}");
+    assert_eq!(e.es(&hu, &hp, reqwest::Method::GET, "/docs/_count", None).await.0, 200);
+    e.control.sample().await.unwrap();
+    let shown = e.get(&format!("/v1/search/clusters/{heavy}")).await;
+    assert!(shown["spend_capped_at"].is_i64(), "{shown}");
+    // The pass unloaded it; writes and searches answer 429 with why, without waking it.
+    assert!(e.control.node.get_loaded("heavy").is_none());
+    let (s, v) = e.es(&hu, &hp, reqwest::Method::PUT, "/docs/_doc/new", Some(json!({ "n": 1 }))).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(v["error"]["reason"].as_str().unwrap().contains("spend cap"), "{v}");
+    assert_eq!(e.es(&hu, &hp, reqwest::Method::POST, "/docs/_search", Some(json!({}))).await.0, 429);
+    assert!(e.control.node.get_loaded("heavy").is_none());
+    // Someone without its secret learns nothing: the answer of a cluster that doesn't exist. Its
+    // own key is told why, while it sleeps.
+    let (s, v) = e.es("nobody@heavy", "wrong", reqwest::Method::GET, "/", None).await;
+    assert_eq!(s, 401, "{v}");
+    assert!(!v.to_string().contains("spend") && !v.to_string().contains(&heavy), "{v}");
+    let wrong = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}@heavy:nope", k["id"].as_str().unwrap()));
+    assert_eq!((with_key(&key).await, with_key(&wrong).await), (429, 401));
+    assert_eq!(e.control.node.capped_keys_held(), 1);
+    assert!(e.control.node.get_loaded("heavy").is_none());
+    // The console and the control plane's writes are refused alike; its reads still answer.
+    let r = e.post(&format!("/v1/search/clusters/{heavy}/request"), json!({ "method": "GET", "path": "/docs/_search" })).await;
+    assert_eq!(r["status"], 429, "the console is held to it too: {r}");
+    // A GET that runs a script is work too.
+    let src = "long s = 0; for (int i = 0; i < 1000; ++i) { s += i; } return s;";
+    let r = e.post(&format!("/v1/search/clusters/{heavy}/request"), json!({ "method": "GET", "path": "/_scripts/painless/_execute", "body": { "script": { "source": src } } })).await;
+    assert_eq!(r["status"], 429, "{r}");
+    assert!(e.control.node.get_loaded("heavy").is_none(), "nothing billable woke it");
+    assert_eq!(e.get(&format!("/v1/search/clusters/{heavy}/indices")).await.as_array().unwrap().len(), 1);
+    // The other cluster is untouched.
+    assert_eq!(e.es(&cu, &cp, reqwest::Method::PUT, "/docs/_doc/new", Some(json!({ "n": 1 }))).await.0, 201);
+
+    // Raising the cap opens it at once.
+    let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{heavy}"), Some(json!({ "spend_cap_usd": 1000.0 }))).await;
+    assert_eq!((s, &v["spend_capped_at"]), (200, &Value::Null), "{v}");
+    let (s, v) = e.es(&hu, &hp, reqwest::Method::PUT, "/docs/_doc/new", Some(json!({ "n": 1 }))).await;
+    assert_eq!(s, 201, "{v}");
+    e.control.sample().await.unwrap();
+    assert!(e.get(&format!("/v1/search/clusters/{heavy}")).await["spend_capped_at"].is_null());
+
+    // A deleted cluster's month still counts.
+    let before = e.get("/v1/search/usage").await["total"]["month_usd"].as_f64().unwrap();
+    assert_eq!(e.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{cheap}"), None).await.0, 200);
+    let after = e.get("/v1/search/usage").await;
+    assert!(after["total"]["month_usd"].as_f64().unwrap() >= before, "{before} {after}");
+    assert!(after["clusters"].as_array().unwrap().iter().any(|r| r["cluster_id"] == cheap.as_str() && r["deleted_at"].is_i64()), "{after}");
+
+    // The keys a capped cluster's node keeps go when it loads, and when it's deleted.
+    assert_eq!(e.control.node.capped_keys_held(), 0, "loading it again dropped them");
+    let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{heavy}"), Some(json!({ "spend_cap_usd": 1e-12 }))).await;
+    assert!(s == 200 && v["spend_capped_at"].is_i64(), "{s} {v}");
+    assert_eq!(e.control.node.capped_keys_held(), 1);
+    assert_eq!(e.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{heavy}"), None).await.0, 200);
+    assert_eq!(e.control.node.capped_keys_held(), 0);
+    assert_eq!(with_key(&key).await, 401);
+}
+
+/// Work a request sends to the background (`wait_for_completion=false`) is charged like the same
+/// work in the foreground.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_work_is_charged() {
+    let e = env().await;
+    let mut ids = Vec::new();
+    for name in ["fg", "bg"] {
+        let c = e.post("/v1/search/clusters", json!({ "name": name })).await;
+        let (user, pw) = creds(&c);
+        for i in 0..20 {
+            assert_eq!(e.es(&user, &pw, reqwest::Method::PUT, &format!("/docs/_doc/{i}?refresh=true"), Some(json!({ "n": i }))).await.0, 201);
+        }
+        ids.push((user, pw, c["id"].as_str().unwrap().to_string()));
+    }
+    e.control.sample().await.unwrap();
+    let cpu = async |id: &str| e.get(&format!("/v1/search/clusters/{id}/usage?days=1")).await["request_cpu_seconds"].as_f64().unwrap();
+    let before = (cpu(&ids[0].2).await, cpu(&ids[1].2).await);
+    let script = json!({ "script": { "source": "long s = 0; for (int i = 0; i < 500000; ++i) { s += i; } ctx._source.s = s;" } });
+    let (fu, fp, _) = &ids[0];
+    let (s, v) = e.es(fu, fp, reqwest::Method::POST, "/docs/_update_by_query", Some(script.clone())).await;
+    assert_eq!((s, v["updated"].as_i64()), (200, Some(20)), "{v}");
+    let (bu, bp, _) = &ids[1];
+    let (s, v) = e.es(bu, bp, reqwest::Method::POST, "/docs/_update_by_query?wait_for_completion=false", Some(script)).await;
+    assert_eq!(s, 200, "{v}");
+    let task = v["task"].as_str().unwrap().to_string();
+    let (s, v) = e.es(bu, bp, reqwest::Method::GET, &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"), None).await;
+    assert_eq!((s, v["response"]["updated"].as_i64()), (200, Some(20)), "{v}");
+    // A poll's CPU is charged as the poll returns, which can be just after the task said it was
+    // done: metering passes take it until it's there (5 s at most).
+    e.control.sample().await.unwrap();
+    let fg = cpu(&ids[0].2).await - before.0;
+    let mut bg = cpu(&ids[1].2).await - before.1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while bg < fg * 0.5 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        e.control.sample().await.unwrap();
+        bg = cpu(&ids[1].2).await - before.1;
+    }
+    assert!(fg > 0.05 && bg >= fg * 0.5, "foreground {fg:.4}s, background {bg:.4}s");
 }
 
 #[tokio::test]
@@ -8857,6 +9096,13 @@ async fn evaluate_scores_configurations_on_judged_queries() {
         assert_eq!(s, 409, "{v}");
         let (s, v) = e.call(Method::GET, &format!("/v1/search/clusters/{id}/judgments"), None).await;
         assert_eq!((s, v["lists"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // A grant limited to some lists sees only those.
+        for (reach, lists) in [("roll-judgments-couch*", 1), ("roll-judgments-sofa*,goods", 0)] {
+            let grant = json!([{"product": "search", "resources": [{"id": id, "index": reach}], "actions": {"read": "allow"}}]).to_string();
+            let r = e.http.get(format!("{}/v1/search/clusters/{id}/judgments", e.api)).header("x-test-grant", &grant).header("x-test-index-scope", reach).send().await.unwrap();
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["lists"].as_array().map(Vec::len), Some(lists), "{reach}: {v}");
+        }
         assert_eq!(e.call(Method::DELETE, &list, None).await.0, 200);
         assert_eq!(e.call(Method::POST, &path, Some(json!({"judgments_list": "couches", "configurations": configs}))).await.0, 404);
     }
@@ -8954,6 +9200,10 @@ async fn judgments_are_built_from_clicks() {
     let build = |body: Value| e.call(Method::POST, &from_clicks, Some(body));
     let (s, v) = build(json!({"index": "products"})).await;
     assert!(s == 400 && v.to_string().contains("index.roll.analytics.enabled"), "{s} {v}");
+    // The gate decided the list's index; the clicks are another's, which the grant must read too.
+    let lists_only = json!([{"product": "search", "resources": [{"id": id, "index": "roll-judgments-*"}], "actions": {"write": "allow"}}]).to_string();
+    let r = e.http.post(format!("{}{from_clicks}", e.api)).header("x-test-grant", &lists_only).json(&json!({"index": "products"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "{}", r.text().await.unwrap_or_default());
     es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": true}))).await;
     es(Method::PUT, "/_application/analytics/web", None).await;
     // Each search shows its documents in a fixed order: "red shoe" 1 to 4, "model 3" 3 then 1.

@@ -190,14 +190,16 @@ function UpstreamRow({
             <span className="text-muted">takes each person&apos;s sign-in: sign in to roll as yourself to connect</span>
           ) : conn === null ? (
             <>
-              <span className="text-subtle">Not connected</span>
+              <span className="text-subtle" title={u.oauth?.ema ? "Signed in to roll through your organisation's single sign-on, you get your token here at your agent's first call" : undefined}>
+                {u.oauth?.ema ? "Not connected (your organisation's sign-in may connect you)" : "Not connected"}
+              </span>
               <button onClick={() => void connect()} disabled={busy} className={btn}>
                 {busy ? <span className="shimmer">Opening…</span> : "Connect"}
               </button>
             </>
           ) : conn.state === "connected" ? (
             <>
-              <span className="flex items-center gap-1.5 text-fg" title={`connected ${relative(conn.connected_at)}`}>
+              <span className="flex items-center gap-1.5 text-fg" title={`${conn.via === "ema" ? "through your organisation's sign-in" : "connected"} ${relative(conn.connected_at)}`}>
                 <span className="size-1.5 rounded-full bg-ok" aria-hidden />
                 Connected
               </span>

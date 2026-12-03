@@ -195,7 +195,7 @@ export function InlineConfirm({
         onClick={onConfirm}
         className={
           danger
-            ? "inline-flex items-center gap-1.5 rounded-lg bg-danger px-2.5 py-1.5 text-[12px] font-medium text-white transition hover:opacity-85 disabled:opacity-40"
+            ? "inline-flex items-center gap-1.5 rounded-lg bg-danger-fill px-2.5 py-1.5 text-[12px] font-medium text-white transition hover:opacity-85 disabled:opacity-40"
             : primary
         }
       >

@@ -92,6 +92,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/invites/{invite}", delete(revoke_invite))
         .route("/v1/workspace/projects/{id}/homes/{kind}/{ref}", put(set_home))
         .route("/v1/workspace/projects/{id}/groups", get(project_groups))
+        .route("/v1/workspace/projects/{id}/elevation-policy", get(elevation_policy).put(set_elevation_policy))
         .route("/v1/workspace/projects/{id}/groups/{group}", put(set_group_role).delete(remove_group_role))
         .route("/v1/workspace/groups", get(groups).post(create_group))
         .route("/v1/workspace/groups/{group}", get(group).patch(update_group).delete(delete_group))
@@ -428,4 +429,14 @@ async fn remove_group_role(State(ws): S, me: Caller, Path((id, group)): Path<(St
     let actor = me.actor();
     blocking(ws, move |ws| ws.remove_group_role(&actor, &id, &group)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
+    Ok(Json(blocking(ws, move |ws| ws.elevation_policy(me.scope(), &id)).await?).into_response())
+}
+
+async fn set_elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let policy: crate::ElevationPolicy = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.set_elevation_policy(&actor, &id, &policy)).await?).into_response())
 }

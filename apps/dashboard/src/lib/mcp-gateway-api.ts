@@ -32,6 +32,14 @@ export interface OwnConnection {
   expires_at: number | null;
   connected_at: number;
   refreshed_at: number | null;
+  /** `ema`: it came through the person's enterprise sign-in (no Connect). Absent from a rolld before it. */
+  via?: "ema" | null;
+}
+
+/** An `oauth` upstream's enterprise-managed authorization: the SSO connection whose sign-ins it takes, and the authorization server pinned then. */
+export interface UpstreamEma {
+  connection: string;
+  issuer: string;
 }
 
 export interface OfferedTool {
@@ -62,9 +70,50 @@ export interface Curation {
    * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
    */
   resource_arg?: string | null;
+  /**
+   * Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument constraints"):
+   * a token's rule `within` a set reaches only calls that meet it. Absent from a rolld that
+   * didn't constrain arguments yet.
+   */
+  constraints?: Constraints;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
+/** One argument's constraint: every field given must hold; `absent` stands alone. */
+export interface ArgumentConstraint {
+  one_of?: (string | number)[];
+  min?: number;
+  max?: number;
+  glob?: string;
+  absent?: boolean;
+}
+
+/** A tool's constraint sets: set name → argument → its constraint. */
+export type Constraints = Record<string, Record<string, ArgumentConstraint>>;
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null, constraints: {} };
+
+/** A constraints field's text as sets: empty is none. `undefined`: not a JSON object (roll checks the rest). */
+export function constraintsField(text: string): Constraints | undefined {
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Constraints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Sets as a constraints field shows them: empty when there are none. */
+export function constraintsText(c: Constraints | undefined): string {
+  return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
+}
+
+/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -106,7 +155,113 @@ export interface UpstreamStats {
   p95_ms: number | null;
   last_error_at: number | null;
   last_error: LastError | null;
+  /** People's enterprise sign-ins that got no token there since the node started, and the last (they got the Connect prompt). Absent from a rolld before it. */
+  ema_refusals?: number;
+  last_ema_refusal?: { at: number; text: string } | null;
+  /** What its hook decided since the node started: calls it refused, calls refused because it failed, answers it redacted; and its last failure, in roll's words. Absent from a rolld before hooks. */
+  hook_denied?: number;
+  hook_failed?: number;
+  hook_redacted?: number;
+  last_hook_failure?: { at: number; text: string } | null;
 }
+
+/**
+ * An upstream's hook (docs/mcp.md, "Hooks"): an https endpoint roll asks before each call is sent
+ * and about its answer, which may only allow, refuse or redact. Its origin alone (a path can hold
+ * a key), never its secret.
+ */
+export interface UpstreamHook {
+  origin: string;
+  set_at: number;
+  set_by: string;
+}
+
+/** Setting a hook answers its signing secret, this once. */
+export interface HookSet {
+  upstream: string;
+  name: string;
+  hook: UpstreamHook;
+  secret: string;
+}
+
+/** Why `url` can't be a hook, before it's sent (rolld checks it again, and refuses private addresses). `null`: it can. */
+export function hookUrlProblem(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    return "A hook is an https URL.";
+  }
+  if (u.protocol !== "https:") return "A hook is an https URL.";
+  if (u.username || u.password) return "A hook's URL holds no credentials: roll signs what it sends.";
+  return null;
+}
+
+/**
+ * An upstream's recording (docs/mcp.md, "Recording an upstream's calls"): on, keeping each call
+ * `retention_days`, since when and by whom. Off is `null`.
+ */
+export interface UpstreamRecording {
+  retention_days: number;
+  set_at: number;
+  set_by: string;
+}
+
+/** One recorded call as a list shows it: never what it sent or answered. */
+export interface RecordedCall {
+  id: string;
+  upstream: string;
+  at: number;
+  expires_at: number;
+  kind: ReviewKind;
+  /** The tool's, prompt's or resource's own name at the upstream. */
+  name: string;
+  method: string;
+  caller: { grant: string | null; person: string | null; operator: boolean };
+  /** `answered`, `tool_error`, or roll's refusal (`hook_denied`, `upstream_unreachable`, …). */
+  outcome: string;
+  status: number;
+  duration_ms: number;
+  /** Its call's row in the audit log, when one was written. */
+  audit: string | null;
+  bytes: number;
+  /** Bytes cut past what a record keeps (256 KiB). */
+  cut_bytes: number;
+}
+
+export interface RecordingList {
+  upstream: string;
+  name: string;
+  recording: UpstreamRecording | null;
+  /** `all`: every caller's (you manage it, or may reveal on it); `own`: your own calls. */
+  whose: "all" | "own";
+  records: RecordedCall[];
+}
+
+/** One record read with its content: a reveal, audited. The answer is the upstream's words, outside roll. */
+export interface RecordedContent extends RecordedCall {
+  outside: true;
+  content: { arguments: unknown; answer: unknown };
+}
+
+export const RETENTION_DEFAULT = 30;
+export const RETENTION_MAX = 365;
+
+/** Why `text` can't be a retention in days, before it's sent (rolld checks it again). `null`: it can. */
+export function retentionProblem(text: string): string | null {
+  const n = Number(text.trim());
+  return text.trim() !== "" && Number.isInteger(n) && n >= 1 && n <= RETENTION_MAX ? null : `Kept 1 to ${RETENTION_MAX} days.`;
+}
+
+/** Who made a recorded call, in a few words. */
+export function recordedCaller(c: RecordedCall["caller"]): string {
+  if (c.operator) return "operator";
+  if (c.person && c.grant) return `${c.person} (${c.grant})`;
+  return c.person ?? c.grant ?? "-";
+}
+
+/** A record's content as text to read: JSON, with what a reader can't see written out. */
+export const recordedText = (v: unknown): string => seen(JSON.stringify(v, null, 2) ?? "null");
 
 export interface Upstream {
   id: string;
@@ -117,7 +272,7 @@ export interface Upstream {
   /** Where a `shared` upstream's credential goes, and the `roll://` reference it reads when it's
    * one (an upstream in a project); never its value. */
   credential: { header: string; scheme: string | null; ref?: string } | null;
-  oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
+  oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null; ema?: UpstreamEma | null } | null;
   protocol: string | null;
   reviewed_at: number | null;
   reviewed_by: string | null;
@@ -134,6 +289,10 @@ export interface Upstream {
   resources?: OfferedItem[];
   /** The workspace project it's at home in (`prj_…`): its members reach it as their roles there allow. `null`: the deployment's. Absent from a rolld before projects. */
   project?: string | null;
+  /** Its hook, or `null`: off. Absent from a rolld before hooks. */
+  hook?: UpstreamHook | null;
+  /** Its calls recorded, or `null`: off. Absent from a rolld before recordings. */
+  recording?: UpstreamRecording | null;
 }
 
 /** A pinned prompt or resource, as the list names it. */
@@ -160,7 +319,24 @@ export interface CuratedItem extends OfferedItem {
 /** A tool's, prompt's or resource's definition as an upstream lists it: text from outside roll, only ever shown as text. */
 export type Definition = Record<string, unknown>;
 
-export interface PinnedTool extends OfferedTool {
+/** What roll's scan of a tool's definition finds (docs/mcp.md, "Scanned before pinning"). */
+export type FindingKind = "hidden_characters" | "instructions" | "shadowing" | "links" | "asks_for_context" | "outsized";
+
+/** One finding: its kind, where in the definition, and the span (escaped by roll; still only ever shown as text). */
+export interface Finding {
+  kind: FindingKind;
+  field: string;
+  span: string;
+}
+
+/** A tool's findings, of what pinning it now would pin. Absent from a rolld before the scan. */
+interface Scanned {
+  findings?: Finding[];
+  /** Their digest, which an acknowledgement names; absent when there are none. */
+  findings_digest?: string;
+}
+
+export interface PinnedTool extends OfferedTool, Scanned {
   /** What its annotations said at its review; `action` is the stricter of this and the curation's. Absent from a rolld that didn't tighten yet. */
   pinned_action?: ToolAction;
   hash: string;
@@ -189,7 +365,7 @@ export interface PinnedItem extends OfferedItem {
 }
 
 /** A tool, prompt or resource the upstream lists that isn't pinned: new, or one that can't be (`reason` says why). */
-export interface UnpinnedTool {
+export interface UnpinnedTool extends Scanned {
   name: string;
   reason: string;
   now?: Definition;
@@ -244,7 +420,7 @@ export const gatewayApi = {
   },
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
-  /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since. */
+  /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since, `unacknowledged` for a tool whose findings weren't acknowledged by their digest, `hidden_characters` for one that can't be pinned. */
   review: (id: string, body: ReviewBody) => call<UpstreamDetail>("POST", `${at(id)}/review`, body),
   /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
   curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
@@ -252,6 +428,20 @@ export const gatewayApi = {
   curateItem: (id: string, kind: ItemKind, name: string, change: Partial<ItemCuration>) => call<CuratedItem>("PUT", `${at(id)}/${kind}s/${encodeURIComponent(name)}/curation`, change),
   /** Sets an upstream's limits: only the ones given change, and `null` clears one. Nothing is asked of the upstream. */
   limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
+  /** Turns an `oauth` upstream's enterprise-managed authorization on through an SSO connection, or off (`null`): the operator's. Off drops every token it made. */
+  setEma: (id: string, connection: string | null) => call<Upstream>("PATCH", at(id), { ema: connection === null ? null : { connection } }),
+  /** Sets its hook (or replaces it, with a new secret): the operator's, or a project admin's in their session, never a token's. The secret is answered this once. */
+  setHook: (id: string, url: string) => call<HookSet>("PUT", `${at(id)}/hook`, { url }),
+  /** Takes its hook off: calls go unhooked from the next one. */
+  removeHook: (id: string) => call<null>("DELETE", `${at(id)}/hook`),
+  /** Records its calls from the next one, kept `days`: the operator's, or a project admin's in their session, never a token's. */
+  setRecording: (id: string, days: number) => call<Upstream>("PUT", `${at(id)}/recording`, { retention_days: days }),
+  /** Records nothing more; what was kept stays until it expires. */
+  stopRecording: (id: string) => call<null>("DELETE", `${at(id)}/recording`),
+  /** Its records, newest first, never their content. */
+  recordings: (id: string) => call<RecordingList>("GET", `${at(id)}/recordings`),
+  /** One record with what it sent and answered: a reveal on the upstream, and audited. */
+  recording: (id: string, rec: string) => call<RecordedContent>("GET", `${at(id)}/recordings/${encodeURIComponent(rec)}`),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -365,19 +555,31 @@ export interface ReviewRow {
   pinnedAction?: ToolAction;
   /** A pinned tool's: the arguments that can be marked as its resource. */
   resourceArgs?: string[];
+  /** A tool's: what roll's scan found in what pinning it now would pin, and their digest. */
+  findings?: Finding[];
+  findingsDigest?: string;
 }
 
 /** A row's key in a review: names are only unique within a kind. */
 export const rowKey = (r: Pick<ReviewRow, "kind" | "name">): string => `${r.kind}:${r.name}`;
 
+const scanned = (t: Scanned): Pick<ReviewRow, "findings" | "findingsDigest"> => (t.findings?.length ? { findings: t.findings, findingsDigest: t.findings_digest } : {});
+
 function pinnedRow(kind: ReviewKind, t: PinnedTool | PinnedItem, curated: Pick<ReviewRow, "action" | "curation" | "listedAs" | "pinnedAction" | "resourceArgs">): ReviewRow {
-  if (t.state === "offered") return { kind, name: t.name, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
+  const found = "findings" in t ? scanned(t) : {};
+  if (t.state === "offered") return { kind, name: t.name, state: "offered", hash: t.hash, pinned: t.pinned, ...curated, ...found };
   const state = t.held ?? "unreachable";
-  return { kind, name: t.name, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
+  return { kind, name: t.name, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated, ...found };
 }
 
 const unpinnedRow = (kind: ReviewKind, t: UnpinnedTool): ReviewRow =>
-  t.reason === "new" && t.now_hash ? { kind, name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { kind, name: t.name, action: null, state: "skipped", reason: t.reason };
+  t.reason === "new" && t.now_hash ? { kind, name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now, ...scanned(t) } : { kind, name: t.name, action: null, state: "skipped", reason: t.reason };
+
+/** A row roll refuses to pin: its definition holds characters a reviewer can't see, so there's nothing to acknowledge. */
+export const refusedRow = (r: ReviewRow): boolean => (r.findings ?? []).some((f) => f.kind === "hidden_characters");
+
+/** A row pinned only with its findings acknowledged: one with findings that changed or is new (one pinned as it is now was read then). */
+export const needsAcknowledgement = (r: ReviewRow): boolean => Boolean(r.findings?.length) && r.state !== "offered" && !refusedRow(r);
 
 /** A review's rows: tools, then prompts, then resources, each pinned ones first. */
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
@@ -393,7 +595,7 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
  * What a curation form changes, as the body the route takes: only the fields that moved, an
  * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -402,6 +604,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
   if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
+  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
   return Object.keys(change).length ? change : null;
 }
 
@@ -430,8 +633,8 @@ export function limitsChange(was: Limits, form: { all: string; each: string }): 
 /** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
 export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
-/** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. */
-export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map(rowKey);
+/** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. One roll refuses to pin again (hidden characters) starts unticked. */
+export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered" && !refusedRow(r)).map(rowKey);
 
 /** Whether pinning `picked` (by `rowKey`) would change what's offered. */
 export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): boolean {
@@ -439,21 +642,29 @@ export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): b
   return pinnedNow.some((r) => r.state !== "offered" || !picked.has(rowKey(r))) || rows.some((r) => r.state === "new" && picked.has(rowKey(r)));
 }
 
-/** What a review pins: each name with the hash it was read with. */
+/** What a review pins: each name with the hash it was read with, and each tool whose findings were acknowledged with their digest. */
 export interface ReviewBody {
   tools: Record<string, string>;
   prompts: Record<string, string>;
   resources: Record<string, string>;
+  acknowledge?: Record<string, string>;
 }
 
 /**
  * The body of a review: each ticked row with the hash it was read with, by kind. Every kind is
- * sent, empty or not: a kind left out would pin none of it.
+ * sent, empty or not: a kind left out would pin none of it. A ticked tool whose findings the
+ * reviewer acknowledged (`acknowledged`, by `rowKey`) is sent with their digest.
  */
-export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>): ReviewBody {
-  const of = (kind: ReviewKind) => Object.fromEntries(rows.filter((r) => r.kind === kind && r.hash && picked.has(rowKey(r))).map((r) => [r.name, r.hash as string]));
-  return { tools: of("tool"), prompts: of("prompt"), resources: of("resource") };
+export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>, acknowledged: ReadonlySet<string> = new Set()): ReviewBody {
+  const ticked = rows.filter((r) => r.hash && picked.has(rowKey(r)));
+  const of = (kind: ReviewKind) => Object.fromEntries(ticked.filter((r) => r.kind === kind).map((r) => [r.name, r.hash as string]));
+  const acks = ticked.filter((r) => needsAcknowledgement(r) && r.findingsDigest && acknowledged.has(rowKey(r))).map((r) => [r.name, r.findingsDigest as string]);
+  return { tools: of("tool"), prompts: of("prompt"), resources: of("resource"), ...(acks.length ? { acknowledge: Object.fromEntries(acks) } : {}) };
 }
+
+/** The ticked rows that can't be pinned yet: findings nobody acknowledged, or characters nobody can see. */
+export const blockedRows = (rows: ReviewRow[], picked: ReadonlySet<string>, acknowledged: ReadonlySet<string>): ReviewRow[] =>
+  rows.filter((r) => r.hash && picked.has(rowKey(r)) && (refusedRow(r) || (needsAcknowledgement(r) && !acknowledged.has(rowKey(r)))));
 
 // Characters a reader can't see, or that reorder what they see: controls, zero-width and
 // bidirectional marks, and Unicode's tag block (text hidden from people and read by models).

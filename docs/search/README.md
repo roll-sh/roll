@@ -151,6 +151,16 @@ roll search inference list app | test app emb "some text" | delete app emb
 
 Answers generated from search hits (chat with citations, RAG) are designed in [rag.md](rag.md).
 
+A team's identity provider can sign services in to a cluster with its own JWTs: a `jwt` realm
+(`PUT _roll/security/realm/{name}`, Elasticsearch's realm settings) and role mappings, at the
+cluster's own address ([sso.md](sso.md); OIDC for Kibana and SAML are its next slices):
+
+```
+roll search request app PUT /_roll/security/realm/idp '{"type":"jwt","order":1,"allowed_issuer":"https://idp.example.com","allowed_audiences":["search"],"pkc_jwkset_path":"https://idp.example.com/jwks.json","claims.groups":"groups","client_authentication.type":"none"}'
+roll search request app PUT /_security/role_mapping/readers '{"enabled":true,"roles":["viewer"],"rules":{"all":[{"field":{"realm.name":"idp"}},{"field":{"groups":"search-readers"}}]}}'
+curl -H "Authorization: Bearer $IDP_TOKEN" https://app.search.example.com/logs-*/_search
+```
+
 A cluster's name is its identity: the Basic auth user, the host label under `--search-domain`,
 `cluster_name` in `GET /`. Names are DNS labels (lowercase letters, digits, `-`) and can't
 change, except by restoring a deleted cluster under another name when its own was taken. Clients authenticate with Basic auth (`<name>:<password>`, or any user at the cluster's
@@ -384,7 +394,7 @@ applications). A web page calls a cluster directly, with no backend of its own i
     rebound to the branch's id or moved to another key doesn't open). The API key APIs print,
     query and audit it as `::es_redacted::`; an update that sends that back, or leaves `derive`
     out, keeps it (`"derive": null` removes it). roll's list says `derivable` and
-    `secret_rotated_at`, never the secret; nothing logs it. `POST …/browser-keys/{key}/rotate`
+    `secret_rotated_at`, never the secret; nothing logs it. `POST …/browser-keys/{key}/rotate` (`admin`, and `reveal` for the answer)
     makes a new one (in its answer only): every key derived under the old one is refused from the
     next request. Each secret has a `generation`, and the cluster stores a new secret only as the
     stored one's next, inside the state update: of two rotations racing, one gets a 409 and its
@@ -975,7 +985,7 @@ origins (browser search), once they're on main.
 | GET | `/v1/search/clusters` | list (a person: their own, and their projects' that their role lets them read: [Who sees a cluster](architecture.md#who-sees-a-cluster)); `?deleted=true`: recently deleted clusters kept for restoring, newest first, with `deleted_at` and `purge_at` (Unix seconds), the name each had and its last figures (`stored_bytes` is still billed) |
 | POST | `/v1/search/clusters` | create `{name, flavor?, parent?, at?, idle_timeout_s?, max_in_flight?, max_body_mb?, destructive_requires_name?, protected?, history_s?, backups?}` (`protected`: only the project's admins and owners change its data; off unless set, and always off for a new branch; `history_s`: its point-in-time window, below; `backups: false`: without the daily snapshot policy a new cluster gets, [Backups](#backups-and-history); a branch gets none); answers with `url`, `username`, `password` (once) and `id` — the shape `search-yaml run --cluster-hook` expects; `owner` is the signed-in person who isn't an admin, and a branch's is its parent's. `X-Roll-Project: prj_…` makes it in that workspace project, as its home and with no owner (`made_by`: who made it, for their caps): the caller's role there decides (an admin or owner), and its members reach it by theirs; without it a person's cluster is their own |
 | GET | `/v1/search/clusters/{id or name}` | settings, `status` (`loaded` with live index count and requests in flight, and live `docs` once every index is open, or `asleep` with `wakes_at`, unix seconds, when a background job is due to wake it), last metered `indices`/`docs`/`stored_bytes` and `own_bytes` (what a branch references that its parent's latest commit points don't; all of `stored_bytes` for a cluster that isn't a branch), `url`, `branches` (each `{id, name, parent_at, created_at}`); a branch's `parent_id`, `parent_name` and `parent_at` (Unix seconds: the parent's state it started from). roll previews compares `parent_at` with `_cat/indices`' `creation.date` (Unix milliseconds) to leave out indices the parent made after the branch, so both fields stay |
-| PATCH | `/v1/search/clusters/{id}` | `flavor`, `idle_timeout_s` (0: always loaded), `max_in_flight`, `max_body_mb`, `destructive_requires_name`, `ip_allowlist` (below), `cors` and `browser_per_minute` (above: browser search), `reindex_whitelist` (`host:port` patterns reindex from remote may read, "Migrating into roll"), `protected` (an admin's, as the whole `PATCH` is; `true` on a branch is a 400: [Who sees a cluster](architecture.md#who-sees-a-cluster)), `history_s` (its point-in-time window in seconds, 0 to `history_max_s`; `null`: the node's default), `expires_at` (only `null`: keep a reset's undo copy); the idle timeout, body limit, `max_in_flight`, allowlist and CORS apply at once (also to a cluster that is waking up); a new flavor or `destructive_requires_name` needs a reload: the cluster is put to sleep now, or as soon as no request runs (always-on clusters included), and keeps its current ones until then |
+| PATCH | `/v1/search/clusters/{id}` | `flavor`, `idle_timeout_s` (0: always loaded), `max_in_flight`, `max_body_mb`, `destructive_requires_name`, `ip_allowlist` (below), `cors` and `browser_per_minute` (above: browser search), `reindex_whitelist` (`host:port` patterns reindex from remote may read, "Migrating into roll"), `protected` (an admin's, as the whole `PATCH` is; `true` on a branch is a 400: [Who sees a cluster](architecture.md#who-sees-a-cluster)), `history_s` (its point-in-time window in seconds, 0 to `history_max_s`; `null`: the node's default), `expires_at` (only `null`: keep a reset's undo copy), `spend_cap_usd` (US dollars a UTC month, `null`: none; "Metering and pricing"); the idle timeout, body limit, `max_in_flight`, allowlist and CORS apply at once (also to a cluster that is waking up); a new flavor or `destructive_requires_name` needs a reload: the cluster is put to sleep now, or as soon as no request runs (always-on clusters included), and keeps its current ones until then |
 | DELETE | `/v1/search/clusters/{id}` | waits for running requests and for a wake in progress (which is locked out and unloaded, never left serving); the cluster leaves the list, its REST endpoint answers as for a missing cluster and its name is free at once, but its storage is kept for `--search-deleted-retention-days` (7) and billed as storage, for `restore` (0 days: removed at once); branches keep working |
 | POST | `/v1/search/clusters/{id}/restore` | a deleted cluster (by its id) back as it was within its window: data, snapshots, settings, owner, password and API keys; under its own name, else 409 and `{"name": "…"}` restores it under another (the new name is its Basic auth user, API key id suffix and host label; the password stays). Scoped like every per-cluster route (owner, admins, the operator); 404 once purged |
 | GET, POST | `/v1/search/clusters/{id}/branches` | list; branch `{name, at?}` (`at`: Unix seconds within the cluster's window, `history_window_s`) |
@@ -986,7 +996,8 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/request` | console: `{method, path, body?}` (a JSON body, sent byte for byte so `_source` keeps its key order, or a string such as NDJSON, sent as is) → `{status, headers, body, took_ms, truncated}`; an answer the cluster streams (`_inference/…/_stream`) is passed through as it comes instead, with its status and `Content-Type: text/event-stream`. Accepts bodies up to the cluster's `max_body_mb` (the request may be up to twice that plus 1 MiB, for JSON escapes) |
 | GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, view, mode, made_by, updated_by, created_at, updated_at}]}` (not the whole view: that's one search's own GET); save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean; `kql` and `dql` only, a 400 with `esql` or `ppl`), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters (no control, bidi or zero-width characters), a query at most 16 KiB, the whole view at most 32 KiB as JSON. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one, with its whole view (`search`); `PUT {name?, search?}` renames it, replaces its view, or both, recording `updated_by`; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
-| GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
+| GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, `request_cpu_seconds`, `inference_cpu_seconds`, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost (roll's AWS cost estimate), `month_usd` (this UTC month so far), and the same workload on Elastic Cloud Hosted, Elastic Cloud Serverless (`null` past its published examples), an Amazon OpenSearch Service domain and OpenSearch Serverless NextGen ("Metering and pricing") |
+| GET | `/v1/search/usage?days=30` | usage summed over the clusters the caller reaches (`total`: requests, request and inference CPU seconds, GiB-hours, GiB-months, stored bytes, `cost_usd`, `month_usd`) and each one's (`clusters`: the per-cluster usage above with `name`, `spend_cap_usd` and `spend_capped_at`) |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
 | GET | `/v1/search/clusters/{id}/audit?from=&to=&event=&actor=&size=` | the cluster's security audit log (below), newest first: `{flavor, retention_days, entries: [{at_ms, event, actor?, entry}], more}`. `from` (inclusive) and `to` (exclusive) are Unix milliseconds; `event` takes names or categories, comma-separated (an Elasticsearch `event.action` such as `put_user` or `cluster.delete` too); `actor` takes who did it through roll, comma-separated (`usr_…`, `tok_…`, `operator`, `roll`), and leaves out entries roll can't attribute; `size` up to 1,000 (100). Never wakes the cluster. A read in roll's permissions, not a reveal: entries hold no secret |
@@ -1208,16 +1219,25 @@ the earliest one, never a reset to nothing. What it decides:
   cluster (`Store::begin_reset`), as a restore does, so a follower of a reset index moves to the
   new history whole (#1475's rebase) and never serves operations of both; nothing needs following
   again. A cluster that has follower indices itself isn't reset to a moment (400: unfollow first):
-  its shards would come back without their follow cursors.
+  its shards would come back without their follow cursors. Nor is one to a moment when an index
+  followed a leader then (unfollowed since): checked on the point-in-time copy.
 - *IP allowlists*: the cluster's list decides the request (a reset isn't management: it moves
   data), and a reset `from` a copy also needs the copy's list to admit the caller (403, a refused
   read in the copy's log) and, when the copy's list differs from the cluster's, admin on the copy,
-  as giving a branch its own list does (#1539).
-- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, and the undo
-  copy's name). What a crash midway leaves (the point-in-time copy, stored as `reset_<id>`, which
-  no cluster can be named; an undo copy's storage made before its row) is removed by the
-  cluster's next reset, or by the purge sweep once the mark is an hour old. An undo copy is
-  removed when the reset failed, unless the reset may still apply (its record is in the store).
+  as giving a branch its own list does (#1539). rolld's own calls are roll's, which no list
+  filters: in process (`search_control::audit::InProcess`, carried across a forward as
+  `INTERNAL_CLIENT`), and for now the operator's token from a loopback peer, which is how roll
+  previews call (over HTTP: their restore points). The operator's token from anywhere else is
+  filtered like any caller.
+- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, in ms, and
+  the undo copy's name). What a crash midway leaves (the point-in-time copy, stored as
+  `reset_<id>_<ms>`, which no cluster can be named; an undo copy's storage made before its row) is
+  removed by the cluster's next reset, by its owner as the cluster loads (a cluster that stays
+  loaded never lets the sweep take its lease), or by the purge sweep once the mark is an hour old.
+  Each takes the cluster's operation (the sweep its lease too) as a reset does, reads the mark
+  again, removes only the copy that mark names (and #1559's `reset_<id>`) and clears the mark only
+  if it's still that one, so it never touches a reset that began since. An undo copy is removed when the reset failed, unless
+  the reset may still apply (its record is in the store).
 - *Alerts* keep running: health alerts read request metrics, which a reset doesn't change. Watches
   and monitors are configuration and stay.
 - *Billing*: the undo copy is a branch, billed as one: its `stored_bytes` in full, segments it
@@ -1235,7 +1255,20 @@ inside it; 0 keeps none. Its owner keeps its history by it (`ClusterSpec::histor
 `set_history_window`, capped at the maximum), and garbage collection reads every cluster's from the
 catalog before each pass. Lowering the node's maximum caps every cluster's window at once. A
 window that grows (a `PATCH`, or the node's default or maximum raised, noticed as a node starts)
-records `history_from`: moments before it less the old window were pruned and stay refused.
+records `history_from` (it only ever moves later): moments before it less the old window were
+pruned and stay refused. Each node records its own settings and says they're still its own every
+purge interval, whatever singletons it holds (`search_node_history`), and every node keeps by the
+largest of the nodes seen in the last half hour, in its checks and in what its store prunes, so in
+a rolling deploy that raises the window a node still on the old flags keeps what the new ones
+promise from its next refresh (the floor allows for that refresh, and a minute of clock skew, on a
+fleet); a node that left drops out. A node starting after an outage compares against the newest
+records, not a node long gone. On this code's first start against a catalog nothing was
+recorded, so every cluster's history starts then. A branch to a moment the store no longer has is
+refused the same way (400), never made empty.
+
+**Raising the window is its own deploy.** Nodes from before this (#1559's) neither record nor
+read the fleet's settings: raise `--search-history` or `--search-history-max` only once every node
+runs this code, or they go on pruning by the old window until they restart.
 
 The maximum is the node's default unless the operator raises it, because a window keeps more than
 the cluster's own objects: an older commit point's WAL ranges point into the node's WAL files,
@@ -1576,8 +1609,9 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
 - **A rule** is `{name?, metric, op, threshold, window, targets}`:
   - `metric`: `p99_ms` or `p95_ms` (latency over the window, milliseconds), `error_rate` (5xx,
     percent of requests), `throttle_rate` (429s, percent of requests), `request_rate` (requests
-    a second), or `month_cost_usd` (this UTC month's cost so far, priced as `…/usage` prices it;
-    no window);
+    a second), `month_cost_usd` (this UTC month's cost so far, priced as `…/usage` prices it;
+    no window), or `spend_cap_pct` (the same as a percentage of the cluster's spend cap, no value
+    without one: "Metering and pricing"; no window);
   - `op`: `>`, `>=`, `<` or `<=`; `window`: whole minutes from `1m` to `24h` (`5m`, `2h`);
   - `targets` (1 to 5): `{type: "webhook", url, secret}` (the secret, 16 to 200 characters, is
     the receiver's too, and is never answered), or `{type: "slack" | "discord", install, channel}`:
@@ -1688,7 +1722,121 @@ Provider tokens of completions and chat answers are metered beside them, not pri
 bills them): `input_tokens` and `output_tokens`, the provider's own figures when its answer carries
 them, else roll's estimate (rag.md, "Metering"), taken each pass like requests, also from clusters
 unloaded in between. Prices are AWS list prices in `crates/search-control/src/pricing.rs`, each
-with its source.
+with its source: roll's own cost, shown as "AWS cost estimate". The price customers pay isn't set
+here.
+
+**Request CPU.** A request is billed by the CPU it took, so a 60-second ES|QL query costs its
+minute of a vCPU and a ping almost nothing (`request_cpu_seconds`, `cost.request_cpu_usd`, at
+`usd_per_vcpu_hour`). The node charges a request's thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) on
+every thread it runs on to its cluster (`search_index::cpu`): each poll of its future from admission
+to its answer being durable (a search's `block_in_place` included), the blocking thread a search
+runs on, the search pool's segment slices, and a refresh's buffer writes. Regions nest without
+counting a nanosecond twice, so a request that calls another cluster in process charges each its
+own share; so does work a request hands to a task of its own and doesn't wait for (a by-query
+run with `wait_for_completion=false`, a snapshot restore, a relevance experiment), the thread
+that deeply nested input continues on, and the blocking thread an OTLP request is decoded on. Not counted: background merges and flushes, scheduled
+jobs (watches, transforms, ILM, connector syncs), the embedding pool (billed as inference), a
+streamed answer's body after the first byte, a script's compile thread, and gzip of a request or an
+answer (bounded by the body limit, `max_body_mb`, and the answer's size). The meter keeps a
+counter per cluster instance (one `Arc<AtomicU64>`) and nothing per request; the cost is two reads
+of the thread clock per poll or pool job. A small flat part per request remains,
+`usd_per_million_requests`, for what the measurement doesn't see (TLS, reading and parsing the
+request, authentication and admission, writing the answer, the front proxy):
+`UNMEASURED_CPU_SECONDS_PER_REQUEST`, 100 µs of a vCPU each (about $0.001 a million). It was
+measured on `search-dev` (release, one keep-alive connection, 10,000 requests a round, 2026-12-01;
+`SIGUSR1` makes it log the requests and the CPU charged to them since the last one): the process's
+CPU less what was charged was 53-75 µs for `GET /` (of 74-87 µs) and 133-151 µs for a `term`
+search on 10,000 documents (of 356-376 µs, 205-228 charged). Requests used to be billed flat at
+$0.005 a million (2,000 small requests a vCPU-second, 500 µs each): a cheap request now costs
+less than that, a heavy one what it used.
+
+What measuring costs: two reads of the thread's CPU clock per region (a poll, a blocking section, a
+pool slice), about 0.22 µs each on this server (a system call: the thread clock has no vDSO path).
+Counted with `perf stat` over 5,000 requests, three alternating rounds before and after (the same
+build settings): `GET /` makes 2 of those calls (one region) and a `term` search 8 (four); user
+instructions per request don't move (70.1k-76.1k before, 70.3k-70.4k after for `GET /`;
+561.6k-566.1k before, 562.9k-564.0k after for the search), and the kernel's grow by about the
+calls (some 13k instructions for the search's eight). That is about 0.45 µs of a ping's 75 µs and
+1.8 µs of a search's 340 µs, about 0.5%. The server's CPU time per request (three rounds of 10,000,
+from `/proc`) read 73-78 µs against 74-87 µs for `GET /` and 318-361 µs against 356-376 µs for the
+search: inside each side's own spread, on a server under other builds' load.
+
+**Usage across clusters.** `GET /v1/search/usage?days=30` (`roll search usage`, the MCP tool
+`search_usage_all`, the Search page's usage panel) sums the clusters the caller reaches (a person's own and their projects' as
+roll-access decides; every cluster for the operator) and lists each one's usage, cost, this month
+so far (`month_usd`) and spend cap. Deleted clusters count for as long as their usage is in the
+window (`deleted_at`; `purged` once their storage is gone): a cluster's usage is never dropped
+when it's deleted or purged, and who it was for is kept (`search_purged`). A scoped token's answer
+has no `total` (the gate narrows `clusters` to what it reaches after the answer is built, so the
+sums would count what it may not see): sum the rows.
+
+**Spend cap** (`crates/search-control/src/spend.rs`; off by default). `PATCH …/{id}
+{"spend_cap_usd": 25}` sets the most a cluster's UTC month may cost (`null` removes it; `roll search
+clusters set app --spend-cap 25`, the Usage tab); each change is a `spend_cap.set` event in roll's
+audit log, with who made it and the cap before and after. The metering pass of the node that owns a
+capped cluster (it's loaded there, or asleep and placed there) compares its month so far with its
+cap after recording the pass's usage: one row of a monthly rollup (`search_usage_months`, kept
+with every interval) and its storage changes, not a month of minutes (in the month the rollup
+started, which older nodes of a rolling upgrade don't write, the month is summed from every
+interval instead). A cluster whose recorded node isn't live any more is judged by the node it's
+placed on. At the cap:
+
+- **Refused** with 429 `es_rejected_execution_exception`, `reason_code: spend_cap`, a reason
+  naming the cap and how to raise it, by the node before the cluster wakes: every request of its
+  clients and of linked clusters, and every request of roll's own that is billable work (anything
+  but a delete or a read on the list of those that run nothing the caller sizes: `GET /`, `_cat`
+  but `_cat/count`, documents by id, indices' metadata, settings, mappings, templates and stats,
+  cluster health, state and settings, nodes, tasks, security reads, snapshots, synonyms, query
+  rulesets, pipelines, lifecycle policies; so a GET that runs a search, executes a script,
+  simulates a pipeline or analyzes text is billable): the console and the per-index routes,
+  migrations and copies
+  (refused before they start; one under way stops at its next write), query suggestions (neither
+  built nor woken for), judgment lists built from clicks.
+- **Exempt**: the control plane's reads on that list (the cluster, its indices, mappings,
+  settings, usage, metrics; one may wake it, billed as memory until it sleeps again), deletes
+  (they only lower what it stores), and managing it (keys and browser keys, roles, users,
+  settings, remotes, repositories), the cap included.
+- **Stopped**: its running tasks (a by-query run or a restore in the background) are cancelled and
+  it unloads, always-on or not, so its own scheduled jobs (watches, transforms, ILM, connector
+  syncs) stop with it; nothing wakes it for its jobs, or loads it as always-on, until the cap lifts.
+- A credential only a loaded cluster could check is checked, while it sleeps, against the
+  cluster's own API keys as the node that unloaded it at the cap kept them (their records with
+  each secret's hash, from the unload until it loads again: keys change only while it's loaded;
+  dropped when it's deleted or handed to another node, and checked only against the same
+  cluster's id, so a name taken again after a delete never meets the old cluster's keys):
+  one of its valid keys gets the 429 with the cap's reason. Anything else (a wrong key, a native
+  user's password, a derived key, a token, or a key on a node of a fleet that didn't unload it)
+  is answered as for a cluster that doesn't exist (401): no cap, id or amount.
+- Storage is kept and keeps accruing: nothing is deleted.
+
+Raising or removing the cap lifts it at once (the `PATCH` compares the new cap with the month so
+far); a new month lifts it at the first pass. A month can pass its cap by what one metering
+interval (60 s) used before the pass saw it, and storage after; reaching and lifting it in a pass
+is logged, not an audit event (no request makes it). A branch of a capped cluster starts with the
+cap and a month of its own, so whoever may branch it can keep working on a copy: the cap is per
+cluster (a person's across their clusters is still to come). The same shape as [Vercel's spend
+management](https://vercel.com/docs/spend-management) with "pause production deployments" (checked
+every few minutes, storage still billed) and [Supabase's spend
+cap](https://supabase.com/docs/guides/platform/cost-control) (usage past it disallowed until the
+next cycle), per cluster and opt-in; alert rules on `spend_cap_pct` (this month's cost as a
+percentage of the cap, "Health alerts") warn at 50, 80 and 100%.
+
+Requests the control plane makes for a cluster's own pages (the Indices tab's `_cat/indices`,
+key management, suggestions) run through the node like a client's, so their CPU and count are on
+the cluster's bill: they're work done for its owner.
+
+**The comparisons** (`Pricing`, each number with its source and the date it was read): Elastic
+Cloud Hosted from $99 a month per 120 GB, which is two zones where roll serves a cluster from one
+owner node; Elastic Cloud Serverless as its own published examples at its On-demand Search Power
+($24 a month for a 2 GB dev project, $190 for 20 GB; its default, Performant, is $27 and $210;
+VCU-hours from $0.09 for search to $0.14 for ingest, with search always provisioned), and no bar
+past 20 GB; an Amazon OpenSearch Service m7g.medium.search domain with gp3 storage; and OpenSearch
+Serverless's NextGen collections, which have no minimum and scale to zero after 10 idle minutes:
+1 OCU for the hours roll had the cluster loaded (roll's own idle unload ends sooner, so this
+favours NextGen), at $0.24 an OCU-hour, plus hot storage at $0.30 a GB-month. AWS's page gives
+both NextGen prices only through its Example 10's arithmetic (608 search OCU-hours for $145.92,
+100 GB-months for $30.00). The older always-on comparison (one OCU around the clock) is gone. The always-on
+alternatives bill the hours the cluster existed.
 
 Background merges aren't metered: neither their CPU nor the memory they reserve is billed (the
 resident size above leaves it out). They are roll's cost. When merges keep up with sustained
@@ -1757,10 +1905,11 @@ Working order (2026-12-02; the product review's gaps, ~/.local/share/roll-review
 on the watchdog's machine, are folded in). Work in review or fixing first:
 - **the reset's follow-ups** (#1642, in round-1 review: the fleet's history window kept by every
   node, read before the config moves);
-- **cost that follows use** (gap 1; #1604, round-1 fixes: a by-query run with
-  `wait_for_completion=false` metered and capped, control-plane writes and jobs stopped at the cap,
-  usage narrowed for scoped tokens, cap changes audited, a deleted cluster's usage kept). The price
-  itself is the user's call;
+- **cost that follows use** (gap 1; #1604, round-1 fixes in, for round 2: background work
+  metered and stopped at the cap, the cap decided by the node for roll's own requests too, strangers
+  told nothing, owner-only judging on a monthly rollup, scoped tokens' totals left out, cap changes
+  audited, a deleted cluster's usage kept). Left after it: the price and any free tier (the user's
+  call), a cap per person across their clusters, background jobs metered as CPU;
 - **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
   from its own key, SMTP credentials sealed and never answered, a total deadline on every send);
 - item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
@@ -1785,20 +1934,26 @@ Then:
     thread);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
-  - `search-dev`'s node budget from the cgroup's `memory.max`;
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
-- item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
 - the review's other gaps, in its order: app search without a designed mapping (8); a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
   logs and audit to the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
-  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
-  LOW-5 (a drop recorded in the index's metadata).
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
+  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
+  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
+  over loopback HTTP; the rule goes once previews call in process with
+  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
+  local, though the operator's token can rewrite the list anyway).
+
+In review (#1664): the node's memory is its cgroup's `memory.max`
+when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
+judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
+word joiners as `·` (item 11).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
@@ -2179,9 +2334,10 @@ deterministic (#396).
    tokens in and out and concurrency per key and per derived key's user; #358's keys still can't
    call `_inference`), `roll search chat`, `search_chat`, and the Playground's "Save as profile".
    Left: chat tokens in the cluster's usage totals (rag.md, "Metering"), the `openai` client in Docker, the
-   retrieval fixture, phase 3 (memory, query rewriting, OpenSearch's processor), and `roll search
-   chat` on a TTY: a visible break instead of the joiner, if a terminal deletes it (iTerm2
-   appears to: rag.md, "Left to the renderer").
+   retrieval fixture, and phase 3 (memory, query rewriting, OpenSearch's processor). `roll search
+   chat` on a TTY shows each word joiner between two non-space characters as `·`
+   (`https:·/·/evil.·com`), so a terminal that deletes U+2060 (iTerm2 appears to: rag.md, "Left
+   to the renderer") can't join a broken URL back into a link; piped, it prints the joiners.
 12. **The first query in a minute** (the guides landed in #604; sample data and a guided first
    query landed (#658): one click loads 1,000 generated products or 2,000 ECS log lines on the
    Overview of a cluster with no indices or from the Indices tab, then three queries run in place
@@ -2239,11 +2395,12 @@ deterministic (#396).
    search application's template and its experiment's variants scored the same way landed in
    #1163. Phase 1 of judgments is in review: lists kept as indices and evaluated by name
    (#1189), lists built from clicks with COEC (#1194), and OpenSearch's Search Relevance
-   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). Then: classify
-   the judgment-list routes by the list's index (`roll-judgments-<name>`) instead of the whole
-   cluster, so a grant limited to some indices can manage its lists; `_from_clicks` then needs read
-   on its body's `index` too, through `OtherIndex`. Left: the `roll_` rule types and
-   dynamic re-ranking.
+   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). The
+   judgment-list routes are classified by the list's index (`roll-judgments-<name>`, the
+   catalogue's `index_named`), not the whole cluster, so a grant limited to some indices manages
+   its lists; the list of lists answers those the grant reaches (`filters_index`), and
+   `_from_clicks` needs read on its body's `index` too, through `OtherIndex`. Left: the `roll_`
+   rule types and dynamic re-ranking.
 16. **Cold start at size**: the 19.8 ms cold start is a 50k-document index from local cache.
    Measured at 1M documents (docs/benchmarks/search.md, "Cold start at size"): a wake from the
    local cache answers its first query in 18-24 ms; a node with an empty disk, reading everything
@@ -2765,9 +2922,11 @@ deterministic (#396).
    (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
    follower keeps what it applied in segments of its own; garbage collection lets go of a
    follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
-   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
-   settings and alias sync, the leader's notification instead of polling, the retention view,
-   `forget_follower`).
+   as built" says what was settled and what waits. Slice 1b (#1607) adds `_ccr/resume_follow`,
+   `_ccr/stats`, the leader's mapping, aliases and parse-time settings reaching the follower, and
+   the leader's owner telling followers when it ships what they read (polling stays the
+   fallback); its "Slice 1b as built" defers `forget_follower` and the retention view to the
+   followers routes. Next: OpenSearch's flavor (slice 3).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the

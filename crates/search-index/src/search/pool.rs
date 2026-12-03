@@ -36,7 +36,8 @@ struct Pool {
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<(Job, Hold)>,
+    /// Jobs with the CPU sink of the request that queued them ([`crate::cpu`]).
+    queue: VecDeque<(Job, Hold, Option<crate::cpu::Sink>)>,
     threads: usize,
     /// Parked workers, most recently idle last: work goes to the top of the stack. A worker
     /// that just finished has a warm cache and a core still awake, while one parked for long
@@ -217,8 +218,10 @@ impl Pool {
     }
 
     fn execute(&'static self, job: Job, hold: Hold) {
+        // The job's CPU is charged to the request that queued it.
+        let sink = crate::cpu::current();
         let mut st = self.state.lock();
-        st.queue.push_back((job, hold));
+        st.queue.push_back((job, hold, sink));
         if let Some((_, t)) = st.idle.pop() {
             drop(st);
             t.unpark();
@@ -236,10 +239,10 @@ impl Pool {
                 let mut st = self.state.lock();
                 st.threads -= 1;
                 if st.threads == 0
-                    && let Some((j, h)) = st.queue.pop_front()
+                    && let Some((j, h, sink)) = st.queue.pop_front()
                 {
                     drop(st);
-                    j();
+                    crate::cpu::charge(sink, j);
                     drop(h);
                 }
             }
@@ -251,12 +254,12 @@ impl Pool {
         let mut st = self.state.lock();
         let mut hold: Hold = None;
         loop {
-            if let Some((job, h)) = st.queue.pop_front() {
+            if let Some((job, h, sink)) = st.queue.pop_front() {
                 drop(st);
                 // The previous job's hold goes once this worker has its next job.
                 drop(hold.take());
                 // A panicking job only drops its result sender; the worker carries on.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cpu::charge(sink, job)));
                 hold = h;
                 st = self.state.lock();
                 continue;
