@@ -9824,19 +9824,3 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
     e.control.shutdown().await.unwrap();
 }
-
-/// TEMP PROBE 1642-r2 P2.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn probe_1642r2_newest_records_bound_a_raise() {
-    let e = env().await;
-    let c = e.post("/v1/search/clusters", json!({"name": "sr"})).await;
-    let id = c["id"].as_str().unwrap().to_string();
-    let day = 86_400i64;
-    let t = search_control::control::now() + 40 * day;
-    e.control.store.fleet_history("gone", 14 * day, 14 * day, t - 30 * day, 0).await.unwrap();
-    e.control.store.fleet_history("n1", day, day, t - 3600, 0).await.unwrap();
-    let n = e.control.store.widen_history("n1", 7 * day, 7 * day, t, 0, 1800).await.unwrap();
-    let row = e.control.store.get(&id).await.unwrap().unwrap();
-    eprintln!("PROBE r2 P2 bounded={n} history_from={:?}", row.history_from);
-    assert_eq!((n >= 1, row.history_from), (true, Some(t - day)));
-}
