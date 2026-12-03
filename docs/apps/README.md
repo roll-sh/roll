@@ -5868,7 +5868,10 @@ builds to a crash: `run.restart_every_h`, 6–168 hours, off unless set (Setting
 restart_every_h`; an environment's own run can set its own). Web services and workers; 400 on a
 cron service, whose runs are fresh each time. An instance is due once it's been running that
 long plus a jitter of up to a tenth of the cadence, the same for its name on every node, so
-instances started together go one after another. Each goes through the restart route's
+instances started together go one after another. Its age is its process's: an instance rolld
+keeps across a restart or a takeover counts from the runtime's start time (Docker's
+`State.StartedAt`, the Fargate task's `startedAt`; from the moment it's kept, logged, when the
+runtime can't say), so a fleet redeployed daily still cycles. Each goes through the restart route's
 replacement above: a fresh one answering first where it can, otherwise (a worker, a one-writer
 volume, `rollout.overlap: false`) stop then start. One instance of an environment at a time: the
 next waits until the last one replaced has drained. Nothing is replaced while a deploy goes live

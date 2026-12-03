@@ -1949,7 +1949,7 @@ impl EnvLive {
     async fn keep_running(&self, tpl: &Template) -> usize {
         let prefix = instance_prefix(&self.service, &self.env, &tpl.deployment);
         let here: Vec<String> = self.insts.lock().iter().map(|i| i.name.clone()).collect();
-        let mut kept = 0;
+        let (mut kept, mut unknown_start) = (0, 0);
         let listed = self.runtime.list(Some(&self.service)).await;
         // Only names that still exist need remembering.
         self.mine.lock().retain(|n| listed.contains(n));
@@ -1967,6 +1967,7 @@ impl EnvLive {
             let mut spec = tpl.spec.clone();
             spec.name = name.clone();
             let found = self.runtime.adopt(&spec, self.log.instance(&name, &tpl.deployment)).await;
+            let started_at = found.and_then(|a| a.started_at);
             let phase = match (tpl.run.kind, found) {
                 (_, None) => None,
                 // Asleep and frozen: kept so, nothing asked of it (a frozen process answers nothing).
@@ -1992,12 +1993,21 @@ impl EnvLive {
             }
             *i.ports.lock() = found;
             *i.phase.lock() = phase;
-            *i.started_at.lock() = Some(now_ms());
+            // Its age goes on from its process's start (`run.restart_every_h`): a fleet
+            // redeployed daily still cycles what it keeps. Unknown, it counts from now.
+            let now = now_ms();
+            if started_at.is_none() {
+                unknown_start += 1;
+            }
+            *i.started_at.lock() = Some(started_at.map_or(now, |t| t.min(now)));
             self.insts.lock().push(i);
             kept += 1;
         }
         if kept > 0 {
             self.log.stream(Stream::System).line(format!("kept {kept} instance{} the previous owner ran", if kept == 1 { "" } else { "s" }));
+        }
+        if unknown_start > 0 {
+            tracing::warn!(service = %self.service, env = %self.env, instances = unknown_start, "apps: the runtime gave no start time for kept instances; their scheduled restarts count from now");
         }
         kept
     }

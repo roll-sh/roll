@@ -1018,10 +1018,13 @@ impl Runtime for Docker {
 
     async fn adopt(&self, spec: &InstanceSpec, log: LogSink) -> Option<super::Adopted> {
         // Running (or frozen), and of the deployment its name says.
-        let fmt = format!("{{{{.State.Running}}}} {{{{.State.Paused}}}} {{{{index .Config.Labels \"{LABEL}.deployment\"}}}}");
+        let fmt = format!("{{{{.State.Running}}}} {{{{.State.Paused}}}} {{{{.State.StartedAt}}}} {{{{index .Config.Labels \"{LABEL}.deployment\"}}}}");
         let out = docker(&["inspect", "-f", &fmt, &spec.name]).await.ok()?;
         let mut f = out.split_whitespace();
-        let (running, paused, deployment) = (f.next()? == "true", f.next()? == "true", f.next().unwrap_or(""));
+        let (running, paused) = (f.next()? == "true", f.next()? == "true");
+        // RFC 3339; never started reads as year 1, which isn't a start time.
+        let started_at = f.next().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp_millis()).filter(|t| *t > 0);
+        let deployment = f.next().unwrap_or("");
         if !running || deployment != spec.deployment {
             return None;
         }
@@ -1038,7 +1041,7 @@ impl Runtime for Docker {
         if !sidecars.is_empty() {
             self.known.lock().sidecars.insert(spec.name.clone(), sidecars);
         }
-        Some(super::Adopted { addr, paused })
+        Some(super::Adopted { addr, paused, started_at })
     }
 
     async fn settle(&self, name: &str) {
