@@ -560,7 +560,7 @@ impl Search<'_, '_, '_> {
         let ri = self.rel_index(full)?;
         let jp = self.rels[ri].paths.iter().chain(&self.rels[ri].param).find(|p| matches!(p.node, JNode::Foreign { .. }));
         let info = self.fdw_rel(full)?;
-        let est = jp.cloned().unwrap_or(JP {
+        let est = jp.map(|p| (**p).clone()).unwrap_or(JP {
             node: JNode::Foreign { info: info.clone(), epq: None },
             rows: info.rows,
             startup: info.startup,
@@ -626,7 +626,7 @@ impl Search<'_, '_, '_> {
     /// (its list is in cost order), a pushed join on either side replaced by that join's
     /// own local path.
     fn local_join_path(&self, ri: usize) -> Option<Rc<JP>> {
-        let mut p = self.rels[ri].paths.iter().find(|p| p.req == 0 && matches!(p.node, JNode::Join { .. }))?.clone();
+        let mut p: JP = (**self.rels[ri].paths.iter().find(|p| p.req == 0 && matches!(p.node, JNode::Join { .. }))?).clone();
         if let JNode::Join { outer, inner, .. } = &mut p.node {
             for side in [outer, inner] {
                 if let JNode::Foreign { epq: Some(e), .. } = &side.node {
