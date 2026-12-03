@@ -245,8 +245,10 @@ pub fn claim(p: &Presented, host_cluster: Option<&str>) -> Option<Claim> {
             Some(Claim { cluster, user: None, api_key_id: key, secret: Some(secret.clone()) })
         }
         Presented::Bearer(token) => {
+            // A JWT (base64url: it may hold `_`) is for the cluster whose address it came to:
+            // its `jwt` realms check it, never as `<cluster>_<secret>`.
             if let Some(c) = host_cluster
-                && !token.contains('_')
+                && (!token.contains('_') || search_es::xpack::security::jwt::looks_like_jwt(token))
             {
                 return Some(Claim { cluster: c.to_string(), user: None, api_key_id: None, secret: Some(token.clone()) });
             }

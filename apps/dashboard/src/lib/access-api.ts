@@ -196,6 +196,33 @@ export interface Grant {
   temporary?: { rule: Rule; until: number; approval?: string }[];
   /** Its requests over the last day (in the list). */
   activity?: { allowed: number; denied: number; asked: number };
+  /** An OAuth connection held because its client changed since its person consented (docs/permissions.md, "When a client changes"). */
+  client_changed?: ClientChange;
+}
+
+/**
+ * How an OAuth connection's client differs from what its person consented to: each field that
+ * changed, with what it was and is now (absent: not said). Public metadata only; a key set is its hash.
+ */
+export interface ClientChange {
+  fields: string[];
+  was: Record<string, unknown>;
+  now: Record<string, unknown>;
+}
+
+/** A held connection's approval (method `CLIENT`): its client and what changed. Approving keeps the connection, denying revokes it; never remembered. */
+export function clientChange(a: { method?: string; args?: unknown }): (ClientChange & { client: string }) | null {
+  if (a.method !== "CLIENT") return null;
+  const args = (a.args ?? {}) as { client?: unknown; changed?: unknown; was?: unknown; now?: unknown };
+  const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  return { client: String(args.client ?? "its client"), fields: Array.isArray(args.changed) ? args.changed.map(String) : [], was: obj(args.was), now: obj(args.now) };
+}
+
+/** A client field's value as a person reads it: lists one per line, nothing said as "not set". */
+export function clientValue(v: unknown): string {
+  if (v === undefined || v === null) return "not set";
+  if (Array.isArray(v)) return v.map(String).join("\n");
+  return typeof v === "string" ? v : JSON.stringify(v);
 }
 
 export interface NewGrant {
@@ -346,7 +373,7 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
 export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow;
 
 /** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
 export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
