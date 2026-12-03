@@ -874,6 +874,14 @@ pub struct Run {
     /// removed. Two minutes at most; a failure is said, never holding the delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teardown: Option<String>,
+    /// Another service of the project (by name) this one goes live after (Heroku's release
+    /// phase across process types): a deploy made for the same push as one of the leader's
+    /// waits at `ready` until the leader's has passed its pre-deploy and gone live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_after: Option<String>,
+    /// How long such a deploy waits for its leader (60–21600 s; 1800 when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_wait_s: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// The zone a cron schedule's fields are in (IANA, `Europe/Budapest`); UTC when unset.
@@ -1726,6 +1734,8 @@ impl Default for Run {
             start: None,
             pre_deploy: None,
             teardown: None,
+            release_after: None,
+            release_wait_s: None,
             schedule: None,
             timezone: None,
             timeout_s: None,
@@ -2149,6 +2159,14 @@ impl Run {
         }
         if self.teardown.as_ref().is_some_and(|c| c.trim().is_empty() || c.len() > 2000 || c.contains('\0')) {
             return bad("teardown is a command of at most 2000 characters");
+        }
+        if let Some(n) = &self.release_after
+            && check_name("release_after", n).is_err()
+        {
+            return bad("release_after is another service's name in the project");
+        }
+        if self.release_wait_s.is_some_and(|s| !(60..=21600).contains(&s)) {
+            return bad("release_wait_s is 60–21600 seconds");
         }
         if let Some(v) = &self.volume {
             if !v.mount.starts_with('/') || v.mount == "/" || v.mount.len() > 200 || v.mount.contains("..") {
@@ -3820,7 +3838,61 @@ pub struct Deployment {
     /// none for a worker, a service with a volume, one not public over HTTP, one never built,
     /// removed, pruned or waiting for its approvals.
     pub url: Option<String>,
+    /// Its leader's release it waits for or waited for (`run.release_after`): a push's deploy
+    /// that waits at `ready` until the leader's deployment went live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
 }
+
+/// A follower's deploy and the leader's deployment it goes live after ([`Run::release_after`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Release {
+    /// The leader's deployment (made for the same push, in the same environment).
+    pub leader: String,
+    pub leader_service: String,
+    /// The leader's name when it began waiting.
+    pub leader_name: String,
+    pub state: ReleaseState,
+    /// When it stops waiting (unix ms): past it, it fails as `held_by_release`.
+    pub until: i64,
+}
+
+/// Where a follower's wait for its leader's release is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseState {
+    /// Built, at `ready`: the leader's deployment hasn't gone live yet.
+    Waiting,
+    /// The leader went live: it's queued to go live itself (with the build it made).
+    Released,
+    /// The leader failed, was canceled or replaced, or never went live in time: it failed.
+    HeldByRelease,
+    /// It was canceled, or something newer went live, while it waited.
+    Ended,
+}
+
+impl ReleaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReleaseState::Waiting => "waiting",
+            ReleaseState::Released => "released",
+            ReleaseState::HeldByRelease => "held_by_release",
+            ReleaseState::Ended => "ended",
+        }
+    }
+
+    pub fn parse(s: &str) -> ReleaseState {
+        match s {
+            "waiting" => ReleaseState::Waiting,
+            "released" => ReleaseState::Released,
+            "held_by_release" => ReleaseState::HeldByRelease,
+            _ => ReleaseState::Ended,
+        }
+    }
+}
+
+/// How long a follower waits for its leader's release when `run.release_wait_s` doesn't say.
+pub const RELEASE_WAIT_S: u32 = 1800;
 
 /// The Git checkout an upload came from (`roll up`'s `X-Roll-Branch` and `X-Roll-Dirty`): its
 /// instances' `ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, beside the deployment's revision.

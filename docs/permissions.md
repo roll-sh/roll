@@ -84,7 +84,7 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
 - It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
   `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
   can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
-  8252: its only redirects, on any port) or a device code, and opens the consent screen with PKCE
+  8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
   (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
   from. The person chooses what it may do there, as for any MCP client; a person's login waits for
   an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
@@ -1112,8 +1112,11 @@ offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supp
 consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
 for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
 CLI" with any redirect, or a device code started under any other client, never gets it. A device
-code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4); its page says
-when it was asked from another network than the browser's. A person's own
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4), and approved
+with `developer` it reveals their unprotected environments without asking, as `gh auth login`'s
+device codes give whatever they ask. Its page says when it was asked from another network than the
+browser's, which signing in over SSH also does, so the page, not the network, is what to read
+before approving. A person's own
 CLI acts within their session, so it reveals without asking only where their role already does
 (docs/members.md, D3). Protected environments, production included, still ask, as do delete and
 deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
@@ -1478,6 +1481,45 @@ database asks once, rather than being refused or asking at every call.
   for longer. What two people approved under a gate is marked so (`gated`): that gate doesn't
   make it ask again. A read-only token's rules for a while that a gate covers just don't apply.
 - Nothing runs when it's approved: the agent waits with `access_wait_approval`, then goes on.
+
+### Time-boxed elevation for people
+
+A person asks for a role on one of their projects, or one environment of it, for a while, with a
+reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)). It's an approval,
+not a second system:
+
+- `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
+  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
+  the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
+  403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
+  past 5 pending or active; the same ask again is the one waiting. Its approval has method
+  `ELEVATE`, grant `session:<usr_…>` (the person, not one session), and waits 24 hours.
+- Its gates: the project's policy (`approvals`, or `protected_approvals` when the environment is
+  protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
+  `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
+  plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
+  nor a token (403). Each approval is counted again when the next one lands: an approver demoted
+  meanwhile stops counting. It can't be remembered (400).
+- Approved, an `elevations` row is written in the same write, and every request after builds the
+  session grant with its rules (the role's product rules in that environment or all of them, never
+  a workspace rule) until `until` (`for` from the approval): read on every request, never cached,
+  lapsing on every node with nothing to revoke. A request only it allowed carries
+  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`). The person's
+  tokens and MCP clients reach it too, within their own rules. A guardrail refuses it as any rule.
+- **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
+  (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
+  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
+  which an elevation never has.
+- `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
+  operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
+  with their session or a token: ending only narrows; anyone who may decide it; a standing admin of
+  the project; the operator). Pending, `DELETE` withdraws it. 409 `ended` once it's over.
+- roll's audit log has `elevation.ask`, `.approve` (each approver), `.deny`, `.start`, `.end` (with
+  why) and `.expire` (a sweep every minute; one whose person left the project is ended there too,
+  though the grant dropped it at once).
 
 ### What a product is told about an approval
 
@@ -2504,6 +2546,7 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
+| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

@@ -190,6 +190,10 @@ export interface Run {
   pre_deploy?: string;
   /** Once before a preview environment is deleted (Heroku's `pr-predestroy`). */
   teardown?: string;
+  /** Another service of the project (its name) this one goes live after: a push's deploy waits at `ready` for the leader's release of the same push. */
+  release_after?: string;
+  /** How long such a deploy waits for its leader (60–21600 s; 1800 when unset). */
+  release_wait_s?: number;
   schedule?: string;
   /** The zone a cron schedule's fields are in (IANA); UTC when unset. */
   timezone?: string;
@@ -1117,8 +1121,21 @@ export interface Deployment {
   vulnerabilities?: ScanSummary;
   /** Who approved putting it live, where its environment asks for approvals (single GET only). */
   approved_by?: string[];
-  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals. */
+  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals or its leader's release. */
   url?: string | null;
+  /** The leader's release it waits or waited for (`run.release_after`). */
+  release?: Release;
+}
+
+/** A follower's deploy and its leader's deployment of the same push. */
+export interface Release {
+  leader: string;
+  leader_service: string;
+  leader_name: string;
+  /** `waiting` at ready; `released` once the leader went live; `held_by_release` when it failed for it; `ended` canceled or passed over. */
+  state: "waiting" | "released" | "held_by_release" | "ended";
+  /** When it stops waiting (unix ms). */
+  until: number;
 }
 
 export interface Slo {
@@ -2390,7 +2407,7 @@ export function deploymentUrl(envUrl: string | null | undefined, deployment: str
 
 export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 
-const STEP_LABEL: Record<string, string> = { build: "Build", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
+const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
 /** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. */
 export function stepDurations(d: Pick<Deployment, "created_at" | "steps">, now = Date.now()): { label: string; ms: number | null }[] {

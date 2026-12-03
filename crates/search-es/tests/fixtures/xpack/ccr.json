@@ -1,5 +1,5 @@
 {
- "description": "cross-cluster replication on one cluster: info, pause_follow and unfollow of an index that isn't a follower or doesn't exist, and what PUT _ccr/follow refuses before it reaches a leader (Elasticsearch 9.5.5 with a trial license, security off; the answers are those recorded in docs/search/cross-cluster-replication.md's reference run, with this suite's index names)",
+ "description": "cross-cluster replication on one cluster: info, pause_follow, resume_follow, stats and unfollow of an index that isn't a follower or doesn't exist, and what PUT _ccr/follow refuses before it reaches a leader (Elasticsearch 9.5.5 with a trial license, security off; the answers are those recorded in docs/search/cross-cluster-replication.md's reference run, with this suite's index names)",
  "steps": [
   {
    "req": "PUT /compat-xpack-ccr-plain",
@@ -282,6 +282,132 @@
      "reason": "no such remote cluster: [nope]"
     },
     "status": 404
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-plain/_ccr/resume_follow",
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "illegal_argument_exception",
+       "reason": "follow index [compat-xpack-ccr-plain] does not have ccr metadata"
+      }
+     ],
+     "type": "illegal_argument_exception",
+     "reason": "follow index [compat-xpack-ccr-plain] does not have ccr metadata"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-missing/_ccr/resume_follow",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "index_not_found_exception",
+       "reason": "no such index [compat-xpack-ccr-missing]",
+       "index_uuid": "_na_",
+       "index": "compat-xpack-ccr-missing"
+      }
+     ],
+     "type": "index_not_found_exception",
+     "reason": "no such index [compat-xpack-ccr-missing]",
+     "index_uuid": "_na_",
+     "index": "compat-xpack-ccr-missing"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-plain/_ccr/resume_follow",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "leader-1"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "x_content_parse_exception",
+       "reason": "[1:2] [cluster:admin/xpack/ccr/resume_follow] unknown field [remote_cluster]"
+      }
+     ],
+     "type": "x_content_parse_exception",
+     "reason": "[1:2] [cluster:admin/xpack/ccr/resume_follow] unknown field [remote_cluster]"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "GET /compat-xpack-ccr-plain/_ccr/stats",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "resource_not_found_exception",
+       "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-plain]"
+      }
+     ],
+     "type": "resource_not_found_exception",
+     "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-plain]"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "GET /compat-xpack-ccr-missing/_ccr/stats",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "resource_not_found_exception",
+       "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-missing]"
+      }
+     ],
+     "type": "resource_not_found_exception",
+     "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-missing]"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "GET /compat-xpack-ccr-*/_ccr/stats",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "resource_not_found_exception",
+       "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-*]"
+      }
+     ],
+     "type": "resource_not_found_exception",
+     "reason": "No shard follow tasks for follower indices [compat-xpack-ccr-*]"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "GET /_ccr/stats",
+   "status": 200,
+   "response": {
+    "auto_follow_stats": {
+     "number_of_failed_follow_indices": 0,
+     "number_of_failed_remote_cluster_state_requests": 0,
+     "number_of_successful_follow_indices": 0,
+     "recent_auto_follow_errors": [],
+     "auto_followed_clusters": []
+    },
+    "follow_stats": {
+     "indices": []
+    }
    }
   },
   {

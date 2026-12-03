@@ -6217,6 +6217,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-edge",
+ "roll-net",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7441,6 +7442,7 @@ dependencies = [
  "roll-secrets",
  "roll-secrets-chain",
  "roll-secrets-ref",
+ "roll-secrets-wrap",
  "roll-workspace",
  "rustls-pemfile",
  "rustyline",
@@ -7611,15 +7613,21 @@ dependencies = [
 name = "roll-mcp"
 version = "0.1.0"
 dependencies = [
+ "apps-build",
+ "apps-control",
  "axum",
  "base64 0.22.1",
  "code-sql",
  "futures",
+ "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
  "reqwest",
  "roll-access",
  "roll-auth",
+ "roll-cluster",
+ "roll-fetch",
+ "roll-mcp-bridge",
  "roll-net",
  "roll-secrets-ref",
  "roll-workspace",
@@ -7631,6 +7639,10 @@ dependencies = [
  "tracing",
  "url",
 ]
+
+[[package]]
+name = "roll-mcp-bridge"
+version = "0.1.0"
 
 [[package]]
 name = "roll-net"
@@ -7681,6 +7693,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-intercept",
+ "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
  "roll-workspace",
@@ -7766,6 +7779,23 @@ name = "roll-secrets-ref"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "roll-secrets-wrap"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "rand 0.8.8",
+ "reqwest",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -7879,6 +7909,7 @@ dependencies = [
  "roll-oidc",
  "roll-previews",
  "roll-secrets",
+ "roll-secrets-wrap",
  "roll-workspace",
  "rsa",
  "rusqlite",

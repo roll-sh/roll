@@ -374,6 +374,16 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
         }
         out.notes.extend(notes);
     }
+    // Fly runs the release command once a deploy, before any group's machines move: the other
+    // groups go live after the web one's (theirs, the same command, isn't run again).
+    let release = f.get("deploy").and_then(|d| d.get("release_command")).is_some();
+    if let Some(leader) = processes.iter().find(|(p, _)| web_procs.contains(p)).map(|(p, _)| format!("{app}-{}", name_of(p))).filter(|_| release && !single) {
+        for (p, _) in processes.iter().filter(|(p, _)| !web_procs.contains(p)) {
+            if let Some(t) = out.apps.get_mut(&format!("{app}-{}", name_of(p))).and_then(Value::as_table_mut) {
+                run_of(t).insert("release_after".into(), Value::String(leader.clone()));
+            }
+        }
+    }
     if let Some(b) = f.get("build").filter(|b| b.get("image").is_none() && (b.get("builder").is_some() || b.get("buildpacks").is_some())) {
         let named: Vec<String> = b.get("builder").into_iter().chain(b.get("buildpacks").and_then(Value::as_array).into_iter().flatten()).filter_map(Value::as_str).map(plain).take(10).collect();
         out.notes.push(format!("{app}: Fly built it with buildpacks ({}): build.builder = \"buildpacks\", with roll's default builder (Heroku's; build.builder_image and build.run_image name others)", named.join(", ")));
@@ -523,6 +533,11 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         }
         if kind == "web" && let Some(r) = &release {
             run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
+        }
+        // The release phase runs once before any process type moves: the others go live after
+        // web's release.
+        if kind != "web" && release.is_some() && procs.iter().any(|(k, _)| k == "web") {
+            run_of(t).insert("release_after".into(), Value::String(heroku_service(base.as_deref(), "web", single)));
         }
         if let Some(q) = v["formation"][kind.as_str()]["quantity"].as_i64().filter(|q| *q >= 1) {
             run_of(t).insert("min_instances".into(), Value::Integer(q));
@@ -761,6 +776,9 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
         if kind == "web" && let Some(r) = &release {
             run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
         }
+        if kind != "web" && web && release.is_some() {
+            run_of(t).insert("release_after".into(), Value::String(heroku_service(app.as_deref(), "web", single)));
+        }
         // An Eco dyno sleeps when idle, as a roll service with no instances kept does.
         let sleeps = matches!(size.to_ascii_lowercase().as_str(), "eco" | "free");
         match *quantity {
@@ -865,9 +883,11 @@ mod tests {
         let run = api.run.as_ref().unwrap();
         assert_eq!((run["volume"]["mount"].as_str(), run["volume"]["size_gb"].as_integer(), run["min_instances"].as_integer()), (Some("/var/data"), Some(5), Some(1)), "{t}");
         assert!(notes.iter().any(|n| n.contains("api: its disk (5 GB at /var/data)") && n.contains("roll apps cp")), "{notes:?}");
-        let (t, notes) = fly_to_toml("app = \"Shop\"\n[env]\nLOG = \"info\"\n[http_service]\ninternal_port = 3000\nmin_machines_running = 1\n[processes]\napp = \"node server.js\"\nworker = \"node worker.js\"\n[[vm]]\nmemory = \"1gb\"\n[mounts]\nsource = \"data\"\ndestination = \"/data\"\ninitial_size = \"10gb\"\nprocesses = [\"app\"]\n[metrics]\nport = 9091\npath = \"/metrics\"\n").unwrap();
+        let (t, notes) = fly_to_toml("app = \"Shop\"\n[env]\nLOG = \"info\"\n[http_service]\ninternal_port = 3000\nmin_machines_running = 1\n[processes]\napp = \"node server.js\"\nworker = \"node worker.js\"\n[[vm]]\nmemory = \"1gb\"\n[mounts]\nsource = \"data\"\ndestination = \"/data\"\ninitial_size = \"10gb\"\nprocesses = [\"app\"]\n[metrics]\nport = 9091\npath = \"/metrics\"\n[deploy]\nrelease_command = \"bin/migrate\"\n").unwrap();
         let f = crate::project::parse_project(&t).unwrap();
         assert_eq!((f.apps["shop-app"].port, f.apps["shop-worker"].kind.as_deref()), (Some(3000), Some("worker")), "{t}");
+        // The release command runs once a deploy: the worker goes live after the web group's.
+        assert_eq!(f.apps["shop-worker"].run.as_ref().and_then(|r| r.get("release_after")).and_then(|v| v.as_str()), Some("shop-app"), "{t}");
         assert!(t.contains("memory_mb = 1024") && t.contains("port = 9091"), "its [metrics] is scraped: {t}");
         // Its mount is the process's volume, of its initial size; the other process has none.
         let run = f.apps["shop-app"].run.as_ref().unwrap();
@@ -879,6 +899,8 @@ mod tests {
         let f = crate::project::parse_project(&t).unwrap();
         assert_eq!((f.apps["blog-web"].links.clone(), f.apps["blog-worker"].start.as_deref()), (vec!["db".to_string()], Some("bundle exec sidekiq")), "{t}");
         assert!(t.contains("pre_deploy = \"rails db:migrate\"") && t.contains("ask = ") && notes.iter().any(|n| n.contains("papertrail")), "{t} {notes:?}");
+        // The release phase runs once, before any process type moves: the worker after web's.
+        assert_eq!(f.apps["blog-worker"].run.as_ref().and_then(|r| r.get("release_after")).and_then(|v| v.as_str()), Some("blog-web"), "{t}");
         // A Procfile alone: a service per process, named by it, the release phase the web one's.
         let (t, notes) = procfile_to_toml("# a comment\nweb: gunicorn app:app\nworker: celery -A app worker\nclock: python clock.py\nrelease: python manage.py migrate\n").unwrap();
         let f = crate::project::parse_project(&t).unwrap();

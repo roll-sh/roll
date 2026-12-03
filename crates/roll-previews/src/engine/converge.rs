@@ -246,6 +246,9 @@ impl Engine {
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
                 }
+                if res.mode == Mode::Subset && !from_base {
+                    b.settle(&res.parent, &made.r#ref).await.map_err(|e| anyhow::anyhow!("settling {key}'s subset: {e:#}"))?;
+                }
                 self.keep_base(&r.id, &b, &res, &made.r#ref, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Ready)?;
             }
