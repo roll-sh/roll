@@ -1,8 +1,7 @@
-import { ChevronRight, FileText, GitBranch, Image, LoaderCircle, Plus, Terminal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Check, ChevronRight, LoaderCircle, Plus } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
-import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
-import { STARTERS, starterFiles } from "@/lib/starters";
+import { codeApi, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, KIND_LABEL, resourceKey, suggestName, type ResourceView } from "@/lib/workspace-resources";
 import { PlaceError, refreshInventory, useWorkspace, workspace } from "@/lib/workspace-store";
@@ -13,20 +12,17 @@ import { KindTile } from "../workspace/kind";
 import { FolderDeploy } from "./folder-deploy";
 import { TemplateList } from "./deploy-repo";
 import { useInstallLine } from "@/lib/install-line";
-import { Connecting, enterSubmits } from "../ui";
+import { enterSubmits } from "../ui";
+import { Back, GIT_URL, SourcePicker, StarterPane, type Way } from "./new-service-source";
 
-type From = "repo" | "image" | "upload" | "file";
+/** What a service deploys from, once picked: a roll code repo, any Git URL, or an image. */
+type From = "repo" | "git" | "image";
+/** Where the sheet is: picking the source, one of the ways that make their own service, or checking what was picked. */
+type View = "pick" | "set" | Exclude<Way, "image">;
 
 /** Databases New service can make with the service (a template without a template). */
 type Store = "postgres" | "redis";
 const STORES: Store[] = ["postgres", "redis"];
-
-const FROM: { value: From; label: string; Icon: typeof GitBranch }[] = [
-  { value: "repo", label: "Repository", Icon: GitBranch },
-  { value: "image", label: "Image", Icon: Image },
-  { value: "upload", label: "roll up", Icon: Terminal },
-  { value: "file", label: "File", Icon: FileText },
-];
 
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle focus:border-accent/60";
 
@@ -45,30 +41,37 @@ export function nameFrom(s: string) {
 }
 
 /**
- * New service, in the canvas's sheet: a roll code repo (with the build plan rolld detects shown
- * before anything is made, so the build is never magic), a public image, or `roll up` from a
- * machine. A repo or an image deploys to production as soon as the service is made.
+ * New service, in the canvas's sheet, in two steps (Railway's and Vercel's import). First where
+ * the code is: one searched list of repositories, a pasted Git URL or image, a folder, a starter,
+ * a template. Then what roll read from it (the build plan rolld detects, shown before anything is
+ * made, so the build is never magic), its name and its databases; everything roll has a default
+ * for (type, port, health check, root, variables) is folded away under one line that says what
+ * the default is. A repo or an image deploys to production as soon as the service is made.
  */
 export function NewServiceSheet({
   project,
   spot,
+  preset,
   onClose,
   onCreated,
   onImported,
 }: {
   project: WorkspaceProject;
   spot: { x: number; y: number };
+  /** Asked for from a card: a repository to deploy (the source step is done), or resources (`kind:ref`) it starts linked to. */
+  preset?: { repo?: string; links?: string[] };
   onClose: () => void;
   onCreated: (s: Service) => void;
   /** A file's services made (already on the canvas). */
   onImported: (made: Service[]) => void;
 }) {
+  const [view, setView] = useState<View>(preset?.repo ? "set" : "pick");
   const [from, setFrom] = useState<From>("repo");
   const install = useInstallLine();
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [reposError, setReposError] = useState<string | null>(null);
-  const [repo, setRepo] = useState("");
-  // Any public Git URL instead (GitHub, GitLab…): no app to install, no mirror.
+  const [repo, setRepo] = useState(preset?.repo ?? "");
+  // Any Git URL instead (GitHub, GitLab…): no app to install, no mirror.
   const [gitUrl, setGitUrl] = useState("");
   const [gitBranch, setGitBranch] = useState("");
   // A roll code repo's branch to follow (Vercel's, Render's import): its default when empty.
@@ -102,13 +105,24 @@ export function NewServiceSheet({
   }, [kind]);
   const [schedule, setSchedule] = useState("");
   const [env, setEnv] = useState("");
+  // What's folded away: its settings, its variables, a private source's login.
+  const [open, setOpen] = useState<Set<"settings" | "variables" | "login">>(new Set());
+  const fold = (k: "settings" | "variables" | "login", to?: boolean) =>
+    setOpen((o) => {
+      const n = new Set(o);
+      if (to ?? !n.has(k)) n.add(k);
+      else n.delete(k);
+      return n;
+    });
   // The project's databases and storage, linked before the first deploy (their variables are in it).
   const ws = useWorkspace();
   const linkable = useMemo(
     () => project.resources.filter((r) => LINKABLE[r.kind]).map((r) => ws.inventory.get(resourceKey(r))).filter((v): v is ResourceView => !!v && v.state !== "missing"),
     [project.resources, ws.inventory],
   );
-  const [links, setLinks] = useState<Set<string>>(new Set());
+  const [links, setLinks] = useState<Set<string>>(() => new Set(preset?.links));
+  // Asked for from a database's card: said before the code is picked.
+  const starts = (preset?.links ?? []).map((k) => ws.inventory.get(k)?.name).filter(Boolean).join(", ");
   // New databases, made just before the service; those already made (a retry links them).
   const [make, setMake] = useState<Set<Store>>(new Set());
   const [made, setMade] = useState<{ kind: Store; ref: string }[]>([]);
@@ -127,29 +141,56 @@ export function NewServiceSheet({
   useEffect(() => {
     codeApi.repos().then(
       (l) => {
-        const sorted = [...l].sort((a, b) => Number(inProject.has(b.full_name)) - Number(inProject.has(a.full_name)) || a.full_name.localeCompare(b.full_name));
-        setRepos(sorted);
-        setRepo((r) => r || sorted[0]?.full_name || "");
+        setRepos([...l].sort((a, b) => Number(inProject.has(b.full_name)) - Number(inProject.has(a.full_name)) || a.full_name.localeCompare(b.full_name)));
+        setReposError(null);
       },
       (e) => setReposError(message(e)),
     );
   }, [inProject, reload]);
 
+  /** A source picked: what the last one left (its login above all: it's another host's) doesn't follow. */
+  const choose = (next: { from: From; repo?: string; git?: string; image?: string }) => {
+    // The one it was, picked again (back, then forward): what was filled in is still there.
+    if (next.from === from && (next.repo ?? "") === repo && (next.git ?? "") === gitUrl.trim() && (next.image ?? "") === image.trim() && source) return setView("set");
+    setFrom(next.from);
+    setRepo(next.repo ?? "");
+    setGitUrl(next.git ?? "");
+    setImage(next.image ?? "");
+    setGitBranch("");
+    setRepoBranch("");
+    setRegUser("");
+    setRegPassword("");
+    setNamed(false);
+    setEnv("");
+    setRoot("");
+    setPickedRoots([]);
+    setTouched(false);
+    setLinks(new Set(preset?.links));
+    setMake(new Set());
+    setError(null);
+    setOpen(new Set());
+    setView("set");
+  };
+
+  const code = from !== "image";
+  const git = from === "git" ? gitUrl.trim() : "";
+  // What the plan and the folders are read from.
+  const target = from === "git" ? git : from === "repo" ? repo : "";
+  const gitOk = from !== "git" || GIT_URL.test(git);
+
   // The name follows the source until it's typed.
   useEffect(() => {
     if (named) return;
-    const base = from === "repo" ? nameFrom(gitUrl.trim() ? gitUrl.trim().replace(/\.git$/, "") : repo) : from === "image" ? nameFrom(image) : "";
-    setName(base);
-  }, [from, repo, gitUrl, image, named]);
+    setName(nameFrom(from === "git" ? git.replace(/\.git$/, "") : from === "repo" ? repo : image));
+  }, [from, repo, git, image, named]);
 
   // rolld's plan for the repo (or the Git URL, at its branch) and root, looked up when they settle.
-  const git = gitUrl.trim();
   // A private repository's login, for the plan and the roots as for the service.
   const gitLogin = git && regUser.trim() && regPassword ? { git_login: { username: regUser.trim(), password: regPassword } } : {};
   const loginKey = "git_login" in gitLogin ? `${regUser.trim()}:${loginRev}` : "";
-  const planKey = `${git || repo}\n${gitBranch.trim()}\n${root.trim()}\n${loginKey}`;
+  const planKey = `${target}\n${gitBranch.trim()}\n${root.trim()}\n${loginKey}`;
   useEffect(() => {
-    if (from !== "repo" || (!git && !repo) || (git && !/^https:\/\/[^/@\s]+\/\S+$/.test(git))) return;
+    if (!target || !gitOk) return;
     let live = true;
     const at = root.trim() ? { root: root.trim() } : {};
     const t = setTimeout(() => {
@@ -164,10 +205,10 @@ export function NewServiceSheet({
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the login is in planKey
-  }, [from, repo, git, gitBranch, root, planKey]);
-  const rootsKey = `${git || repo}\n${gitBranch.trim()}\n${loginKey}`;
+  }, [target, gitOk, gitBranch, root, planKey]);
+  const rootsKey = `${target}\n${gitBranch.trim()}\n${loginKey}`;
   useEffect(() => {
-    if (from !== "repo" || (!git && !repo) || (git && !/^https:\/\/[^/@\s]+\/\S+$/.test(git)) || roots?.key === rootsKey) return;
+    if (!target || !gitOk || roots?.key === rootsKey) return;
     let live = true;
     const t = setTimeout(() => {
       appsApi.roots(git ? { git, ...(gitBranch.trim() ? { branch: gitBranch.trim() } : {}), ...gitLogin } : { repo }).then(
@@ -180,22 +221,26 @@ export function NewServiceSheet({
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the login is in rootsKey
-  }, [from, repo, git, gitBranch, rootsKey, roots?.key]);
+  }, [target, gitOk, gitBranch, rootsKey, roots?.key]);
+  const read = code && plan?.key === planKey ? plan : null;
 
   // What the code uses, ticked until the user picks: the project's one database of that kind,
   // else a new one (with two or more, they choose).
-  const uses = from === "repo" && plan?.key === planKey ? plan.plan?.uses : undefined;
+  const uses = read?.plan?.uses;
   useEffect(() => {
     if (touched || !uses) return;
-    const link = new Set<string>();
+    // What it was asked for with stays linked, and stands for its kind.
+    const link = new Set<string>(preset?.links);
     const fresh = new Set<Store>();
     for (const k of uses) {
+      if ([...link].some((l) => l.startsWith(`${k}:`))) continue;
       const have = linkable.filter((v) => v.kind === k);
       if (have.length === 1) link.add(resourceKey(have[0]!));
       else if (have.length === 0 && ws.kinds.has(k)) fresh.add(k);
     }
     setLinks(link);
     setMake(fresh);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the preset is the sheet's own (it's keyed by it)
   }, [uses, touched, linkable, ws.kinds]);
   const toggle = <T,>(set: (f: (s: Set<T>) => Set<T>) => void, v: T) => {
     setTouched(true);
@@ -209,23 +254,13 @@ export function NewServiceSheet({
 
   const rootPart = root.trim() ? { root: root.trim() } : {};
   const source: Source | null =
-    from === "repo"
-      ? gitUrl.trim()
-        ? { kind: "git", url: gitUrl.trim(), ...rootPart }
-        : repo
-          ? { kind: "repo", repo, ...rootPart }
-          : null
-      : from === "image"
-        ? image.trim()
-          ? { kind: "image", image: image.trim() }
-          : null
-        : null;
-  const gitOk = !gitUrl.trim() || /^https:\/\/[^/@\s]+\/\S+$/.test(gitUrl.trim());
+    from === "git" ? (git ? { kind: "git", url: git, ...rootPart } : null) : from === "repo" ? (repo ? { kind: "repo", repo, ...rootPart } : null) : image.trim() ? { kind: "image", image: image.trim() } : null;
   const portN = port.trim() ? Number(port) : undefined;
   const portOk = portN === undefined || (Number.isInteger(portN) && portN > 0 && portN < 65536);
   const parsed = useMemo(() => parseEnv(env), [env]);
+  const set = Object.keys(parsed.vars).length;
   // What its `.env.example` names that isn't set yet (a database it links sets its own URL).
-  const expects = from === "repo" && plan?.key === planKey ? (plan.plan?.variables ?? []) : [];
+  const expects = read?.plan?.variables ?? [];
   // By what's linked or made: a Redis link sets no DATABASE_URL.
   const linkedKinds = new Set<string>([...make, ...[...links].map((k) => k.split(":")[0]!)]);
   const linkedUrls = new Set([...(linkedKinds.has("postgres") ? ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE"] : []), ...(linkedKinds.has("redis") ? ["REDIS_URL"] : [])]);
@@ -235,20 +270,21 @@ export function NewServiceSheet({
   const healthOk = !health.trim() || health.trim().startsWith("/");
   // What the framework suggests (`fly launch`'s release command): its migrations before each
   // deploy, offered ticked; its health route, as the health check's default.
-  const suggest = from === "repo" && plan?.key === planKey ? plan.plan?.suggest : undefined;
+  const suggest = read?.plan?.suggest;
   const healthPath = health.trim() || suggest?.health_path || "";
   const ready = !!source && gitOk && SERVICE_NAME.test(name) && portOk && healthOk && scheduleOk && parsed.errors.length === 0 && !busy;
+  const many = pickedRoots.length > 1;
 
   const create = async () => {
     if (!source) return;
     setBusy(true);
     setError(null);
     try {
-      const variables = Object.keys(parsed.vars).length ? { variables: parsed.vars } : {};
+      const variables = set ? { variables: parsed.vars } : {};
       const web = { ...(portN ? { port: portN } : {}), ...(healthPath ? { health_path: healthPath } : {}), ...(suggest?.pre_deploy && migrate ? { pre_deploy: suggest.pre_deploy } : {}) };
       const run = kind === "web" ? (Object.keys(web).length ? web : undefined) : kind === "cron" ? { type: kind, schedule: schedule.trim() } : { type: kind };
       const login = regUser.trim() && regPassword ? { username: regUser.trim(), password: regPassword } : null;
-      const registry = from === "image" && login ? { registry: login } : from === "repo" && gitUrl.trim() && login ? { git_login: login } : {};
+      const registry = from === "image" && login ? { registry: login } : from === "git" && login ? { git_login: login } : {};
       // The new databases first, each placed beside the service, so their variables are in the
       // first deploy. One made before a failure stays in the project, and a retry links it.
       const fresh = [...made];
@@ -283,7 +319,7 @@ export function NewServiceSheet({
       const branch = picked ? { branch: picked } : {};
       const common = { project: project.id, ...branch, ...variables, ...registry, ...(chosen.length ? { links: chosen } : {}) };
       // Several folders: a service each, side by side, each watching its own folder.
-      if (pickedRoots.length > 1 && (source.kind === "repo" || source.kind === "git")) {
+      if (many && (source.kind === "repo" || source.kind === "git")) {
         // What was typed only: the plan (its port, its framework's migrations and health route)
         // is the first folder's, and another folder's framework may be another.
         const typed = { ...(portN ? { port: portN } : {}), ...(health.trim() ? { health_path: health.trim() } : {}) };
@@ -320,324 +356,372 @@ export function NewServiceSheet({
     }
   };
 
+  const folders = roots?.key === rootsKey ? roots.list : [];
+  const inFolders = pickedRoots.length ? pickedRoots : root ? [root] : [];
+  const detectedPort = read?.plan?.port;
+  const settings = [
+    kind === "web" ? "Web" : kind === "worker" ? "Worker" : "Cron",
+    ...(kind === "web" ? [`port ${port || (from === "image" ? "the image's" : (detectedPort ?? 8080))}`, healthPath ? `checks ${healthPath}` : "no health path"] : []),
+    ...(kind === "cron" ? [schedule.trim() || "no schedule yet"] : []),
+    ...(root.trim() && !many ? [root.trim()] : []),
+  ].join(" · ");
+
   return (
-    // Enter in one of its fields deploys, as the button does once everything is filled in.
-    <div className="contents" onKeyDown={enterSubmits(ready && from !== "upload" && from !== "file", () => void create())}>
-      <Head tile={<KindTile kind="service" size={30} />} title="New service" sub="Your code, scales to zero" onClose={onClose} />
-      <div className="flex gap-1 border-b border-line px-3 pb-2" role="radiogroup" aria-label="Source">
-        {FROM.map(({ value, label, Icon }) => (
-          <button
-            key={value}
-            role="radio"
-            aria-checked={from === value}
-            onClick={() => setFrom(value)}
-            className={`flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md text-[12px] transition-colors ${
-              from === value ? "bg-fg/[0.07] text-fg" : "text-muted hover:bg-fg/[0.04] hover:text-fg"
-            }`}
-          >
-            <Icon className="size-3.5" />
-            {label}
-          </button>
-        ))}
-      </div>
-      <div key={from} className="rise flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
-        {from === "repo" && (
+    // Enter in one of the review's fields deploys, as the button does once everything is filled in.
+    <div className="contents" onKeyDown={view === "set" ? enterSubmits(ready, () => void create()) : undefined}>
+      <Head
+        tile={<KindTile kind="service" size={30} />}
+        title="New service"
+        sub={view === "pick" ? (starts ? `Where is the code? It starts linked to ${starts}.` : "Where is the code?") : view === "set" ? "Check it over, then deploy" : "Your code, scales to zero"}
+        onClose={onClose}
+      />
+      <div className="flex min-h-0 flex-1 flex-col border-t border-line">
+        {view === "pick" && (
+          <SourcePicker
+            repos={repos}
+            error={reposError}
+            inProject={inProject}
+            onRepo={(full) => choose({ from: "repo", repo: full })}
+            onGit={(url) => choose({ from: "git", git: url })}
+            onImage={(ref) => choose({ from: "image", image: ref })}
+            onWay={(way) => (way === "image" ? choose({ from: "image" }) : setView(way))}
+            onImported={() => setReload((n) => n + 1)}
+          />
+        )}
+        {view === "starter" && (
           <>
-            <Label>Repository</Label>
-            {reposError ? (
-              <p className="text-[11.5px] text-danger">roll code didn't answer: {reposError}</p>
-            ) : repos === null ? (
-              <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading repositories…" /></div>
-            ) : repos.length === 0 ? (
-              <p className="text-[11.5px] leading-relaxed text-muted">There are no repositories in roll code yet: push one, or bring one from GitHub below.</p>
-            ) : (
-              <select value={repo} onChange={(e) => setRepo(e.target.value)} className={field}>
-                {repos.map((r) => (
-                  <option key={r.id} value={r.full_name}>
-                    {r.full_name}
-                    {inProject.has(r.full_name) ? " · in this project" : ""}
-                  </option>
-                ))}
-              </select>
-            )}
-            {repo && !gitUrl.trim() && (
-              <>
-                <Label>
-                  Branch <span className="font-normal">optional; production follows it</span>
-                </Label>
-                <input value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="its default branch" aria-label="Repository branch" className={field} spellCheck={false} />
-              </>
-            )}
-            <FromGithub
+            <Back title="Start from a starter" onBack={() => setView("pick")} />
+            <StarterPane
               onPicked={(full) => {
                 setReload((n) => n + 1);
-                setRepo(full);
+                choose({ from: "repo", repo: full });
               }}
             />
-            <FromStarter
-              onPicked={(full) => {
-                setReload((n) => n + 1);
-                setRepo(full);
-              }}
-            />
-            <Label>
-              Or a Git URL <span className="font-normal">no app to install</span>
-            </Label>
-            <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={field} spellCheck={false} aria-invalid={!gitOk} />
-            {gitUrl.trim() && (
-              <>
-                {!gitOk && <p className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
-                <Label>
-                  Branch <span className="font-normal">optional</span>
-                </Label>
-                <input value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="its default branch" className={field} spellCheck={false} />
-                <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each new commit on it deploys (checked every 5 minutes, or at once with its push webhook).</p>
-                <Label>
-                  Private repository login <span className="font-normal">optional</span>
-                </Label>
-                <div className="flex gap-2">
-                  <input value={regUser} onChange={(e) => setRegUser(e.target.value)} placeholder="username" aria-label="Git username" className={field} spellCheck={false} autoComplete="off" />
-                  <input
-                    value={regPassword}
-                    onChange={(e) => {
-                      setRegPassword(e.target.value);
-                      setLoginRev((r) => r + 1);
-                    }}
-                    placeholder="token or app password"
-                    aria-label="Git token"
-                    type="password"
-                    className={field}
-                    autoComplete="new-password"
-                  />
-                </div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">A deploy token, app password or access token: sealed, sent only to this repository's host, never shown again.</p>
-              </>
-            )}
-            <Label>
-              Root directory <span className="font-normal">optional</span>
-            </Label>
-            <input
-              value={root}
-              onChange={(e) => {
-                setRoot(e.target.value);
-                setPickedRoots([]);
-              }}
-              placeholder="apps/web"
-              className={field}
-              spellCheck={false}
-            />
-            {roots?.key === rootsKey && roots.list.length > 0 && (
-              <div className="mt-1.5 flex flex-wrap gap-1" aria-label="Folders that build">
-                {roots.list.map((c) => (
-                  <button
-                    key={c.root}
-                    type="button"
-                    onClick={() => {
-                      const was = pickedRoots.length ? pickedRoots : root ? [root] : [];
-                      const next = was.includes(c.root) ? was.filter((r) => r !== c.root) : [...was, c.root];
-                      setPickedRoots(next);
-                      setRoot(next[0] ?? "");
-                    }}
-                    aria-pressed={(pickedRoots.length ? pickedRoots : [root]).includes(c.root)}
-                    className={`h-6 rounded-md border px-1.5 font-mono text-[11px] transition-colors ${(pickedRoots.length ? pickedRoots : [root]).includes(c.root) ? "border-accent/60 text-fg" : "border-line-2 text-muted hover:text-fg"}`}
-                    title={`${c.framework ?? c.provider} builds there`}
-                  >
-                    {c.root}
-                  </button>
-                ))}
-              </div>
-            )}
-            {pickedRoots.length > 1 && (
-              <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
-                {pickedRoots.length} services, one per folder: each named after its folder and deployed only by changes in it (Settings → Watch paths adds a shared one).
+          </>
+        )}
+        {view === "folder" && (
+          <>
+            <Back title="A folder from this computer" onBack={() => setView("pick")} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+              <FolderDeploy env="production" make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })} onDeployed={(_, s) => s && onCreated(s)} />
+              <Label>Or from the app&apos;s directory, in a terminal</Label>
+              <CopyField shown={`roll up --project ${shellQuote(project.name)}`} value={`roll up --project ${shellQuote(project.name)}`} />
+              <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
+                Makes a service named after the directory in {project.name}, uploads the tree and follows the build. Its card shows up here; run it again to deploy what changed.
               </p>
-            )}
+              <Label>No CLI yet? Install it, then sign it in</Label>
+              <CopyField shown={install} value={`${install}\nroll login`} />
+            </div>
           </>
         )}
-        {from === "image" && (
+        {view === "file" && (
           <>
-            <Label>Image</Label>
-            <input value={image} onChange={(e) => setImage(e.target.value)} placeholder="docker.io/library/nginx:1.27" className={field} spellCheck={false} autoFocus />
-            <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each deploy pins its digest, so a moving tag never changes what's running.</p>
-            <Label>Private registry login (optional)</Label>
-            <div className="flex gap-2">
-              <input value={regUser} onChange={(e) => setRegUser(e.target.value)} placeholder="username" className={field} spellCheck={false} autoComplete="off" />
-              <input value={regPassword} onChange={(e) => setRegPassword(e.target.value)} placeholder="password or token" type="password" className={field} autoComplete="new-password" />
+            <Back title="A template or a file" onBack={() => setView("pick")} />
+            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+              <Label>A template</Label>
+              <TemplateList project={project.id} className="grid grid-cols-2 gap-1.5" />
+              <ImportPane project={project} spot={spot} onDone={onImported} />
             </div>
-            <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Sealed, sent only to the image's own registry, never shown again.</p>
           </>
         )}
-        {from === "file" ? (
+        {view === "set" && (
           <>
-            <Label>A template</Label>
-            <TemplateList project={project.id} className="grid grid-cols-2 gap-1.5" />
-            <ImportPane project={project} spot={spot} onDone={onImported} />
-          </>
-        ) : from === "upload" ? (
-          <>
-            <Label>A folder, from here</Label>
-            <FolderDeploy
-              env="production"
-              make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })}
-              onDeployed={(_, s) => s && onCreated(s)}
-            />
-            <Label>From the app's directory</Label>
-            <CopyField shown={`roll up --project ${shellQuote(project.name)}`} value={`roll up --project ${shellQuote(project.name)}`} />
-            <p className="mt-2 text-[11.5px] text-subtle">No CLI yet? Install it, then sign it in:</p>
-            <CopyField shown={install} value={`${install}\nroll login`} />
-            <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
-              Makes a service named after the directory in {project.name}, uploads the tree and follows the build. Its card shows up here; run it again to deploy what changed.
-            </p>
-          </>
-        ) : (
-          <>
-            <Label>Name</Label>
-            <input
-              value={name}
-              onChange={(e) => {
-                setNamed(true);
-                setName(e.target.value.toLowerCase());
-              }}
-              className={`${field} ${name && !SERVICE_NAME.test(name) ? "border-danger/60" : ""}`}
-              spellCheck={false}
-            />
-            <Label>Type</Label>
-            <div role="radiogroup" aria-label="Type" className="grid grid-cols-3 gap-1 rounded-lg border border-line p-0.5">
-              {(["web", "worker", "cron"] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  role="radio"
-                  aria-checked={kind === k}
-                  onClick={() => setKind(k)}
-                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
-                >
-                  {k === "web" ? "Web" : k === "worker" ? "Worker" : "Cron"}
-                </button>
-              ))}
-            </div>
-            <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
-              {kind === "web" ? "Answers HTTP; sleeps when idle and wakes on the first request." : kind === "worker" ? "Runs all the time, with no public URL." : "Runs on a schedule, to its exit."}
-            </p>
-            {kind === "web" && (
-              <>
-                <Label>
-                  Port <span className="font-normal">{from === "repo" && plan?.plan ? `detected ${plan.plan.port}` : from === "image" ? "default: the one the image exposes" : "default 8080"}</span>
-                </Label>
-                <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} placeholder={from === "image" ? "its EXPOSE" : String(plan?.plan?.port ?? 8080)} inputMode="numeric" className={field} />
-                <Label>
-                  Health check path <span className="font-normal">optional; none: the port accepting</span>
-                </Label>
-                <input value={health} onChange={(e) => setHealth(e.target.value)} placeholder={suggest?.health_path ?? "/healthz"} spellCheck={false} className={`${field} font-mono ${health && !health.startsWith("/") ? "border-danger/60" : ""}`} />
-                {suggest?.pre_deploy && (
-                  <label className="mt-2 flex items-start gap-2 text-[11.5px] text-muted">
-                    <input type="checkbox" checked={migrate} onChange={(e) => setMigrate(e.target.checked)} className="mt-0.5" />
-                    <span>
-                      Run its migrations before each deploy: <code className="font-mono text-fg">{suggest.pre_deploy}</code>
-                    </span>
-                  </label>
+            <Back title={from === "repo" ? repo : from === "git" ? git.replace(/^https:\/\//, "").replace(/\.git$/, "") || "A Git URL" : image.trim() || "Docker image"} onBack={() => setView("pick")}>
+              <span className="pr-1.5 text-[10.5px] text-subtle">{from === "repo" ? "repository" : from === "git" ? "Git URL" : "image"}</span>
+            </Back>
+            <div className="rise min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+              {from === "image" && (
+                <>
+                  <Label>Image</Label>
+                  <input value={image} onChange={(e) => setImage(e.target.value)} placeholder="docker.io/library/nginx:1.27" className={field} spellCheck={false} autoFocus={!image} aria-label="Image" />
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each deploy pins its digest, so a moving tag never changes what&apos;s running.</p>
+                </>
+              )}
+              {from === "git" && (
+                <>
+                  <Label>
+                    Git URL <span className="font-normal">any host, no app to install</span>
+                  </Label>
+                  <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-label="Git URL" />
+                  {!gitOk && <p className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
+                </>
+              )}
+              {code && gitOk && (
+                <>
+                  <Label>
+                    Detected <span className="font-normal">how roll builds and runs it</span>
+                  </Label>
+                  <Detected state={read ?? {}} />
+                  {suggest?.pre_deploy && kind === "web" && !many && (
+                    <label className="mt-2 flex items-start gap-2 text-[11.5px] text-muted">
+                      <input type="checkbox" checked={migrate} onChange={(e) => setMigrate(e.target.checked)} className="mt-0.5" />
+                      <span>
+                        Run its migrations before each deploy: <code className="font-mono text-fg">{suggest.pre_deploy}</code>
+                      </span>
+                    </label>
+                  )}
+                </>
+              )}
+              {folders.length > 0 && (
+                <>
+                  <Label>
+                    Folders <span className="font-normal">a monorepo: one, or several for a service each</span>
+                  </Label>
+                  <div className="flex flex-wrap gap-1.5" aria-label="Folders that build">
+                    {folders.map((c) => {
+                      const on = inFolders.includes(c.root);
+                      return (
+                        <button
+                          key={c.root}
+                          type="button"
+                          onClick={() => {
+                            const next = on ? inFolders.filter((r) => r !== c.root) : [...inFolders, c.root];
+                            setPickedRoots(next);
+                            setRoot(next[0] ?? "");
+                          }}
+                          aria-pressed={on}
+                          className={`h-7 rounded-md border px-2 font-mono text-[11.5px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
+                          title={`${c.framework ?? c.provider} builds there`}
+                        >
+                          {c.root}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {many && (
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                      {pickedRoots.length} services, one per folder: each named after its folder and deployed only by changes in it (Settings → Watch paths adds a shared one).
+                    </p>
+                  )}
+                </>
+              )}
+              <div className={`mt-4 grid gap-2 ${code && !many ? "grid-cols-2" : "grid-cols-1"}`}>
+                {!many && (
+                  <div>
+                    <Label>Name</Label>
+                    <input
+                      value={name}
+                      onChange={(e) => {
+                        setNamed(true);
+                        setName(e.target.value.toLowerCase());
+                      }}
+                      aria-label="Name"
+                      aria-invalid={!!name && !SERVICE_NAME.test(name)}
+                      className={`${field} ${name && !SERVICE_NAME.test(name) ? "border-danger/60" : ""}`}
+                      spellCheck={false}
+                    />
+                  </div>
                 )}
-              </>
-            )}
-            {kind === "cron" && (
-              <>
-                <Label>
-                  Schedule <span className="font-normal">five fields, UTC</span>
-                </Label>
-                <input value={schedule} onChange={(e) => setSchedule(e.target.value)} placeholder="0 3 * * *" spellCheck={false} className={`${field} font-mono ${schedule && !scheduleOk ? "border-danger/60" : ""}`} />
-              </>
-            )}
-            {(linkable.length > 0 || makeable.length > 0) && (
-              <>
-                <Label>
-                  Databases <span className="font-normal">their connection variables (DATABASE_URL…) are in the first deploy</span>
-                </Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {linkable.map((v) => {
-                    const k = resourceKey(v);
-                    const on = links.has(k);
-                    return (
-                      <button
-                        key={k}
-                        type="button"
-                        aria-pressed={on}
-                        onClick={() => toggle(setLinks, k)}
-                        className={`h-7 rounded-md border px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
-                      >
-                        {v.name} <span className="text-subtle">{v.kind}</span>
-                      </button>
-                    );
-                  })}
-                  {makeable.map((k) => {
-                    const on = make.has(k);
-                    return (
-                      <button
-                        key={k}
-                        type="button"
-                        aria-pressed={on}
-                        onClick={() => toggle(setMake, k)}
-                        className={`flex h-7 items-center gap-1 rounded-md border border-dashed px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
-                      >
-                        <Plus className="size-3.5" strokeWidth={1.5} />
-                        New {KIND_LABEL[k]}
-                      </button>
-                    );
-                  })}
-                </div>
-                {!touched && uses && uses.length > 0 && (
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
-                    The code uses {uses.map((k) => KIND_LABEL[k]).join(" and ")}, so {uses.length > 1 ? "they're" : "it's"} ticked.
-                  </p>
+                {code && (
+                  <div>
+                    <Label>
+                      Branch <span className="font-normal">production follows it</span>
+                    </Label>
+                    {from === "repo" ? (
+                      <input value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="its default branch" aria-label="Repository branch" className={field} spellCheck={false} />
+                    ) : (
+                      <input value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="its default branch" aria-label="Git branch" className={field} spellCheck={false} />
+                    )}
+                  </div>
                 )}
-              </>
-            )}
-            <Label>
-              Variables <span className="font-normal">optional: KEY=value lines, a .env pasted as is</span>
-            </Label>
-            <textarea
-              value={env}
-              onChange={(e) => setEnv(e.target.value)}
-              placeholder={"DATABASE_URL=postgres://…\nNODE_ENV=production"}
-              rows={3}
-              spellCheck={false}
-              aria-invalid={parsed.errors.length > 0}
-              className={`${field} h-auto resize-y py-1.5 font-mono ${parsed.errors.length ? "border-danger/60" : ""}`}
-            />
-            {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn't KEY=value, or opens a quote that never closes.</p>}
-            {unset.length > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-muted">
-                <span className="min-w-0 flex-1">
-                  Its example file expects <span className="font-mono text-fg">{unset.slice(0, 8).join(", ")}</span>
-                  {unset.length > 8 ? ` and ${unset.length - 8} more` : ""}: set them now, or the first deploy may crash without them.
-                </span>
-                <button type="button" className="rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-fg/[0.05]" onClick={() => setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"))}>
-                  Add them
-                </button>
               </div>
-            )}
-            {from === "repo" && <PlanView state={!repo ? null : plan?.key === planKey ? plan : {}} />}
+              {from === "git" && <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each new commit on it deploys (checked every 5 minutes, or at once with its push webhook).</p>}
+              {(linkable.length > 0 || makeable.length > 0) && (
+                <>
+                  <Label>
+                    Databases <span className="font-normal">DATABASE_URL… set in the first deploy</span>
+                  </Label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {linkable.map((v) => {
+                      const k = resourceKey(v);
+                      const on = links.has(k);
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          aria-pressed={on}
+                          onClick={() => toggle(setLinks, k)}
+                          className={`h-7 rounded-md border px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
+                        >
+                          {v.name} <span className="text-subtle">{v.kind}</span>
+                        </button>
+                      );
+                    })}
+                    {makeable.map((k) => {
+                      const on = make.has(k);
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          aria-pressed={on}
+                          onClick={() => toggle(setMake, k)}
+                          className={`flex h-7 items-center gap-1 rounded-md border border-dashed px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+                        >
+                          <Plus className="size-3.5" strokeWidth={1.5} />
+                          New {KIND_LABEL[k]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {!touched && uses && uses.length > 0 && (
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                      The code uses {uses.map((k) => KIND_LABEL[k]).join(" and ")}, so {uses.length > 1 ? "they're" : "it's"} ticked.
+                    </p>
+                  )}
+                </>
+              )}
+              {unset.length > 0 && (
+                <div className="mt-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[11.5px] text-muted">
+                  <span className="min-w-0 flex-1 leading-relaxed">
+                    Its example file expects <span className="font-mono text-fg">{unset.slice(0, 8).join(", ")}</span>
+                    {unset.length > 8 ? ` and ${unset.length - 8} more` : ""}: without them the first deploy may crash.
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-fg/[0.05]"
+                    onClick={() => {
+                      setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"));
+                      fold("variables", true);
+                    }}
+                  >
+                    Add them
+                  </button>
+                </div>
+              )}
+              <div className="mt-4">
+                <Fold title="Settings" summary={settings} open={open.has("settings")} onToggle={() => fold("settings")}>
+                  <Label>Type</Label>
+                  <div role="radiogroup" aria-label="Type" className="grid grid-cols-3 gap-1 rounded-lg border border-line p-0.5">
+                    {(["web", "worker", "cron"] as const).map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        role="radio"
+                        aria-checked={kind === k}
+                        onClick={() => setKind(k)}
+                        className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
+                      >
+                        {k === "web" ? "Web" : k === "worker" ? "Worker" : "Cron"}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                    {kind === "web" ? "Answers HTTP; sleeps when idle and wakes on the first request." : kind === "worker" ? "Runs all the time, with no public URL." : "Runs on a schedule, to its exit."}
+                  </p>
+                  {kind === "web" && (
+                    <div className="mt-4 grid grid-cols-2 gap-2">
+                      <div>
+                        <Label>
+                          Port <span className="font-normal">{code && detectedPort ? `detected ${detectedPort}` : from === "image" ? "the image's" : "default 8080"}</span>
+                        </Label>
+                        <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} placeholder={from === "image" ? "its EXPOSE" : String(detectedPort ?? 8080)} inputMode="numeric" aria-label="Port" className={`${field} ${portOk ? "" : "border-danger/60"}`} />
+                      </div>
+                      <div>
+                        <Label>
+                          Health check <span className="font-normal">optional</span>
+                        </Label>
+                        <input value={health} onChange={(e) => setHealth(e.target.value)} placeholder={suggest?.health_path ?? "/healthz"} spellCheck={false} aria-label="Health check path" className={`${field} ${healthOk ? "" : "border-danger/60"}`} />
+                      </div>
+                      <p className="col-span-2 -mt-0.5 text-[11px] leading-relaxed text-subtle">With no health path, a deploy is live once its port accepts connections.</p>
+                    </div>
+                  )}
+                  {kind === "cron" && (
+                    <>
+                      <Label>
+                        Schedule <span className="font-normal">five fields, UTC</span>
+                      </Label>
+                      <input value={schedule} onChange={(e) => setSchedule(e.target.value)} placeholder="0 3 * * *" spellCheck={false} aria-label="Schedule" className={`${field} ${schedule && !scheduleOk ? "border-danger/60" : ""}`} />
+                    </>
+                  )}
+                  {code && (
+                    <>
+                      <Label>
+                        Root directory <span className="font-normal">optional</span>
+                      </Label>
+                      <input
+                        value={root}
+                        onChange={(e) => {
+                          setRoot(e.target.value);
+                          setPickedRoots([]);
+                        }}
+                        placeholder="apps/web"
+                        aria-label="Root directory"
+                        className={field}
+                        spellCheck={false}
+                      />
+                    </>
+                  )}
+                </Fold>
+                <Fold
+                  title="Variables"
+                  summary={parsed.errors.length ? `line ${parsed.errors.join(", ")} isn't KEY=value` : set ? `${set} set` : "none yet; paste a .env"}
+                  open={open.has("variables")}
+                  onToggle={() => fold("variables")}
+                >
+                  <textarea
+                    value={env}
+                    onChange={(e) => setEnv(e.target.value)}
+                    placeholder={"DATABASE_URL=postgres://…\nNODE_ENV=production"}
+                    rows={4}
+                    spellCheck={false}
+                    aria-label="Variables"
+                    aria-invalid={parsed.errors.length > 0}
+                    className={`${field} h-auto resize-y py-1.5 ${parsed.errors.length ? "border-danger/60" : ""}`}
+                  />
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">KEY=value lines, a .env pasted as is. They&apos;re in the first deploy.</p>
+                  {parsed.errors.length > 0 && <p className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
+                </Fold>
+                {from !== "repo" && (
+                  <Fold
+                    title={from === "git" ? "Private repository" : "Private registry"}
+                    summary={regUser.trim() && regPassword ? `logs in as ${regUser.trim()}` : "no login: it's public"}
+                    open={open.has("login")}
+                    onToggle={() => fold("login")}
+                  >
+                    <div className="flex gap-2">
+                      <input value={regUser} onChange={(e) => setRegUser(e.target.value)} placeholder="username" aria-label={from === "git" ? "Git username" : "Registry username"} className={field} spellCheck={false} autoComplete="off" />
+                      <input
+                        value={regPassword}
+                        onChange={(e) => {
+                          setRegPassword(e.target.value);
+                          setLoginRev((r) => r + 1);
+                        }}
+                        placeholder={from === "git" ? "token or app password" : "password or token"}
+                        aria-label={from === "git" ? "Git token" : "Registry password"}
+                        type="password"
+                        className={field}
+                        autoComplete="new-password"
+                      />
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                      {from === "git" ? "A deploy token, app password or access token: sealed, sent only to this repository's host, never shown again." : "Sealed, sent only to the image's own registry, never shown again."}
+                    </p>
+                  </Fold>
+                )}
+              </div>
+              {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
+            </div>
           </>
         )}
-        {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
       </div>
       <div className="flex items-center gap-2 border-t border-line px-3 py-2">
-        <span className="mr-auto text-[11px] text-subtle">
-          {from === "upload" ? "Nothing is made until you run it." : from === "file" ? "A project's roll.toml, or a Compose file." : "Deploys to production when it's made."}
-          {quote && from !== "file" && (
+        <span className="mr-auto min-w-0 text-[11px] leading-snug text-subtle">
+          {view === "pick" ? "Nothing is made until you deploy." : view === "folder" ? "Nothing is made until you drop or run it." : view === "file" ? "A project's roll.toml, or a Compose file." : view === "starter" ? "Makes the repository; the service comes next." : "Deploys to production when it's made."}
+          {quote && view === "set" && (
             <span className="font-mono" title={quote.note}>
               {" "}
               {quote.scales_to_zero ? "Free while asleep" : `$${quote.idle_hour.toFixed(3)}/h idle`}, at most ${quote.month.most.toFixed(2)}/mo.
             </span>
           )}
         </span>
-        <button onClick={onClose} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
-          {from === "upload" ? "Done" : "Cancel"}
+        <button onClick={onClose} className="shrink-0 rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+          {view === "folder" ? "Done" : "Cancel"}
         </button>
-        {from !== "upload" && from !== "file" && (
+        {view === "set" && (
           <button
             onClick={create}
             disabled={!ready}
-            className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
             {busy ? step || "Deploying…" : "Deploy"}
@@ -648,33 +732,79 @@ export function NewServiceSheet({
   );
 }
 
-/** The plan rolld detected: what builds the image, so nothing about the build is hidden. */
-function PlanView({ state }: { state: { plan?: Plan; error?: string } | null }) {
-  if (!state)
+/** Something with a default, folded under one line that says what the default is. Its height animates. */
+function Fold({ title, summary, open, onToggle, children }: { title: string; summary: string; open: boolean; onToggle: () => void; children: ReactNode }) {
+  return (
+    <div className="mt-1.5 rounded-lg border border-line-2 bg-raised inset-shadow-highlight first:mt-0">
+      <button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full items-center gap-1.5 px-2.5 py-2 text-left text-[12px] text-fg">
+        <ChevronRight className={`size-3.5 shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
+        <span className="shrink-0 font-medium">{title}</span>
+        <span title={summary} className="ml-auto min-w-0 truncate pl-3 text-[11px] text-subtle">{summary}</span>
+      </button>
+      <div className={`grid transition-[grid-template-rows] duration-200 ease-out-soft motion-reduce:transition-none ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}>
+        <div className="overflow-hidden" inert={!open}>
+          <div className="border-t border-line p-2.5">{children}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * What rolld read from the tree, in one line (what it is, how it starts, its port), with the whole
+ * plan and the Dockerfile a click away: nothing about the build is hidden, and nothing is asked.
+ */
+function Detected({ state }: { state: { plan?: Plan; error?: string } }) {
+  const [open, setOpen] = useState(false);
+  const { plan, error } = state;
+  if (error)
     return (
-      <>
-        <Label>Build plan</Label>
-        <p className="text-[11.5px] text-subtle">Pick a repository to see how it builds.</p>
-      </>
+      <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 inset-shadow-highlight">
+        <div className="text-[12px] font-medium">roll couldn&apos;t read how it builds</div>
+        <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">{error}</div>
+      </div>
     );
-  if (state.error)
+  if (!plan)
     return (
-      <>
-        <Label>Build plan</Label>
-        <p className="text-[11.5px] leading-relaxed text-danger">{state.error}</p>
-      </>
+      <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2.5 inset-shadow-highlight" role="status">
+        <span className="shimmer text-[11.5px] text-subtle">Reading the tree…</span>
+      </div>
     );
-  if (!state.plan)
-    return (
-      <>
-        <Label>Build plan</Label>
-        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Reading the tree…" /></div>
-      </>
-    );
-  return <PlanDetails plan={state.plan} />;
+  const runtime = plan.provider + (plan.language_version ? ` ${plan.language_version}` : "");
+  return (
+    <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label="Build plan" className="flex w-full items-center gap-2.5 px-2.5 py-2 text-left">
+        <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-canvas text-ok">
+          <Check className="size-3.5" />
+        </span>
+        <span className="min-w-0 flex-1 leading-tight">
+          <span className="block truncate text-[12.5px] font-medium">{plan.framework ? `${plan.framework} · ${runtime}` : runtime}</span>
+          <span className="block truncate font-mono text-[11px] text-subtle">{plan.start ?? "the image's command"}</span>
+        </span>
+        <span className="shrink-0 font-mono text-[11px] text-muted">port {plan.port}</span>
+        <ChevronRight className={`size-3.5 shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
+      </button>
+      <div className={`grid transition-[grid-template-rows] duration-200 ease-out-soft motion-reduce:transition-none ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}>
+        <div className="overflow-hidden" inert={!open}>
+          <div className="border-t border-line p-2.5">
+            <PlanBody plan={plan} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function PlanDetails({ plan }: { plan: Plan }) {
+  return (
+    <>
+      <Label>Build plan</Label>
+      <PlanBody plan={plan} />
+    </>
+  );
+}
+
+function PlanBody({ plan }: { plan: Plan }) {
   const rows: [string, string][] = [
     ["provider", plan.provider + (plan.language_version ? ` ${plan.language_version}` : "")],
     ["framework", plan.framework ?? "—"],
@@ -685,7 +815,6 @@ export function PlanDetails({ plan }: { plan: Plan }) {
   ];
   return (
     <>
-      <Label>Build plan</Label>
       <Rows rows={rows} />
       {plan.notes.length > 0 && (
         <ul className="mt-2 space-y-0.5 text-[11px] text-subtle">
@@ -715,215 +844,5 @@ export function Dockerfile({ text, generated }: { text: string; generated: boole
         </div>
       </div>
     </div>
-  );
-}
-
-/**
- * A new roll code repo from a code starter (Vercel's Clone): made private, with the starter's
- * files as its first commit, then picked like any repo, so the service follows its default branch
- * and the first deploy is that commit. Pressed again after a failure, the private native repo it
- * made, with no commits yet, gets them; any other repo of that name is refused.
- */
-function FromStarter({ onPicked }: { onPicked: (fullName: string) => void }) {
-  const [owners, setOwners] = useState<Owner[]>([]);
-  const [owner, setOwner] = useState("");
-  const [id, setId] = useState(STARTERS[0].id);
-  const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    codeApi
-      .owners()
-      .then((o) => {
-        if (!alive) return;
-        setOwners(o);
-        setOwner(o[0]?.name ?? "");
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-  // Without an owner of its own the caller can't make a repo: nothing to offer.
-  if (!owners.length) return null;
-  const starter = STARTERS.find((s) => s.id === id) ?? STARTERS[0];
-  const repoName = (name.trim() || `my-${starter.id}`).toLowerCase();
-
-  const go = async () => {
-    setBusy(true);
-    setError(null);
-    setNote(null);
-    try {
-      let made: Repo;
-      try {
-        made = await codeApi.createRepo({ owner, name: repoName, visibility: "private", source: "native", description: `Started from roll's ${starter.name} starter` });
-      } catch (e) {
-        const had = e instanceof ApiError && e.status === 409 ? await codeApi.repo(`${owner}/${repoName}`).catch(() => null) : null;
-        // Only what a press before made: native, private, not importing, still empty.
-        if (!had || had.head || had.source !== "native" || had.import || had.visibility !== "private") throw e;
-        made = had;
-      }
-      const landed = await codeApi.land(made.full_name, { base: null, message: `Start ${repoName} from roll's ${starter.name} starter`, files: starterFiles(starter, repoName) });
-      if (landed.status !== "landed") setNote(`Its first commit is ${landed.status}: the service deploys once it lands on ${made.default_branch}.`);
-      onPicked(made.full_name);
-      setName("");
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <>
-      <Label>
-        Or start from code <span className="font-normal">a new repo with a starter in it</span>
-      </Label>
-      <div className="flex gap-1.5">
-        <select value={id} onChange={(e) => setId(e.target.value)} className={`${field} min-w-0 flex-1`} aria-label="Starter">
-          {STARTERS.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name} · {s.blurb}
-            </option>
-          ))}
-        </select>
-        {owners.length > 1 && (
-          <select value={owner} onChange={(e) => setOwner(e.target.value)} className={`${field} w-28`} aria-label="Repo owner">
-            {owners.map((o) => (
-              <option key={o.name} value={o.name}>
-                {o.name}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-      <div className="mt-1.5 flex gap-1.5">
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder={`my-${starter.id}`} className={`${field} min-w-0 flex-1`} spellCheck={false} aria-label="Repo name" />
-        <button type="button" onClick={() => void go()} disabled={busy || !owner} className="shrink-0 rounded-md border border-line px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-50">
-          {busy ? "Creating…" : "Create repo"}
-        </button>
-      </div>
-      {note && <p className="mt-1 text-[11px] text-muted">{note}</p>}
-      {error && <p className="mt-1 text-[11px] text-danger">{error}</p>}
-    </>
-  );
-}
-
-/**
- * A GitHub repository as the source in one step: one roll code already mirrors is picked as it
- * is; another is imported first (roll code mirrors it from then on). Only when this rolld has a
- * GitHub App that can see repositories.
- */
-function FromGithub({ onPicked }: { onPicked: (fullName: string) => void }) {
-  const [installs, setInstalls] = useState<GithubInstallation[] | null>(null);
-  const [owners, setOwners] = useState<Owner[]>([]);
-  const [owner, setOwner] = useState("");
-  const [pick, setPick] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Why there's no picker, said instead of leaving a gap: GitHub isn't set up here, or its App
-  // sees no repositories yet (with where to install it).
-  const [missing, setMissing] = useState<{ why: "unset" | "empty"; install: string | null } | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const app = await codeApi.github();
-        if (!alive) return;
-        if (!app.configured) return setMissing({ why: "unset", install: null });
-        const [i, o] = await Promise.all([codeApi.installations(), codeApi.owners()]);
-        if (!alive) return;
-        setInstalls(i);
-        setOwners(o);
-        setOwner(o[0]?.name ?? "");
-        if (!i.some((x) => x.repos.length)) setMissing({ why: "empty", install: app.install_url });
-      } catch {
-        // No GitHub here (or not for this caller): the picker just doesn't show.
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  const repos = (installs ?? []).flatMap((i) => i.repos.map((r) => ({ install: i, repo: r })));
-  if (!repos.length)
-    return missing ? (
-      <p className="mt-3 text-[11px] leading-relaxed text-subtle">
-        {missing.why === "unset" ? (
-          "GitHub isn't connected to this roll: an operator sets up its GitHub App in roll code, then repositories can be picked here."
-        ) : (
-          <>
-            roll's GitHub App can't see any repositories yet.{" "}
-            {missing.install ? (
-              <a href={missing.install} target="_blank" rel="noreferrer" className="text-accent hover:underline">
-                Install it on an account or organization
-              </a>
-            ) : (
-              "Install it on an account or organization"
-            )}
-            , then pick one here.
-          </>
-        )}
-      </p>
-    ) : null;
-  const chosen = repos.find((r) => r.repo.full_name === pick);
-
-  const go = async () => {
-    if (!chosen) return;
-    if (chosen.repo.connected_repo) return onPicked(chosen.repo.connected_repo);
-    setBusy(true);
-    setError(null);
-    try {
-      const made = await codeApi.createRepo({
-        owner,
-        name: chosen.repo.name,
-        default_branch: chosen.repo.default_branch,
-        visibility: chosen.repo.private ? "private" : "public",
-        source: { github: { installation_id: chosen.install.id, owner: chosen.repo.owner, repo: chosen.repo.name } },
-      });
-      onPicked(made.full_name);
-      setPick("");
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <>
-      <Label>
-        Or from GitHub <span className="font-normal">roll code mirrors it</span>
-      </Label>
-      <div className="flex gap-1.5">
-        <select value={pick} onChange={(e) => setPick(e.target.value)} className={`${field} min-w-0 flex-1`} aria-label="GitHub repository">
-          <option value="">Pick a repository…</option>
-          {repos.map(({ repo }) => (
-            <option key={repo.full_name} value={repo.full_name}>
-              {repo.full_name}
-              {repo.connected_repo ? ` · in roll as ${repo.connected_repo}` : ""}
-            </option>
-          ))}
-        </select>
-        {chosen && !chosen.repo.connected_repo && owners.length > 1 && (
-          <select value={owner} onChange={(e) => setOwner(e.target.value)} className={`${field} w-28`} aria-label="Into the owner">
-            {owners.map((o) => (
-              <option key={o.name} value={o.name}>
-                {o.name}
-              </option>
-            ))}
-          </select>
-        )}
-        <button type="button" onClick={() => void go()} disabled={!chosen || busy || (!chosen.repo.connected_repo && !owner)} className="shrink-0 rounded-md border border-line px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-50">
-          {busy ? "Importing…" : chosen?.repo.connected_repo ? "Use" : "Import"}
-        </button>
-      </div>
-      {error && <p className="mt-1 text-[11px] text-danger">{error}</p>}
-    </>
   );
 }

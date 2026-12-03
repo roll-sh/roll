@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
+import { appsApi, type LinkKind } from "./apps-api";
 import { workspaceApi, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
 import {
   createResource,
@@ -27,6 +28,8 @@ export interface Staged {
   error?: string;
   /** Made in its product but not placed yet: a retry places this one instead of making another. */
   ref?: string;
+  /** Asked for from a service's card: linked to it as soon as it's made (the canvas joins them meanwhile). */
+  link?: { service: string; kind: LinkKind };
 }
 
 export interface WorkspaceState {
@@ -200,11 +203,11 @@ export const workspace = {
     set({ inventory, projects: state.projects.map((p) => ({ ...p, resources: p.resources.filter((r) => resourceKey(r) !== k) })) });
   },
 
-  /** A new resource on the canvas, made only on Deploy. */
-  stage(projectId: string, kind: ResourceKind, name: string): Staged {
+  /** A new resource on the canvas, made only on Deploy; `at`: where it was asked for (else the next free spot). */
+  stage(projectId: string, kind: ResourceKind, name: string, at?: { x: number; y: number }, link?: Staged["link"]): Staged {
     const p = state.projects.find((q) => q.id === projectId);
     const taken = [...(p?.resources ?? []), ...(state.staged[projectId] ?? [])];
-    const s: Staged = { id: `stg_${Math.random().toString(36).slice(2, 10)}`, kind, name, ...freeSpot(taken), phase: "staged" };
+    const s: Staged = { id: `stg_${Math.random().toString(36).slice(2, 10)}`, kind, name, ...(at ?? freeSpot(taken)), phase: "staged", ...(link ? { link } : {}) };
     set({ staged: { ...state.staged, [projectId]: [...(state.staged[projectId] ?? []), s] } });
     return s;
   },
@@ -227,15 +230,21 @@ export const workspace = {
     return ref;
   },
 
-  /** Creates every staged resource in its product and places it where its card is. Failures stay staged, with the reason. */
-  async deploy(projectId: string) {
-    const todo = (state.staged[projectId] ?? []).filter((s) => s.phase !== "creating");
+  /**
+   * Creates every staged resource (or just `only`) in its product and places it where its card is.
+   * Failures stay staged, with the reason. One made but not linked to the service it was asked
+   * for from is on the canvas all the same: what went wrong comes back, to be said.
+   */
+  async deploy(projectId: string, only?: string): Promise<string[]> {
+    const todo = (state.staged[projectId] ?? []).filter((s) => s.phase !== "creating" && (only === undefined || s.id === only));
+    const unlinked: string[] = [];
     for (const s of todo) workspace.updateStaged(projectId, s.id, { phase: "creating", error: undefined });
     await Promise.all(
       todo.map(async (s) => {
         try {
-          await workspace.make(projectId, s.kind, s.name, s, s.ref);
+          const ref = await workspace.make(projectId, s.kind, s.name, s, s.ref);
           workspace.unstage(projectId, s.id);
+          if (s.link) await appsApi.link(s.link.service, s.link.kind, ref).catch((e: unknown) => unlinked.push(`${s.name} was made, but not linked: ${errorText(e)}`));
         } catch (e) {
           workspace.updateStaged(projectId, s.id, { phase: "failed", error: errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }
@@ -243,6 +252,7 @@ export const workspace = {
     );
     await refreshInventory().catch(() => {});
     void loadSpend();
+    return unlinked;
   },
 };
 

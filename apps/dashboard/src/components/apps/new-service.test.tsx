@@ -17,7 +17,7 @@ vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ws.state, workspac
 const project = { id: "prj_1", name: "shop", resources: [] } as unknown as WorkspaceProject;
 
 describe("NewServiceSheet", () => {
-  it("makes the database the code uses and links it before the first deploy", async () => {
+  it("picks a repository, then makes the database the code uses and links it before the first deploy", async () => {
     code.repos.mockResolvedValue([{ id: "r1", full_name: "acme/shop" }]);
     code.github.mockRejectedValue(new Error("no app"));
     apps.plan.mockResolvedValue({ provider: "node", framework: null, language_version: null, install: null, build: null, start: "node server.js", port: 3000, dockerfile: "", notes: ["pg in package.json: it uses Postgres"], uses: ["postgres"], suggest: { pre_deploy: "npx prisma migrate deploy", health_path: "/up" } });
@@ -26,6 +26,9 @@ describe("NewServiceSheet", () => {
     const created = vi.fn();
     render(<NewServiceSheet project={project} spot={{ x: 48, y: 48 }} onClose={() => {}} onCreated={created} onImported={() => {}} />);
 
+    // Nothing is picked for them: the list first, then what roll read from the one they chose.
+    expect(screen.queryByRole("button", { name: "Deploy" })).toBeNull();
+    await userEvent.click(await screen.findByRole("button", { name: /acme\/shop/ }));
     const fresh = await screen.findByRole("button", { name: /new postgres/i });
     await waitFor(() => expect(fresh).toHaveAttribute("aria-pressed", "true"));
     expect(screen.getByRole("button", { name: /new redis/i })).toHaveAttribute("aria-pressed", "false");
@@ -51,9 +54,10 @@ describe("NewServiceSheet", () => {
     const created = vi.fn();
     render(<NewServiceSheet project={project} spot={{ x: 48, y: 48 }} onClose={() => {}} onCreated={created} onImported={() => {}} />);
 
-    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Starter" }), "hono");
+    await userEvent.click(await screen.findByRole("button", { name: /start from a starter/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /^Hono/ }));
     await userEvent.type(screen.getByRole("textbox", { name: "Repo name" }), "api");
-    await userEvent.click(screen.getByRole("button", { name: "Create repo" }));
+    await userEvent.click(screen.getByRole("button", { name: "Create repository" }));
 
     await waitFor(() => expect(code.land).toHaveBeenCalled());
     expect(code.createRepo).toHaveBeenCalledWith(expect.objectContaining({ owner: "acme", name: "api", source: "native", visibility: "private" }));
@@ -75,6 +79,7 @@ describe("NewServiceSheet", () => {
     apps.create.mockReset().mockImplementation(async (b: { name: string }) => ({ id: `svc_${b.name}` }));
     const created = vi.fn();
     render(<NewServiceSheet project={project} spot={{ x: 48, y: 48 }} onClose={() => {}} onCreated={created} onImported={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /acme\/mono/ }));
     await userEvent.click(await screen.findByRole("button", { name: "apps/web" }));
     await userEvent.click(screen.getByRole("button", { name: "apps/api" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Deploy" })).toBeEnabled());

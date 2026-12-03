@@ -1629,8 +1629,8 @@ A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
 
 **Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `decoy_used`),
 `serious` (`expired`, `missing`, `exposed`, `public`) or `warning` (everything else). Open
-`critical` and `serious` findings are the ones to fix now: the Health tab's count, the sidebar's
-badge, Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
+`critical` and `serious` findings are the ones to fix now: the Health tab's count, the
+canvas card's "N to fix", Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
 person dismissed.
 
 **Leak alerts.** A leak ("When a value leaks") is a lasting alert, as GitHub's secret scanning
@@ -1694,7 +1694,7 @@ dashboard each finding fixes where it's listed: a weak key's "New value" (48 ran
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key
 of one environment at once: one change (or one change request) with a random value for each. The
-Health tab and the sidebar's Secrets entry carry
+Health tab and the project canvas's Secrets card carry
 the count of findings to fix now (open `critical` and `serious` ones, "Levels"), and Home lists them
 across every project (`GET /v1/secrets/findings`, `roll secrets health --all`). A leak's row has
 Rotate where roll can rotate it, and every finding has Dismiss (Reopen once dismissed).
