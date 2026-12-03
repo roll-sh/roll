@@ -180,6 +180,92 @@ pub struct Settings {
     /// Which rows a `subset` resource's branches keep: `"postgres:<ref>"` → its rules. A
     /// `subset` resource without an entry keeps [`SubsetRule::default`]'s.
     pub subset: BTreeMap<String, SubsetRule>,
+    /// Keys the database doesn't declare (an ORM's, with no foreign key constraint: Tonic's and
+    /// Neosync's virtual foreign keys): `"postgres:<ref>"` → its relations, at most
+    /// [`MAX_RELATIONS`]. A subset follows each as it follows a foreign key, and masking carries a
+    /// key's rule along each as along a foreign key `ON UPDATE NO ACTION`.
+    pub relations: BTreeMap<String, Vec<Relation>>,
+}
+
+/// A relation the database doesn't declare ([`Settings::relations`]): `from`'s columns hold
+/// values of `to`'s, pair by pair, as a foreign key's would. Each side is
+/// `"schema.table(column[, column…])"`, named as Postgres stores them (no quotes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    /// The referencing columns.
+    pub from: String,
+    /// The key they reference.
+    pub to: String,
+}
+
+/// One side of a [`Relation`], read: its table (`schema.table`) and columns.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelationSide {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+impl RelationSide {
+    /// `schema.table`, as subset rules name a table.
+    pub fn name(&self) -> String {
+        format!("{}.{}", self.schema, self.table)
+    }
+}
+
+impl std::fmt::Display for RelationSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}({})", self.schema, self.table, self.columns.join(", "))
+    }
+}
+
+/// The most relations one resource declares.
+pub const MAX_RELATIONS: usize = 100;
+
+impl Settings {
+    /// `key`'s relations (`"postgres:<ref>"`), none where it has none.
+    pub fn relations_of(&self, key: &str) -> &[Relation] {
+        self.relations.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Relation {
+    /// Its sides, `(from, to)`, or why it isn't one.
+    pub fn sides(&self) -> std::result::Result<(RelationSide, RelationSide), String> {
+        let (from, to) = (relation_side(&self.from)?, relation_side(&self.to)?);
+        if from.columns.len() != to.columns.len() {
+            return Err(format!("{self}: {} column(s) reference {} column(s): a relation pairs them one to one", from.columns.len(), to.columns.len()));
+        }
+        if from == to {
+            return Err(format!("{self}: its columns reference themselves"));
+        }
+        Ok((from, to))
+    }
+}
+
+impl std::fmt::Display for Relation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} → {}", self.from.trim(), self.to.trim())
+    }
+}
+
+/// `"schema.table(column[, column…])"`: Postgres's names as stored (at most 63 bytes each, none
+/// holding `.`, `(`, `)`, `,` or `"`), 1 to 32 columns (an index's most), none twice.
+fn relation_side(text: &str) -> std::result::Result<RelationSide, String> {
+    let bad = || format!("{text:?} isn't \"schema.table(column[, column…])\"");
+    let name = |n: &str| (1..=63).contains(&n.len()) && !n.contains(['.', '(', ')', ',', '"']) && !n.chars().any(char::is_control) && n.trim() == n;
+    let text = text.trim();
+    let (table, columns) = text.strip_suffix(')').and_then(|t| t.split_once('(')).ok_or_else(bad)?;
+    let (schema, table) = table.trim().split_once('.').ok_or_else(bad)?;
+    let columns: Vec<String> = columns.split(',').map(|c| c.trim().to_string()).collect();
+    if !name(schema) || !name(table) || !columns.iter().all(|c| name(c)) || columns.len() > 32 {
+        return Err(bad());
+    }
+    if let Some(twice) = columns.iter().enumerate().find_map(|(i, c)| columns[..i].contains(c).then_some(c)) {
+        return Err(format!("{text}: {twice} is there twice"));
+    }
+    Ok(RelationSide { schema: schema.into(), table: table.into(), columns })
 }
 
 /// The rows a Postgres branch made in `subset` mode keeps (Tonic's and Neosync's subsetting):
@@ -1188,6 +1274,7 @@ impl Default for Settings {
             teardown: None,
             masking: BTreeMap::new(),
             subset: BTreeMap::new(),
+            relations: BTreeMap::new(),
         }
     }
 }
@@ -1399,6 +1486,21 @@ impl Settings {
                 return bad(format!("subset: {key}: {e}"));
             }
         }
+        for (key, relations) in &self.relations {
+            if key.strip_prefix("postgres:").is_none_or(str::is_empty) {
+                return bad(format!("relations: {key:?} isn't \"postgres:<ref>\" (only Postgres branches follow relations)"));
+            }
+            if relations.len() > MAX_RELATIONS {
+                return bad(format!("relations: {key}: at most {MAX_RELATIONS}"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for r in relations {
+                let sides = r.sides().map_err(|e| Error::BadRequest(format!("relations: {key}: {e}")))?;
+                if !seen.insert(sides) {
+                    return bad(format!("relations: {key}: {r} is there twice"));
+                }
+            }
+        }
         for (key, cols) in &self.masking {
             let of = |k: &str| key.strip_prefix(k).is_some_and(|r| !r.is_empty());
             let (postgres, search) = (of("postgres:"), of("search:"));
@@ -1600,10 +1702,10 @@ fn merge(into: &mut Value, patch: &Value) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    // `resources`, `env`, `env_for`, `masking` and `subset` are maps: a patch replaces them
+                    // `resources`, `env`, `env_for`, `masking`, `subset` and `relations` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
                     // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "routes" | "replay_login") => merge(slot, v),
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }
@@ -1693,6 +1795,25 @@ mod tests {
             json!({ "subset": { "postgres:p1": { "children": { "public.items": [] } } } }),
         ] {
             assert!(Settings::default().patched(&bad).is_err(), "{bad}");
+        }
+        // Relations the database doesn't declare: Postgres only, each side named, as many columns
+        // as the other, at most 100, none twice.
+        let rel = |from: &str, to: &str| json!({ "from": from, "to": to });
+        let with = Settings::default().patched(&json!({ "relations": { "postgres:p1": [rel("public.orders(user_id)", "public.users(id)"), rel(" app.Lines ( order_id , n ) ", "app.Orders(id, n)")] } })).unwrap();
+        let (from, to) = with.relations["postgres:p1"][1].sides().unwrap();
+        assert_eq!((from.name(), from.columns.clone(), to.to_string()), ("app.Lines".to_string(), vec!["order_id".to_string(), "n".to_string()], "app.Orders(id, n)".to_string()));
+        for bad in [
+            json!({ "nosql:n1": [rel("a.b(c)", "a.d(e)")] }),
+            json!({ "postgres:p1": [rel("orders(user_id)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id)", "public.users")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id, n)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(a, a)", "public.users(id, n)")] }),
+            json!({ "postgres:p1": [rel("public.orders(\"x\")", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.users(id)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id)", "public.users(id)"), rel("public.orders( user_id )", "public.users(id)")] }),
+            json!({ "postgres:p1": (0..=MAX_RELATIONS).map(|i| rel(&format!("public.t{i}(a)"), "public.users(id)")).collect::<Vec<_>>() }),
+        ] {
+            assert!(Settings::default().patched(&json!({ "relations": bad })).is_err(), "{bad}");
         }
         assert!(Settings::default().patched(&json!({ "github": { "hide": ["time", ".clock, #ad"] } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());

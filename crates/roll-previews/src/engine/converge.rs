@@ -226,7 +226,7 @@ impl Engine {
                     // Its structure, then the rows its rules choose (masked below, as a full copy is).
                     None if res.mode == Mode::Subset => {
                         let rules = s.subset.get(&key).cloned().unwrap_or_default();
-                        b.subset(&res.parent, name, &rules).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
+                        b.subset(&res.parent, name, &rules, s.relations_of(&key)).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
                     }
                     None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
                 };
@@ -1648,7 +1648,7 @@ impl Engine {
                 if let Some(rules) = s.masking.get(&key).filter(|c| !c.is_empty()) {
                     let (cols, _) = self.effective_masks(&b, res.kind, &res.parent, (&fresh.r#ref, fresh.kept.as_deref()), rules).await?;
                     if !cols.is_empty() {
-                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, s.relations_of(&key), &self.store.mask_salt(&r.project_id)?).await?;
                     }
                 }
                 // Its variables in place of the preview's branch's: the same names, wherever their
@@ -1809,7 +1809,7 @@ impl Engine {
         if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
         }
-        let digest = super::mask_base_digest(&r.project_id, rules);
+        let digest = super::mask_base_digest(&r.project_id, rules, s.relations_of(key));
         let fresh_since = self.store.now_ms()? - self.cfg.mask_base_for.as_millis() as i64;
         // Another converge making it: waited for (as long as masking a copy would take), then
         // this branch masks its own.
@@ -1838,7 +1838,7 @@ impl Engine {
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
                     let (cols, by_default) = self.effective_masks(b, res.kind, &res.parent, (&made.r#ref, made.kept.as_deref()), rules).await?;
-                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, s.relations_of(key), &self.store.mask_salt(&r.project_id)?).await?;
                     anyhow::Ok((made, cols.len(), by_default))
                 }
                 .await;
@@ -1890,7 +1890,7 @@ impl Engine {
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;
             if !cols.is_empty() {
                 let salt = self.store.mask_salt(&self.store.row(id)?.project_id)?;
-                b.mask(parent, branch, kept.as_deref(), &cols, &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
+                b.mask(parent, branch, kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
                 self.store.log(id, &format!("masked {} column(s) of {key}", cols.len()))?;
             }
             self.said_masked_by_default(id, key, by_default)?;

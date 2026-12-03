@@ -78,10 +78,11 @@ pub trait Brancher: Send + Sync {
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
     /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
-    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// foreign key holding and `relations` (the keys the database doesn't declare) followed as
+    /// foreign keys are ([`Mode::Subset`]), or find the branch of `parent` already named `name`
     /// and make its rows that subset again (a crash may have left it half copied). Only for a
     /// kind that [`Kind::has_subset_mode`].
-    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Branched> {
         anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
     }
 
@@ -210,8 +211,9 @@ pub trait Brancher: Send + Sync {
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
     /// `salt` is the project's ([`crate::store::Store::mask_salt`]): what a rule that hashes is
-    /// keyed by. Products that can't, refuse.
-    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _salt: &crate::mask::Salt) -> anyhow::Result<()> {
+    /// keyed by. `relations` are keys the database doesn't declare (Postgres carries a key's rule
+    /// along them as along its foreign keys). Products that can't, refuse.
+    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _relations: &[crate::settings::Relation], _salt: &crate::mask::Salt) -> anyhow::Result<()> {
         anyhow::bail!("this product's branches can't mask columns")
     }
 

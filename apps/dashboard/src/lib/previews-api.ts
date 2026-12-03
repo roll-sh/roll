@@ -287,6 +287,32 @@ export function parseSubset(text: string): { rule: SubsetRule | null; bad: strin
   return { rule: Object.keys(rule).length ? rule : null, bad };
 }
 
+/** A key the database doesn't declare: `from`'s columns hold values of `to`'s, pair by pair, each side
+ * `"schema.table(column[, column…])"`. */
+export interface Relation {
+  from: string;
+  to: string;
+}
+
+/** Relations as the settings' lines, `schema.table(column) -> schema.table(column)`. */
+export function relationLines(relations: Relation[] | undefined): string {
+  return (relations ?? []).map((r) => `${r.from} -> ${r.to}`).join("\n");
+}
+
+/** [`relationLines`] back to relations, and the lines that aren't one (`bad`, said back rather than dropped); the
+ * server checks each side's names and columns. */
+export function parseRelations(text: string): { relations: Relation[]; bad: string[] } {
+  const relations: Relation[] = [];
+  const bad: string[] = [];
+  const side = /^[^\s()]+\.[^\s()]+\s*\([^()]+\)$/;
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const [from, to, ...more] = line.split(/\s*(?:->|→)\s*/);
+    if (from && to && !more.length && side.test(from) && side.test(to)) relations.push({ from, to });
+    else bad.push(line);
+  }
+  return { relations, bad };
+}
+
 /** One of `bypass_issuers`: an issuer whose CI tokens open the project's private previews. */
 export type BypassIssuer = NonNullable<PreviewSettings["bypass_issuers"]>[number];
 
@@ -699,6 +725,9 @@ export interface PreviewSettings {
   masking: Record<string, Record<string, string>>;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
+  /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them
+   * and masks are carried along them as along foreign keys. A patch replaces the whole map. */
+  relations?: Record<string, Relation[]>;
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */

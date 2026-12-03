@@ -1377,6 +1377,34 @@ thirty-fourth review found them in the clear.
     so: a database that holds large objects (nothing says which rows point at one) and a
     partitioned table with a foreign table among its partitions. A rule naming a table the
     parent doesn't have fails the branch, naming it.
+  - **Relations the database doesn't declare** (Tonic's and Neosync's virtual foreign keys): an
+    app whose tables are related only in its ORM (Rails, Django, Prisma), with no foreign key
+    constraint, declares the keys in `relations["postgres:<ref>"]`, at most 100:
+
+    ```json
+    "relations": { "postgres:prj_1": [
+      { "from": "public.orders(user_id)", "to": "public.users(id)" },
+      { "from": "public.line_items(order_id, n)", "to": "public.order_lines(order_id, n)" } ] }
+    ```
+
+    `from` is the referencing columns, `to` the key they reference, each
+    `schema.table(column[, column…])` named as Postgres stores them (no quotes; `Settings::check`
+    refuses a side that isn't one, sides with different column counts, a column twice, a relation
+    twice or one whose columns reference themselves). A subset follows each exactly as a foreign
+    key: up from every kept row, and down where `children` names its table (a child naming a
+    table it has only a relation to is fine). Before anything is chosen, each relation's tables
+    and columns are read from the parent's catalog in the reading role's snapshot (only the
+    catalog's names in reach), and a relation naming a table or column the parent doesn't have,
+    a partition (name its table), or two types with no equality between them fails the subset,
+    naming the relation. A pair is compared as Postgres would compare a foreign key's: with the
+    key's type's default B-tree operator class (or one its type is binary-coercible to, or an
+    array's, enum's or range's), and that class family's equality taking the key's type then the
+    referencing column's (`bigint` key, `integer` column: `int84eq`), or the key's own where the
+    column's type is binary-coercible to it (`varchar` and `text`). A referencing value with no
+    matching row on the parent (a dangling reference, which Postgres would refuse only if a
+    constraint existed) stays as it is in the subset: the row is kept and references nothing
+    there, as it did on the parent
+    (`data.rs::subset_on_real_postgres_follows_relations_the_database_doesnt_declare`).
   - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
     subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
     preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
@@ -1581,6 +1609,16 @@ thirty-fourth review found them in the clear.
         - A table a rule is only carried to is masked as any other: its triggers and rules off,
           its rows counted, and a function no superuser owns that its constraints call refusing
           the mask, named (`data.rs::masks_on_real_postgres_carry_a_key_to_its_foreign_keys`).
+        - **Relations the database doesn't declare** (`relations`, "A subset holds every foreign
+          key") are carried along as foreign keys `ON UPDATE NO ACTION`: mask `users.email` and a
+          relation `public.orders(user_email)` → `public.users(email)` masks `orders.user_email`
+          the same. Each is read from the branch's catalog as it's masked, as the superuser with
+          only the catalog's names in reach, and one naming a table or column the branch doesn't
+          have fails the mask, naming it. Byte equality is required as for a key: both columns one
+          type, and that type's default B-tree operator class's `equalimage` a yes; otherwise a
+          rule carried along it is refused, naming the relation. No constraint checks a relation,
+          so nothing is deferred and it orders no writes
+          (`data.rs::subset_on_real_postgres_follows_relations_the_database_doesnt_declare`).
       - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
         `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
         element of an array on the way is masked, so `contacts.phone` is every contact's phone
@@ -3534,6 +3572,7 @@ type Settings = {
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
+  relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -4715,7 +4754,9 @@ project's repos (other issuers' rows, the workflow to copy) and `@roll/previews`
 `bypass(page, baseURL, { oidc: true })` asking for the job's token and asking again before it
 expires (#1743); and the visitor's waiting and failure pages saying what's happening ("What a
 visitor sees": deleted told apart from waiting for approval, the waking page's services and usual
-time, what didn't start, linked to the sheet for a signed-in member) (#1755).
+time, what didn't start, linked to the sheet for a signed-in member) (#1755); and relations the
+database doesn't declare (`relations`: an ORM's keys, followed by subsets and carried by masks as
+foreign keys, gap 9 of the twenty-first review) (#RELATIONS_PR).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4745,10 +4786,7 @@ apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below)
 2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
    settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
    Neosync).
-3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
-    without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
-    virtual foreign keys).
-4. **The hosted fleet's path tested for real**, in progress: one Docker test through a real
+3. **The hosted fleet's path tested for real**, in progress: one Docker test through a real
     `pg_control::Control` (`Su::Internal`, pg-proxy refusing the superuser), not the fake route
     every subset and masking test uses.
 

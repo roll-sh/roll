@@ -65,7 +65,7 @@
 use anyhow::Context;
 use futures::{SinkExt, StreamExt};
 use pg_control::roles::{NO_TRIGGERS, catalog_only};
-use roll_previews::settings::{SubsetRule, TableRule};
+use roll_previews::settings::{Relation, SubsetRule, TableRule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_postgres::Client;
 use tokio_postgres::config::SslMode;
@@ -376,7 +376,7 @@ impl Branch<'_> {
 /// Copy the rows `rules` choose from the parent branch (`from`: its endpoint id and connection
 /// string) into its structure-only branch (`to`: the same), on Postgres `pg_version`. The
 /// connection strings' own login, if any, isn't used: each side gets a role of its own.
-pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule) -> anyhow::Result<Copied> {
+pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<Copied> {
     let ((from_ep, from_uri), (to_ep, to_uri)) = (from, to);
     let (reader, writer) = (Login::new(), Login::new());
     su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version, Some(limits().statement))).await.context("making the subset's reading role on the parent")?;
@@ -385,7 +385,7 @@ pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (
         su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version, None)).await.context("making the subset's writing role on the branch")?;
         let r = connect(&as_role(from_uri, &reader)?, pg_version).await.context("reading the parent")?;
         let w = connect(&as_role(to_uri, &writer)?, pg_version).await.context("writing the branch")?;
-        copy_between(&r, &w, &branch, rules).await
+        copy_between(&r, &w, &branch, rules, relations).await
     }
     .await;
     // The clients are dropped; the roles' sessions are ended (one past the deadline may still be
@@ -400,7 +400,7 @@ pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (
 /// that can only write rows (`writer`), with `branch` for what only the superuser may do there.
 /// Choosing and copying the rows take [`Limits::deadline`] at most, and the triggers go back
 /// whatever happened.
-async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rules: &SubsetRule) -> anyhow::Result<Copied> {
+async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<Copied> {
     let started = std::time::Instant::now();
     let limits = limits();
     let deadline = tokio::time::Instant::now() + limits.deadline;
@@ -410,7 +410,7 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
             human(limits.deadline)
         )
     };
-    let (mut chosen, sequences) = tokio::time::timeout_at(deadline, choose(reader, rules)).await.map_err(|_| past())??;
+    let (mut chosen, sequences) = tokio::time::timeout_at(deadline, choose(reader, rules, relations)).await.map_err(|_| past())??;
 
     let chose = std::time::Instant::now();
     let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
@@ -445,9 +445,9 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
     Ok(copied)
 }
 
-/// The rows `rules` choose on the parent, in the reader's one snapshot (left open for
-/// [`write`]), and the parent's sequences' values as of it.
-async fn choose(reader: &Client, rules: &SubsetRule) -> anyhow::Result<(Chosen, Vec<(String, i64)>)> {
+/// The rows `rules` choose on the parent, following its foreign keys and `relations`, in the
+/// reader's one snapshot (left open for [`write`]), and the parent's sequences' values as of it.
+async fn choose(reader: &Client, rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<(Chosen, Vec<(String, i64)>)> {
     reader.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await.map_err(pg)?;
     let large: i64 = reader.query_one("SELECT count(*) FROM pg_catalog.pg_largeobject_metadata", &[]).await.map_err(pg)?.get(0);
     anyhow::ensure!(large == 0, "the parent holds {large} large object(s), and nothing says which rows point at one: a subset can't keep them whole, so branch this database instead");
@@ -528,11 +528,27 @@ async fn choose(reader: &Client, rules: &SubsetRule) -> anyhow::Result<(Chosen, 
             fks.push(fk);
         }
     }
+    // The relations the database doesn't declare, followed as its foreign keys are, once the
+    // catalog says their tables and columns are there and comparable.
+    if !relations.is_empty() {
+        let input = super::relations::input(relations)?;
+        let rows: Vec<String> = reader.query(super::relations::SQL, &[&input]).await.map_err(pg)?.iter().map(|r| r.get(0)).collect();
+        for c in super::relations::checked(relations, &rows)? {
+            for (oid, side) in [(c.from_oid, &c.from), (c.to_oid, &c.to)] {
+                match rels.get(&oid) {
+                    None => anyhow::bail!("relation {}: {} isn't one of the parent's tables", c.relation, side.name()),
+                    Some(rel) if rel.unit != oid => anyhow::bail!("relation {}: {} is a partition: name the table it's a partition of", c.relation, side.name()),
+                    Some(_) => {}
+                }
+            }
+            fks.push(ForeignKey { child: c.from_oid, parent: c.to_oid, child_cols: c.from_sql, parent_cols: c.to_sql, ops: c.ops });
+        }
+    }
     let comes_with = |fk: &ForeignKey| children.get(&rels[&fk.child].unit).is_some_and(|p| p.contains(&rels[&fk.parent].unit));
     for (child, parents) in &rules.children {
         for p in parents {
             let (c, p_oid) = (by_name[child.as_str()].0, by_name[p.as_str()].0);
-            anyhow::ensure!(fks.iter().any(|fk| rels[&fk.child].unit == c && rels[&fk.parent].unit == p_oid), "the subset's rules have {child} come with {p}, but no foreign key of {child}'s references {p}");
+            anyhow::ensure!(fks.iter().any(|fk| rels[&fk.child].unit == c && rels[&fk.parent].unit == p_oid), "the subset's rules have {child} come with {p}, but no foreign key or relation of {child}'s references {p}");
         }
     }
     // A partitioned table's rows are its top table's partitions' (a key declared on a partition
