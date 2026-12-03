@@ -2128,14 +2128,15 @@ pub enum KeyCmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Wrap the deployment key with a Google Cloud KMS key (`--gcp`) or an Azure Key Vault or
-    /// Managed HSM key (`--azure`), bound to `roll=secrets`, and print the value of
-    /// `ROLL_SECRET_KEY_GCP_KMS` or `ROLL_SECRET_KEY_AZURE_KV` (no gcloud or az needed). The cloud's
-    /// credentials as rolld takes them: `GOOGLE_APPLICATION_CREDENTIALS` or the metadata server;
-    /// `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (or
-    /// `AZURE_CLIENT_CERTIFICATE_PATH`), or the managed identity. The key is read from `--file`,
+    /// Wrap the deployment key with a Google Cloud KMS key (`--gcp`), an Azure Key Vault or
+    /// Managed HSM key (`--azure`) or a Vault or OpenBao Transit key (`--vault`), bound to
+    /// `roll=secrets`, and print the value of `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`
+    /// or `ROLL_SECRET_KEY_VAULT_TRANSIT` (no gcloud, az or vault CLI needed). Credentials as rolld
+    /// takes them: `GOOGLE_APPLICATION_CREDENTIALS` or the metadata server; `AZURE_TENANT_ID`,
+    /// `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (or `AZURE_CLIENT_CERTIFICATE_PATH`), or the
+    /// managed identity; `VAULT_TOKEN`, AppRole or Kubernetes auth. The key is read from `--file`,
     /// else stdin (asked for without echo on a terminal).
-    #[command(group(clap::ArgGroup::new("kms").required(true).args(["gcp", "azure"])))]
+    #[command(group(clap::ArgGroup::new("kms").required(true).args(["gcp", "azure", "vault"])))]
     Wrap {
         /// The key: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>.
         #[arg(long, value_name = "KEY_NAME")]
@@ -2144,6 +2145,10 @@ pub enum KeyCmd {
         /// https://<hsm>.managedhsm.azure.net/keys/<name>.
         #[arg(long, value_name = "KEY_ID")]
         azure: Option<String>,
+        /// The key's URL: <address>/v1/<mount>/keys/<name>, such as
+        /// https://vault.internal:8200/v1/transit/keys/roll-deployment.
+        #[arg(long, value_name = "KEY_URL")]
+        vault: Option<String>,
         /// A file holding the deployment key (`<home>/secrets.key`).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
@@ -5937,26 +5942,25 @@ async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
     use std::io::IsTerminal as _;
     let terminal = std::io::stdin().is_terminal();
     match cmd {
-        KeyCmd::Wrap { gcp, azure, file } => {
-            use roll_secrets_wrap::{Kind, azure as az, gcp as g};
-            let (kind, target) = match (gcp, azure) {
-                (Some(t), _) => (Kind::GcpKms, t.trim().to_string()),
-                (None, Some(t)) => (Kind::AzureKeyVault, t.trim().to_string()),
-                (None, None) => bail!("--gcp <key name> or --azure <key id>"),
+        KeyCmd::Wrap { gcp, azure, vault, file } => {
+            use roll_secrets_wrap::{Kind, azure as az, gcp as g, vault as v};
+            let (kind, target) = match (gcp, azure, vault) {
+                (Some(t), _, _) => (Kind::GcpKms, t.trim().to_string()),
+                (None, Some(t), _) => (Kind::AzureKeyVault, t.trim().to_string()),
+                (None, None, Some(t)) => (Kind::VaultTransit, t.trim().to_string()),
+                (None, None, None) => bail!("--gcp <key name>, --azure <key id> or --vault <key URL>"),
             };
-            let section = match kind {
-                Kind::AzureKeyVault => {
-                    az::check_key_id(&target).map_err(anyhow::Error::msg)?;
-                    "The deployment key from Azure Key Vault"
-                }
-                _ => {
-                    g::check_key_name(&target).map_err(anyhow::Error::msg)?;
-                    "The deployment key from Google Cloud KMS"
-                }
+            let (checked, section) = match kind {
+                Kind::GcpKms => (g::check_key_name(&target), "The deployment key from Google Cloud KMS"),
+                Kind::AzureKeyVault => (az::check_key_id(&target), "The deployment key from Azure Key Vault"),
+                Kind::VaultTransit => (v::check_key_url(&target), "The deployment key from Vault Transit"),
+                Kind::AwsKms => bail!("AWS KMS keys are wrapped with aws kms encrypt (docs/secrets.md, \"The deployment key from AWS KMS\")"),
             };
+            checked.map_err(anyhow::Error::msg)?;
             let key = read_key(file.as_deref(), terminal)?;
             let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match kind {
                 Kind::AzureKeyVault => Box::new(az::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?),
+                Kind::VaultTransit => Box::new(v::VaultTransit::from_env().map_err(anyhow::Error::msg)?),
                 _ => Box::new(g::GcpKms::from_env().map_err(anyhow::Error::msg)?),
             };
             let setting = wrapper.wrap(&target, &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;

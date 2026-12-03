@@ -124,6 +124,8 @@ pub struct Fake {
     pub loaded: Mutex<Vec<String>>,
     /// Images removed ([`Builder::remove_image`]).
     pub removed: Mutex<Vec<String>>,
+    /// Projects whose builders went ([`Runtime::remove_build_egress`]).
+    pub builders_removed: Mutex<Vec<String>>,
     /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
     mcp_images: Mutex<std::collections::HashSet<String>>,
     /// Whether each request to such an instance carried its bearer, in order.
@@ -992,6 +994,10 @@ impl Runtime for Fake {
     async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
         let builder = format!("roll-apps-buildkit-{}", project.strip_prefix("prj_").unwrap_or(project));
         Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
+    }
+
+    async fn remove_build_egress(&self, project: &str) {
+        self.builders_removed.lock().push(project.to_string());
     }
 
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
