@@ -882,6 +882,10 @@ checks again, ends at once rather than at its TTL, as Vault revokes a token's le
   (`Gateway::person_offboarded`, audited as a `drop` by `offboarding`), and each authorization
   server is told their tokens are done with where it takes revocation (RFC 7009). A demoted admin
   keeps theirs.
+- **Grants they sponsor** (docs/permissions.md, "Sponsors, suspending and access reviews"): every
+  live token, machine client or connection no person owns that a disabled or deleted person sponsors
+  is suspended (`Access::sponsor_offboarded`, why `sponsor_offboarded`, audited and alerted) until
+  an admin names a new sponsor or resumes it. A demoted admin still answers for theirs.
 
 The write records it in an outbox (`account_offboardings`, one row per person), and the hooks
 (`Accounts::on_offboarded`) run from it after the write, then every minute until each succeeds.

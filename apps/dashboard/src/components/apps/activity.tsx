@@ -173,6 +173,10 @@ export function describe(e: AppEvent): string {
       return `saw the volume reach ${String(d.pct ?? "")}% of its ${String(d.size_gb ?? "")} GB${where}`;
     case "data.copy_expiring":
       return `warned copy ${String(d.copy ?? "")} into postgres ${String(d.database ?? "")} stops following its source tomorrow unless it's cut over`;
+    case "data.copy_cutover_recovered":
+      return d.outcome === "put_back"
+        ? `put back what copy ${String(d.copy ?? "")}'s stopped cutover had stopped; it follows its source again`
+        : `${d.outcome === "redeployed" ? "finished" : "couldn't finish"} copy ${String(d.copy ?? "")}'s stopped cutover onto postgres ${String(d.database ?? "")}: ${String(d.said ?? "")}`;
     case "data.copy_slot_left":
       return `couldn't drop copy ${String(d.copy ?? "")}'s slot on its source: run ${String(d.sql ?? "")} there`;
     case "volume.backup_failed":

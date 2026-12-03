@@ -5151,7 +5151,8 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
 /// paused) and is put back if a transaction started on the source after it caught up (its WAL
 /// moving with the server's own records alone is quiet); then a cutover runs its steps
 /// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
-/// redeployed on the link's URL with the environment's own old one removed, served again); the
+/// redeployed on the link's URL with the environment's own old one removed, served again); a
+/// cutover whose process stopped is finished by the minute's pass from its record; the
 /// service isn't deleted while a copy follows into it; a cancel drops the subscription and the
 /// source's slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5264,6 +5265,53 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {slot}"));
     assert_eq!(w.fake.copies.lock().last().unwrap().vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str()), Some("drop"));
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // A cutover whose process stopped (rolld killed): the minute's pass finishes it from what the
+    // follow's record says it stopped. Before the follow ended, that's put back and the copy
+    // follows again; after, what's left is dropped and the environment redeployed and served.
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    let stopped = || {
+        w.apps.store.set_maintenance(&id, "production", Some("moving")).unwrap();
+        w.apps.store.set_paused(&id, "production", true).unwrap();
+        w.apps.store.set_scheduled(&id, "production", false).unwrap();
+    };
+    let served = || {
+        let row = w.apps.store.environment(&id, "production").unwrap();
+        row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap()
+    };
+    let recovered = |outcome: &'static str| {
+        let api = w.api.clone();
+        async move {
+            let (_, ev) = call(&api, "GET", "/v1/apps/events?after=0", None).await;
+            ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "data.copy_cutover_recovered" && e["data"]["outcome"] == outcome).count()
+        }
+    };
+    assert!(w.apps.store.copy_follow_cutover(&job_id, "cut_dead").unwrap() && w.apps.store.copy_follow_stopped(&job_id, "cut_dead", 7).unwrap());
+    stopped();
+    let mut now = code_sql::now_ms() + 3_600_000;
+    w.apps.cron_pass(now).await;
+    assert!(served(), "what the stopped cutover had stopped is back");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.1["state"], "following");
+    assert_eq!(recovered("put_back").await, 1);
+    // Another, stopped after it ended the follow: still subscribed, then redeployed on the target.
+    assert!(w.apps.store.copy_follow_cutover(&job_id, "cut_dead2").unwrap() && w.apps.store.copy_follow_stopped(&job_id, "cut_dead2", 7).unwrap());
+    stopped();
+    assert!(w.apps.store.copy_follow_cut_over(&job_id, "cut_dead2").unwrap());
+    assert!(!w.apps.store.copy_follow_back(&job_id, "cut_dead").unwrap(), "a cutover that lost the follow moves nothing");
+    now += 120_000;
+    w.apps.cron_pass(now).await;
+    for _ in 0..500 {
+        if recovered("redeployed").await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(recovered("redeployed").await, 1);
+    assert!(served(), "redeployed and served again");
+    assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {}", w.fake.copies.lock().iter().rev().find_map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_SLOT").map(|(_, v)| v.clone())).unwrap()));
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND, "nothing left of the follow");
 
     // A third, canceled once its source is gone for good: only the slot is left, the service
     // isn't deleted while it is, and forgetting it (nothing else) lets the delete through.
@@ -11909,12 +11957,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
             Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
         }
     }
-    /// Keys on people's accounts by fingerprint, the failed sign-ins counted, and the addresses
-    /// asked about.
-    struct Keys(Mutex<BTreeMap<String, String>>, Mutex<u32>, Mutex<Vec<std::net::IpAddr>>);
+    /// Keys on people's accounts by fingerprint, the failed sign-ins counted, the addresses
+    /// asked about, and whether lookups fail (the accounts' database down).
+    struct Keys(Mutex<BTreeMap<String, String>>, Mutex<u32>, Mutex<Vec<std::net::IpAddr>>, std::sync::atomic::AtomicBool);
     #[async_trait]
     impl apps_control::integrations::SshKeys for Keys {
         async fn person(&self, fingerprint: &str, _used: bool) -> anyhow::Result<Option<String>> {
+            anyhow::ensure!(!self.3.load(Ordering::SeqCst), "the accounts' database is down");
             Ok(self.0.lock().get(fingerprint).cloned())
         }
         async fn failed(&self, _ip: std::net::IpAddr) -> bool {
@@ -11950,7 +11999,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     let key = |n: u8| Arc::new(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[n; 32])));
     let (ada, mallory, nobody) = (key(1), key(2), key(3));
     let fp = |k: &PrivateKey| k.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let keys = Arc::new(Keys(Mutex::new(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())])), Mutex::new(0), Mutex::new(Vec::new())));
+    let keys = Arc::new(Keys(Mutex::new(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())])), Mutex::new(0), Mutex::new(Vec::new()), Default::default()));
 
     let w = world().await;
     let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
@@ -12062,6 +12111,25 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(*keys.1.lock(), failed, "a connection that signed in counts no failure");
+    // Neither does one refused for her other connections (ten at most: `ansible -f 20`), nor one
+    // whose key couldn't be looked up: neither locks her address out.
+    let mut held = Vec::new();
+    loop {
+        let (h, ok) = connect(ada.clone(), slug.clone()).await;
+        if !ok {
+            break;
+        }
+        held.push(h);
+        assert!(held.len() <= 10, "past her limit");
+    }
+    for h in held {
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+    keys.3.store(true, Ordering::SeqCst);
+    assert!(!connect(ada.clone(), slug.clone()).await.1);
+    keys.3.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*keys.1.lock(), failed, "a refusal that wasn't a failed sign-in counts none");
 
     // Keys probed one by one, offered and never signed with: the seventh refused ends it.
     let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();

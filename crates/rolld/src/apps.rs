@@ -1324,8 +1324,10 @@ pub async fn start(
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
-    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too).
-    cfg.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
+    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too):
+    // HTTPS only, as RFC 8058 needs (mail programs ignore anything else, and the token would
+    // travel in the clear). Without one, mail carries no such link.
+    cfg.api_url = args.code_public_url.as_deref().filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string());
     // Traces' address: `ROLL_APPS_OTLP_URL` (a fleet's public apps address), else the apps
     // listener on loopback, which the runtime makes reachable from instances. Never the API:
     // what an instance reaches through a relay is the node's, and the API's loopback is open.

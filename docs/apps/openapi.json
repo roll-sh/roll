@@ -810,7 +810,7 @@
     },
     "/v1/apps/projects/{project}/notifications/me": {
       "get": {
-        "description": "Answers `MyNotifications & { member: boolean; targets: NotifyTarget[]; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
+        "description": "Answers `MyNotifications & { member: boolean; targets: { id; to; host; events; environments; previews }[] /* those of NotifyTarget, nothing else */; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
         "operationId": "getProjectsProjectNotificationsMe",
         "parameters": [
           {
@@ -824,7 +824,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`MyNotifications & { member: boolean; targets: NotifyTarget[]; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
+            "description": "`MyNotifications & { member: boolean; targets: { id; to; host; events; environments; previews }[] /* those of NotifyTarget, nothing else */; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -7323,7 +7323,7 @@
         "x-roll-action": "none (the token)"
       },
       "post": {
-        "description": "Answers 200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` without that body or for a bad token (token and body read up to 1 KiB). Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL`, else `http://<public host>:<API port>`.",
+        "description": "Answers 200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` for a bad token (read up to 1 KiB). A signed-in person's session isn't looked up (a public route), so the page's plain form needs no CSRF header. Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL` when it's `https://` (RFC 8058); without one, mail carries no such link.",
         "operationId": "postUnsubscribe",
         "requestBody": {
           "content": {
@@ -7333,11 +7333,11 @@
               }
             }
           },
-          "description": "`application/x-www-form-urlencoded` `List-Unsubscribe=One-Click` (RFC 8058: what a mail program's one click sends; the page's button sends it too)"
+          "description": "`List-Unsubscribe=One-Click`, urlencoded or `multipart/form-data` (RFC 8058: what a mail program's one click sends; the page's button sends it too). The body isn't read: the token is the credential"
         },
         "responses": {
           "200": {
-            "description": "200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` without that body or for a bad token (token and body read up to 1 KiB). Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL`, else `http://<public host>:<API port>`"
+            "description": "200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` for a bad token (read up to 1 KiB). A signed-in person's session isn't looked up (a public route), so the page's plain form needs no CSRF header. Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL` when it's `https://` (RFC 8058); without one, mail carries no such link"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

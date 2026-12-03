@@ -61,6 +61,11 @@ zxcvbn = { version = "3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 croner = "3"
+# A FIPS build (`--features fips` on rolld and roll): roll-tls and roll secrets' keys on aws-lc's FIPS
+# module. Without the feature nothing here builds aws-lc-fips-sys.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc"] }
+# (Cargo.lock keeps prettyplease at 0.2: aws-lc-fips-sys's bindgen 0.73 also accepts 0.3, which needs
+# syn 3 while bindgen gets syn 2, and then doesn't compile.)
 # roll secrets' deployment key on a PKCS#11 HSM: the vendor's module is loaded at run time
 # (libloading), with committed bindings, so no build needs a PKCS#11 library.
 cryptoki = "0.12"
@@ -204,6 +209,7 @@ roll-secrets = { path = "crates/roll-secrets" }
 roll-secrets-chain = { path = "crates/roll-secrets-chain" }
 roll-secrets-ref = { path = "crates/roll-secrets-ref" }
 roll-secrets-wrap = { path = "crates/roll-secrets-wrap" }
+roll-tls = { path = "crates/roll-tls" }
 roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
 code-store = { path = "crates/code-store" }

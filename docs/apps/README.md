@@ -757,8 +757,9 @@ whole. The environment's log
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
   its project as its leader, so a worker never goes live on new code before web's migration ran.
-  When one landing or Git push deploys both, the follower's deploy (a push's, made for the same
-  commit in the same environment as one of the leader's) builds as before, then waits at `ready`
+  When one landing or Git push deploys both, the follower's deploy (a push's) waits for the
+  leader's newest deployment of that commit in the same environment, whatever made it (the push,
+  or a manual or API deploy of the same commit the landing matched). It builds as before, then waits at `ready`
   (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
   deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
   live; only then does it switch, through the same compare-and-swap, with the image it built (no
@@ -1220,7 +1221,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
   for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any
   node checks it) that a mail program POSTs with no session to `/v1/apps/unsubscribe`, which sets
-  their `none`. A GET of the link shows a button and never acts (mail scanners open links), and a
+  their `none`. The link is there only when `ROLL_CODE_PUBLIC_URL` is `https://` (RFC 8058). A GET of the link shows a button and never acts (mail scanners open links), and a
   bad or expired token says only that, before anything is looked up
   (`api.rs::each_person_narrows_their_own_email_and_unsubscribes_in_one_click`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
@@ -2857,7 +2858,7 @@ after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). 
 Elixir driver takes no `options` parameter from a URL, which a local endpoint needs, and Ghost and
 WordPress need MySQL, which roll doesn't have. Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's File tab, and listed at `/dashboard/deploy`.
+empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
 `/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
@@ -2867,7 +2868,7 @@ up (`min_instances = 1`): n8n's schedules, Uptime Kuma's checks and Metabase's a
 while it's awake.
 
 **Code starters** (Vercel's Clone, Render's and Railway's starter repos) are for code of your
-own rather than someone's image: New service's repository tab has "Or start from code". It
+own rather than someone's image: New service's sources have "Start from a starter". It
 offers Next.js, Astro, Hono, FastAPI and Go. Pick one, an owner and a name, and the dashboard
 makes a private roll code repo and lands the starter's files as its first commit (`POST …/land`
 with no base). The repo is then picked like any other, so the service follows its default branch
@@ -2908,7 +2909,7 @@ platform"; `import-compose` is the same command), with the converters the API's 
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
 what `depends_on` them, and what isn't carried over (volumes, networks, commands, health checks)
-is said. The dashboard does the same from New service's "A file" (Railway's templates, Render's
+is said. The dashboard does the same from New service's "A template or a file" (Railway's templates, Render's
 Blueprints): rolld reads the file (`POST /v1/apps/import`, the parser `roll up --all` uses, in
 `apps_build::project`; nothing is made), the dashboard plans it against the project with the
 same lines (`+`, `=`, `~`, `↑`, and `!` for a service of another kind of source, which stops it),
@@ -3965,7 +3966,15 @@ copy as above, then the target keeps taking the source's changes until a cutover
   7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
 
   A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
-  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`). The
+  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`).
+  Each cutover is named in the follow's record, with what it's about to stop written there before
+  it stops it, and every step is a compare-and-swap on that name: a cutover that lost the follow
+  (another process took it over) puts back nothing that's now another cutover's. When the process
+  running a cutover stops, the minute's pass on the service's owner finishes it from the record:
+  before `ended`, what it stopped is put back and the copy follows again; after, it drops what's
+  left, then redeploys and serves the environment as steps 6 and 7 would. Either is a
+  `data.copy_cutover_recovered` event in the timeline
+  (`api.rs::a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot`). The
   cutover only stops what this environment writes: another app writing to the source (the old
   platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
   `source_quiet` refuses. It's
@@ -6281,7 +6290,7 @@ checks the settings and what instances are made with; `egress.rs`'s unit tests t
 ## A Git URL
 
 A service can build from any Git repository by its URL (a private one with its own login, below) (`{"kind": "git", "url":
-"https://github.com/acme/site"}`; "Or a Git URL" under Repository in New service; `roll apps
+"https://github.com/acme/site"}`; a Git URL pasted into New service's search ("Deploy this Git URL"); `roll apps
 create --git URL --branch main`; `git = "…"` in a project file), as Render's "public Git
 repository" and Railway's and Cloud Run's repo URLs are: a GitHub or GitLab repository with no
 app installed and no roll code mirror. `git_source.rs` is the whole of it:
@@ -6441,7 +6450,9 @@ on the node that wrote it (the service's owner): a `system` line whose text is t
 never a value), its environment `""` when the entry is the service's own (`audit.deleted`,
 `audit.git_login.set`). It's a drain, so it's best effort. A notification target that asks for the
 `audit` event gets the same entries through the event log, durably (retries, the delivery log),
-as a webhook's JSON or a chat message ("alice@… did variables {…}"). PagerDuty and Opsgenie
+as a webhook's JSON or a chat message or mail that names what changed and never its values
+("alice@… did settings (allow_ips, routes). What changed is in the audit log.": an email target
+can reach members the audit log answers 403). PagerDuty and Opsgenie
 never get them: nobody gets paged for a change. `a_log_drain_gets_the_runtime_output_signed`.
 
 A preview's services that roll's own runtime runs (roll previews' `roll.toml` services, not
@@ -6692,8 +6703,8 @@ dropped on it (or chosen), bundles it in the browser exactly as `roll up` does (
 the `roll-bundle-1` tar, gzipped with `CompressionStream`, `.git`, `node_modules`, build output
 and `.env` files left out, at most 256 MiB) and posts it to `…/deploys` as an upload: a static
 site is live seconds later, anything else builds as `roll up`'s would. Checked against a live
-rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "roll up"
-tab and an empty project's canvas take a folder too: the upload service is made from the folder's
+rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "A folder
+from this computer" and an empty project's canvas take a folder too: the upload service is made from the folder's
 name, then deployed, and its page opens on the first build (checked live: a folder dropped on an
 empty project was a service serving it 3.6 s later).
 
