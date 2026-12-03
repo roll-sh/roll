@@ -584,6 +584,11 @@ pub struct Preview {
     /// answers (`GET …/notes` has them).
     #[serde(skip)]
     pub note_links: Vec<(crate::notes::Note, Option<(i64, String)>)>,
+    /// Its open notes as the project's `notes` rule counts them (`(open, from outside the
+    /// team)`), for roll code's summary; filled when reporting a change's preview, never in API
+    /// answers.
+    #[serde(skip)]
+    pub open_notes: Option<(u32, u32)>,
     pub last_reset_at: Option<i64>,
     pub last_active_at: i64,
     pub expires_at: Option<i64>,

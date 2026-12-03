@@ -361,6 +361,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -420,6 +423,7 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
@@ -648,10 +652,14 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
-    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
-    pub(crate) otlp_reads: tokio::sync::Semaphore,
-    /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
+    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503. A permit is
+    /// held until the read ends, even when its sender has gone.
+    pub(crate) otlp_reads: Arc<tokio::sync::Semaphore>,
+    /// Each environment's exports on this node, sent or being read ([`public`]): at most two.
     pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
+    /// Each project's exports whose bodies are coming in to this node ([`public`]): at most four,
+    /// so slow senders can't hold every place of the node's.
+    pub(crate) otlp_project_sends: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// What each environment's kept profiles take by hour, as this node counts it, against
@@ -1032,8 +1040,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
-            otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_reads: Arc::new(tokio::sync::Semaphore::new(public::otlp_reads())),
             otlp_env_reads: Mutex::new(HashMap::new()),
+            otlp_project_sends: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
             profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
@@ -1256,7 +1265,9 @@ impl Apps {
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
         if !matches!(source, Source::Upload) && !await_connection {
-            self.deploy(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None).await?;
+            // Its branch's head, as a landing's deploy is: whichever of the two comes second
+            // answers the first's deployment.
+            self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
     }
@@ -2080,15 +2091,20 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's builders (closed builds' and the others'), with its last service (a
-        // deleted one counts).
-        let p = project.clone();
-        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
-            self.deps.runtime.remove_build_egress(&project).await;
-        }
+        self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
         Ok(())
+    }
+
+    /// The project's builders (closed builds' and the others') once it has no service left, a
+    /// deleted one counting: after its last one is purged or moves away. Other nodes' go by
+    /// their sweep ([`crate::runtime::Runtime::sweep_build_networks`]).
+    pub(crate) async fn drop_builders_if_empty(self: &Arc<Self>, project: &str) {
+        let p = project.to_string();
+        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
+            self.deps.runtime.remove_build_egress(project).await;
+        }
     }
 
     // ── environments ──

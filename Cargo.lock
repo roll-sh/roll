@@ -5571,6 +5571,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "roll-auth",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7879,6 +7880,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "code-review",
  "code-sql",
  "crc32fast",
  "ed25519-dalek 2.2.0",
@@ -8383,6 +8385,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "urlencoding",
  "zeroize",
 ]
 
