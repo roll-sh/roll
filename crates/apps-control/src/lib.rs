@@ -1089,6 +1089,7 @@ impl Apps {
         let build: Build = merge(&Build::default(), o.get("build"), "build")?;
         build.check()?;
         let run = Run::default().merged(o.get("run"))?;
+        self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
         let variables = match o.get("variables") {
@@ -1816,6 +1817,9 @@ impl Apps {
         row.build.check()?;
         let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
+        if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
+            self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
+        }
         // A TCP service's checks connect to its port, another's are HTTP: a switch with checks of
         // the old kind waits until they're changed.
         if row.run.tcp != was_tcp {
@@ -1845,6 +1849,35 @@ impl Apps {
         self.service(id).await
     }
 
+    /// `run.release_after` names another service of the project, and following leaders from it
+    /// never comes back to this one (`name`, `id` when it's made already): a 400 otherwise.
+    async fn check_release_after(self: &Arc<Self>, project: &str, id: Option<&str>, name: &str, run: &Run) -> Result<()> {
+        let Some(leader) = run.release_after.clone() else { return Ok(()) };
+        if leader == name {
+            return Err(Error::BadRequest("run.release_after names this service: name the one it goes live after".into()));
+        }
+        let p = project.to_string();
+        let others: Vec<ServiceRow> = self.db(move |s| s.services(Some(&p))).await?.into_iter().filter(|s| Some(s.id.as_str()) != id).collect();
+        if !others.iter().any(|s| s.name == leader) {
+            return Err(Error::BadRequest(format!("run.release_after: {leader} isn't a service of this project (a leader is in the same project)")));
+        }
+        let mut chain = vec![name.to_string(), leader.clone()];
+        let mut at = leader;
+        while let Some(next) = others.iter().find(|s| s.name == at).and_then(|s| s.run.release_after.clone()) {
+            if next == name {
+                chain.push(next);
+                return Err(Error::BadRequest(format!("run.release_after makes a cycle ({}): one of them has to go live first", chain.join(" after "))));
+            }
+            // A cycle among the others (made before this check) isn't this one's.
+            if chain.contains(&next) {
+                break;
+            }
+            chain.push(next.clone());
+            at = next;
+        }
+        Ok(())
+    }
+
     /// `DELETE …/services/{id}`: the service stops and is hidden, kept for
     /// [`DELETED_KEPT_MS`] (its environments, volumes, images, backups, domains and name) for
     /// [`Apps::restore_service`]; the prune sweep deletes it for good after that. A deleted
@@ -1859,6 +1892,11 @@ impl Apps {
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
             self.cancel(id, &d.environment, &d.id).await.ok();
+        }
+        // Nor one waiting for its leader's release.
+        let sid = id.to_string();
+        for (dep, _) in self.db(move |s| s.waiting_releases(&sid, None)).await? {
+            let _ = self.db(move |s| s.end_release_wait(&dep, DeployStatus::Canceled, "the service was deleted")).await;
         }
         let (sid, now) = (id.to_string(), self.store.now()?);
         if !self.db(move |s| s.set_deleted(&sid, Some(now))).await? {
@@ -5329,6 +5367,13 @@ impl Apps {
         // Waiting for its approvals: nothing of it runs (with the environment's values) before.
         if row.approvals > 0 && d.status == DeployStatus::Ready {
             return Err(Error::Refused(Code::NeedsApproval, format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
+        }
+        // Nor before its leader's release (the migration it may need) went live.
+        if d.status == DeployStatus::Ready {
+            let id = dep.to_string();
+            if let Some(r) = self.db(move |s| s.release_wait(&id)).await?.filter(|r| r.state == ReleaseState::Waiting) {
+                return Err(Error::Conflict(format!("{dep} waits for {}'s release ({}): it runs once that went live", r.leader_name, r.leader)));
+            }
         }
         // A view with values of its own is kept while its URL is visited (once an hour is enough).
         let touch = { let mut seen = self.viewed_touched.lock(); let stale = seen.get(dep).is_none_or(|at| at.elapsed() > Duration::from_secs(3600)); if stale { if seen.len() > 4096 { seen.retain(|_, at| at.elapsed() < Duration::from_secs(3600)); } seen.insert(dep.to_string(), std::time::Instant::now()); } stale };
