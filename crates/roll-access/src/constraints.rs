@@ -233,7 +233,7 @@ mod tests {
         }));
         let met = check("t", &c, &json!({ "amount": 500, "currency": "usd", "repo": "acme/site", "id": 9007199254740993u64 }));
         assert_eq!(met.held, vec!["ids", "repo", "small"]);
-        let met = check("t", &c, &json!({ "amount": 500.5, "currency": "usd", "repo": "acme/site/x", "force": false, "id": 9007199254740992u64 }));
+        let met = check("t", &c, &json!({ "amount": 500.5, "currency": "usd", "repo": "acme/site/x", "id": 9007199254740992u64 }));
         assert!(met.held.is_empty());
         let why = |set: &str| met.why("t", set);
         assert_eq!((why("small").argument.as_deref(), why("small").failed.as_str()), (Some("amount"), "outside"));

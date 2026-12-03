@@ -1422,6 +1422,36 @@ mod tests {
     /// What a grant reaches of a cluster for a route naming none of its indices: the whole of it,
     /// or the patterns of its rules limited to some of its indices (an `ask` and other clusters'
     /// rules leave nothing).
+    /// A rule `within` a tool's constraint set reaches a call whose arguments meet it, and what a
+    /// grant may call at all; a call outside it (or any request that isn't a call) is decided by
+    /// the other rules. It only narrows, and only on `mcp`.
+    #[test]
+    fn a_rule_within_a_constraint_set_reaches_only_calls_that_meet_it() {
+        let scope = Scope(vec![
+            rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": "create_refund" }], "within": "small", "actions": { "write": "allow" } })),
+            rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": "create_refund" }], "actions": { "write": "ask" } })),
+        ]);
+        let call = |held: &[&str]| {
+            let met = Met { held: held.iter().map(|h| h.to_string()).collect(), unmet: Vec::new() };
+            Target::One(Resource { index: Some("create_refund".into()), args: Args::Checked(std::sync::Arc::new(met)), ..Resource::new("mcp", "mcpu_1") })
+        };
+        assert_eq!(scope.decide(&call(&["small"]), Action::Write), (Outcome::Allow, Some(0)));
+        assert_eq!(scope.decide(&call(&["cap"]), Action::Write), (Outcome::Ask, Some(1)), "outside it: as if it didn't match");
+        assert!(scope.0[0].matches_but_for_args(&call(&[])));
+        let listed = Target::One(Resource { index: Some("create_refund".into()), args: Args::Any, ..Resource::new("mcp", "mcpu_1") });
+        assert_eq!(Scope(vec![scope.0[0].clone()]).outcome(&listed, Action::Write), Outcome::Allow, "listed: some calls meet it");
+        let not_a_call = Target::One(Resource { index: Some("create_refund".into()), ..Resource::new("mcp", "mcpu_1") });
+        assert_eq!(Scope(vec![scope.0[0].clone()]).outcome(&not_a_call, Action::Write), Outcome::Deny);
+        // It narrows: a rule within a set covers only rules within the same one.
+        let plain = Scope(vec![scope.0[1].clone()]);
+        let within = |set: &str| Scope(vec![Rule { within: Some(set.into()), ..scope.0[1].clone() }]);
+        assert!(plain.covers(&within("small")) && within("small").covers(&within("small")));
+        assert!(!within("small").covers(&plain) && !within("small").covers(&within("cap")));
+        let off = rule(serde_json::json!({ "product": "postgres", "resources": "*", "within": "small", "actions": { "read": "allow" } }));
+        let badly = rule(serde_json::json!({ "product": "mcp", "resources": "*", "within": "Small set", "actions": { "read": "allow" } }));
+        assert_eq!((Scope(vec![off]).problems().len(), Scope(vec![badly]).problems().len()), (1, 1));
+    }
+
     #[test]
     fn indices_reaching_a_resource() {
         let scope = |rules: serde_json::Value| -> Scope { serde_json::from_value(rules).unwrap() };
