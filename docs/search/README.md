@@ -1744,23 +1744,35 @@ clusters set app --spend-cap 25`, the Usage tab); each change is a `spend_cap.se
 audit log, with who made it and the cap before and after. The metering pass of the node that owns a
 capped cluster (it's loaded there, or asleep and placed there) compares its month so far with its
 cap after recording the pass's usage: one row of a monthly rollup (`search_usage_months`, kept
-with every interval) and its storage changes, not a month of minutes. At the cap:
+with every interval) and its storage changes, not a month of minutes (in the month the rollup
+started, which older nodes of a rolling upgrade don't write, the month is summed from every
+interval instead). A cluster whose recorded node isn't live any more is judged by the node it's
+placed on. At the cap:
 
 - **Refused** with 429 `es_rejected_execution_exception`, `reason_code: spend_cap`, a reason
   naming the cap and how to raise it, by the node before the cluster wakes: every request of its
-  clients and of linked clusters, and every request of roll's own that is billable work (a search,
-  or a write that isn't a delete): the console and the per-index routes, migrations and copies
+  clients and of linked clusters, and every request of roll's own that is billable work (anything
+  but a delete or a read on the list of those that run nothing the caller sizes: `GET /`, `_cat`
+  but `_cat/count`, documents by id, indices' metadata, settings, mappings, templates and stats,
+  cluster health, state and settings, nodes, tasks, security reads, snapshots, synonyms, query
+  rulesets, pipelines, lifecycle policies; so a GET that runs a search, executes a script,
+  simulates a pipeline or analyzes text is billable): the console and the per-index routes,
+  migrations and copies
   (refused before they start; one under way stops at its next write), query suggestions (neither
   built nor woken for), judgment lists built from clicks.
-- **Exempt**: the control plane's reads that don't search (the cluster, its indices, mappings,
+- **Exempt**: the control plane's reads on that list (the cluster, its indices, mappings,
   settings, usage, metrics; one may wake it, billed as memory until it sleeps again), deletes
-  (they only lower what it stores), and managing it (keys, roles, users, settings, remotes,
-  repositories), the cap included.
+  (they only lower what it stores), and managing it (keys and browser keys, roles, users,
+  settings, remotes, repositories), the cap included.
 - **Stopped**: its running tasks (a by-query run or a restore in the background) are cancelled and
   it unloads, always-on or not, so its own scheduled jobs (watches, transforms, ILM, connector
   syncs) stop with it; nothing wakes it for its jobs, or loads it as always-on, until the cap lifts.
-- Someone without its secret (a key or user only a loaded cluster could check) is answered as for a
-  cluster that doesn't exist (401): no cap, id or amount.
+- A credential only a loaded cluster could check is checked, while it sleeps, against the
+  cluster's own API keys as the node that unloaded it at the cap kept them (their records with
+  each secret's hash, from the unload until it loads again: keys change only while it's loaded):
+  one of its valid keys gets the 429 with the cap's reason. Anything else (a wrong key, a native
+  user's password, a derived key, a token, or a key on a node of a fleet that didn't unload it)
+  is answered as for a cluster that doesn't exist (401): no cap, id or amount.
 - Storage is kept and keeps accruing: nothing is deleted.
 
 Raising or removing the cap lifts it at once (the `PATCH` compares the new cap with the month so

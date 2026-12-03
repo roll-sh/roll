@@ -635,7 +635,8 @@ async fn set_state(cluster: &crate::Cluster, index: &IndexMeta, state: &str, fai
 /// every later owner would start them again.
 async fn supervise(cluster: Arc<crate::Cluster>, job: Arc<Job>, cancelled: Arc<AtomicBool>) -> EsResult<i64> {
     let (c, j) = (cluster.clone(), job.clone());
-    match tokio::spawn(async move { run(&c, &j, &cancelled).await }).await {
+    // Charged to the request that started the restore, as its own task is.
+    match crate::rest::spawn_charged(async move { run(&c, &j, &cancelled).await }).await {
         Ok(out) => out,
         // Cancelled with the runtime (the node stopping): the indices stay restoring, for the
         // next owner to resume.
@@ -979,7 +980,9 @@ async fn restore_shard(cluster: &crate::Cluster, job: &Job, ix: &IndexJob, shard
     let vectors = ix.vectors.clone();
     let budget2 = budget.clone();
     let repo_name = job.src.repo.clone();
-    let reader = tokio::task::spawn_blocking(move || -> EsResult<()> {
+    // Its CPU is the restore's, charged to the request that started it (`search_index::cpu`).
+    let sink = search_index::cpu::current();
+    let reader = tokio::task::spawn_blocking(move || search_index::cpu::charge(sink, move || -> EsResult<()> {
         let d = &mut dir_state;
         let map = |d: &mut ShardDir, file: &str, e: search_lucene::Error| -> EsError {
             if let Some(f) = d.failure.take() {
@@ -1070,7 +1073,7 @@ async fn restore_shard(cluster: &crate::Cluster, job: &Job, ix: &IndexJob, shard
             }
         }
         Ok(())
-    });
+    }));
     let target = CopyTarget::new(cluster, &ix.target)?;
     let mut indexed: EsResult<()> = Ok(());
     while let Some(item) = rx.recv().await {

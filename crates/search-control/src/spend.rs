@@ -9,19 +9,21 @@
 //!
 //! - **Refused** with 429 (`reason_code: spend_cap`), by the node before the cluster wakes: every
 //!   request of its clients and of linked clusters; and roll's own in-process requests that are
-//!   billable work (`search_server::node::billable`: searches, and writes that aren't deletes):
+//!   billable work (`search_server::node::billable`: anything but a delete or a read on
+//!   `search_es::rest::reads_only`'s list, so a GET that runs a script or a pipeline is billable):
 //!   the console, the per-index routes, migrations and copies (refused up front too, and a copy
 //!   under way stops), query suggestions (not built, not woken for), judgment lists from clicks.
-//! - **Exempt**: the control plane's own reads that don't search (the cluster's page, indices,
+//! - **Exempt**: the control plane's own reads on that list (the cluster's page, indices,
 //!   mappings, settings, usage, metrics; such a read may wake it, billed as memory until it
 //!   sleeps again), deletes (they only lower what it stores), and managing it
-//!   ([`Control::call_unbilled`]: keys, roles, users, settings, remotes, repositories), changing
+//!   ([`Control::call_unbilled`]: keys and browser keys, roles, users, settings, remotes, repositories), changing
 //!   the cap included.
 //! - **Stopped**: what it's running (cancellable tasks: a by-query run in the background, a
 //!   restore) is cancelled and it unloads (always-on ones too), so its own scheduled jobs stop
 //!   with it; it isn't woken for its jobs, nor loaded as always-on, until the cap lifts.
-//! - Someone without its secret (a key only a loaded cluster could check) is answered as for a
-//!   cluster that doesn't exist: no cap, id or amount.
+//! - A key only a loaded cluster could check is checked against the cluster's own API keys as the
+//!   node kept them when the cap unloaded it (`search_server::Node`'s `capped_keys`): one of its
+//!   keys gets the 429 and why; anyone else a missing cluster's 401, with no cap, id or amount.
 //!
 //! Raising or removing the cap (`PATCH …`) lifts it at once; a new month lifts it at the first
 //! pass. What a cap can't stop: storage keeps accruing (nothing is deleted), and the month can
@@ -116,9 +118,6 @@ pub struct Counted {
     pub purged: Vec<crate::store::Purged>,
 }
 
-/// The reason a refused request may read only once its claim is verified: anything less names no
-/// cluster, amount or id ([`search_server::ClusterSpec::spend_capped`]).
-pub const CAPPED_ANONYMOUS: &str = "this cluster isn't taking requests";
 
 impl Control {
     /// Runs a request on `c` that only manages it (keys, roles, users, settings, remotes,
@@ -149,7 +148,13 @@ impl Control {
     pub(crate) async fn enforce_spend_caps(&self) -> anyhow::Result<()> {
         let now_s = now();
         for c in self.store.spend_capped().await? {
-            let here = self.node.get_loaded(&c.name).is_some() || (c.loaded_on.is_none() && self.wakes_here(&c.name));
+            // `loaded_on` is best effort: a node that died with it loaded leaves it set, so one
+            // that names no live node counts as none (else nobody judges it, and a new month never
+            // lifts the cap).
+            let elsewhere = c.loaded_on.as_deref().is_some_and(|n| {
+                self.cluster_leases().is_some_and(|l| n != l.cluster().node_id() && l.cluster().nodes().iter().any(|x| x.id == n))
+            });
+            let here = self.node.get_loaded(&c.name).is_some() || (!elsewhere && self.wakes_here(&c.name));
             if !here {
                 continue;
             }

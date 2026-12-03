@@ -1185,6 +1185,11 @@ async fn cost_follows_use() {
     let narrowed: Value = r.json().await.unwrap();
     assert!(narrowed["total"].is_null(), "{narrowed}");
 
+ // An app's own API key, from before the cap.
+    let (s, k) = e.es(&hu, &hp, reqwest::Method::POST, "/_security/api_key", Some(json!({ "name": "app" }))).await;
+    assert_eq!(s, 200, "{k}");
+    let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}@heavy:{}", k["id"].as_str().unwrap(), k["api_key"].as_str().unwrap()));
+    let with_key = async |k: &str| e.http.get(format!("{}/", e.es)).header("authorization", format!("ApiKey {k}")).send().await.unwrap().status().as_u16();
     // A cap just above this month so far: the next metering pass after more work reaches it.
     let month = e.get(&format!("/v1/search/clusters/{heavy}/usage")).await["month_usd"].as_f64().unwrap();
     let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{heavy}"), Some(json!({ "spend_cap_usd": month * (1.0 + 1e-9) }))).await;
@@ -1200,13 +1205,22 @@ async fn cost_follows_use() {
     assert!(v["error"]["reason"].as_str().unwrap().contains("spend cap"), "{v}");
     assert_eq!(e.es(&hu, &hp, reqwest::Method::POST, "/docs/_search", Some(json!({}))).await.0, 429);
     assert!(e.control.node.get_loaded("heavy").is_none());
-    // Someone without its secret learns nothing: the answer of a cluster that doesn't exist.
+    // Someone without its secret learns nothing: the answer of a cluster that doesn't exist. Its
+    // own key is told why, while it sleeps.
     let (s, v) = e.es("nobody@heavy", "wrong", reqwest::Method::GET, "/", None).await;
     assert_eq!(s, 401, "{v}");
     assert!(!v.to_string().contains("spend") && !v.to_string().contains(&heavy), "{v}");
+    let wrong = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}@heavy:nope", k["id"].as_str().unwrap()));
+    assert_eq!((with_key(&key).await, with_key(&wrong).await), (429, 401));
+    assert!(e.control.node.get_loaded("heavy").is_none());
     // The console and the control plane's writes are refused alike; its reads still answer.
     let r = e.post(&format!("/v1/search/clusters/{heavy}/request"), json!({ "method": "GET", "path": "/docs/_search" })).await;
     assert_eq!(r["status"], 429, "the console is held to it too: {r}");
+    // A GET that runs a script is work too.
+    let src = "long s = 0; for (int i = 0; i < 1000; ++i) { s += i; } return s;";
+    let r = e.post(&format!("/v1/search/clusters/{heavy}/request"), json!({ "method": "GET", "path": "/_scripts/painless/_execute", "body": { "script": { "source": src } } })).await;
+    assert_eq!(r["status"], 429, "{r}");
+    assert!(e.control.node.get_loaded("heavy").is_none(), "nothing billable woke it");
     assert_eq!(e.get(&format!("/v1/search/clusters/{heavy}/indices")).await.as_array().unwrap().len(), 1);
     // The other cluster is untouched.
     assert_eq!(e.es(&cu, &cp, reqwest::Method::PUT, "/docs/_doc/new", Some(json!({ "n": 1 }))).await.0, 201);

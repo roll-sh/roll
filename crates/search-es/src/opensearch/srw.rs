@@ -1179,7 +1179,8 @@ async fn pointwise(cluster: &Cluster, run: &mut Run, out: &mut Output<'_>) -> Es
     // Indexed once, off the async workers: a click list can rate tens of thousands of documents
     // for one query.
     let (lists, k) = (std::mem::take(&mut run.lists), run.size);
-    let (rated, bytes) = tokio::task::spawn_blocking(move || index_ratings(&lists, k)).await.map_err(|_| srw(500, "indexing the judgment lists failed"))?;
+    let sink = search_index::cpu::current();
+    let (rated, bytes) = tokio::task::spawn_blocking(move || search_index::cpu::charge(sink, || index_ratings(&lists, k))).await.map_err(|_| srw(500, "indexing the judgment lists failed"))?;
     // The lists are gone: their charge goes, the index's comes.
     run.lists_memory = None;
     out.hold(bytes)?;

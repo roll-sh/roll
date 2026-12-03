@@ -356,6 +356,9 @@ pub struct Purged {
     pub purged_at: i64,
 }
 
+/// How long a purged cluster is kept in `search_purged`: the longest usage window, a month more.
+pub const PURGED_KEPT_S: i64 = 400 * 86_400;
+
 /// The start of the UTC month `now_s` (Unix seconds) is in.
 pub fn month_start(now_s: i64) -> i64 {
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
@@ -370,26 +373,6 @@ pub fn month_start(now_s: i64) -> i64 {
     (days - day) * 86_400
 }
 
-/// Fills the monthly rollup from `search_usage` when it's empty (the first start with it): this
-/// month's rows, so caps and alerts see the month whole. Nodes starting at once write it once
-/// (`ON CONFLICT DO NOTHING`; a node that already rolls up makes it non-empty).
-fn backfill_usage_months(db: &Db) -> code_sql::Result<()> {
-    let any: Option<i64> = db.read(|x| x.query_row("SELECT 1 FROM search_usage_months LIMIT 1", params![], |r| r.get(0)).optional())?;
-    if any.is_some() {
-        return Ok(());
-    }
-    let month = month_start(db.now_ms()? / 1000);
-    db.write(|x| {
-        x.execute(
-            "INSERT INTO search_usage_months (cluster_id, month, seconds, byte_seconds, requests, inference_ms, request_cpu_ms, input_tokens, output_tokens, peak_loaded_bytes)
-             SELECT cluster_id, ?1, SUM(seconds), SUM(CAST(seconds AS REAL) * loaded_bytes), SUM(requests), SUM(inference_ms), SUM(request_cpu_ms), SUM(input_tokens),
-                    SUM(output_tokens), MAX(loaded_bytes)
-             FROM search_usage WHERE at >= ?1 GROUP BY cluster_id ON CONFLICT (cluster_id, month) DO NOTHING",
-            params![month],
-        )
-        .map(drop)
-    })
-}
 
 /// A deleted cluster kept for restoring until `purge_at`.
 #[derive(Clone, Debug, Serialize)]
@@ -432,6 +415,8 @@ pub struct Store {
     /// The key passwords were sealed with before `sealer` (a node's own, once the deployment's
     /// is set): it only opens them, and they're sealed again with `sealer`.
     former: Option<Arc<Sealer>>,
+    /// The month the monthly rollup started in ([`Store::month_totals`]).
+    rollup_from: i64,
 }
 
 /// What a cluster's sealed password is bound to: its row, so a password can't be moved into
@@ -757,8 +742,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS search_purged (cluster_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, made_by TEXT, project_id TEXT, created_at INTEGER NOT NULL,
              deleted_at INTEGER, purged_at INTEGER NOT NULL)",
         )?;
-        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_owner ON search_purged (owner)")?;
-        backfill_usage_months(&db)?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_owner ON search_purged (owner, purged_at)")?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_at ON search_purged (purged_at)")?;
         // Clusters from before per-cluster windows keep the node's (`history_s` NULL); nothing
         // expired on its own; nothing kept beyond the latest commit points was counted.
         db.add_column("search_clusters", "history_s", "INTEGER")?;
@@ -773,6 +758,12 @@ impl Store {
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_clusters_resetting ON search_clusters (reset_started_at) WHERE reset_started_at IS NOT NULL")?;
         // Node settings every node of a fleet reads (the windows clusters had: `widen_history`).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_node_settings (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
+        // The month the monthly rollup started in (the first node with it records it; the others
+        // read it): that month's rows aren't all in it, so its cost is summed from `search_usage`
+        // (also what nodes without it write during a rolling upgrade). Later months read the rollup.
+        let month = month_start(db.now_ms()? / 1000);
+        db.write(|x| x.execute("INSERT INTO search_node_settings (k, v) VALUES ('usage_months_from', ?1) ON CONFLICT (k) DO NOTHING", params![month]).map(drop))?;
+        let rollup_from: i64 = db.read(|x| x.query_row("SELECT v FROM search_node_settings WHERE k = 'usage_months_from'", params![], |r| r.get(0)))?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -855,7 +846,7 @@ impl Store {
         })?;
         // Catalogs written before `code-sql` lack nothing but may lack the index on parents
         // (created above); their extra columns (`seq`) and tables (`search_tombstones`) are unused.
-        let store = Self { db, sealer, former };
+        let store = Self { db, sealer, former, rollup_from };
         // Passwords an earlier version kept in the clear (it had no key, or wrote them before
         // sealing) or sealed with the former key, deleted clusters' too.
         let rows: Vec<(String, String)> = store.db.read(|x| x.query("SELECT id, password FROM search_clusters", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
@@ -1187,6 +1178,11 @@ impl Store {
     /// Totals of the UTC month that starts at `month` (Unix seconds, [`month_start`]) up to `now`,
     /// from the monthly rollup: one row and the storage changes, however busy the month was.
     pub async fn month_totals(&self, id: &str, month: i64, now: i64) -> anyhow::Result<UsageTotals> {
+        // The month the rollup started in isn't all in it: summed from every interval (one
+        // cluster's, through its index).
+        if month <= self.rollup_from {
+            return self.usage_since(id, month, now).await;
+        }
         type Row = (i64, f64, i64, i64, i64, i64, i64, i64);
         let r: Option<Row> = self.db.read(|x| {
             x.query_row(
@@ -1211,12 +1207,16 @@ impl Store {
     }
 
     /// Purged clusters (their usage kept), `owner`'s only when given.
-    pub async fn purged(&self, owner: Option<&str>) -> anyhow::Result<Vec<Purged>> {
-        let sql = format!("SELECT cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at FROM search_purged {} ORDER BY purged_at", if owner.is_some() { "WHERE owner = ?1" } else { "" });
+    /// purged at `since` (Unix seconds) or later: one purged before costs nothing after it.
+    pub async fn purged(&self, owner: Option<&str>, since: i64) -> anyhow::Result<Vec<Purged>> {
+        let sql = format!(
+            "SELECT cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at FROM search_purged WHERE purged_at >= ?1 {} ORDER BY purged_at",
+            if owner.is_some() { "AND owner = ?2" } else { "" }
+        );
         let row = |r: &Row| Ok(Purged { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)?, made_by: r.get(3)?, project_id: r.get(4)?, created_at: r.get(5)?, deleted_at: r.get(6)?, purged_at: r.get(7)? });
         Ok(self.db.read(|x| match owner {
-            Some(o) => x.query(&sql, params![o], row),
-            None => x.query(&sql, params![], row),
+            Some(o) => x.query(&sql, params![since, o], row),
+            None => x.query(&sql, params![since], row),
         })?)
     }
 
@@ -1480,6 +1480,8 @@ impl Store {
                 return Ok::<_, code_sql::Error>(false);
             }
             x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
+            // Past the longest usage window (`GET /v1/search/usage?days=366`) they count for nothing.
+            x.execute("DELETE FROM search_purged WHERE purged_at < ?1", params![now - PURGED_KEPT_S])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
@@ -2416,13 +2418,18 @@ pub(crate) mod tests {
         assert_eq!((t.loaded_seconds, t.requests, t.peak_loaded_bytes, t.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
         assert!((t.loaded_gib_hours - (60.0 + 60.0) / 3600.0).abs() < 1e-12);
         assert_eq!(s.usage_since("srch_u", 150, 200).await.unwrap().requests, 5);
-        // The month's rollup holds the same.
-        let m = s.month_totals("srch_u", month_start(100), 200).await.unwrap();
+        // The month's rollup holds the same (read from it after the month it started in).
+        let rolled = Store { rollup_from: i64::MIN, ..Store::memory().unwrap() };
+        assert_eq!(rolled.insert(&cluster("srch_u", "usage"), Caps::NONE).await.unwrap(), Inserted::Yes);
+        for u in [UsageSample { at: 100, seconds: 60, loaded_bytes: 1 << 30, requests: 10, inference_ms: 1500, ..Default::default() }, UsageSample { at: 160, seconds: 30, loaded_bytes: 2 << 30, requests: 5, ..Default::default() }] {
+            rolled.record_usage("srch_u", &u).await.unwrap();
+        }
+        let m = rolled.month_totals("srch_u", month_start(100), 200).await.unwrap();
         assert_eq!((m.loaded_seconds, m.requests, m.peak_loaded_bytes, m.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
         // Deleting keeps what it cost, and who it was for.
         s.delete("srch_u").await.unwrap();
         assert_eq!(s.usage_since("srch_u", 0, 200).await.unwrap().requests, 15);
-        assert!(s.purged(None).await.unwrap().iter().any(|p| p.id == "srch_u"));
+        assert!(s.purged(None, 0).await.unwrap().iter().any(|p| p.id == "srch_u"));
     }
 
     async fn storage_is_a_step_function(s: &Store) {

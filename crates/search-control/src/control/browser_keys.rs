@@ -335,7 +335,7 @@ impl Control {
         if let Some(s) = k.expires_in_s {
             body["expiration"] = json!(format!("{s}s"));
         }
-        let resp = self.call(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
+        let resp = self.call_unbilled(&c, EsRequest::json("POST", "/_security/api_key", serde_json::to_vec(&body).unwrap_or_default())).await;
         let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         match resp.status {
             200 => {}
@@ -389,7 +389,7 @@ impl Control {
         let at = super::now();
         metadata[METADATA][DERIVE] = json!({ "secret": sealed, "rotated_at": at, "generation": generation });
         let body = serde_json::to_vec(&json!({ "metadata": metadata })).unwrap_or_default();
-        let resp = self.call(c, EsRequest::json("PUT", &format!("/_security/api_key/{}", urlencoding::encode(key_id)), body)).await;
+        let resp = self.call_unbilled(c, EsRequest::json("PUT", &format!("/_security/api_key/{}", urlencoding::encode(key_id)), body)).await;
         if resp.status == 409 {
             return Err(ControlError::Conflict(format!("browser key {key_id}'s signing secret changed while this one was made: rotate again")));
         }

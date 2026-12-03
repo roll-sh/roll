@@ -85,6 +85,11 @@ impl XpackState {
         self.families.get(family)?.get(id)
     }
 
+    /// The family itself, shared (no copy): what a sleeping cluster's node keeps of it.
+    pub fn family_shared(&self, family: &str) -> Option<Arc<Family>> {
+        self.families.get(family).cloned()
+    }
+
     /// The family's objects in id order.
     pub fn iter<'a>(&'a self, family: &str) -> impl Iterator<Item = (&'a String, &'a Value)> + 'a {
         self.families.get(family).into_iter().flat_map(|f| f.iter())

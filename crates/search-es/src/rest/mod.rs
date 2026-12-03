@@ -897,6 +897,36 @@ where
     tokio::spawn(search_index::cpu::Charged::new(search_index::cpu::current(), fut))
 }
 
+/// Whether `method` `uri` only reads what the cluster holds, running no query, script or other
+/// work its caller sizes: the reads that stay free at a spend cap (`search_server::node::billable`).
+/// A list of what's free rather than of what isn't, so a new API is billable until it's named here:
+/// `GET /` and the `_cat` listings (but `_cat/count`, a query), getting documents by id, indices'
+/// and data streams' metadata, settings, mappings, templates, aliases and stats, cluster health,
+/// state and settings, nodes' info and stats, tasks, the security plugin's reads, snapshots and
+/// repositories, synonyms sets, query rulesets, pipelines, lifecycle policies.
+pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
+    if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
+    let Some(m) = Method::parse(&method.to_ascii_uppercase()) else { return false };
+    let Routed::Found(r) = routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) else { return false };
+    let name = r.api.name();
+    const EXACT: &[&str] = &[
+        "info", "ping", "get", "exists", "get_source", "exists_source",
+        "cluster.health", "cluster.state", "cluster.stats", "cluster.get_settings", "cluster.pending_tasks",
+        "cluster.get_component_template", "cluster.exists_component_template",
+        "indices.recovery", "indices.segments", "indices.stats", "indices.resolve_index",
+        "nodes.info", "nodes.stats", "tasks.get", "tasks.list", "security.authenticate",
+        "snapshot.status", "ingest.get_pipeline", "ilm.get_lifecycle", "ilm.get_status",
+        "slm.get_lifecycle", "slm.get_stats", "slm.get_status", "query_rules.list_rulesets",
+    ];
+    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_"];
+    (name.starts_with("cat.") && name != "cat.count")
+        || EXACT.contains(&name)
+        || (PREFIXES.iter().any(|p| name.starts_with(p)) && name != "security.get_token")
+}
+
 /// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
 /// cluster of `dialect`: what a read that only lists or describes doesn't do.
 pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {

@@ -5,6 +5,7 @@
 //! descriptors at creation (`limited_by`): its permissions are the intersection, as in
 //! Elasticsearch. The secret (16 random bytes) is kept only as a salted SHA-256.
 
+use std::sync::Arc;
 use super::query::{self, QueryRequest};
 use super::{AuthKind, Principal};
 use crate::cluster::Cluster;
@@ -34,16 +35,26 @@ fn presented_id<'a>(cluster: &Cluster, id: &'a str) -> Option<&'a str> {
 
 /// Authenticates the value of an `ApiKey` header.
 pub fn authenticate(cluster: &Cluster, value: &str) -> EsResult<Principal> {
+    let st = cluster.state();
+    let (id, k) = check(&cluster.name, st.metadata.xpack.family(KEYS), value)?;
+    Ok(principal_of(id, k))
+}
+
+/// The cluster `name`'s API keys as stored (`keys`: their records, with each secret's hash and
+/// never a secret), checking `value` (an `ApiKey` header's): the key and its record when it
+/// verifies.
+fn check<'a>(name: &str, keys: Option<&'a crate::xpack::store::Family>, value: &str) -> EsResult<(String, &'a Value)> {
     let decoded = super::b64_decode(value).map_err(|e| super::unauthorized_credentials(format!("API key: {e}")))?;
     let text = String::from_utf8_lossy(&decoded).into_owned();
     let Some((id, secret)) = text.split_once(':').filter(|(i, s)| !i.is_empty() && !s.is_empty()) else {
         return Err(super::unauthorized_credentials("API key: invalid ApiKey value"));
     };
-    let Some(id) = presented_id(cluster, id) else {
-        return Err(super::unauthorized_credentials(format!("API key: unable to find apikey with id {id}")));
+    let id = match id.rsplit_once('@') {
+        None => id,
+        Some((id, named)) if named == name && !id.is_empty() => id,
+        Some(_) => return Err(super::unauthorized_credentials(format!("API key: unable to find apikey with id {id}"))),
     };
-    let st = cluster.state();
-    let Some(k) = st.metadata.xpack.get(KEYS, id) else {
+    let Some(k) = keys.and_then(|f| f.get(id)) else {
         return Err(super::unauthorized_credentials(format!("API key: unable to find apikey with id {id}")));
     };
     if k.get("invalidated").and_then(Value::as_bool) == Some(true) {
@@ -64,7 +75,31 @@ pub fn authenticate(cluster: &Cluster, value: &str) -> EsResult<Principal> {
     if let Some(ty) = k.get("type").and_then(Value::as_str).filter(|t| *t != "rest") {
         return Err(super::unauthorized(format!("authentication expected API key type of [rest], but API key [{id}] has type [{ty}]")));
     }
-    Ok(principal_of(id, k))
+    Ok((id.to_string(), k))
+}
+
+/// What verifies a cluster's own REST API keys while it sleeps (an Elasticsearch-flavor
+/// cluster's, `None` otherwise): its keys' records as the loaded cluster held them, shared, so a
+/// node that unloads a cluster at its spend cap can tell the cluster's own clients why it refuses
+/// them, and anyone else only what a missing cluster answers. Hashes, never a secret.
+#[derive(Clone)]
+pub struct KeyRecords {
+    cluster: Arc<str>,
+    keys: Option<Arc<crate::xpack::store::Family>>,
+}
+
+impl KeyRecords {
+    pub fn of(cluster: &Cluster) -> Option<KeyRecords> {
+        (cluster.dialect == crate::cluster::Dialect::Elasticsearch)
+            .then(|| KeyRecords { cluster: Arc::from(cluster.name.as_str()), keys: cluster.state().metadata.xpack.family_shared(KEYS) })
+    }
+
+    /// Whether `header` (an `Authorization` value) is one of these keys, valid and unexpired.
+    pub fn verifies(&self, header: &str) -> bool {
+        let Some((scheme, value)) = header.trim().split_once(' ') else { return false };
+        let value = value.trim();
+        scheme.eq_ignore_ascii_case("apikey") && !super::derived::is_derived(value) && check(&self.cluster, self.keys.as_deref(), value).is_ok()
+    }
 }
 
 /// The principal stored API key `id` (`k`) authenticates as.

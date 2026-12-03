@@ -476,6 +476,11 @@ pub struct Node {
     /// Request CPU nanoseconds of unloaded instances not reported yet ([`Node::take_request_cpu`]),
     /// by [`Loaded::id`].
     unmetered_cpu: Mutex<HashMap<String, u64>>,
+    /// What verifies the own API keys of clusters unloaded here at their spend cap
+    /// (`search_es::xpack::security::api_keys::KeyRecords`), by name: a key of the cluster's
+    /// gets the cap's 429 while it sleeps, anyone else a missing cluster's 401. Kept from the
+    /// unload until the cluster loads again (its keys change only while it's loaded).
+    capped_keys: Mutex<HashMap<String, search_es::xpack::security::api_keys::KeyRecords>>,
     /// Observations of unloaded instances not handed on yet ([`Node::take_observations`]), by
     /// [`Loaded::id`].
     unobserved: Mutex<HashMap<String, Observed>>,
@@ -1187,11 +1192,11 @@ fn names_spend_cap(body: &[u8]) -> bool {
 }
 
 /// Whether a request is billable work refused at a spend cap when roll itself sends it: anything
-/// but a read that doesn't search, or a delete (which only lowers what the cluster stores).
+/// but a read that runs nothing its caller sizes ([`search_es::rest::reads_only`]: a listed
+/// read, so a GET that executes a script or simulates a pipeline is billable), or a delete (which
+/// only lowers what the cluster stores).
 pub fn billable(dialect: Dialect, method: &str, uri: &str) -> bool {
-    let m = method.to_ascii_uppercase();
-    let free = (matches!(m.as_str(), "GET" | "HEAD") && !search_es::rest::searches(dialect, method, uri)) || m == "DELETE";
-    !free
+    !(method.eq_ignore_ascii_case("DELETE") || search_es::rest::reads_only(dialect, method, uri))
 }
 
 /// A cluster at its spend cap takes no billable work ([`ClusterSpec::spend_capped`]), checked
@@ -1305,6 +1310,7 @@ impl Node {
             unmetered: Mutex::new(HashMap::new()),
             unmetered_tokens: Mutex::new(HashMap::new()),
             unmetered_cpu: Mutex::new(HashMap::new()),
+            capped_keys: Mutex::new(HashMap::new()),
             unobserved: Mutex::new(HashMap::new()),
             reaper_kick: Arc::new(tokio::sync::Notify::new()),
             tasks: Arc::new(TaskCount::default()),
@@ -1838,6 +1844,11 @@ impl Node {
         self.hooks.unloading(&loaded.cluster).await;
         // Failed logins the node refuses while it sleeps are recorded as it last asked.
         self.audit.remember(name, loaded.spec().catalog_id.as_deref(), search_es::xpack::security::audit::snapshot(&loaded.cluster));
+        // At its spend cap, its own keys are still told why it refuses them while it sleeps.
+        match loaded.spec().spend_capped.is_some().then(|| search_es::xpack::security::api_keys::KeyRecords::of(&loaded.cluster)).flatten() {
+            Some(k) => self.capped_keys.lock().insert(name.to_string(), k),
+            None => self.capped_keys.lock().remove(name),
+        };
         if flush
             && loaded.data.is_some()
             && let Err(e) = loaded.cluster.sync_async_results().await
@@ -2621,8 +2632,11 @@ impl Node {
             via_native = true;
         }
         // Never woken past its cap: a refused request costs nothing. Credentials only a loaded
-        // cluster checks are unverified here.
-        spend_cap(&spec, req, origin, link.is_some(), !via_native, failed)?;
+        // cluster checks are verified against its own API keys as it was unloaded at the cap
+        // (`capped_keys`); any other is unverified here.
+        let verified = !via_native
+            || (spec.spend_capped.is_some() && native.as_deref().is_some_and(|h| self.capped_keys.lock().get(name).is_some_and(|k| k.verifies(h))));
+        spend_cap(&spec, req, origin, link.is_some(), verified, failed)?;
         let dialect = spec.dialect;
         loop {
             let loaded = self.open(spec.clone()).await.map_err(|e| {

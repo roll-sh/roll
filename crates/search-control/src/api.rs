@@ -1879,18 +1879,24 @@ struct UsageQuery {
 /// reaches after this, and sums of the rest would tell what it may not see.
 async fn usage_across(State(c): State<AppState>, caller: Caller, ext: Extensions, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
     use crate::spend::Counted;
+    let days = q.days.unwrap_or(30).clamp(1, 366);
+    // A cluster purged before the window, and before this month, costs nothing in it.
+    let now = crate::control::now();
+    let since = (now - days * 86_400).min(crate::store::month_start(now));
     let counted = match &caller {
-        Caller::All => Counted { live: c.list().await?, deleted: c.store.list_deleted(None).await?, purged: c.store.purged(None).await? },
-        Caller::Person(u) => Counted { live: c.store.list_owned(u).await?, deleted: c.store.list_deleted(Some(u)).await?, purged: c.store.purged(Some(u)).await? },
+        Caller::All => Counted { live: c.list().await?, deleted: c.store.list_deleted(None).await?, purged: c.store.purged(None, since).await? },
+        Caller::Person(u) => Counted { live: c.store.list_owned(u).await?, deleted: c.store.list_deleted(Some(u)).await?, purged: c.store.purged(Some(u), since).await? },
         Caller::Member(u, _) => Counted {
             live: caller.keep(c.list().await?, |c| c).await,
             deleted: caller.keep(c.store.list_deleted(None).await?, |d| &d.cluster).await,
             // Gone from every project: a person's own only.
-            purged: c.store.purged(Some(u)).await?,
+            purged: c.store.purged(Some(u), since).await?,
         },
     };
-    let narrowed = caller.is_all() && roll_auth::Grant::on(&ext).is_some();
-    Ok(Json(c.usage_across(counted, q.days.unwrap_or(30).clamp(1, 366), narrowed).await?))
+    // Any grant's answer is narrowed by the gate after this (a token's, or a person's session or
+    // token), so its sums would count rows it doesn't get.
+    let narrowed = roll_auth::Grant::on(&ext).is_some() || roll_auth::SessionGrant::on(&ext).is_some();
+    Ok(Json(c.usage_across(counted, days, narrowed).await?))
 }
 
 async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<UsageQuery>) -> ApiResult<Usage> {
