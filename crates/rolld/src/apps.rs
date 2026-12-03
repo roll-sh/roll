@@ -474,14 +474,16 @@ struct RollResources {
 }
 
 /// A restore point's database: its product's restore route and the body that goes back to it.
-fn restore_call(p: &RestorePoint) -> anyhow::Result<(String, serde_json::Value)> {
+/// `backup`: the name what it holds now is kept under (Postgres' backup branch, Redis' archive's
+/// suffix), so a retry with the same name keeps that one rather than making another.
+fn restore_call(p: &RestorePoint, backup: Option<&str>) -> anyhow::Result<(String, serde_json::Value)> {
     match p.kind {
         LinkKind::Postgres => {
             let branch = p.branch.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point names no branch"))?;
             let lsn = p.lsn.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point has no WAL position"))?;
-            Ok((format!("/v1/projects/{}/branches/{branch}/restore", p.r#ref), serde_json::json!({ "lsn": lsn, "timeline": p.timeline })))
+            Ok((format!("/v1/projects/{}/branches/{branch}/restore", p.r#ref), serde_json::json!({ "lsn": lsn, "timeline": p.timeline, "backup_name": backup })))
         }
-        LinkKind::Redis => Ok((format!("/v1/redis/databases/{}/restore", p.branch.as_deref().unwrap_or(&p.r#ref)), serde_json::json!({ "at": p.at }))),
+        LinkKind::Redis => Ok((format!("/v1/redis/databases/{}/restore", p.branch.as_deref().unwrap_or(&p.r#ref)), serde_json::json!({ "at": p.at, "archive": backup }))),
         k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
     }
 }
@@ -948,14 +950,15 @@ impl Resources for RollResources {
             A::Person(u) => u.clone(),
             A::Grant(g) => g.clone(),
         };
-        let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p)) else { return false };
+        let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p, None)) else { return false };
         blocking(move || Ok(access.acting_may(&acting, "POST", &path, Some(&body)))).await.unwrap_or(false)
     }
 
     /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
-    /// branch held as a branch (`<name>_old_<time>`), Redis as an archive to branch from.
-    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint) -> anyhow::Result<String> {
-        let (path, body) = restore_call(p)?;
+    /// branch held as a branch named `backup`, Redis as an archive to branch from
+    /// (`<database>.<backup>`). Asked again with the same name, each keeps the first.
+    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint, backup: &str) -> anyhow::Result<String> {
+        let (path, body) = restore_call(p, Some(backup))?;
         let (status, answer) = self.products.post_as(&path, body, who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         anyhow::ensure!(status.is_success(), "its product answered {}: {}", status.as_u16(), answer["error"].as_str().unwrap_or("no reason given"));
         Ok(match p.kind {

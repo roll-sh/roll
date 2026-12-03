@@ -3980,6 +3980,11 @@ pub struct DataRollbackDb {
     /// a Redis archive to branch from).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    /// The name its product keeps that under (`before-<rollback>`: a Postgres branch, a Redis
+    /// archive's suffix), kept here before the product is asked: a retry asks with the same one,
+    /// so the product keeps the first backup rather than making another of rewound data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

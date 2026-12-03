@@ -1090,7 +1090,7 @@ export type DataRollback = {
   from: string | null;
   points_of: string;
   state: DataRollbackState;
-  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string; error?: string })[];
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string; backup?: string; error?: string })[];
   deployment: string | null;
   keep_variables: boolean;
   actor: string | null;

@@ -33,7 +33,10 @@
 //! - **A crash midway** is resumed on the service's owner from the last kept step: when it takes
 //!   the service (`resume_service`) and from the keeper, which gives a service with an unfinished
 //!   one an owner. A rewind that may have run before the crash is asked again: going back to the
-//!   same point twice leaves the same data (and one more kept copy).
+//!   same point twice leaves the same data, and the backup's name is kept in the record before
+//!   its product is first asked, so the product keeps that first backup (the only copy of what
+//!   came since) rather than making another of already-rewound data. Ownership is checked again
+//!   before each database, so a takeover midway never has two nodes rewind one.
 //! - **A failure** ends it as `failed`, said in the log and the audit log. Before any database was
 //!   rewound, what it stopped starts again; after, it stays stopped (in maintenance, paused, its
 //!   schedules off: the live code would meet data from before it), for a person to decide.
@@ -226,7 +229,7 @@ impl Apps {
             from: plan.from.clone(),
             points_of: plan.points_of.clone(),
             state: DataRollbackState::Maintenance,
-            databases: plan.databases.into_iter().map(|p| DataRollbackDb { point: p.point, state: "pending".into(), kept: None, error: None }).collect(),
+            databases: plan.databases.into_iter().map(|p| DataRollbackDb { point: p.point, state: "pending".into(), kept: None, backup: None, error: None }).collect(),
             deployment: None,
             keep_variables,
             actor: actor.clone(),
@@ -306,9 +309,22 @@ impl Apps {
                         return self.fail_data_rollback(&d, "who asked for it can't be acted as".into()).await;
                     };
                     for (i, db) in d.databases.iter().enumerate().filter(|(_, x)| x.state == "pending") {
+                        if !self.owns(&service) || self.stop.is_cancelled() {
+                            return Ok(());
+                        }
                         let label = db.point.label();
-                        sys.line(format!("rollback with its data ({id}): rewinding {label} to {}", db.point.at));
-                        match self.deps.resources.rewind(&who, &db.point).await {
+                        // Named and kept before the product is asked (see the module's doc).
+                        let backup = match db.backup.clone() {
+                            Some(b) => b,
+                            None => {
+                                let b = format!("before-{id}");
+                                let k = b.clone();
+                                self.advance(id, move |r| r.databases[i].backup = Some(k.clone())).await?;
+                                b
+                            }
+                        };
+                        sys.line(format!("rollback with its data ({id}): rewinding {label} to {}; what it holds now is kept as {backup}", db.point.at));
+                        match self.deps.resources.rewind(&who, &db.point, &backup).await {
                             Ok(kept) => {
                                 let k = kept.clone();
                                 self.advance(id, move |r| {

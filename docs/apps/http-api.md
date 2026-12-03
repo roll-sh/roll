@@ -925,7 +925,7 @@ type DataRollback = {
   from: string | null;
   points_of: string;
   state: "maintenance" | "rewinding" | "deploying" | "done" | "failed";
-  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string /* what keeps what it held until then: a Postgres branch, a Redis archive */; error?: string })[];
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string /* what keeps what it held until then: a Postgres branch, a Redis archive */; backup?: string /* its name, kept before the restore was asked: a retry keeps that one */; error?: string })[];
   deployment: string | null;  // the image's rollback, once made
   keep_variables: boolean;
   actor: string | null;

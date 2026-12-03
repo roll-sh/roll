@@ -3688,7 +3688,8 @@ the data") rewinds the environment's linked roll Postgres and Redis too.
   2. Each database is rewound through its own product's restore route, as the caller: through
      rolld's gate with `ActAsPerson` or `ActAs` (`secrets::Api::post_as`), never roll apps'
      rights, so the product audits it as them. roll Postgres keeps what the branch held as a
-     branch (`<name>_old_<time>`), roll Redis as an archive to branch from.
+     branch (`before-<rollback>`), roll Redis as an archive to branch from
+     (`<database>.before-<rollback>`).
   3. The image is rolled back as any rollback is: a new deployment that goes live through
      `Store::switch_active`, with the variables as they were (or `keep_variables`). The
      environment is resumed first (a paused one deploys nothing) on the image it rolls back to,
@@ -3697,7 +3698,11 @@ the data") rewinds the environment's linked roll Postgres and Redis too.
 - **A crash midway** resumes on the service's owner from the last kept step: when a node takes
   the service (`resume_service`), and from the keeper, which gives a service with an unfinished
   one an owner and drives it there. A rewind that may have run before the crash is asked again:
-  the same point twice leaves the same data (and one more kept copy). A rollback deployment a
+  the same point twice leaves the same data. Each backup's name (`before-<rollback>`) is kept in
+  the record before its product is first asked (`backup_name` on Postgres' restore, `archive` on
+  Redis'), and a product asked again with a name it made keeps that first backup, the only copy of
+  what came since, rather than making another of already-rewound data. Ownership is checked again
+  before each database. A rollback deployment a
   crash left made is found again, never made twice. One at a time per environment (409 `stale`).
 - **Nothing else deploys meanwhile.** Until it's done or failed, every new deploy of the
   environment is refused with 409 (a push, auto-deploy, a landing, a person's or the API's:

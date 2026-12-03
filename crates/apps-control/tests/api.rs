@@ -216,7 +216,7 @@ impl apps_control::integrations::Resources for FakeResources {
         !(*who == apps_control::integrations::Acting::Person("usr_bob".into()) && p.kind == apps_control::model::LinkKind::Redis)
     }
 
-    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint) -> anyhow::Result<String> {
+    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint, backup: &str) -> anyhow::Result<String> {
         REWINDING.store(true, Ordering::SeqCst);
         for _ in 0..1000 {
             if !REWIND_HOLD.load(Ordering::SeqCst) {
@@ -225,7 +225,7 @@ impl apps_control::integrations::Resources for FakeResources {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         REWOUND.lock().push(format!("{} {} as {}", p.label(), p.lsn.clone().unwrap_or_else(|| p.at.to_string()), who.as_kept()));
-        Ok(format!("{}_old", p.r#ref))
+        Ok(format!("{}:{backup}", p.r#ref))
     }
 
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -7558,7 +7558,9 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     assert_eq!(done["state"], "done", "{done}");
     let rewound = REWOUND.lock().clone();
     assert_eq!(rewound, [format!("postgres:main/br_main {} as usr_ada", points[0]["lsn"].as_str().unwrap()), format!("redis:cache {} as usr_ada", points[1]["at"])]);
-    assert!(done["databases"].as_array().unwrap().iter().all(|d| d["state"] == "rewound" && d["kept"].is_string()), "{done}");
+    // Each backup named before its product was asked, so a retry would keep that one.
+    let named = format!("before-{}", done["id"].as_str().unwrap());
+    assert!(done["databases"].as_array().unwrap().iter().all(|d| d["state"] == "rewound" && d["backup"] == named.as_str() && d["kept"].as_str().unwrap().ends_with(&named)), "{done}");
     let env = w.apps.store.environment(&id, "production").unwrap();
     let live = w.apps.store.deployment(env.active.as_deref().unwrap()).unwrap();
     assert_eq!((env.maintenance, live.rollback_of.as_deref(), Some(live.id.as_str())), (None, d1["id"].as_str(), done["deployment"].as_str()));

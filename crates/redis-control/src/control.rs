@@ -509,11 +509,17 @@ impl Control {
 
     /// Restore a database in place to `at` (Unix seconds). Clients are disconnected and
     /// reconnect to the restored state. The pre-restore state stays available: branch from the
-    /// returned archive id to get it back.
-    pub async fn restore(&self, id: &str, at: i64) -> Result<String> {
+    /// returned archive id to get it back. `archive`: its suffix, chosen by the caller (a retry
+    /// with the same one keeps the first archive: `Node::restore_in_place`).
+    pub async fn restore(&self, id: &str, at: i64, archive: Option<&str>) -> Result<String> {
+        if let Some(a) = archive
+            && (a.is_empty() || a.len() > 64 || !a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+        {
+            return Err(ControlError::Invalid("archive: 1-64 of [a-z0-9-_]".into()));
+        }
         let d = self.get(id)?;
         self.check_window(&d, at)?;
-        let archive = self.node.restore_in_place(&d.id, Until::time(at * 1000)).await?;
+        let archive = self.node.restore_in_place(&d.id, Until::time(at * 1000), archive).await?;
         // Replicas, wherever they're served, load the restored history afresh.
         for r in self.store.replicas(&d.id)? {
             self.evict_replica(&r.id).await?;
