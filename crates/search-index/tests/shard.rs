@@ -462,16 +462,18 @@ fn concurrent_writes_refreshes_merges_and_searches() {
     });
 }
 
-/// Two tenants' shards indexing at once on a node budget of 2 extra merge threads: merges run
-/// beside each shard's own, the pool is never overdrawn, every document stays, segments merge
-/// down, and the budget is whole again once they stop.
+/// Two people's shards indexing at once on a node pool of 2: merges run beside each shard's own,
+/// the pool is never overdrawn, a shard holds one pool thread fewer than the merges it runs (the
+/// own role passes to a pool merge when the own one ends first), every document stays, segments
+/// merge down, and the budget is whole again once they stop.
 #[test]
 fn shards_share_the_nodes_merge_budget() {
-    let budget = search_index::merge::budget::MergeBudget::new(2, 4);
-    let shards: Vec<Shard> = ["t1", "t2"]
+    use search_index::merge::budget::{MergeBudget, MergeLimits};
+    let budget = MergeBudget::new(MergeLimits { pool: 2, own: 4, per_shard: 4, memory: usize::MAX, forced: 1 });
+    let shards: Vec<Shard> = ["usr_a", "usr_b"]
         .iter()
-        .map(|t| {
-            let cfg = ShardConfig { merge_threads: 4, merge_share: Some(budget.share([*t, "c", "0"])), ..Default::default() };
+        .map(|p| {
+            let cfg = ShardConfig { merge_threads: 4, merge_share: Some(budget.share([*p, *p, "c", "0"])), ..Default::default() };
             Shard::open(cfg, schema(), Vec::new()).unwrap()
         })
         .collect();
@@ -479,11 +481,16 @@ fn shards_share_the_nodes_merge_budget() {
     let per = 4000;
     std::thread::scope(|sc| {
         let watcher = {
-            let (budget, stop) = (budget.clone(), stop.clone());
+            let (budget, stop, shards) = (budget.clone(), stop.clone(), shards.clone());
             sc.spawn(move || {
                 let mut most = 0;
                 while !stop.load(Ordering::Relaxed) {
                     most = most.max(budget.lent());
+                    for s in &shards {
+                        let st = s.stats();
+                        // One lock: running and extra threads are read together.
+                        assert_eq!(st.merges_extra_threads, st.merges_running.saturating_sub(1), "pool threads held past the merges beside the own one");
+                    }
                     std::thread::sleep(Duration::from_micros(200));
                 }
                 most
@@ -513,9 +520,10 @@ fn shards_share_the_nodes_merge_budget() {
             s.wait_for_merges();
         }
         stop.store(true, Ordering::Relaxed);
-        assert!(watcher.join().unwrap() <= 2, "the pool was overdrawn");
+        let most = watcher.join().unwrap();
+        assert!(most <= 2, "the pool was overdrawn: {most}");
     });
-    assert_eq!((budget.lent(), budget.merging()), (0, 0), "every thread given back");
+    assert_eq!((budget.lent(), budget.merging(), budget.reserved()), (0, 0, 0), "every thread and byte given back");
     for s in &shards {
         s.refresh().unwrap();
         assert_eq!(s.searcher().num_docs() as usize, per);

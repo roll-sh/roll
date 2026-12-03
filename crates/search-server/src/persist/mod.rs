@@ -460,9 +460,9 @@ pub struct ClusterData {
     /// The node's budget for documents being inverted, given to every shard opened
     /// ([`search_index::buffer::AnalysisBudget`]).
     analysis: std::sync::OnceLock<Arc<search_index::buffer::AnalysisBudget>>,
-    /// The node's merge-thread budget and the tenant this cluster's shards share it as
+    /// The node's merge budget and this cluster's place in its tree, `[payer, tenant]`
     /// ([`search_index::merge::budget`]); without one, each shard merges on one thread.
-    merges: std::sync::OnceLock<(Arc<MergeBudget>, String)>,
+    merges: std::sync::OnceLock<(Arc<MergeBudget>, [String; 2])>,
     store: Store,
     cluster: String,
     dir: PathBuf,
@@ -669,11 +669,12 @@ impl ClusterData {
         let _ = self.analysis.set(budget);
     }
 
-    /// The node's merge-thread budget, shared by this cluster's shards as `tenant`'s (the
-    /// fairness rule in [`search_index::merge::budget`]), for every shard this opens from now on
-    /// (the first one given stays).
-    pub fn set_merge_budget(&self, budget: Arc<MergeBudget>, tenant: String) {
-        let _ = self.merges.set((budget, tenant));
+    /// The node's merge budget, shared by this cluster's shards under `payer` (the person the
+    /// cluster counts toward) and `tenant` (its project, else that person): the fairness rule in
+    /// [`search_index::merge::budget`]. For every shard this opens from now on (the first one
+    /// given stays).
+    pub fn set_merge_budget(&self, budget: Arc<MergeBudget>, payer: String, tenant: String) {
+        let _ = self.merges.set((budget, [payer, tenant]));
     }
 
     /// Acknowledgements need the lease valid until `deadline` (from now; `None`: no lease).
@@ -984,7 +985,7 @@ impl ClusterData {
 
     fn shard_config(&self, dir: PathBuf, id: &ShardId, checkpoint: Option<i64>, primary_term: i64) -> ShardConfig {
         let (merge_threads, merge_share) = match self.merges.get() {
-            Some((b, tenant)) => (b.per_shard(), Some(b.share([tenant.as_str(), self.cluster.as_str(), &id.to_string()]))),
+            Some((b, [payer, tenant])) => (b.per_shard(), Some(b.share([payer.as_str(), tenant.as_str(), self.cluster.as_str(), &id.to_string()]))),
             None => (1, None),
         };
         ShardConfig {
@@ -1726,6 +1727,15 @@ impl ClusterData {
         }
         self.closed.store(true, Ordering::SeqCst);
         self.closing.notify_waiters();
+        // No merge outlives the unload: none starts, running ones abort at their next write and
+        // give back their node-budget threads and memory, and the staging directory removed below
+        // isn't written again. Doesn't wait (a merge in BP's reordering ends with it); the
+        // commits below take the segments as they are.
+        for ie in cluster.engine.indices_snapshot() {
+            for se in ie.shards.iter() {
+                se.shard.stop_merges();
+            }
+        }
         let mut first_err = None;
         if flush && self.failed().is_none() {
             self.reconcile(cluster).await;
@@ -2113,7 +2123,8 @@ pub fn resident_bytes(cluster: &Cluster) -> u64 {
         .flat_map(|ie| ie.shards.iter())
         .map(|se| {
             let s = se.shard.stats();
-            s.buffer_bytes + s.segment_memory_bytes + s.segment_heap_bytes + s.version_map_bytes
+            // Running merges count with what they reserved from the node's merge budget.
+            s.buffer_bytes + s.segment_memory_bytes + s.segment_heap_bytes + s.version_map_bytes + s.merges_memory_bytes
         })
         .sum()
 }

@@ -105,6 +105,10 @@ pub struct ClusterSpec {
     pub catalog_id: Option<String>,
     /// Who it belongs to (`search_es::ClusterConfig::owner`), when known.
     pub owner: Option<String>,
+    /// The person it counts toward for what's billed and capped per person (its owner, else who
+    /// made it in a project), when known: the top level of the node's merge fairness
+    /// (`search_index::merge::budget`).
+    pub payer: Option<String>,
     /// The parent's catalog id on a new branch's first load (`search_es::ClusterConfig::branch_of`).
     pub branch_of: Option<String>,
     /// The parent's catalog id on every load of a branch (`search_es::ClusterConfig::parent`).
@@ -135,6 +139,7 @@ impl ClusterSpec {
             browser_per_minute: None,
             catalog_id: None,
             owner: None,
+            payer: None,
             branch_of: None,
             parent: None,
             reindex_whitelist: None,

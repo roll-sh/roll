@@ -152,9 +152,9 @@ pub struct NodeConfig {
     /// (`search_index::buffer::AnalysisBudget`); past it a document is refused with a 429
     /// `circuit_breaking_exception`. `None`: a quarter of `memory_budget`, or 1 GiB without one.
     pub max_analysis_bytes: Option<usize>,
-    /// Extra merge threads the node lends its persistent shards beyond each merging shard's own,
-    /// shared fairly by owner, cluster and shard (`search_index::merge::budget`). `None`: half
-    /// the processors; 0: every shard merges on one thread.
+    /// Pool merge threads the node lends its persistent shards beside each merging shard's own
+    /// (`search_index::merge::budget`). `None`: half the processors; 0: every shard merges on one
+    /// thread, with no fan-out.
     pub merge_threads: Option<usize>,
     /// Let idle and memory-budget unloads drop clusters whose documents live only in memory
     /// (a [`StoreProvider`] without [`StoreProvider::data`]): they lose every document and keep
@@ -1232,9 +1232,13 @@ impl Node {
             cache_memory,
             body_bytes: ByteBudget::new(cfg.max_in_flight_bytes.unwrap_or(usize::MAX)),
             analysis: search_index::buffer::AnalysisBudget::new(cfg.analysis_limit()),
-            merges: match cfg.merge_threads {
-                Some(n) => search_index::merge::budget::MergeBudget::new(n, search_index::merge::budget::MergeBudget::for_node().per_shard()),
-                None => search_index::merge::budget::MergeBudget::for_node(),
+            merges: {
+                // Merges' memory: an eighth of the node's budget before extra merges wait (own
+                // and forced ones count, and are charged to their cluster's resident memory).
+                let mut l = search_index::merge::budget::MergeLimits::for_node();
+                l.pool = cfg.merge_threads.unwrap_or(l.pool);
+                l.memory = usize::try_from(node_limit / 8).unwrap_or(usize::MAX);
+                search_index::merge::budget::MergeBudget::new(l)
             },
             reindex,
             catalog,
@@ -1305,6 +1309,11 @@ impl Node {
     }
 
     /// Names of the loaded clusters.
+    /// The merge budget the node's persistent shards share.
+    pub fn merge_budget(&self) -> &Arc<search_index::merge::budget::MergeBudget> {
+        &self.merges
+    }
+
     pub fn loaded(&self) -> Vec<String> {
         let map = self.clusters.read();
         map.iter().filter(|(_, s)| s.initialized()).map(|(k, _)| k.clone()).collect()
@@ -1621,8 +1630,10 @@ impl Node {
                 data.set_lease_check(self.leases.get().and_then(|l| l.validity(&spec.name)));
                 data.set_verify_owner(verify_owner);
                 data.set_analysis_budget(self.analysis.clone());
-                // Clusters without an owner (the operator's, a project's) are tenants of their own.
-                data.set_merge_budget(self.merges.clone(), spec.owner.clone().unwrap_or_else(|| format!("cluster:{}", spec.name)));
+                // A cluster with no tenant (the operator's) is a tenant of its own; one with no
+                // payer counts toward its tenant.
+                let tenant = spec.owner.clone().unwrap_or_else(|| format!("cluster:{}", spec.name));
+                data.set_merge_budget(self.merges.clone(), spec.payer.clone().unwrap_or_else(|| tenant.clone()), tenant);
                 data.set_follow_config(self.cfg.follow);
                 cluster.engine = search_es::engine::Engine::with_storage(data.clone());
                 stats = data.recover(&cluster).await?;

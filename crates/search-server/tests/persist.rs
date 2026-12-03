@@ -362,6 +362,68 @@ async fn unloadable_states_are_never_saved() {
     n.shutdown(Duration::from_secs(10)).await.unwrap();
 }
 
+/// Two people's clusters on one node share its merge pool, never past it, and an unload stops
+/// the unloaded cluster's merges at once: they give the node its threads and memory back, its
+/// staging directory stays gone, and every acknowledged document is there after a wake. With
+/// `merge_threads: 0` a shard still merges, on its own thread only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merges_share_the_node_budget_and_stop_at_unload() {
+    for pool in [2, 0] {
+        let objects = search_store::test_objects("server-merges");
+        let cache = cache_dir("merges");
+        let store = open_store(objects, "n1", &cache, false).await;
+        let catalog = Arc::new(StaticCatalog::new());
+        for (c, who) in [("c1", "usr_a"), ("c2", "usr_b")] {
+            let mut spec = ClusterSpec::new(c).with_password("pw");
+            spec.owner = Some(who.into());
+            spec.payer = Some(who.into());
+            catalog.insert(spec);
+        }
+        let n = Node::new(catalog, Arc::new(ObjectStores::new(store.clone())), NodeConfig { merge_threads: Some(pool), ..NodeConfig::default() });
+        let budget = n.merge_budget().clone();
+        let most = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let (budget, most, stop) = (budget.clone(), most.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    most.fetch_max(budget.lent() as u64, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+        let (bulks, per) = (40, 100);
+        let index = |c: &'static str| {
+            let n = n.clone();
+            async move {
+                ok(&n, c, "PUT", "/logs", r#"{"settings":{"refresh_interval":"-1"}}"#).await;
+                for b in 0..bulks {
+                    let body: String = (0..per).map(|i| format!("{{\"index\":{{}}}}\n{{\"msg\":\"m{} w{}\",\"n\":{i}}}\n", b * per + i, i % 13)).collect();
+                    ok(&n, c, "POST", "/logs/_bulk?refresh=true", &body).await;
+                }
+            }
+        };
+        tokio::join!(index("c1"), index("c2"));
+        // c1 unloads with whatever merges it is running.
+        assert!(n.unload("c1").await);
+        let t = Instant::now();
+        while budget.merging() > 0 && t.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+        assert_eq!((budget.merging(), budget.lent(), budget.reserved()), (0, 0, 0), "pool {pool}: every merge gave its thread and memory back");
+        assert!(most.load(Ordering::Relaxed) <= pool as u64, "pool {pool}: lent {} at most", most.load(Ordering::Relaxed));
+        assert!(!store.staging_dir().join("c-c1").exists(), "pool {pool}: no merge wrote into the unloaded cluster's staging directory");
+        let segs = ok(&n, "c2", "GET", "/logs/_stats/segments", "").await;
+        let segs = segs["_all"]["primaries"]["segments"]["count"].as_u64().unwrap();
+        assert!(segs < bulks as u64, "pool {pool}: c2's {bulks} refreshed segments merged ({segs} left)");
+        for c in ["c1", "c2"] {
+            assert_eq!(count(&ok(&n, c, "GET", "/logs/_count", "").await), (bulks * per) as u64, "pool {pool}: {c}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tenants_are_isolated() {
     let store = open_store(search_store::test_objects("server-tenants"), "n1", &cache_dir("tenants"), false).await;
