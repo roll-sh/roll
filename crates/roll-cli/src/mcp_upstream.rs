@@ -47,9 +47,15 @@ pub enum Upstream {
         /// Pin these resources and resource templates too, the same way.
         #[arg(long = "resource", value_name = "NAME[=HASH]")]
         resources: Vec<String>,
-        /// Pin every tool, prompt and resource it lists now.
+        /// Pin every tool, prompt and resource it lists now, except a tool whose definition has
+        /// findings it wasn't pinned with (`--acknowledge` it, or pin it by name).
         #[arg(long, conflicts_with_all = ["tools", "prompts", "resources"])]
         all: bool,
+        /// Pin this tool though its definition has findings (repeat it), once you've read them:
+        /// `NAME=DIGEST` only if they're still the ones with that digest (`show` prints it). A
+        /// finding of hidden characters can't be acknowledged.
+        #[arg(long = "acknowledge", value_name = "NAME[=DIGEST]")]
+        acknowledge: Vec<String>,
         #[arg(long)]
         yes: bool,
     },
@@ -352,27 +358,62 @@ struct Row<'a> {
     curation: Option<&'a Value>,
     /// Its name in an agent's list (a pinned tool's).
     listed_as: Option<String>,
+    /// A tool's findings: what roll's scan found in what pinning it now would pin.
+    findings: &'a [Value],
+    /// Their digest, which an acknowledgement names.
+    digest: Option<String>,
 }
 
-fn rows(d: &Value) -> Vec<Row<'_>> {
+impl Row<'_> {
+    /// Whether pinning it now needs its findings acknowledged: a tool that changed or is new and
+    /// has findings. One with hidden characters can't be pinned at all ([`Row::refused`]).
+    fn needs_acknowledgement(&self) -> bool {
+        !self.findings.is_empty() && self.state != "offered"
+    }
+
+    fn refused(&self) -> bool {
+        self.findings.iter().any(|f| f["kind"] == "hidden_characters")
+    }
+}
+
+fn rows<'a>(d: &'a Value) -> Vec<Row<'a>> {
     let text = |v: &Value| v.as_str().map(str::to_string);
     let mut out = Vec::new();
     // A prompt or a resource is read, never called: its action is always `read`.
     for (kind, pinned, unpinned) in [("tool", "tools", "unpinned"), ("prompt", "prompts", "unpinned_prompts"), ("resource", "resources", "unpinned_resources")] {
         let action = |t: &Value| if kind == "tool" { cell(&t["action"]) } else { "read".to_string() };
+        let findings = |t: &'a Value| t["findings"].as_array().map_or(&[][..], Vec::as_slice);
         out.extend(d[pinned].as_array().into_iter().flatten().map(|t| {
             let held = t["held"].as_str().unwrap_or("unreachable");
             let (state, hash) = match t["state"].as_str() {
                 Some("offered") => ("offered".to_string(), text(&t["hash"])),
                 _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
             };
-            Row { kind, name: s(&t["name"]), action: action(t), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
+            Row { kind, name: s(&t["name"]), action: action(t), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]), findings: findings(t), digest: text(&t["findings_digest"]) }
         }));
         out.extend(d[unpinned].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-            (Some("new"), Some(hash)) => Row { kind, name: s(&t["name"]), action: action(t), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
-            _ => Row { kind, name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
+            (Some("new"), Some(hash)) => Row { kind, name: s(&t["name"]), action: action(t), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None, findings: findings(t), digest: text(&t["findings_digest"]) },
+            _ => Row { kind, name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None, findings: &[], digest: None },
         }));
     }
+    out
+}
+
+/// What roll's scan found in a tool's definition, one line each (kind, field, the span as the
+/// answer escaped it): nothing for one with none.
+fn finding_lines(r: &Row<'_>) -> Vec<String> {
+    if r.findings.is_empty() {
+        return Vec::new();
+    }
+    let whether = if r.refused() {
+        "hidden characters: it can't be pinned until its vendor fixes the definition".to_string()
+    } else if r.needs_acknowledgement() {
+        format!("pinned only with --acknowledge {}={}", line(&r.name), r.digest.as_deref().map_or_else(|| "-".to_string(), line))
+    } else {
+        format!("digest {}", r.digest.as_deref().map_or_else(|| "-".to_string(), line))
+    };
+    let mut out = vec![format!("    findings ({whether}):")];
+    out.extend(r.findings.iter().map(|f| format!("      {}  {}: {}", cell(&f["kind"]), cell(&f["field"]), cell(&f["span"]))));
     out
 }
 
@@ -420,6 +461,7 @@ fn about(arg: &str, tool: &str) -> String {
 fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     let kind = if r.kind == "tool" { String::new() } else { format!("{} ", r.kind) };
     say(format!("  {kind}{}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    finding_lines(r).into_iter().for_each(say);
     curation_lines(r).into_iter().for_each(say);
     match (r.pinned, r.now) {
         (Some(was), Some(now)) => {
@@ -751,7 +793,7 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 println!("\nit lists no tools, prompts or resources");
             }
         }
-        Upstream::Review { upstream, tools, prompts, resources, all, yes } => {
+        Upstream::Review { upstream, tools, prompts, resources, all, acknowledge, yes } => {
             if tools.is_empty() && prompts.is_empty() && resources.is_empty() && !all {
                 bail!("say what to pin: --tool, --prompt and --resource NAME (repeat them; exactly those are offered after) or --all (everything it lists now). `roll mcp upstream show {}` shows them", line(&upstream));
             }
@@ -765,8 +807,27 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             // given (what `show` printed earlier).
             // By kind, then name: what the review's body names.
             let mut picked: BTreeMap<(&str, String), String> = BTreeMap::new();
+            // Acknowledged findings, by tool: the digest given, or the one read now (printed below).
+            let mut acked: BTreeMap<String, String> = BTreeMap::new();
+            for a in &acknowledge {
+                let (one, given) = a.split_once('=').map_or((a.as_str(), None), |(n, d)| (n, Some(d)));
+                let row = listed.iter().find(|r| r.kind == "tool" && r.name == one).ok_or_else(|| anyhow!("{name} lists no tool {} (`roll mcp upstream show {name}`)", line(one)))?;
+                if row.refused() {
+                    bail!("{}'s definition holds characters nobody reviewing it can see: it can't be pinned, acknowledged or not, until its vendor fixes it", line(one));
+                }
+                let digest = given.map(str::to_string).or_else(|| row.digest.clone()).ok_or_else(|| anyhow!("{} has no findings to acknowledge", line(one)))?;
+                acked.insert(one.to_string(), digest);
+            }
+            let mut skipped: Vec<&Row<'_>> = Vec::new();
             if all {
-                picked.extend(listed.iter().filter_map(|r| Some(((r.kind, r.name.clone()), r.hash.clone()?))));
+                for r in &listed {
+                    let Some(hash) = r.hash.clone() else { continue };
+                    if r.kind == "tool" && (r.refused() || (r.needs_acknowledgement() && !acked.contains_key(&r.name))) {
+                        skipped.push(r);
+                        continue;
+                    }
+                    picked.insert((r.kind, r.name.clone()), hash);
+                }
             }
             for (kind, named) in [("tool", &tools), ("prompt", &prompts), ("resource", &resources)] {
                 for t in named {
@@ -775,6 +836,15 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                     let hash = given.map(str::to_string).or_else(|| row.hash.clone()).ok_or_else(|| anyhow!("{} can't be pinned as it is ({})", line(one), row.state))?;
                     picked.insert((kind, one.to_string()), hash);
                 }
+            }
+            if let Some(r) = listed.iter().find(|r| r.kind == "tool" && picked.contains_key(&("tool", r.name.clone())) && r.refused()) {
+                bail!("{}'s definition holds characters nobody reviewing it can see, so it can't be pinned until its vendor fixes it (`roll mcp upstream show {name}`)", line(&r.name));
+            }
+            if let Some(r) = listed.iter().find(|r| r.kind == "tool" && picked.contains_key(&("tool", r.name.clone())) && r.needs_acknowledgement() && !acked.contains_key(&r.name)) {
+                bail!("{}'s definition has findings: read them (`roll mcp upstream show {name}`), then pin it with --acknowledge {}", line(&r.name), line(&r.name));
+            }
+            if let Some(n) = acked.keys().find(|n| !picked.contains_key(&("tool", (*n).clone()))) {
+                bail!("--acknowledge {} names a tool this review doesn't pin", line(n));
             }
             let is_picked = |r: &Row<'_>| picked.contains_key(&(r.kind, r.name.clone()));
             // With --json and --yes there's nobody reading: the answer says what was pinned.
@@ -786,14 +856,22 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 if !dropped.is_empty() {
                     say(format!("no longer offered: {}", dropped.join(", ")));
                 }
+                for r in &skipped {
+                    let why = if r.refused() { "hidden characters, which can't be acknowledged" } else { "findings: --acknowledge it to pin it" };
+                    say(format!("left out ({why}):"));
+                    print_row(r, &say);
+                }
             }
             let n = picked.len();
             go_ahead(yes, &format!("Pin {} for {name}?", if n == 1 { "this one".to_string() } else { format!("these {n}") }))?;
             let of = |kind: &str| picked.iter().filter(|((k, _), _)| *k == kind).map(|((_, n), h)| (n.clone(), Value::String(h.clone()))).collect::<serde_json::Map<String, Value>>();
-            let body = json!({ "tools": of("tool"), "prompts": of("prompt"), "resources": of("resource") });
+            let body = json!({ "tools": of("tool"), "prompts": of("prompt"), "resources": of("resource"), "acknowledge": acked });
             let pinned = match api.refusal(reqwest::Method::POST, &format!("{}/review", at(&upstream)), Some(body)).await? {
                 Ok(v) => v,
                 Err(ApiStatus { code: Some(code), .. }) if code == "moved" => bail!("{name} changed again since it was read, so nothing was pinned: read it again (`roll mcp upstream show {name}`) and review what it lists now"),
+                Err(ApiStatus { code: Some(code), .. }) if code == "unacknowledged" || code == "hidden_characters" => {
+                    bail!("{name}'s findings aren't the ones read here any more, so nothing was pinned: read them again (`roll mcp upstream show {name}`)")
+                }
                 Err(e) => return Err(e.into()),
             };
             if json_out {
