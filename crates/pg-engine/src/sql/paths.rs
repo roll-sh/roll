@@ -5614,6 +5614,7 @@ impl Planner<'_, '_> {
                 binary: true,
                 singlerow: false,
                 rescan,
+                tlist: None,
             });
         }
     }

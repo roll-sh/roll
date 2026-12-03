@@ -19713,7 +19713,10 @@ impl Render<'_> {
                         // each average over every group.)
                         let mem_groups = st.groups[g] - st.disk_groups[g];
                         let mut spaces: Vec<(&str, u64, u64)> = Vec::new();
-                        if mem_groups > 0 {
+                        if mem_groups > 0 && st.mem_total[g] > 0 {
+                            // (As the executor's tuplesorts counted it: pgsort::IncrMem.)
+                            spaces.push(("Memory", st.mem_total[g] / st.groups[g], st.mem_max[g]));
+                        } else if mem_groups > 0 {
                             spaces.push(("Memory", kb(st.kept_total[g], mem_groups) / st.groups[g], kb(st.kept_max[g], 1)));
                         }
                         if st.disk_groups[g] > 0 {

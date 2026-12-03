@@ -7761,6 +7761,7 @@ impl Search<'_, '_, '_> {
                                 binary: *binary,
                                 singlerow: *singlerow,
                                 rescan: *rescan,
+                                tlist: Some((0..rl.len()).filter(|&i| self.needed_above(rl[i], inner.set)).collect()),
                             }),
                             _ => None,
                         },

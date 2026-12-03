@@ -692,6 +692,9 @@ pub struct Memo {
     pub singlerow: bool,
     /// cost_memoize_rescan's (startup, total).
     pub rescan: (f64, f64),
+    /// The cached tuples' columns (places in the inner side's row): the inner plan's target
+    /// list, its relation's reltarget (None: the whole row).
+    pub tlist: Option<Vec<usize>>,
 }
 
 /// How a table scan reads its rows, as the planner chose it by cost.

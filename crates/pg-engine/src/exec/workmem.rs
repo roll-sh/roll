@@ -290,6 +290,21 @@ impl SortMem {
         self.allowed - self.avail
     }
 
+    /// tuplesort_reset's tuplesort_begin_batch: all the memory available again, and the
+    /// memtuples array allocated (and counted) anew only when the last sort grew it; an
+    /// array still at its first size stays, not counted again.
+    pub fn begin_batch(&mut self) {
+        self.avail = self.allowed;
+        self.count = 0;
+        self.grow = true;
+        self.tuple_mem = 0;
+        self.tapes = None;
+        if self.memtupsize != INITIAL_MEMTUPSIZE {
+            self.memtupsize = INITIAL_MEMTUPSIZE;
+            self.avail -= array_space(INITIAL_MEMTUPSIZE);
+        }
+    }
+
     /// mergeruns' tape_buffer_mem, once the last run is written (its tuples freed): the
     /// memtuples array given back, a slab slot of 1 kB for each of the `tapes` input tapes and
     /// one more (`slab`: the sort's tuples aren't pass-by-value datums) and the heap's array

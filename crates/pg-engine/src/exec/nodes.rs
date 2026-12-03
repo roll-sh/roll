@@ -845,6 +845,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                         key: Arc::as_ptr(plan) as usize + 1,
                         cache: HashMap::default(),
                         binary: m.binary,
+                        tlist: m.tlist.clone(),
                         lru: Default::default(),
                         stamp: 0,
                         mem: 0,
@@ -3736,6 +3737,9 @@ struct IncrSortNode {
     batch: std::vec::IntoIter<(Vec<Value>, Row)>,
     /// A prefix group past work_mem sorted as tuplesort sorts it then (`IncrSpill`).
     spill: Option<Box<IncrSpill>>,
+    /// Its tuples' column types and the columns they have (None: all), to count the sorts'
+    /// memory under EXPLAIN ANALYZE (`pgsort::IncrMem`); None: a sort nothing shows.
+    tup: Option<(Vec<crate::types::DataType>, Option<Vec<bool>>)>,
 }
 
 /// An Incremental Sort's prefix groups past work_mem (not with a bound): a group is counted
@@ -3820,7 +3824,16 @@ impl IncrSortNode {
         let mut cf = super::pgsort::Cmp::new(&mut full);
         let mut cs = super::pgsort::Cmp::new(&mut suffix);
         let mut stats = super::pgsort::IncrStats::default();
-        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats);
+        // (Under EXPLAIN ANALYZE: each sort's memory, from its tuples' lengths.)
+        let tup = self.tup.as_ref().filter(|_| ctx.instrumented());
+        let len = tup.map(|(types, mask)| {
+            move |t: &(Vec<Value>, Row)| super::workmem::minimal_tuple_len_of(&t.1, types, mask.as_deref(), ctx)
+        });
+        if len.is_some() {
+            self.sorter.mem.allowed = super::workmem::work_mem(ctx);
+        }
+        let len = len.as_ref().map(|f| f as &dyn Fn(&(Vec<Value>, Row)) -> i64);
+        let batch = self.sorter.next_batch(&mut keyed, &mut cf, &mut cs, &mut same, &mut stats, len);
         if let Some(e) = read_err.or(err).or(cf.err).or(cs.err) {
             return Err(e);
         }
@@ -3838,6 +3851,8 @@ impl IncrSortNode {
                 st.incr.methods[g] |= stats.methods[g];
                 st.incr.kept_total[g] += stats.kept_total[g];
                 st.incr.kept_max[g] = st.incr.kept_max[g].max(stats.kept_max[g]);
+                st.incr.mem_total[g] += stats.mem_total[g];
+                st.incr.mem_max[g] = st.incr.mem_max[g].max(stats.mem_max[g]);
             }
         });
         if batch.is_none()
@@ -4186,6 +4201,7 @@ pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: us
         sorter: super::pgsort::IncrSort::new(None),
         batch: Vec::new().into_iter(),
         spill: None,
+        tup: None,
     })
 }
 
@@ -4197,6 +4213,8 @@ impl SortNode {
             return Box::new(self);
         }
         let mut sorter = super::pgsort::IncrSort::new(self.bound);
+        sorter.mem.aset = self.bound.is_some();
+        let tup = Some((self.types.clone(), self.mask.clone()));
         let spill = self.bound.is_none().then(|| {
             sorter.check_first = IncrSpill::FIRST;
             Box::new(IncrSpill {
@@ -4218,6 +4236,7 @@ impl SortNode {
             sorter,
             batch: Vec::new().into_iter(),
             spill,
+            tup,
         })
     }
 
@@ -5956,6 +5975,8 @@ struct Memoize {
     cache: HashMap<Vec<Value>, (Rc<Vec<Row>>, u64, u64)>,
     /// Cache Mode: binary: keys equal only bit for bit (-0.0 isn't 0.0).
     binary: bool,
+    /// The cached tuples' columns (`plan::Memo::tlist`; None: the whole row).
+    tlist: Option<Vec<usize>>,
     /// The entries by last use (oldest first), the bytes they take and hash_mem's limit:
     /// past it the least recently used go (cache_reduce_memory).
     lru: std::collections::BTreeMap<u64, Vec<Value>>,
@@ -6483,7 +6504,13 @@ impl NestLoopNode {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
                 let mut bytes = (24 + 24 + minimal_len(&k, ctx)) as u64;
                 for r in rows.iter() {
-                    bytes += (16 + minimal_len(r, ctx)) as u64;
+                    bytes += 16 + match &m.tlist {
+                        Some(t) => {
+                            let vals: Vec<Value> = t.iter().filter_map(|&c| r.get(c).cloned()).collect();
+                            minimal_len(&vals, ctx)
+                        }
+                        None => minimal_len(r, ctx),
+                    } as u64;
                 }
                 // (Over the limit: the least recently used entries go first.)
                 m.mem += bytes;
