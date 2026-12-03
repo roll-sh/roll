@@ -81,7 +81,7 @@ export function RollbackConfirm({ service, env, d, keepVars, runner, onClose }: 
           </ul>
           <p className="mt-2 pl-6 text-[12px] text-subtle">
             {plan.ready
-              ? `Back to before ${plan.points_of}. ${env} is in maintenance meanwhile; what they hold now is kept as a branch.`
+              ? `Back to before ${plan.points_of}. ${env} is in maintenance meanwhile; what each holds now is kept aside (Postgres as a branch, Redis as an archive to branch from).`
               : "Every database must be rewindable, by you, to rewind any."}
           </p>
         </div>
