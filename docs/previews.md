@@ -4654,6 +4654,11 @@ reaching someone through a `note` event and mail (#1612); subsetting (#1623); a 
 with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
 mailing its whole thread (#1719).
 
+Done from the twenty-first review (gap 10): the hosted fleet's path tested for real, a subset with
+a foreign key and a mask through a real `pg_control::Control` with `tenant_superuser` off
+(`Su::Internal`, the proxy refusing the superuser:
+`data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`).
+
 1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
    shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
    pending while any note on the change's preview is open; `required` is also a `notes` blocker

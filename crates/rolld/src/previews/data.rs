@@ -3235,13 +3235,13 @@ mod tests {
             results.last().and_then(|r| r.rows.first()).and_then(|r| r[0].clone()).unwrap_or_default()
         };
         // The rule's 30 orders and the 10 customers they reference, the key intact; nothing else.
-        assert_eq!(one(&branch_ep, "SELECT count(*) FILTER (WHERE id % 10 = 0) || '/' || count(*) FROM orders").await, "30/30");
-        assert_eq!(one(&branch_ep, "SELECT count(*) FROM customers").await, "10");
-        assert_eq!(one(&branch_ep, "SELECT count(*) FROM orders o WHERE NOT EXISTS (SELECT FROM customers c WHERE c.id = o.customer_id)").await, "0");
-        assert_eq!(one(&branch_ep, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'orders'::regclass AND convalidated").await, "1");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FILTER (WHERE id % 10 = 0) || '/' || count(*) FROM public.orders").await, "30/30");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers").await, "10");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.orders o WHERE NOT EXISTS (SELECT FROM public.customers c WHERE c.id = o.customer_id)").await, "0");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'public.orders'::regclass AND convalidated").await, "1");
         // Masked on the branch only.
-        assert_eq!(one(&branch_ep, "SELECT count(*) FROM customers WHERE email NOT LIKE '%@example.invalid'").await, "0");
-        assert_eq!(one(&main_ep, "SELECT count(*) FROM customers WHERE email LIKE '%@corp.example'").await, "100");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers WHERE email NOT LIKE '%@example.invalid'").await, "0");
+        assert_eq!(one(&main_ep, "SELECT count(*) FROM public.customers WHERE email LIKE '%@corp.example'").await, "100");
         // The subset's roles went, on both computes.
         for ep in [&main_ep, &branch_ep] {
             assert_eq!(one(ep, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, "0", "a subset role is left on {ep}");
