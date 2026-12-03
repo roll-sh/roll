@@ -2842,6 +2842,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             keys: None,
             hours: None,
             quota: None,
+            within: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -3978,6 +3979,60 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     assert_eq!(detail, Some(json!("NEXT_PUBLIC_ keys go into the browser bundle (Next.js), and this one holds a server credential")));
 }
 
+/// A reported leak is a lasting alert on Health and on its key's row, saying where it was found
+/// and how to replace the value; it can be dismissed with a reason (audited, still listed, no
+/// longer counted) and reopened, and it resolves on its own once the value changes.
+#[tokio::test]
+async fn a_leak_is_an_alert_until_its_value_changes() {
+    let api = Api::new().await;
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-7f3k2q9").await;
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-7f3k2q9"))).await;
+    let leaked = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().find(|f| f["issue"] == "leaked").cloned();
+    let f = leaked().await.expect("a leaked finding");
+    assert_eq!((f["level"].as_str(), f["environment"].as_str(), f["key"].as_str(), f["leak"]["rotatable"].as_bool()), (Some("critical"), Some("staging"), Some("WEBHOOK_SECRET"), Some(false)), "{f}");
+    assert!(f["leak"]["found"].as_str().unwrap().contains("reported published") && f["detail"].as_str().unwrap().contains("set a new value"), "{f}");
+    let row = async || api.ok(Method::GET, "/environments/staging/insights", None).await["keys"][0]["leak"].clone();
+    assert!(row().await.is_object());
+    // Dismissed: still listed, saying why, audited, and off the row.
+    let at = json!({ "issue": "leaked", "environment": "staging", "path": "/", "key": "WEBHOOK_SECRET" });
+    let mut dismiss = at.clone();
+    dismiss["reason"] = json!("revoked");
+    dismiss["comment"] = json!("revoked at the vendor");
+    assert_eq!(api.ok(Method::POST, "/health/dismiss", Some(dismiss)).await["reason"], "revoked");
+    assert_eq!(leaked().await.unwrap()["dismissed"]["reason"], "revoked");
+    assert!(row().await.is_null());
+    let audit = api.ok(Method::GET, "/audit?action=health.dismiss", None).await;
+    assert_eq!(audit[0]["keys"], json!(["WEBHOOK_SECRET"]), "{audit}");
+    // Reopened, it counts again.
+    api.ok(Method::POST, "/health/reopen", Some(at)).await;
+    assert!(leaked().await.unwrap()["dismissed"].is_null());
+    // A new value resolves it; that value leaking is a new alert.
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-new-8r2m").await;
+    assert!(leaked().await.is_none() && row().await.is_null());
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-new-8r2m"))).await;
+    assert!(leaked().await.is_some());
+}
+
+/// A plain key (configuration) isn't exposed or weak when production's value is also staging's,
+/// a leak scan never matches it, and reads name it in `plain`; it's never also sensitive.
+#[tokio::test]
+async fn a_plain_key_is_not_exposed() {
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/APP_NAME"), Some(json!({ "value": "acme-shop-demo", "tags": ["plain"] }))).await;
+        api.set(env, "DB_PASSWORD", "FAKE-DEMO-ONLY-db-k29xq").await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
+    let found = api.ok(Method::GET, "/health", None).await;
+    let flagged: Vec<(&str, &str)> = found.as_array().unwrap().iter().filter(|f| f["environment"] == "production").map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(flagged, [("exposed", "DB_PASSWORD")]);
+    assert_eq!(api.ok(Method::POST, "/leaks", Some(json!({ "candidates": ["acme-shop-demo"] }))).await, json!([]));
+    assert_eq!(api.values("staging", "/").await["plain"], json!(["APP_NAME"]));
+    let (s, _) = api.call(Method::PUT, "/environments/staging/secrets/APP_NAME", Some(json!({ "tags": ["plain", "sensitive"] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn health_flags_a_public_repository_whose_project_does_not_rotate_leaked_values() {
     // roll code's visibility is a fake here: every repository below is public.
@@ -4342,7 +4397,8 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
 /// resource's credential rotates, even when the node that claimed it stopped; the old value then
 /// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
-/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing.
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing; one
+/// whose key was relinked to another resource meanwhile fails, on health: nothing rotated it.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4395,6 +4451,20 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
     api.secrets.sweep_rotations().unwrap();
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
+
+    // Queued, then the key relinked to another bucket: the leaked one's credential still works,
+    // so it isn't "already rotated", and the new bucket isn't rotated for it either.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=3")), Some(admin.as_str())).await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/media", api.project), Some(json!({ "x": 1, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "media", "field": "url", "mode": "live" } }))).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://media?pw=3", "nothing rotated");
+    let state: String = api.db.read(|c| c.query_row("SELECT state FROM leak_rotations WHERE credential LIKE 'live:bucket:assets:%' ORDER BY at DESC LIMIT 1", (), |r| r.get(0))).unwrap();
+    assert_eq!(state, "failed");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "BUCKET_URL"), "{health}");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -6216,6 +6286,9 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
         raw
     };
     let (k1, k2) = ([3u8; 32], [4u8; 32]);
+    // A key roll made takes no brought version: whoever brought it would know every later one.
+    assert_eq!(api.call(Method::POST, "/transit/cards/rotate", Some(json!({ "key": b64(&k1) }))).await.0, StatusCode::CONFLICT, "not into a key roll made");
+    assert_eq!(api.ok(Method::GET, "/transit", None).await[0]["latest_version"], 2, "and no version was added");
     assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&[1u8; 16]) }))).await.0, StatusCode::BAD_REQUEST, "not 32 bytes");
     let made = api.ok(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&k1), "vault_version": 1 }))).await;
     assert_eq!((made["versions"][0]["imported"].clone(), made["versions"][0]["vault_version"].clone()), (json!(true), json!(1)));
@@ -6508,6 +6581,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6549,6 +6623,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         keys: Some(vec!["STRIPE_KEY".into()]),
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6596,6 +6671,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6618,7 +6694,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6667,6 +6743,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -7819,7 +7896,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");
@@ -10790,4 +10867,52 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
+}
+
+/// docs/members-v1-1.md, "Ending" and "Audit": what roll secrets issues under an approval that ends
+/// (a time-boxed elevation's `until`) ends by then: a dynamic lease (and its renewal) and a one-time
+/// share. Each elevation's start and end is a row in the project's chain, with who asked, who
+/// approved, the role, the environment and why.
+#[tokio::test]
+async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained() {
+    use base64::Engine as _;
+    let api = Api::new().await;
+    let p = api.project.clone();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{p}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 120 } } }))).await;
+    let token = api.token(json!({ "actions": ["read", "reveal", "write"] }));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 30 * 60_000;
+    let approved = |path: String, body: Value| {
+        let (api, token) = (&api, token.clone());
+        async move {
+            let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/json").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::Approved { id: "apr_fakeelevation".into(), by: vec!["usr_cy".into()], until: Some(until) });
+            let resp = api.router.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let (s, got) = approved(format!("/v1/secrets/projects/{p}/environments/staging/resolve"), json!({ "consumer": "app:laptop" })).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let lease = got["leases"][0].as_str().unwrap().to_string();
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let expires = leases.as_array().unwrap().iter().find(|l| l["id"] == lease.as_str()).unwrap()["expires_at"].as_i64().unwrap();
+    assert!(expires <= until, "a 2-hour lease ends with the elevation: {expires} > {until}");
+    let (s, renewed) = approved(format!("/v1/secrets/projects/{p}/leases/{lease}/renew"), json!({ "ttl_minutes": 120 })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "never renewed past it: {renewed}");
+    let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 40]);
+    let (s, share) = approved(format!("/v1/secrets/projects/{p}/shares"), json!({ "ciphertext": blob })).await;
+    assert_eq!(s, StatusCode::CREATED, "{share}");
+    assert!(share["expires_at"].as_i64().unwrap() <= until, "{share}");
+
+    let by = vec!["usr_cy".to_string()];
+    let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&e).unwrap();
+    e.ended = Some(roll_secrets::Ended { by: Some("usr_bob"), why: Some("done") });
+    api.secrets.elevation_changed(&e).unwrap();
+    let audit = api.ok(Method::GET, "/audit?action=elevation", None).await;
+    let rows: Vec<(&str, &str)> = audit.as_array().unwrap().iter().map(|r| (r["action"].as_str().unwrap(), r["summary"].as_str().unwrap())).collect();
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.start" && s.contains("usr_bob elevated to admin in production") && s.contains("approved by usr_cy") && s.contains("rotate the leaked key")), "{audit}");
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.end" && s.contains("by usr_bob: done")), "{audit}");
 }

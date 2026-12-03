@@ -106,6 +106,14 @@ impl Accounts {
         }
     }
 
+    /// What seals an enterprise sign-in's grant (`ema.rs`): a key of its own.
+    pub(crate) fn sso_grant_sealer(&self) -> Result<Sealer> {
+        match &self.config.secret_key {
+            Some(k) if k.expose().len() >= 32 => Ok(Sealer::for_purpose("roll-accounts-sso-grant", k.expose())),
+            _ => Err(Error::Unavailable("enterprise-managed authorization needs ROLL_SECRET_KEY (at least 32 characters) on the server".into(), "secret_key")),
+        }
+    }
+
     /// A new seed for `user`'s authenticator app, off until [`Accounts::totp_confirm`].
     pub fn totp_enrol(&self, user: &str) -> Result<Enrolment> {
         let sealer = self.sealer()?;

@@ -941,11 +941,21 @@ fn an_add_of_a_url_is_refused_and_a_local_one_isnt() {
     }
     assert!(ok("ADD http://x /x").unwrap_err().contains("RUN curl -fsSLo"));
     assert!(check_fetches("# x\n# escape=`\nFROM node:22\nRUN echo `\nADD http://x /x\n").is_err(), "a misplaced escape directive hides nothing");
+    // A heredoc's body is read raw up to its end word, as BuildKit reads it: neither a body line
+    // ending with the escape nor an end word that looks like a comment or a continuation glues
+    // the next instruction onto it, and a doubled escape ends its line.
+    for hidden in ["RUN <<'#E'\nx \\\n#E\n", "RUN <<'E\\'\nx\nE\\\n", "RUN echo \\\\\n", "RUN <<A <<-B\na \\\nA\n\tb \\\n\tB\n"] {
+        assert!(ok(&format!("{hidden}ADD http://169.254.169.254/latest/meta-data/ /m")).is_err(), "{hidden}");
+    }
+    assert!(build_images("FROM alpine\nRUN echo \\\\\nFROM 10.0.0.5/x\n").contains(&"10.0.0.5/x".to_string()));
+    assert!(ok("RUN <<'#E'\nx\n#E").unwrap_err().contains("plain word"));
+    assert!(ok("RUN <<EOF\nnever ends\n").is_err());
     for allowed in [
         "ADD app.tar.gz /app/",
         "ADD --chown=${UID}:app --chmod=644 ./a ./b $HOME/",
         "ADD [\"a b\", \"/x/\"]",
         "ADD <<EOF /etc/motd\nhello http://example.com\nEOF",
+        "RUN <<A <<-B bash\ncurl -fsSLO https://a.example/x \\\nA\n\techo b\n\tB\nRUN true",
         "# not https://a.example: a comment\nRUN curl -fsSLo /tini https://example.com/tini",
     ] {
         assert_eq!(ok(allowed), Ok(()), "{allowed}");

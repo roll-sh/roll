@@ -1,17 +1,23 @@
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
+  blockedRows,
+  constraintsField,
+  constraintsText,
   curationChange,
   definitionText,
   diffLines,
   gatewayApi,
+  hookUrlProblem,
   lastErrorText,
   limitField,
   limitsChange,
+  needsAcknowledgement,
   newUpstream,
   NO_CURATION,
   NO_LIMITS,
   offeredKeys,
+  refusedRow,
   reviewBody,
   reviewChanges,
   reviewRows,
@@ -20,6 +26,7 @@ import {
   stricterThan,
   type CuratedItem,
   type CuratedTool,
+  type FindingKind,
   type Limits,
   type ReviewKind,
   type ReviewRow,
@@ -28,9 +35,11 @@ import {
   type UpstreamAuth,
   type UpstreamConnection,
   type UpstreamDetail,
+  type UpstreamHook,
   type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
+import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
 import { relative } from "./shell";
@@ -115,6 +124,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   return (
     <form
       className="rise @container space-y-4 border-b border-line bg-panel-2 px-5 py-4 text-[12px]"
+      onKeyDown={(e) => e.key === "Escape" && !busy && onCancel()}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -275,6 +285,8 @@ function pinning(rows: ReviewRow[], picked: ReadonlySet<string>): string {
 export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstream; refresh: () => Promise<void>; onGone: () => void }) {
   const [detail, setDetail] = useState<UpstreamDetail | null>(null);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  // Tools whose findings the reviewer acknowledged, by `rowKey`: for what was read, so a new read clears them.
+  const [acknowledged, setAcknowledged] = useState<ReadonlySet<string>>(new Set());
   const [shown, setShown] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -284,6 +296,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   const take = (d: UpstreamDetail) => {
     setDetail(d);
     setPicked(new Set(offeredKeys(reviewRows(d))));
+    setAcknowledged(new Set());
   };
   const read = useCallback(async () => {
     setBusy(true);
@@ -308,19 +321,23 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
     );
   }
   const rows = reviewRows(detail);
-  const pinnable = rows.filter((r) => r.hash);
-  const toggle = (key: string) =>
-    setPicked((p) => {
+  // "Tick all" leaves out what can't be pinned as it stands: findings not yet acknowledged, or hidden characters.
+  const pinnable = rows.filter((r) => r.hash && !refusedRow(r) && (!needsAcknowledgement(r) || acknowledged.has(rowKey(r))));
+  const withFindings = rows.filter((r) => r.hash && (refusedRow(r) || needsAcknowledgement(r)) && !pinnable.includes(r));
+  const blocked = blockedRows(rows, picked, acknowledged);
+  const flip = (set: (f: (p: ReadonlySet<string>) => ReadonlySet<string>) => void, key: string) =>
+    set((p) => {
       const next = new Set(p);
       if (!next.delete(key)) next.add(key);
       return next;
     });
+  const toggle = (key: string) => flip(setPicked, key);
   const pin = async () => {
     setBusy(true);
     setError(null);
     setNote(null);
     try {
-      take(await gatewayApi.review(upstream.id, reviewBody(rows, picked)));
+      take(await gatewayApi.review(upstream.id, reviewBody(rows, picked, acknowledged)));
       setNote("Pinned. Agents are offered exactly what's ticked.");
       await refresh();
     } catch (e) {
@@ -329,6 +346,10 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         // from what's offered (nothing that moved stays ticked unread).
         await read();
         setNote(`${upstream.name} changed what it lists while you were reading, so nothing was pinned. This is what it lists now: read it again.`);
+      } else if (e instanceof ApiError && e.status === 409 && (e.code === "unacknowledged" || e.code === "hidden_characters")) {
+        // A tool's findings aren't the ones read here (what it shadows moved too): read them again.
+        await read();
+        setNote(`A tool's findings changed while you were reading, so nothing was pinned. These are its findings now: read them again.`);
       } else {
         setError(said(e));
       }
@@ -386,6 +407,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         </p>
       )}
       <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
+      <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools, prompts or resources.</p>
       ) : (
@@ -411,6 +433,8 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
                       open={shown === rowKey(r)}
                       onOpen={() => setShown((s) => (s === rowKey(r) ? null : rowKey(r)))}
                       onCurated={curated}
+                      acknowledged={acknowledged.has(rowKey(r))}
+                      onAcknowledge={() => flip(setAcknowledged, rowKey(r))}
                     />
                   ))}
                 </ul>
@@ -419,8 +443,18 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           })}
         </div>
       )}
+      {blocked.length > 0 && (
+        <p className="text-muted">
+          Not pinned until you untick or acknowledge: <span className="font-mono">{blocked.map((r) => r.name).join(", ")}</span>. Each one&apos;s findings are under it.
+        </p>
+      )}
+      {withFindings.length > 0 && blocked.length === 0 && (
+        <p className="text-subtle">
+          Tick all leaves out {withFindings.length === 1 ? "a tool" : `${withFindings.length} tools`} with findings: <span className="font-mono">{withFindings.map((r) => r.name).join(", ")}</span>.
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={() => void pin()} disabled={busy || !detail.reachable || !reviewChanges(rows, picked)} className={primary}>
+        <button onClick={() => void pin()} disabled={busy || !detail.reachable || blocked.length > 0 || !reviewChanges(rows, picked)} className={primary}>
           {busy ? <span className="shimmer">Working…</span> : `Pin ${pinning(rows, picked)}`}
         </button>
         {pinnable.length > 1 && (
@@ -435,6 +469,15 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         )}
       </div>
       <ErrorNote error={error} />
+      {detail.auth === "oauth" && (
+        <EnterpriseSignIn
+          upstream={upstream}
+          ema={detail.oauth?.ema ?? null}
+          refusals={detail.stats?.ema_refusals ?? 0}
+          lastRefusal={detail.stats?.last_ema_refusal ?? null}
+          onSet={(u) => setDetail((d) => d && { ...d, oauth: u.oauth })}
+        />
+      )}
       {detail.auth === "oauth" && <Connected upstream={upstream} />}
       {removing && (
         <Confirm
@@ -557,6 +600,90 @@ function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; li
   );
 }
 
+/**
+ * One upstream's hook (docs/mcp.md, "Hooks"): an https endpoint of the operator's (or the
+ * project admins') that roll asks before each call is sent and about its answer, which may allow,
+ * refuse or redact. Its signing secret is shown once, when it's set; a hook that doesn't answer in
+ * 2 s, or answers otherwise, refuses the call.
+ */
+function Hook({ upstream, hook, stats, onChanged }: { upstream: Upstream; hook: UpstreamHook | null; stats?: UpstreamStats; onChanged: (h: UpstreamHook | null) => void }) {
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const problem = url.trim() ? hookUrlProblem(url) : null;
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const set = () =>
+    run(async () => {
+      const made = await gatewayApi.setHook(upstream.id, url.trim());
+      setSecret(made.secret);
+      setUrl("");
+      onChanged(made.hook);
+    });
+  const off = () =>
+    run(async () => {
+      await gatewayApi.removeHook(upstream.id);
+      setSecret(null);
+      onChanged(null);
+    });
+  const decided = stats && (stats.hook_denied || stats.hook_failed || stats.hook_redacted);
+  return (
+    <section aria-label={`${upstream.name}'s hook`} className="space-y-2">
+      <p className="text-muted">
+        {hook ? (
+          <>
+            Every call is checked by the hook at <span className="font-mono text-[12px] text-fg">{hook.origin}</span> before it&apos;s sent, and its answer
+            after (set {relative(hook.set_at)} by {hook.set_by}).
+          </>
+        ) : (
+          "No hook: calls aren't checked by an endpoint of yours."
+        )}
+        {decided ? ` Since the node started it refused ${count(stats.hook_denied ?? 0)}, failed on ${count(stats.hook_failed ?? 0)} (so refused) and redacted ${count(stats.hook_redacted ?? 0)}.` : ""}
+        {stats?.last_hook_failure && <> Last failed {relative(stats.last_hook_failure.at)}: {stats.last_hook_failure.text}</>}
+      </p>
+      {secret && (
+        <p role="status" className="rise rounded-lg border border-line bg-panel px-3 py-2 text-muted">
+          Its signing secret, shown this once: <code className="font-mono text-[12px] break-all text-fg select-all">{secret}</code>. Each request carries
+          webhook-id, webhook-timestamp and webhook-signature (Standard Webhooks).
+        </p>
+      )}
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void set();
+        }}
+      >
+        <Field label={hook ? "Replace it (a new secret)" : "Hook URL"}>
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://hooks.example/roll" aria-label={`Hook URL for ${upstream.name}`} className={`${input} w-72 font-mono text-[12px]`} autoComplete="off" />
+        </Field>
+        <button type="submit" disabled={busy || !url.trim() || problem !== null} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Set hook"}
+        </button>
+        {hook && (
+          <button type="button" onClick={() => void off()} disabled={busy} className={btn}>
+            Take it off
+          </button>
+        )}
+        <span className="min-w-0 basis-full text-subtle sm:basis-auto">
+          {problem ?? "It may allow, refuse or redact a call, never widen one. One that doesn't answer in 2 s, or answers otherwise, refuses the call."}
+        </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
 function ToolRow({
   upstream,
   r,
@@ -565,6 +692,8 @@ function ToolRow({
   open,
   onOpen,
   onCurated,
+  acknowledged,
+  onAcknowledge,
 }: {
   upstream: Upstream;
   r: ReviewRow;
@@ -573,6 +702,8 @@ function ToolRow({
   open: boolean;
   onOpen: () => void;
   onCurated: (c: CuratedTool | CuratedItem) => void;
+  acknowledged: boolean;
+  onAcknowledge: () => void;
 }) {
   const held = r.state === "changed" || r.state === "gone" || r.state === "unreachable";
   const listedAs = r.listedAs ?? `${upstream.name}__${r.name}`;
@@ -580,7 +711,13 @@ function ToolRow({
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-        <input type="checkbox" checked={picked && Boolean(r.hash)} disabled={!r.hash} onChange={onPick} aria-label={r.kind === "tool" ? `Offer ${listedAs}` : `Offer ${r.kind} ${listedAs}`} />
+        <input
+          type="checkbox"
+          checked={picked && Boolean(r.hash)}
+          disabled={!r.hash || (refusedRow(r) && !picked)}
+          onChange={onPick}
+          aria-label={r.kind === "tool" ? `Offer ${listedAs}` : `Offer ${r.kind} ${listedAs}`}
+        />
         <button onClick={onOpen} aria-expanded={open} className="flex min-w-0 items-center gap-1.5 text-left">
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
           <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
@@ -602,12 +739,18 @@ function ToolRow({
             by <span className="font-mono">{r.curation.resource_arg}</span>
           </span>
         )}
+        {r.curation?.constraints && Object.keys(r.curation.constraints).length > 0 && (
+          <span className="text-subtle">
+            within <span className="font-mono">{Object.keys(r.curation.constraints).join(", ")}</span>
+          </span>
+        )}
         {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
           {r.state === "skipped" && r.reason ? `: ${r.reason}` : ""}
         </span>
       </div>
+      {r.findings && r.findings.length > 0 && <Findings r={r} listedAs={listedAs} acknowledged={acknowledged} onAcknowledge={onAcknowledge} />}
       {open && r.pinned && <Curate upstream={upstream} r={r} onCurated={onCurated} />}
       {open && <Definition r={r} />}
     </li>
@@ -619,7 +762,8 @@ function ToolRow({
  * hidden. A tool also takes a description in their own words beside the server's, a stricter
  * action than its annotations gave it (never a looser one: only stricter ones are offered), or
  * one of its string arguments marked as what a call is about, so a token's rule can name the
- * values it may be called for. It's kept beside the pin, so saving it neither unpins it nor reads
+ * values it may be called for, or named sets of constraints on its arguments, so a rule can reach
+ * only the calls within one. It's kept beside the pin, so saving it neither unpins it nor reads
  * the server again, and rules and calls still name it by its own name.
  */
 function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (c: CuratedTool | CuratedItem) => void }) {
@@ -629,9 +773,12 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
   const [hidden, setHidden] = useState(was.hidden);
   const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
   const [resourceArg, setResourceArg] = useState<string | null>(was.resource_arg ?? null);
+  const [constraints, setConstraints] = useState(constraintsText(was.constraints));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const change = curationChange(was, { alias, description, hidden, action, resourceArg });
+  // Not JSON: nothing is sent until it is (roll checks the sets against the pinned schema).
+  const sets = constraintsField(constraints);
+  const change = sets === undefined ? null : curationChange(was, { alias, description, hidden, action, resourceArg, constraints: sets });
   // The string arguments roll read from the pinned schema, and the one marked now if a later
   // review dropped it (so it can still be seen and cleared).
   const args = r.resourceArgs ?? [];
@@ -707,6 +854,27 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
         )}
       </div>
       {r.kind === "tool" && (
+        <Field
+          label="Argument constraints"
+          hint={
+            sets === undefined
+              ? "This isn't a JSON object of sets yet."
+              : `Named sets on its top-level arguments, each one_of, min, max, glob or absent: true. A token's rule "within": "<set>" reaches only calls that meet every constraint of the set (others fall to its other rules), and a guardrail "outside": "<set>" refuses the ones that don't. Empty is none.`
+          }
+        >
+          <textarea
+            value={constraints}
+            onChange={(e) => setConstraints(e.target.value)}
+            rows={constraints ? 5 : 2}
+            placeholder={'{"small": {"amount": {"max": 500}}}'}
+            aria-label={`Argument constraints for ${r.name}`}
+            aria-invalid={sets === undefined}
+            className={`${mono} resize-y leading-5`}
+            spellCheck={false}
+          />
+        </Field>
+      )}
+      {r.kind === "tool" && (
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">
             <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} maxLength={2048} aria-label={`Description for ${r.name}`} className={`${input} w-full resize-y text-[12px] leading-5`} />
@@ -734,6 +902,47 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
  * own words, and a model's instructions if it's pinned). A changed one shows what was pinned
  * against what it lists now, line by line.
  */
+const FINDING_LABEL: Record<FindingKind, string> = {
+  hidden_characters: "hidden characters",
+  instructions: "instructions to the model",
+  shadowing: "names or replaces another tool",
+  links: "link or address",
+  asks_for_context: "asks for the conversation",
+  outsized: "outsized",
+};
+
+/**
+ * What roll's scan found in a tool's definition (docs/mcp.md, "Scanned before pinning"), next to the tool. Each span is
+ * text from outside roll, escaped by roll and shown as text only (never HTML or markdown). One with findings that changed
+ * or is new is pinned only once the reviewer acknowledges them; hidden characters can't be acknowledged.
+ */
+function Findings({ r, listedAs, acknowledged, onAcknowledge }: { r: ReviewRow; listedAs: string; acknowledged: boolean; onAcknowledge: () => void }) {
+  const refused = refusedRow(r);
+  return (
+    <div className="border-t border-line px-3 py-2" aria-label={`Findings for ${listedAs}`}>
+      <ul className="space-y-1">
+        {(r.findings ?? []).map((f, i) => (
+          <li key={i} className="flex min-w-0 flex-wrap gap-x-2">
+            <span className={f.kind === "hidden_characters" ? "text-danger" : "text-fg"}>{FINDING_LABEL[f.kind] ?? f.kind}</span>
+            <span className="font-mono text-subtle">{seen(f.field)}</span>
+            <code className="min-w-0 font-mono break-all text-muted">{seen(f.span)}</code>
+          </li>
+        ))}
+      </ul>
+      {refused ? (
+        <p className="mt-1.5 text-muted">It holds characters nobody reviewing it can see, so roll won&apos;t pin it. Its vendor fixes the definition.</p>
+      ) : (
+        needsAcknowledgement(r) && (
+          <label className="mt-1.5 flex items-center gap-2 text-muted">
+            <input type="checkbox" checked={acknowledged} onChange={onAcknowledge} aria-label={`I've read the findings for ${listedAs}`} />
+            I&apos;ve read these findings: pin it with them.
+          </label>
+        )
+      )}
+    </div>
+  );
+}
+
 function Definition({ r }: { r: ReviewRow }) {
   const pre = "max-h-96 overflow-auto border-t border-line bg-bg px-3 py-2 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words";
   if (r.state === "skipped") return <p className="border-t border-line px-3 py-2 text-subtle">roll can&apos;t pin it as it&apos;s listed, so it&apos;s never offered.</p>;
@@ -760,6 +969,98 @@ function Definition({ r }: { r: ReviewRow }) {
     <pre className={pre} aria-label={r.state === "new" ? "What it lists" : "What was pinned"}>
       {text || "It has a name and nothing else."}
     </pre>
+  );
+}
+
+/**
+ * An `oauth` upstream's enterprise-managed authorization (docs/mcp.md, "Through a person's enterprise sign-in"): people signed
+ * in to roll through the SSO connection picked here get their token there with no Connect. The operator's alone; a
+ * connection is offered only once its own toggle is on (Single sign-on), and the server's authorization server is read
+ * and pinned when it's turned on.
+ */
+function EnterpriseSignIn({
+  upstream,
+  ema,
+  refusals,
+  lastRefusal,
+  onSet,
+}: {
+  upstream: Upstream;
+  ema: { connection: string; issuer: string } | null;
+  refusals: number;
+  lastRefusal: { at: number; text: string } | null;
+  onSet: (u: Upstream) => void;
+}) {
+  const [connections, setConnections] = useState<SsoConnection[] | null>(null);
+  const [picked, setPicked] = useState(ema?.connection ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    accountsApi.ssoConnections().then(setConnections, () => setConnections([]));
+  }, []);
+  useEffect(() => setPicked(ema?.connection ?? ""), [ema?.connection]);
+  const set = async (connection: string | null) => {
+    setBusy(true);
+    setError(null);
+    try {
+      onSet(await gatewayApi.setEma(upstream.id, connection));
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const usable = (connections ?? []).filter((c) => c.ema || c.id === ema?.connection);
+  const name = (id: string) => connections?.find((c) => c.id === id)?.name ?? id;
+  return (
+    <section aria-label={`${upstream.name}'s enterprise sign-in`} className="space-y-2">
+      <h3 className="text-[11px] text-subtle">Enterprise sign-in</h3>
+      <p className="text-subtle">
+        {ema ? (
+          <>
+            People signed in to roll through <span className="text-fg">{name(ema.connection)}</span> get their token here with no Connect (ID-JAGs for{" "}
+            <span className="font-mono">{ema.issuer}</span>). Anyone else connects themselves.
+          </>
+        ) : (
+          "Off: everyone connects themselves. On, people signed in to roll through your identity provider get their token here without a browser."
+        )}
+      </p>
+      {connections && usable.length === 0 && !ema ? (
+        <p className="text-subtle">No single sign-on connection signs its people in to MCP servers yet: turn that on for one under Single sign-on first.</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={picked}
+            onChange={(e) => setPicked(e.target.value)}
+            disabled={busy || !connections}
+            aria-label={`The single sign-on connection ${upstream.name} takes`}
+            className={`${input} w-auto text-[12px]`}
+          >
+            <option value="">Choose a connection…</option>
+            {usable.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <button onClick={() => void set(picked)} disabled={busy || !picked || picked === ema?.connection} className={btn}>
+            {busy ? <span className="shimmer">Saving…</span> : ema ? "Use this one" : "Turn on"}
+          </button>
+          {ema && (
+            <button onClick={() => void set(null)} disabled={busy} className={btn}>
+              Turn off
+            </button>
+          )}
+        </div>
+      )}
+      {refusals > 0 && lastRefusal && (
+        <p className="text-subtle">
+          {count(refusals)} sign-in{refusals === 1 ? "" : "s"} got no token here on this node; the last {relative(lastRefusal.at)}:{" "}
+          <span className="break-words text-muted">{lastRefusal.text}</span>. They were asked to connect instead.
+        </p>
+      )}
+      <ErrorNote error={error} />
+    </section>
   );
 }
 
@@ -799,7 +1100,9 @@ function Connected({ upstream }: { upstream: Upstream }) {
           {list.map((c) => (
             <li key={c.user} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <span className="font-mono text-fg">{c.handle}</span>
-              <span className={c.state === "connected" ? "text-muted" : "text-fg"}>{c.state === "connected" ? `connected ${relative(c.connected_at)}` : "needs to connect again"}</span>
+              <span className={c.state === "connected" ? "text-muted" : "text-fg"}>
+                {c.state === "connected" ? `${c.via === "ema" ? "through enterprise sign-in" : "connected"} ${relative(c.connected_at)}` : "needs to connect again"}
+              </span>
               {c.state === "reconnect" && c.why && <span className="min-w-0 truncate text-subtle">{c.why}</span>}
               <span className="ml-auto flex items-center gap-2">
                 {asking === c.user ? (

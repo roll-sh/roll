@@ -1285,20 +1285,44 @@ thirty-fourth review found them in the clear.
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
-    snapshot while it runs, as `pg_dump` does.
+    snapshot while it runs, as `pg_dump` does. A foreign key is followed with its own equality
+    operators (`pg_constraint.conpfeqop`, named with their schema), so a key of an extension's
+    type (`citext`) matches as the key does, and its index serves the lookup. The chosen rows
+    are read as they stream in; a subset that would keep more than 10,000,000 rows fails,
+    naming the table that took it past (each row's place is held in rolld's memory until it's
+    copied). A rule that fails says the table and Postgres's SQLSTATE, never its message, which
+    can carry a row's values (`invalid input syntax for type integer: "…"`) to whoever sees the
+    preview.
   - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
-    nothing else of the parent is read or copied. The branch is written as its superuser under
-    the rules for roll's own SQL: pg-control's take-back first, only the catalog's names,
-    `session_replication_role = replica` (no ordinary trigger, no foreign key check: the rows
-    are whole), `ENABLE ALWAYS` and `ENABLE REPLICA` triggers of the written tables switched off
-    and put back as they were. A table whose rows would make Postgres run a function no
+    nothing else of the parent is read or copied. The branch is written by a second login role
+    made for this subset alone, on the branch: `pg_write_all_data` (and `pg_read_all_data`, for
+    the sequences' ends), `BYPASSRLS`, and the right to set `session_replication_role`, so its
+    one transaction runs as a replica's (no ordinary trigger, no foreign key check: the rows are
+    whole). It isn't a superuser, so it signs in through the proxy where tenants never hold the
+    superuser (roll's hosted fleet, where a branch's `connection_uri` names no login and the
+    proxy refuses the superuser's), and it owns nothing. `ENABLE ALWAYS` and `ENABLE REPLICA`
+    triggers of the written tables are switched off before the copy and put back as they were
+    after, whatever happened. A table whose rows would make Postgres run a function no
     superuser owns (a CHECK, an index's expression or predicate, a generated column, a domain,
     a partition key) is refused before anything is written, naming the object and the function,
-    as masking refuses one. It's one transaction: a subset that fails leaves structure only,
-    and the converge makes it again.
+    as masking refuses one. A subset that fails leaves structure only, and the converge makes
+    it again.
+  - Both roles, and the triggers, are made and changed by roll's own SQL as the project's
+    superuser, run in process (pg-control's `SqlAs::Internal`, as roll apps' data copies are),
+    never through the query route, whose SQL on the fleet runs as the branch's own role. The
+    same goes for everything else previews runs as the superuser (masking, the catalog's reads,
+    the locks a release samples). Both sessions are pinned at connect
+    (`pg_control::roles::catalog_only`: the database's `role` and `search_path` don't apply,
+    and from Postgres 17 no event trigger fires, so a login trigger runs nothing of the
+    owner's; each role may set `event_triggers` for that alone). Each role is valid for an hour
+    and dropped after; ones left past their hour go with the next subset on that compute, each
+    with what anyone granted it first, one at a time (one that still can't go is left, with a
+    warning, not a failed subset).
   - Sequences are set past both the parent's values and the copied rows' highest (lowest for a
-    descending one) ids. Materialized views populated on the parent are refreshed, as their
-    owner.
+    descending one) ids. Materialized views come with the structure, empty; the ones populated
+    on the parent are refreshed, as their owner, once masking has run (`Brancher::settle`), never
+    before: a view's query over the rows as they were could keep their values where masking
+    doesn't look.
   - Partitioned tables are one table to the rules (a partition's name is refused: name its
     table). Extensions' tables are copied whole unless a rule says otherwise. Refused, saying
     so: a database that holds large objects (nothing says which rows point at one) and a
@@ -1851,8 +1875,8 @@ thirty-fourth review found them in the clear.
       at most once per link per day (`shares.opened_day`), under any access. The CI bypass
       header records nothing. Services on roll apps sign people in through roll apps, so they
       don't show here.
-    - *Services on roll apps.* They get `access: {signed_in: true, bypass_sha256}` on their `pv-`
-      environment, so roll apps' own sign-in flow and its own check decide (its
+    - *Services on roll apps.* They get `access: {signed_in: true, bypass_sha256, bypass_issuers}`
+      on their `pv-` environment (the issuers with each subject resolved, a fork's none), so roll apps' own sign-in flow and its own check decide (its
       `AccountsVisitors` and `/dashboard/apps/visit`: admins only today), not previews'. roll
       apps refuses `signed_in` on a node without roll's dashboard address (`web_url`), which
       fails the deploy. Share links open them as previews' own (see Share links). roll
@@ -1957,7 +1981,10 @@ thirty-fourth review found them in the clear.
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
     preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret.
+    none. A fork's preview never opens to a token, as it never does to the secret. Services on
+    roll apps take it at roll apps' gate: each trusted private preview's environment gets the
+    rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
+    its services' access again.
 
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
@@ -2877,6 +2904,18 @@ service's: "Notes on every preview", below).
   dismissed; from a terminal `roll preview notes` lists the open ones and `--resolve <id>`
   resolves one), so the button stops listing it. The page holds no credential for this either
   (live: a resolved note folds away).
+- **Open notes can hold a change** (Vercel's check for unresolved comments): the project's
+  `notes` rule. `off` (the default) only lists them; `check` posts `roll/notes` on the change's
+  head, pending while any note on its preview is open ("2 open notes (1 from outside the team) on
+  the preview: resolve them there") and passing once every one is resolved, for GitHub's branch
+  protection; `required` also keeps the change from landing in roll (a `notes` blocker in
+  `Code::blockers`, from the project's rule, never the change's) until then. Every open note
+  counts, the team's and guests' alike, with a reply or not; those from outside the team (a share
+  link's guest, any note on a fork's preview) are counted as such in the status and the blocker,
+  counts only (a status is public). The count moves when a note is said, answered or resolved
+  (roll's Resolve, a work item or a tracker's issue closing it): the preview reports again then,
+  with no poll (`PreviewEnvironment.open_notes`: `{required, open, outside}`). A note left on a
+  preview of no change holds nothing. `open_notes_hold_a_change_until_they_are_resolved`.
 - A note shows what it's about (Vercel's comments carry a picture): the next screenshot run of
   the change's preview crops each open note's element from its page by its selector, in the
   screenshot's own container at the desktop width (scrolled into view, a 24 px margin, at most
@@ -3371,6 +3410,7 @@ type Settings = {
   crons: boolean;                     // roll apps' crons and scheduled commands run on their schedule in previews (false)
   regressions: "off" | "check" | "required";   // roll/regressions against main's preview: posted (check), or a blocker (required) ("off")
   browser_checks: "report" | "check" | "required"; // production's browser checks: shown; a roll/browser-checks status; also a blocker
+  notes: "off" | "check" | "required";   // open notes on a change's preview: a roll/notes status (check), and also a blocker (required) ("off")
   mail: "catch" | "deliver";          // services' mail to roll's catcher, never delivered ("catch")
   traces: boolean;                    // roll.toml services get the OpenTelemetry SDK's variables (false)
   data_at: string | null;             // branch the data as of then: "-24h", "-30m", "-7d" or an RFC 3339 time (null: now)
@@ -4537,8 +4577,10 @@ page uploads counted per visit (#1616, roll apps' gate the same in #1608); a not
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
 with no change waking its preview at the next pass (#1600).
 
-1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
-   (Vercel's check for unresolved comments).
+1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
+   shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
+   pending while any note on the change's preview is open; `required` is also a `notes` blocker
+   until every one is resolved ("Open notes can hold a change", above).
 2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
 3. **@mentions on notes and mail to the whole thread** (Vercel's comments).

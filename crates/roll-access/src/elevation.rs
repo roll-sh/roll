@@ -47,7 +47,28 @@ impl Session {
     }
 }
 
+/// Whether a live elevation reaches what `g` does (D19): a person's session, and `roll login`'s
+/// connection (roll's own CLI), never another of their tokens.
+pub fn reaches(g: &crate::store::Grant) -> bool {
+    g.kind == "session" || decisions::ELEVATION_REACHES_OTHER_TOKENS || (g.kind == "oauth" && g.client.as_ref().is_some_and(crate::store::first_party))
+}
+
+impl Session {
+    /// The session as a token that no elevation reaches acts within it (D19): its standing rules.
+    pub fn without_elevations(self) -> Session {
+        Session { grant: self.standing_grant(), standing: self.standing, elevations: Vec::new() }
+    }
+}
+
 impl Access {
+    /// The session grant person `user`'s token `grant` (its id) acts within now (D19): with their
+    /// live elevations for `roll login`'s connection, their standing rules for any other token.
+    pub fn within_grant(&self, grant: &str, user: &str) -> Result<roll_auth::Grant> {
+        let reach = self.store.get(grant).is_ok_and(|g| reaches(&g));
+        let s = self.session(user, None)?;
+        Ok(if reach { s.grant } else { s.standing_grant() })
+    }
+
     /// `user`'s session now: their memberships' rules (their own and their groups': the standing
     /// rules), plus each live elevation on a project they're still a standing member of. Two
     /// indexed reads, never cached; a failed read fails the request, never falls back to fewer
@@ -172,6 +193,7 @@ impl Access {
             let what = if row.ended_at.is_some() { "elevation.end" } else { "elevation.start" };
             self.elevation_audit(what, &decided, Some(&row), "roll", row.ended_why.as_deref());
         }
+        self.tell_elevations();
         Ok(self.gated(decided))
     }
 
@@ -212,7 +234,64 @@ impl Access {
                 }
             }
         }
+        self.tell_elevations();
         Ok(n)
+    }
+
+    /// What follows each start and end ([`Access::on_elevation`]: roll secrets' chain rows), from
+    /// the elevations' outbox: claimed in one write, so one node tells each; one whose hook failed
+    /// is told again on the next round (the sweep's, every minute).
+    pub fn tell_elevations(&self) {
+        let rows = match self.store.claim_untold_elevations(code_sql::now_ms()) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "claiming elevations' starts and ends to tell");
+                return;
+            }
+        };
+        let hooks = self.elevation_hooks.read().unwrap_or_else(|e| e.into_inner());
+        for (row, end) in rows {
+            if let Some(e) = hooks.iter().find_map(|h| h(&row, end).err()) {
+                tracing::warn!(error = %e, elevation = %row.id, "telling an elevation's start or end; told again next round");
+                let _ = self.store.untell_elevation(&row.id, end);
+            }
+        }
+    }
+
+    /// The people who may approve elevation `a`, mailed once it's asked (best effort, at most 20,
+    /// never its requester): a link to the approvals page, never a button that decides from the
+    /// mail. Roll's admin accounts decide it too (D15), and see it on the page.
+    fn mail_approvers(&self, a: &Approval) {
+        let (Some(ws), Some(gate)) = (self.workspace.get(), self.elevation_gates(a).into_iter().next()) else { return };
+        let project = a.resource.as_deref().unwrap_or_default();
+        let requester = a.grant_id.strip_prefix("session:").unwrap_or(&a.grant_id);
+        let mut who: Vec<String> = Vec::new();
+        for x in &gate.approvers {
+            let found: Vec<String> = match x.as_str() {
+                "role:admin" => ws.roles_in(project).unwrap_or_default().into_iter().filter(|(_, r)| *r >= Role::Admin).map(|(u, _)| u).collect(),
+                "role:owner" => ws.roles_in(project).unwrap_or_default().into_iter().filter(|(_, r)| *r == Role::Owner).map(|(u, _)| u).collect(),
+                g if g.starts_with("group:") => ws.group_members(None, &g["group:".len()..], "", 40).unwrap_or_default().into_iter().map(|m| m.user).collect(),
+                u => vec![u.to_string()],
+            };
+            who.extend(found);
+        }
+        who.retain(|u| u != requester);
+        who.sort();
+        who.dedup();
+        let name = ws.get(roll_workspace::Scope::All, project).map(|p| p.name).unwrap_or_else(|_| project.to_string());
+        let at = a.environment.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
+        let subject = format!("{} asks for {} on {name}{at}", a.grant_name, a.action);
+        let text = format!(
+            "{} asks for {} on {name}{at} for {}. See why, and approve or deny it, at {}/dashboard/access/approvals?id={}. It waits 24 hours.\n\nOnly their sessions and roll login use an elevation; their other tokens don't.\n",
+            a.grant_name,
+            a.action,
+            a.args["for"].as_str().unwrap_or("a while"),
+            self.web_url(),
+            a.id,
+        );
+        for u in who.iter().take(20) {
+            self.tell(Some(u), None, subject.clone(), text.clone());
+        }
     }
 
     /// An elevation's row in roll's audit log: the requester, the project, the role, the
@@ -388,6 +467,7 @@ pub(crate) async fn ask(State(a): S, ext: Extensions, body: axum::body::Bytes) -
         let (found, new) = a.store.ask_elevation(&ElevationAsk { user: &user, handle: &handle, project: &b.project, role: role.as_str(), environment: b.environment.as_deref(), for_ms, length: &b.length, reason, summary })?;
         if new {
             a.elevation_audit("elevation.ask", &found, None, &user, None);
+            a.mail_approvers(&found);
         }
         Ok(a.elevation_view(&found, None))
     })
@@ -495,6 +575,7 @@ pub(crate) async fn end(State(a): S, ext: Extensions, Path(id): Path<String>, bo
         match a.store.end_elevation(&id, &by, why.as_deref())? {
             Some(row) => {
                 a.elevation_audit("elevation.end", &a.store.approval(&id)?, Some(&row), &by, why.as_deref());
+                a.tell_elevations();
                 Ok(())
             }
             None => Err(Error::Code(409, "ended", format!("elevation {id} isn't active"))),

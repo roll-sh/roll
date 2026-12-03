@@ -682,7 +682,7 @@ impl Secrets {
                 "open"
             };
             c.execute("UPDATE requests SET reviews = ?, state = ? WHERE id = ?", params![json(&reviews), state, id])?;
-            let (action, summary) = (format!("request.{}", v.verdict), format!("{}d {id}", v.verdict));
+            let (action, summary) = (format!("request.{}", v.verdict), format!("{} {id}", if v.verdict == "approve" { "approved" } else { "rejected" }));
             // Decided once its state moves: an approval that leaves it waiting on more isn't.
             match state {
                 "open" => audit::record(c, self.keys()?, project, caller, &action, Some(slug), Some(&r.path), &[], &summary, now)?,

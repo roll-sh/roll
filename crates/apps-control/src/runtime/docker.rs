@@ -136,6 +136,24 @@ pub struct Docker {
     oci_runtime: Option<String>,
     /// What the metadata probe found ([`Runtime::check_node`]).
     metadata: Arc<Mutex<MetadataEndpoint>>,
+    /// Where every network it makes takes its subnet (`ROLL_APPS_NETWORKS`; [`super::subnets`]).
+    networks: super::subnets::NetworkPool,
+    /// `sh.roll.apps.home=<dir>` on every network it makes: this home's, told from another
+    /// rolld's on the same host (and pruned at start when nothing is on them).
+    home_label: String,
+}
+
+/// The label naming the rolld home a network was made by.
+pub const HOME_LABEL: &str = "sh.roll.apps.home";
+
+/// A network `name` on a free `/size` of `pool`, labelled `home_label`, with `args` (labels,
+/// options) before its name. "already exists" is the caller's to judge.
+async fn create_network(pool: &super::subnets::NetworkPool, home_label: &str, name: &str, size: u8, args: &[&str]) -> anyhow::Result<()> {
+    super::subnets::create(pool, size, super::subnets::used, |subnet| async move {
+        let base = ["network", "create", "--subnet", subnet.as_str(), "--label", home_label];
+        docker(&[&base[..], args, &[name]].concat()).await.map(drop)
+    })
+    .await
 }
 
 /// Whether a second container can join a container's network namespace under `runtime` and
@@ -382,7 +400,30 @@ impl Docker {
         let private = std::env::var("ROLL_APPS_EGRESS_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
-        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+        let home_label = format!("{HOME_LABEL}={}", scratch.parent().unwrap_or(&scratch).display());
+        let networks = super::subnets::NETWORKS;
+        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)), networks, home_label }
+    }
+
+    /// Its networks' subnets from `pool` (`ROLL_APPS_NETWORKS`) instead of `10.252.0.0/16`.
+    pub fn with_networks(mut self, pool: super::subnets::NetworkPool) -> Docker {
+        self.networks = pool;
+        self
+    }
+
+    /// Networks of this home's with nothing on them, older than five minutes (a newer one may be
+    /// a deploy's that hasn't made its instances yet), and their relays: an environment gone while
+    /// rolld was down, a sandbox's or a test's left behind. Never the node's build network (every
+    /// rolld on the host shares it), nor another home's.
+    async fn prune_networks(&self) {
+        let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={}", self.home_label), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
+        for line in listed.lines() {
+            let Some((name, created)) = line.split_once('\t') else { continue };
+            if name == OPEN_BUILD_NETWORK || made_within(created, chrono::Duration::minutes(5)) {
+                continue;
+            }
+            self.remove_network(name).await;
+        }
     }
 
     /// A build network with no route out and no address of the host's on it (Docker 28's
@@ -394,7 +435,9 @@ impl Docker {
     async fn isolated_build(&self, network: &str, label: &str, key: &str, builder: &str) -> anyhow::Result<Option<super::BuildEgress>> {
         let Some(proxies) = &self.egress else { return Ok(None) };
         if docker(&["network", "inspect", "-f", "{{.Internal}}", network]).await.is_err() {
-            let made = docker(&["network", "create", "--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated", network]).await;
+            let size = if network == OPEN_BUILD_NETWORK { super::subnets::BUILDS } else { super::subnets::SMALL };
+            let args = ["--internal", "--label", label, "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
+            let made = create_network(&self.networks, &self.home_label, network, size, &args).await;
             if let Err(e) = made
                 && !e.to_string().contains("already exists")
             {
@@ -795,6 +838,8 @@ impl Runtime for Docker {
         if *self.metadata.lock() != MetadataEndpoint::Checking {
             remove_probes().await;
         }
+        super::subnets::check(&self.networks).await?;
+        self.prune_networks().await;
         if let Some(want) = &self.oci_runtime {
             // `GET /info`'s `Runtimes`: the names the daemon was configured with.
             match docker(&["info", "--format", "{{json .Runtimes}}"]).await {
@@ -814,9 +859,9 @@ impl Runtime for Docker {
         }
         // In the background: the probe's image may need pulling, and nothing waits on it.
         *self.metadata.lock() = MetadataEndpoint::Checking;
-        let (slot, runtime) = (self.metadata.clone(), self.oci_runtime.clone());
+        let (slot, runtime, pool, home) = (self.metadata.clone(), self.oci_runtime.clone(), self.networks, self.home_label.clone());
         tokio::spawn(async move {
-            let found = metadata_verdict(metadata_probe(runtime.as_deref()).await);
+            let found = metadata_verdict(metadata_probe(runtime.as_deref(), &pool, &home).await);
             *slot.lock() = found;
         });
         Ok(())
@@ -1186,7 +1231,7 @@ impl Runtime for Docker {
             return Ok(());
         }
         let label = format!("{LABEL}={service}");
-        let mut args = vec!["network", "create", "--label", &label];
+        let mut args = vec!["--label", &label];
         if closed {
             args.push("--internal");
         }
@@ -1196,8 +1241,12 @@ impl Runtime for Docker {
         if closed && self.netns && self.ingress.is_some() {
             args.extend(["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"]);
         }
-        args.push(name);
-        match docker(&args).await {
+        // An environment's (open or closed) holds its services' instances; a sandbox's own and a
+        // peer's way out one container each.
+        let (open, shut) = (crate::network_name("", ""), crate::closed_network_name("", ""));
+        let environment = name.starts_with(open.strip_suffix('-').unwrap_or(&open)) || name.starts_with(shut.strip_suffix('.').unwrap_or(&shut));
+        let size = if environment { super::subnets::ENVIRONMENT } else { super::subnets::SMALL };
+        match create_network(&self.networks, &self.home_label, name, size, &args).await {
             Ok(_) => Ok(()),
             // Another wake made it meanwhile.
             Err(e) if e.to_string().contains("already exists") => Ok(()),
@@ -1603,19 +1652,37 @@ impl Runtime for Docker {
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
+        // The projects' builders on the node's build network (buildx's container for a builder
+        // is `buildx_buildkit_<builder>0`), with their caches. Never one whose proxy is another
+        // running rolld's on this host: its projects aren't in this one's store.
+        let builders: std::collections::HashSet<String> = projects.iter().map(|p| open_builder_name(p)).collect();
+        let theirs = open_builder_name("");
+        if let Some(others) = other_build_proxies(&open_build_key(&self.scratch)).await
+            && let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await
+        {
+            for line in listed.lines() {
+                let Some((name, created)) = line.split_once('\t') else { continue };
+                let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
+                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_within(created, chrono::Duration::minutes(10)) {
+                    continue;
+                }
+                let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
+                if env.lines().filter_map(|l| l.strip_prefix("HTTPS_PROXY=")).any(|p| others.contains(p.trim())) {
+                    continue;
+                }
+                let _ = docker(&["buildx", "rm", "-f", builder]).await;
+            }
+        }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
         let prefix = format!("{}build-", super::PREFIX);
         let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={LABEL}.project"), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
-        let now = chrono::Utc::now();
         for line in listed.lines() {
             let Some((name, created)) = line.split_once('\t') else { continue };
             if !name.starts_with(&prefix) || ours.contains(name) {
                 continue;
             }
-            // `2026-11-20 22:53:33.596282026 +0100 CET`: one made in the last ten minutes may be
-            // a build's that hasn't started its proxy yet.
-            let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
-            if made.is_none_or(|m| now.signed_duration_since(m) < chrono::Duration::minutes(10)) {
+            // One made in the last ten minutes may be a build's that hasn't started its proxy yet.
+            if made_within(created, chrono::Duration::minutes(10)) {
                 continue;
             }
             match docker(&["ps", "--filter", &format!("network={name}"), "--format", "{{.Names}}"]).await {
@@ -1651,6 +1718,32 @@ impl Runtime for Docker {
     async fn resize_shell(&self, shell: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
         match &self.engine {
             Some(e) => e.resize(shell, cols, rows).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        let Some(engine) = &self.engine else { bail!("running a command needs Docker on a local socket") };
+        anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Through the Engine API: the command is in the exec's config, never a process's argv
+        // on this host.
+        engine.exec_piped(name, &["sh", "-c", command]).await
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.engine.as_ref()?.exec_exit(id).await
+    }
+
+    async fn exec_signal(&self, id: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        match &self.engine {
+            Some(e) => e.exec_signal(id, signal).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn exec_hang_up(&self, id: &str, grace: std::time::Duration) -> anyhow::Result<()> {
+        match &self.engine {
+            Some(e) => e.exec_hang_up(id, grace).await,
             None => Ok(()),
         }
     }
@@ -1935,14 +2028,21 @@ async fn write_private(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()
 /// where its configuration is, nothing a build's variables could set.
 const CLI_ENV: [&str; 8] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"];
 
+/// Whether a network `docker network ls` says was made at `created` (`2026-11-20
+/// 22:53:33.596282026 +0100 CET`) is younger than `age`, or its age can't be read.
+fn made_within(created: &str, age: chrono::Duration) -> bool {
+    let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
+    made.is_none_or(|m| chrono::Utc::now().signed_duration_since(m) < age)
+}
+
 /// A project's closed builds' network, and the name of their builder on it.
 pub fn build_network_name(project: &str) -> String {
     format!("{}build-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
 }
 
 /// The node's build network: every build but a closed environment's runs on it, each project's
-/// on a builder of its own ([`open_builder_name`]). One network for all of them, so builds use
-/// one of the host's address pools, never one a project. Never a project's (no `-` after it,
+/// on a builder of its own ([`open_builder_name`]). One network for all of them, a /22 of
+/// `ROLL_APPS_NETWORKS` ([`super::subnets::BUILDS`]: a running builder a project). Never a project's (no `-` after it,
 /// and no `project` label: the sweep of closed builds' networks never takes it).
 pub const OPEN_BUILD_NETWORK: &str = "roll-apps-build";
 
@@ -1974,30 +2074,57 @@ async fn drop_dead_relays(key: &str) {
     let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={OPEN_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
     for relay in on.lines().map(str::trim).filter(|r| r.starts_with(super::egress::NAME_PREFIX) && !r.starts_with(&ours)) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
-        if !src.trim().is_empty() && !std::path::Path::new(src.trim()).exists() {
+        // Gone for certain: a directory this process may not read (another rolld's) is no proof.
+        if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             let _ = docker(&["rm", "-f", relay]).await;
         }
     }
 }
 
+/// The proxy addresses (`http://<ip>:3128`, as a builder's `HTTPS_PROXY` has them) of the relays
+/// running on [`OPEN_BUILD_NETWORK`] that aren't `key`'s: other rollds' on this host. None when
+/// the network can't be read.
+async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<String>> {
+    let ours = super::egress::relay_name(key, "");
+    let on = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}}\t{{.IPv4Address}}{{println}}{{end}}", OPEN_BUILD_NETWORK]).await.ok()?;
+    let others = on.lines().filter_map(|l| l.split_once('\t')).filter(|(name, _)| name.starts_with(super::egress::NAME_PREFIX) && !name.starts_with(&ours));
+    Some(others.filter_map(|(_, ip)| ip.split('/').next().filter(|ip| !ip.is_empty())).map(|ip| format!("http://{ip}:{}", super::egress::PORT)).collect())
+}
+
+
 /// The BuildKit that runs a build's builder: the one the daemon's own builds use.
 const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
 
+/// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
+/// (one builder a project, so caches don't grow without bound).
+const BUILDER_CACHE: &str = "5GB";
+
+/// Each builder's `buildkitd.toml`: its cache kept under [`BUILDER_CACHE`].
+fn buildkitd_config() -> String {
+    format!("[worker.oci]\n  gc = true\n  reservedSpace = \"1GB\"\n  maxUsedSpace = \"{BUILDER_CACHE}\"\n")
+}
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
-/// fetches URLs through it too); one for an older proxy address goes.
+/// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
+/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes.
 async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
+    let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
-        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) {
+        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\"")) {
             return Ok(());
         }
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
+    // buildx reads the file as it makes the builder.
+    let config = tempfile::NamedTempFile::new().context("the builder's buildkitd.toml")?;
+    std::fs::write(config.path(), buildkitd_config()).context("the builder's buildkitd.toml")?;
+    let config_path = config.path().to_string_lossy().into_owned();
     let net = format!("network={}", egress.network);
     let http = format!("env.HTTP_PROXY={}", egress.proxy);
     let image = format!("image={BUILDKIT_IMAGE}");
-    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &image];
+    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
@@ -2024,10 +2151,10 @@ wait"#;
 /// environment's is. Both are named `roll-apps-probe-<random>`, labelled `sh.roll.apps=probe`,
 /// and removed whatever happened: the container by Docker as it exits (`--rm`), and what a
 /// process that stopped mid-probe left by the next [`Runtime::check_node`] ([`remove_probes`]).
-async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
+async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPool, home_label: &str) -> anyhow::Result<bool> {
     let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
     let label = format!("{LABEL}=probe");
-    docker(&["network", "create", "--label", &label, &name]).await.context("the probe's network")?;
+    create_network(pool, home_label, &name, super::subnets::SMALL, &["--label", &label]).await.context("the probe's network")?;
     let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
     let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
     args.extend(runtime_args);

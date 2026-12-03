@@ -47,20 +47,53 @@ pub enum Upstream {
         /// Pin these resources and resource templates too, the same way.
         #[arg(long = "resource", value_name = "NAME[=HASH]")]
         resources: Vec<String>,
-        /// Pin every tool, prompt and resource it lists now.
+        /// Pin every tool, prompt and resource it lists now, except a tool whose definition has
+        /// findings it wasn't pinned with (`--acknowledge` it, or pin it by name).
         #[arg(long, conflicts_with_all = ["tools", "prompts", "resources"])]
         all: bool,
+        /// Pin this tool though its definition has findings (repeat it), once you've read them:
+        /// `NAME=DIGEST` only if they're still the ones with that digest (`show` prints it). A
+        /// finding of hidden characters can't be acknowledged.
+        #[arg(long = "acknowledge", value_name = "NAME[=DIGEST]")]
+        acknowledge: Vec<String>,
         #[arg(long)]
         yes: bool,
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
     /// your own words, hide it, decide its calls as a stricter action than its annotations
-    /// gave it, or mark one of its arguments as its resource (a token's rule can then name the
-    /// values it may be called for). Rules and calls still name the tool as the upstream does.
+    /// gave it, mark one of its arguments as its resource (a token's rule can then name the
+    /// values it may be called for), or give it argument constraint sets (a rule `within` one
+    /// reaches only calls that meet it). Rules and calls still name the tool as the upstream does.
     Curate(Curate),
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
     Limits(Limits),
+    /// The upstream's hook: an https endpoint of yours that roll asks before each call is sent
+    /// and again about its answer, which allows, refuses or redacts it (docs/mcp.md, "Hooks").
+    /// Setting it prints its signing secret, once. Without a flag, what it is.
+    Hook {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// Where roll POSTs each call (https). Setting it again makes a new secret.
+        #[arg(long, conflicts_with = "off")]
+        url: Option<String>,
+        /// Take it off: calls go unhooked from the next one.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Whether people signed in to roll through an enterprise SSO connection get their token at
+    /// an `oauth` upstream through it, with no Connect (Enterprise-Managed Authorization; the
+    /// operator's). Without a flag, what it is.
+    Ema {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// The enterprise SSO connection (sso_…) whose sign-ins it takes. Its own toggle must be on.
+        #[arg(long, value_name = "SSO_ID", conflicts_with = "off")]
+        ema_connection: Option<String>,
+        /// Take none: every token people got through it goes.
+        #[arg(long)]
+        off: bool,
+    },
     /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
     /// `--yes` doesn't.
     Remove {
@@ -156,6 +189,10 @@ pub struct Add {
     /// The scopes asked for, space separated (default: the ones the upstream names).
     #[arg(long)]
     scopes: Option<String>,
+    /// People signed in to roll through this enterprise SSO connection (sso_…) get their token
+    /// through it, with no Connect (Enterprise-Managed Authorization; `roll mcp upstream ema`).
+    #[arg(long, value_name = "SSO_ID", conflicts_with_all = ["credential_stdin", "credential_ref"])]
+    ema_connection: Option<String>,
     /// Register it in this workspace project (prj_…): its members reach it as their roles there
     /// allow, and its admins may register one. Without it, it's the whole deployment's (the
     /// operator's).
@@ -207,6 +244,16 @@ pub struct Curate {
     /// A call is about the tool alone again: rules that name values of it reach nothing.
     #[arg(long)]
     no_resource_arg: bool,
+    /// Its argument constraint sets, as JSON, replacing the ones it has:
+    /// `{"small": {"amount": {"max": 500}, "currency": {"one_of": ["usd"]}}}` (each argument
+    /// `one_of`, `min`, `max`, `glob` or `absent: true`; top-level arguments only). A token's
+    /// rule `"within": "small"` then reaches only calls that meet it, and a guardrail
+    /// `"outside": "small"` refuses the ones that don't.
+    #[arg(long, value_name = "JSON", conflicts_with = "no_constraints")]
+    constraints: Option<String>,
+    /// Take its constraint sets away: rules within one of them reach nothing.
+    #[arg(long)]
+    no_constraints: bool,
 }
 
 #[derive(Args)]
@@ -335,27 +382,62 @@ struct Row<'a> {
     curation: Option<&'a Value>,
     /// Its name in an agent's list (a pinned tool's).
     listed_as: Option<String>,
+    /// A tool's findings: what roll's scan found in what pinning it now would pin.
+    findings: &'a [Value],
+    /// Their digest, which an acknowledgement names.
+    digest: Option<String>,
 }
 
-fn rows(d: &Value) -> Vec<Row<'_>> {
+impl Row<'_> {
+    /// Whether pinning it now needs its findings acknowledged: a tool that changed or is new and
+    /// has findings. One with hidden characters can't be pinned at all ([`Row::refused`]).
+    fn needs_acknowledgement(&self) -> bool {
+        !self.findings.is_empty() && self.state != "offered"
+    }
+
+    fn refused(&self) -> bool {
+        self.findings.iter().any(|f| f["kind"] == "hidden_characters")
+    }
+}
+
+fn rows<'a>(d: &'a Value) -> Vec<Row<'a>> {
     let text = |v: &Value| v.as_str().map(str::to_string);
     let mut out = Vec::new();
     // A prompt or a resource is read, never called: its action is always `read`.
     for (kind, pinned, unpinned) in [("tool", "tools", "unpinned"), ("prompt", "prompts", "unpinned_prompts"), ("resource", "resources", "unpinned_resources")] {
         let action = |t: &Value| if kind == "tool" { cell(&t["action"]) } else { "read".to_string() };
+        let findings = |t: &'a Value| t["findings"].as_array().map_or(&[][..], Vec::as_slice);
         out.extend(d[pinned].as_array().into_iter().flatten().map(|t| {
             let held = t["held"].as_str().unwrap_or("unreachable");
             let (state, hash) = match t["state"].as_str() {
                 Some("offered") => ("offered".to_string(), text(&t["hash"])),
                 _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
             };
-            Row { kind, name: s(&t["name"]), action: action(t), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
+            Row { kind, name: s(&t["name"]), action: action(t), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]), findings: findings(t), digest: text(&t["findings_digest"]) }
         }));
         out.extend(d[unpinned].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-            (Some("new"), Some(hash)) => Row { kind, name: s(&t["name"]), action: action(t), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
-            _ => Row { kind, name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
+            (Some("new"), Some(hash)) => Row { kind, name: s(&t["name"]), action: action(t), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None, findings: findings(t), digest: text(&t["findings_digest"]) },
+            _ => Row { kind, name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None, findings: &[], digest: None },
         }));
     }
+    out
+}
+
+/// What roll's scan found in a tool's definition, one line each (kind, field, the span as the
+/// answer escaped it): nothing for one with none.
+fn finding_lines(r: &Row<'_>) -> Vec<String> {
+    if r.findings.is_empty() {
+        return Vec::new();
+    }
+    let whether = if r.refused() {
+        "hidden characters: it can't be pinned until its vendor fixes the definition".to_string()
+    } else if r.needs_acknowledgement() {
+        format!("pinned only with --acknowledge {}={}", line(&r.name), r.digest.as_deref().map_or_else(|| "-".to_string(), line))
+    } else {
+        format!("digest {}", r.digest.as_deref().map_or_else(|| "-".to_string(), line))
+    };
+    let mut out = vec![format!("    findings ({whether}):")];
+    out.extend(r.findings.iter().map(|f| format!("      {}  {}: {}", cell(&f["kind"]), cell(&f["field"]), cell(&f["span"]))));
     out
 }
 
@@ -374,6 +456,9 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     }
     if let Some(arg) = c["resource_arg"].as_str() {
         out.push(format!("    resource: {}", about(arg, &r.name)));
+    }
+    if let Some(sets) = c["constraints"].as_object().filter(|s| !s.is_empty()) {
+        out.push(format!("    constraints: {}", constraint_sets(sets)));
     }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
@@ -403,6 +488,7 @@ fn about(arg: &str, tool: &str) -> String {
 fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     let kind = if r.kind == "tool" { String::new() } else { format!("{} ", r.kind) };
     say(format!("  {kind}{}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    finding_lines(r).into_iter().for_each(say);
     curation_lines(r).into_iter().for_each(say);
     match (r.pinned, r.now) {
         (Some(was), Some(now)) => {
@@ -428,6 +514,9 @@ fn print_stats(st: &Value) {
         _ => String::new(),
     };
     println!("calls (last {} min, this node): {}, {} tool errors, {} unreachable, {} limited{took}", n("window_minutes"), n("calls"), n("tool_errors"), n("unreachable"), n("limited"));
+    if n("hook_denied") + n("hook_failed") + n("hook_redacted") > 0 {
+        println!("its hook (since this node started): {} refused, {} failed (so refused), {} redacted", n("hook_denied"), n("hook_failed"), n("hook_redacted"));
+    }
     if let (Some(at), Some(e)) = (st["last_error_at"].as_i64(), st["last_error"].as_object()) {
         let why = e.get("upstream_text").or_else(|| e.get("text")).map(cell).unwrap_or_default();
         let whose = if e.get("outside") == Some(&Value::Bool(true)) { ", in its own words" } else { "" };
@@ -451,9 +540,15 @@ fn print_upstream(d: &Value) {
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
+        if let Some(e) = o.get("ema").and_then(Value::as_object) {
+            println!("enterprise sign-in: through {} (ID-JAGs for {})", cell(&e["connection"]), cell(&e["issuer"]));
+        }
     }
     if d["limits"].is_object() {
         println!("limits: {}", limits_text(&d["limits"]));
+    }
+    if let Some(h) = d["hook"].as_object() {
+        println!("hook: {} (before each call, and on its answer)", cell(&h["origin"]));
     }
     if d["stats"].is_object() {
         print_stats(&d["stats"]);
@@ -522,10 +617,29 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     } else if c.no_resource_arg {
         body.insert("resource_arg".into(), Value::Null);
     }
+    if let Some(text) = &c.constraints {
+        let sets: Value = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("--constraints is JSON: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}} ({e})"))?;
+        if !sets.is_object() {
+            bail!("--constraints is a JSON object of sets: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}}");
+        }
+        body.insert("constraints".into(), sets);
+    } else if c.no_constraints {
+        body.insert("constraints".into(), json!({}));
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg, --constraints JSON or --no-constraints");
     }
     Ok(Value::Object(body))
+}
+
+/// A tool's constraint sets in one line: each set and the arguments it constrains, as the
+/// operator wrote them (`small: amount {"max":500}; eu: currency {"one_of":["eur"]}`).
+fn constraint_sets(sets: &serde_json::Map<String, Value>) -> String {
+    let set = |(name, args): (&String, &Value)| {
+        let args: Vec<String> = args.as_object().into_iter().flatten().map(|(a, c)| format!("{} {}", line(a), line(&c.to_string()))).collect();
+        format!("{}: {}", line(name), args.join(", "))
+    };
+    sets.iter().map(set).collect::<Vec<_>>().join("; ")
 }
 
 fn new_upstream(a: Add) -> anyhow::Result<Value> {
@@ -680,8 +794,20 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
         }
         Upstream::Add(a) => {
+            let ema = a.ema_connection.clone();
+            if ema.is_some() && a.auth != Some(Auth::Oauth) && a.from.is_none() {
+                bail!("--ema-connection goes with --auth oauth: an enterprise sign-in gets each person's own token");
+            }
             let body = new_upstream(*a)?;
-            let up = api.post("/v1/mcp/upstreams", body).await?;
+            let mut up = api.post("/v1/mcp/upstreams", body).await?;
+            // Turned on once it's registered: it reads the upstream's authorization server.
+            if let Some(c) = ema {
+                let id = s(&up["id"]);
+                up = match api.call(reqwest::Method::PATCH, &at(&id), Some(json!({ "ema": { "connection": c } }))).await {
+                    Ok(u) => u,
+                    Err(e) => bail!("registered {} ({id}), but its enterprise sign-in wasn't turned on: {e}. Try again with `roll mcp upstream ema {id} --ema-connection …`", cell(&up["name"])),
+                };
+            }
             if json_out {
                 println!("{}", json_text(&up));
                 return Ok(());
@@ -719,7 +845,7 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 println!("\nit lists no tools, prompts or resources");
             }
         }
-        Upstream::Review { upstream, tools, prompts, resources, all, yes } => {
+        Upstream::Review { upstream, tools, prompts, resources, all, acknowledge, yes } => {
             if tools.is_empty() && prompts.is_empty() && resources.is_empty() && !all {
                 bail!("say what to pin: --tool, --prompt and --resource NAME (repeat them; exactly those are offered after) or --all (everything it lists now). `roll mcp upstream show {}` shows them", line(&upstream));
             }
@@ -733,8 +859,27 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             // given (what `show` printed earlier).
             // By kind, then name: what the review's body names.
             let mut picked: BTreeMap<(&str, String), String> = BTreeMap::new();
+            // Acknowledged findings, by tool: the digest given, or the one read now (printed below).
+            let mut acked: BTreeMap<String, String> = BTreeMap::new();
+            for a in &acknowledge {
+                let (one, given) = a.split_once('=').map_or((a.as_str(), None), |(n, d)| (n, Some(d)));
+                let row = listed.iter().find(|r| r.kind == "tool" && r.name == one).ok_or_else(|| anyhow!("{name} lists no tool {} (`roll mcp upstream show {name}`)", line(one)))?;
+                if row.refused() {
+                    bail!("{}'s definition holds characters nobody reviewing it can see: it can't be pinned, acknowledged or not, until its vendor fixes it", line(one));
+                }
+                let digest = given.map(str::to_string).or_else(|| row.digest.clone()).ok_or_else(|| anyhow!("{} has no findings to acknowledge", line(one)))?;
+                acked.insert(one.to_string(), digest);
+            }
+            let mut skipped: Vec<&Row<'_>> = Vec::new();
             if all {
-                picked.extend(listed.iter().filter_map(|r| Some(((r.kind, r.name.clone()), r.hash.clone()?))));
+                for r in &listed {
+                    let Some(hash) = r.hash.clone() else { continue };
+                    if r.kind == "tool" && (r.refused() || (r.needs_acknowledgement() && !acked.contains_key(&r.name))) {
+                        skipped.push(r);
+                        continue;
+                    }
+                    picked.insert((r.kind, r.name.clone()), hash);
+                }
             }
             for (kind, named) in [("tool", &tools), ("prompt", &prompts), ("resource", &resources)] {
                 for t in named {
@@ -743,6 +888,15 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                     let hash = given.map(str::to_string).or_else(|| row.hash.clone()).ok_or_else(|| anyhow!("{} can't be pinned as it is ({})", line(one), row.state))?;
                     picked.insert((kind, one.to_string()), hash);
                 }
+            }
+            if let Some(r) = listed.iter().find(|r| r.kind == "tool" && picked.contains_key(&("tool", r.name.clone())) && r.refused()) {
+                bail!("{}'s definition holds characters nobody reviewing it can see, so it can't be pinned until its vendor fixes it (`roll mcp upstream show {name}`)", line(&r.name));
+            }
+            if let Some(r) = listed.iter().find(|r| r.kind == "tool" && picked.contains_key(&("tool", r.name.clone())) && r.needs_acknowledgement() && !acked.contains_key(&r.name)) {
+                bail!("{}'s definition has findings: read them (`roll mcp upstream show {name}`), then pin it with --acknowledge {}", line(&r.name), line(&r.name));
+            }
+            if let Some(n) = acked.keys().find(|n| !picked.contains_key(&("tool", (*n).clone()))) {
+                bail!("--acknowledge {} names a tool this review doesn't pin", line(n));
             }
             let is_picked = |r: &Row<'_>| picked.contains_key(&(r.kind, r.name.clone()));
             // With --json and --yes there's nobody reading: the answer says what was pinned.
@@ -754,14 +908,22 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 if !dropped.is_empty() {
                     say(format!("no longer offered: {}", dropped.join(", ")));
                 }
+                for r in &skipped {
+                    let why = if r.refused() { "hidden characters, which can't be acknowledged" } else { "findings: --acknowledge it to pin it" };
+                    say(format!("left out ({why}):"));
+                    print_row(r, &say);
+                }
             }
             let n = picked.len();
             go_ahead(yes, &format!("Pin {} for {name}?", if n == 1 { "this one".to_string() } else { format!("these {n}") }))?;
             let of = |kind: &str| picked.iter().filter(|((k, _), _)| *k == kind).map(|((_, n), h)| (n.clone(), Value::String(h.clone()))).collect::<serde_json::Map<String, Value>>();
-            let body = json!({ "tools": of("tool"), "prompts": of("prompt"), "resources": of("resource") });
+            let body = json!({ "tools": of("tool"), "prompts": of("prompt"), "resources": of("resource"), "acknowledge": acked });
             let pinned = match api.refusal(reqwest::Method::POST, &format!("{}/review", at(&upstream)), Some(body)).await? {
                 Ok(v) => v,
                 Err(ApiStatus { code: Some(code), .. }) if code == "moved" => bail!("{name} changed again since it was read, so nothing was pinned: read it again (`roll mcp upstream show {name}`) and review what it lists now"),
+                Err(ApiStatus { code: Some(code), .. }) if code == "unacknowledged" || code == "hidden_characters" => {
+                    bail!("{name}'s findings aren't the ones read here any more, so nothing was pinned: read them again (`roll mcp upstream show {name}`)")
+                }
                 Err(e) => return Err(e.into()),
             };
             if json_out {
@@ -798,6 +960,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             if let Some(arg) = now["resource_arg"].as_str() {
                 how.push(about(arg, &s(&done["name"])));
             }
+            if let Some(sets) = now["constraints"].as_object().filter(|s| !s.is_empty()) {
+                how.push(format!("constrained ({})", constraint_sets(sets)));
+            }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }
         Upstream::Limits(l) => {
@@ -819,6 +984,54 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 "none" => "no limits".to_string(),
                 said => said.to_string(),
             });
+        }
+        Upstream::Hook { upstream, url, off } => {
+            let id = s(&find(api, &upstream).await?["id"]);
+            let path = format!("{}/hook", at(&id));
+            let (up, secret) = match (url, off) {
+                (Some(url), _) => {
+                    let set = api.call(reqwest::Method::PUT, &path, Some(json!({ "url": url }))).await?;
+                    let secret = s(&set["secret"]);
+                    (json!({ "id": set["upstream"], "name": set["name"], "hook": set["hook"] }), Some(secret))
+                }
+                (None, true) => {
+                    api.call(reqwest::Method::DELETE, &path, None).await?;
+                    (find(api, &id).await?, None)
+                }
+                (None, false) => (find(api, &id).await?, None),
+            };
+            if json_out {
+                let mut v = json!({ "upstream": up["id"], "name": up["name"], "hook": up["hook"] });
+                if let Some(secret) = &secret {
+                    v["secret"] = json!(secret);
+                }
+                println!("{}", json_text(&v));
+                return Ok(());
+            }
+            match up["hook"].as_object() {
+                Some(h) => println!("{}: every call is checked by the hook at {} first, and its answer after (set {} by {})", cell(&up["name"]), cell(&h["origin"]), h.get("set_at").and_then(Value::as_i64).map_or_else(String::new, |t| crate::ago(t / 1000)), h.get("set_by").map(cell).unwrap_or_default()),
+                None => println!("{}: no hook", cell(&up["name"])),
+            }
+            if let Some(secret) = secret {
+                // A secret roll made, shown this once: verify each request's webhook-signature with it.
+                println!("signing secret (shown once; requests carry webhook-id, webhook-timestamp and webhook-signature): {}", line(&secret));
+            }
+        }
+        Upstream::Ema { upstream, ema_connection, off } => {
+            let up = match (ema_connection, off) {
+                (Some(c), _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": { "connection": c } }))).await?,
+                (None, true) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": null }))).await?,
+                (None, false) => find(api, &upstream).await?,
+            };
+            let ema = &up["oauth"]["ema"];
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "ema": ema })));
+                return Ok(());
+            }
+            match ema.as_object() {
+                Some(e) => println!("{}: people signed in through {} get their token with no Connect (ID-JAGs for {})", cell(&up["name"]), cell(&e["connection"]), cell(&e["issuer"])),
+                None => println!("{}: no enterprise sign-in; people connect themselves", cell(&up["name"])),
+            }
         }
         Upstream::Remove { upstream, yes } => {
             let up = find(api, &upstream).await?;

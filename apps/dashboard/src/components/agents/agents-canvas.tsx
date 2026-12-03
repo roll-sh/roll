@@ -1063,9 +1063,9 @@ const ARROWS: Partial<Record<string, Arrow>> = { ArrowLeft: "left", ArrowRight: 
 const ANSWER = "[role=radio], [role=checkbox], [data-answer]:not([disabled])";
 const FOCUSABLE = "button:not([disabled]), [href], input, textarea, select, [tabindex='0']";
 
-/** What takes focus for a card: its own clickable frame (a thread's), else its slot. */
+/** What takes focus for a card: the button that opens it (a thread's, nodes.tsx), else its slot. */
 function focusTarget(slot: HTMLElement): HTMLElement {
-  return slot.querySelector<HTMLElement>("[data-drag][role=button]") ?? slot;
+  return slot.querySelector<HTMLElement>("[data-card-open]") ?? slot;
 }
 
 const TABBABLE = "a[href], button, input, select, textarea, [tabindex]";

@@ -4,6 +4,7 @@ import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { attention, nextSteps } from "@/lib/home-overview";
 import { allFindings, deletedProjects, recoverEnvironment, recoverProject, type DeletedProject, type ProjectFindings } from "@/lib/secrets-api";
+import { toFix } from "@/lib/secrets-health";
 import { resourceKey } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
@@ -136,15 +137,13 @@ function ideas(ws: WorkspaceState): string[] {
   ].slice(0, 3);
 }
 
-const SERIOUS = new Set(["decoy_used", "expired", "missing", "exposed", "public"]);
-
-/** Secrets that need fixing now (expired, missing, exposed), in every project: nothing when none. */
+/** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in every project: nothing when none. */
 function SecretsToFix() {
   const [projects, setProjects] = useState<ProjectFindings[]>([]);
   useEffect(() => {
     let live = true;
     allFindings().then(
-      (all) => live && setProjects(all.map((p) => ({ ...p, findings: p.findings.filter((f) => SERIOUS.has(f.issue)) })).filter((p) => p.findings.length)),
+      (all) => live && setProjects(all.map((p) => ({ ...p, findings: toFix(p.findings) })).filter((p) => p.findings.length)),
       () => live && setProjects([]),
     );
     return () => {

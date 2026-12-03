@@ -27,7 +27,8 @@ pub use services::{RollApps, Services};
 
 /// Which products run here (an adapter for each).
 pub struct Products {
-    pub postgres: bool,
+    /// This node's roll Postgres, whose superuser SQL previews runs in process ([`data::Su`]).
+    pub postgres: Option<Arc<pg_control::Control>>,
     pub redis: bool,
     pub nosql: bool,
     pub storage: bool,
@@ -143,8 +144,8 @@ pub fn start(
     }
     let api = Api::new(args.api);
     let mut branchers: Vec<Arc<dyn Brancher>> = Vec::new();
-    if on.postgres {
-        branchers.push(Arc::new(Postgres(api.clone())));
+    if let Some(control) = &on.postgres {
+        branchers.push(Arc::new(Postgres(api.clone(), data::Su::Internal(control.clone()))));
     }
     if on.redis {
         branchers.push(Arc::new(Redis(api.clone())));

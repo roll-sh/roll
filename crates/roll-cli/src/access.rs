@@ -1234,6 +1234,9 @@ fn describe_rule(r: &Value) -> String {
     if let Some(k) = r["keys"].as_array() {
         env.push_str(&format!(", keys {}", k.iter().map(s).collect::<Vec<_>>().join(", ")));
     }
+    if let Some(set) = r["within"].as_str() {
+        env.push_str(&format!(", only within constraint set {set}"));
+    }
     let product = if r["product"] == "*" { "every product".to_string() } else { s(&r["product"]) };
     format!("{product}: {} on {resources}{env}", actions.join(", "))
 }

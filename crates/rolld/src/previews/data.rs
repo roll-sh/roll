@@ -12,7 +12,41 @@ use serde_json::{Value, json};
 
 // ── Postgres: a branch of the project's main ──
 
-pub struct Postgres(pub Api);
+pub struct Postgres(pub Api, pub Su);
+
+/// Where previews runs roll's own SQL as a project's superuser (masking, the catalog's reads, a
+/// subset's roles): pg-control's `SqlAs::Internal`, in process, as rolld's apps run a data copy's.
+/// Its session runs as the superuser, checked, with only the catalog's names and no event trigger
+/// from connect on. Never the query route: its SQL is the operator's, which on roll's hosted
+/// fleet (`tenant_superuser` off) runs as the branch's own role, where [`NO_TRIGGERS`] refuses to
+/// go on.
+#[derive(Clone)]
+pub enum Su {
+    Internal(Arc<pg_control::Control>),
+    /// A fake pg-control's query route, whose SQL runs as the superuser.
+    #[cfg(test)]
+    Route,
+}
+
+impl Su {
+    /// `sql` on endpoint `ep` as the superuser: every statement's result, as the query route
+    /// answers it (`{"results": [{"columns", "rows"}]}`).
+    pub async fn run(&self, #[cfg_attr(not(test), allow(unused_variables))] api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+        match self {
+            Su::Internal(c) => {
+                let results = c.query(ep, sql, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(json!({ "results": results }))
+            }
+            #[cfg(test)]
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": sql })).await,
+        }
+    }
+}
+
+/// The last result's rows of an answer of [`Su::run`] or the query route.
+fn last_rows(v: &Value) -> Vec<Value> {
+    v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
+}
 
 impl Postgres {
     /// A branch of `parent` named `name` (`at`: as the parent was then), with its own role; one
@@ -86,10 +120,46 @@ impl Brancher for Postgres {
         // The rows come from the branch its structure came from, and nowhere else.
         let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no parent", made.r#ref))?;
         let from_ep = s(&from["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s branch {} has no endpoint", s(&from["name"]).unwrap_or_default()))?;
+        let to_ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no endpoint", made.r#ref))?;
         let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
-        let copied = super::subset::copy(&self.0, (&from_ep, &from_uri), &to_uri, rules).await?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        let copied = super::subset::copy(&self.0, &self.1, version, (&from_ep, &from_uri), (&to_ep, &to_uri), rules).await?;
         tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, chose_ms = copied.chose_ms, copied_ms = copied.copied_ms, "previews: copied a Postgres subset");
         Ok(made)
+    }
+
+    /// The materialized views the subset's parent has populated, refreshed on the branch where
+    /// they aren't (its structure came with every view emptied), as the superuser ([`Su`]): each
+    /// refreshes as its owner, over the rows as masking left them.
+    async fn settle(&self, parent: &str, branch: &str) -> anyhow::Result<()> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let b = branches.iter().find(|b| b["id"] == branch).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
+        let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no parent"))?;
+        let (Some(from_ep), Some(ep)) = (s(&from["endpoint"]["id"]), s(&b["endpoint"]["id"])) else { anyhow::bail!("Postgres branch {branch} or its parent has no endpoint") };
+        let populated: Vec<String> = last_rows(&self.1.run(&self.0, &from_ep, &format!("{NO_TRIGGERS}{POPULATED_SQL}")).await?).iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect();
+        if populated.is_empty() {
+            return Ok(());
+        }
+        let list = populated.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        // Rounds until none refreshes, as one view may read another; then once more, unguarded,
+        // so one that still can't is an error.
+        let left = format!(
+            "SELECT pg_catalog.format('%I.%I', schemaname, matviewname) AS name FROM pg_catalog.pg_matviews \
+             WHERE NOT ispopulated AND pg_catalog.format('%I.%I', schemaname, matviewname) = ANY (ARRAY[{list}]::text[]) ORDER BY 1"
+        );
+        let refresh = format!(
+            "{NO_TRIGGERS}DO $roll$ DECLARE v record; done int; BEGIN \
+               LOOP done := 0; \
+                 FOR v IN {left} LOOP \
+                   BEGIN EXECUTE 'REFRESH MATERIALIZED VIEW ' || v.name; done := done + 1; EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; \
+                 END LOOP; \
+                 EXIT WHEN done = 0; \
+               END LOOP; \
+               FOR v IN {left} LOOP EXECUTE 'REFRESH MATERIALIZED VIEW ' || v.name; END LOOP; \
+             END $roll$"
+        );
+        self.1.run(&self.0, &ep, &refresh).await.map(|_| ())
     }
 
     /// A branch of the preview's own branch (pg-control's `parent`), with a role of its own: an
@@ -108,8 +178,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("{NO_TRIGGERS}{LOCKS_SQL}") })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{LOCKS_SQL}")).await?);
         Ok(rows.iter().filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string()))).take(200).collect())
     }
 
@@ -220,22 +289,20 @@ impl Brancher for Postgres {
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let query = format!("/v1/endpoints/{}/query", seg(&ep));
         // The foreign keys a masked key's rule is carried along, read on the branch itself (the
         // preview's code has never run in a branch that's masked: it's branched again instead), as
-        // the superuser with only the catalog's names in reach.
-        let keys = self.0.post(&query, json!({ "sql": foreign_keys_sql() })).await?;
-        let keys = keys["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        // the superuser ([`Su`]) with only the catalog's names in reach.
+        let keys = last_rows(&self.1.run(&self.0, &ep, &foreign_keys_sql()).await?);
         let keys = keys.iter().map(|r| foreign_key(r[0].as_str().unwrap_or_default())).collect::<anyhow::Result<Vec<_>>>()?;
         let plan = roll_previews::mask::postgres(columns, &keys, salt).map_err(|e| anyhow::anyhow!(e))?;
-        // Each statement as the superuser ([`NO_TRIGGERS`]), but for `VACUUM`, which can't follow
-        // another statement in one query (the plan refuses a database that sets a role, so it too
-        // runs as the superuser). The plan keeps its own guard, and switches
-        // `session_replication_role` for its transaction (`SET LOCAL`, over this session's).
-        self.0.post(&query, json!({ "sql": format!("{NO_TRIGGERS}{}", plan.update) })).await?;
+        // Each statement as the superuser ([`Su`], [`NO_TRIGGERS`]), but for `VACUUM`, which can't
+        // follow another statement in one query (its session is pinned at connect). The plan keeps
+        // its own guard, and switches `session_replication_role` for its transaction (`SET LOCAL`,
+        // over this session's).
+        self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
         for v in &plan.after {
             let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
-            self.0.post(&query, json!({ "sql": sql })).await?;
+            self.1.run(&self.0, &ep, &sql).await?;
         }
         Ok(())
     }
@@ -255,7 +322,7 @@ impl Brancher for Postgres {
             from = branches.iter().find(|x| x["id"] == from["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch}'s masked base has no parent"))?;
         }
         let own = b["app_connection_uri"].is_string();
-        Ok(Some((pg_schema_lines(&self.0, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), own).await?)))
+        Ok(Some((pg_schema_lines(self, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(self, s(&b["endpoint"]["id"]), own).await?)))
     }
 
     /// Its tables (as its own role sees them), or one's first rows, read-only, logged in as its own
@@ -290,7 +357,7 @@ impl Brancher for Postgres {
     async fn branch_schema(&self, parent: &str, branch: &str) -> anyhow::Result<Option<Vec<String>>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
-        Ok(Some(pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), b["app_connection_uri"].is_string()).await?))
+        Ok(Some(pg_schema_lines(self, s(&b["endpoint"]["id"]), b["app_connection_uri"].is_string()).await?))
     }
 
     /// The parent's table columns (`main`, the branch previews start from), as the superuser
@@ -304,8 +371,7 @@ impl Brancher for Postgres {
         if main["endpoint"]["state"] != "running" {
             return Err(roll_previews::ports::Asleep.into());
         }
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": columns_sql(max) })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
     }
 
@@ -315,8 +381,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": columns_sql(max) })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
     }
 
@@ -333,6 +398,10 @@ impl Brancher for Postgres {
         Ok(Usage { bytes: local.max(objects), storage_usd_month: storage, active_usd_hour: cu * price("usd_per_cu_hour", 0.0408), month_to_date_usd: 0.0 })
     }
 }
+
+/// The populated materialized views outside the system's schemas, quoted.
+const POPULATED_SQL: &str = r"SELECT pg_catalog.format('%I.%I', schemaname, matviewname) FROM pg_catalog.pg_matviews
+ WHERE ispopulated AND schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg\_%' ORDER BY 1";
 
 /// What a Postgres branch's `kept` says: it has a role of its own (pg-control's `app_role`).
 const APP_ROLE: &str = r#"{"app_role":true}"#;
@@ -1191,14 +1260,13 @@ fn branch_read_sql(sql: &str) -> String {
 /// One endpoint's schema lines (`SCHEMA_SQL`, which only deparses the catalog), with only the
 /// catalog's names in reach: logged in as its branch's own role when `own` (pg-control's
 /// `app_role`), else as the superuser ([`NO_TRIGGERS`]).
-async fn pg_schema_lines(api: &Api, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
+async fn pg_schema_lines(pg: &Postgres, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
     let ep = ep.ok_or_else(|| anyhow::anyhow!("a Postgres branch without an endpoint"))?;
-    let sql = match own {
-        true => format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"),
-        false => format!("{NO_TRIGGERS}{SCHEMA_SQL}"),
+    let v = match own {
+        true => pg.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"), "app_role": true })).await?,
+        false => pg.1.run(&pg.0, &ep, &format!("{NO_TRIGGERS}{SCHEMA_SQL}")).await?,
     };
-    let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql, "app_role": own })).await?;
-    let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+    let rows = last_rows(&v);
     Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
 }
 
@@ -2552,7 +2620,7 @@ mod tests {
         .unwrap();
         drop(app);
         let ran = async |file: &str| rows(&su, &format!("SELECT ((pg_catalog.pg_stat_file('/tmp/{file}', true)).size IS NOT NULL)::text")).await == [["true"]];
-        let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await));
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await), super::Su::Route);
 
         let Some(roll_previews::Browse::Tables { tables }) = pg.browse("proj", "br_planted", None).await.unwrap() else { panic!("no table list") };
         assert!(tables.iter().any(|t| t.name == "s.v"), "{:?}", tables.iter().map(|t| &t.name).collect::<Vec<_>>());
@@ -2706,15 +2774,17 @@ mod tests {
 
     /// pg-control's routes a subset calls, in front of a [`Postgres18`] holding the database
     /// `parent` (the project's `main`, endpoint `ep-main`): making a branch makes the database
-    /// `pv_subset` from it with every table emptied (`schema_only`'s stand-in), endpoint `ep-sub`.
-    /// `/query` runs as `postgres` on the endpoint's database, as the admin token's SQL does.
+    /// `pv_subset` from it (again) with every table and materialized view emptied
+    /// (`schema_only`'s stand-in), endpoint `ep-sub`. Connection strings name no login, as on
+    /// roll's hosted fleet (`tenant_superuser` off). `/query` runs as `postgres` on the
+    /// endpoint's database, as roll's own SQL does.
     async fn fake_pg_control_for_subset(port: String) -> std::net::SocketAddr {
         use axum::Json;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
         use serde_json::{Value, json};
         let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let uri = { let port = port.clone(); move |db: &str| format!("postgres://postgres:pw@127.0.0.1:{port}/{db}?sslmode=disable") };
+        let uri = { let port = port.clone(); move |db: &str| format!("postgres://127.0.0.1:{port}/{db}?sslmode=disable") };
         let project = {
             let (made, uri) = (made.clone(), uri.clone());
             move || {
@@ -2723,7 +2793,7 @@ mod tests {
                     branches.push(json!({ "id": "br-sub", "name": "pv-subset", "parent_id": "br-main", "endpoint": { "id": "ep-sub", "state": "running" },
                         "connection_uri": uri("pv_subset"), "app_connection_uri": uri("pv_subset") }));
                 }
-                std::future::ready(Json(json!({ "branches": branches })))
+                std::future::ready(Json(json!({ "pg_version": 18, "tenant_superuser": false, "branches": branches })))
             }
         };
         let session = move |port: String, db: &'static str| async move {
@@ -2738,6 +2808,7 @@ mod tests {
                 let (made, port) = (made.clone(), port.clone());
                 async move {
                     let admin = session(port.clone(), "postgres").await;
+                    admin.batch_execute("DROP DATABASE IF EXISTS pv_subset WITH (FORCE)").await.unwrap();
                     // The setup's sessions may still be closing.
                     for _ in 0..50 {
                         if admin.batch_execute("CREATE DATABASE pv_subset TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
@@ -2750,7 +2821,8 @@ mod tests {
                         .batch_execute(
                             r"DO $$ DECLARE r record; BEGIN FOR r IN SELECT format('%I.%I', n.nspname, c.relname) AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                                 WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
-                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP; END $$",
+                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP;
+                              FOR r IN SELECT format('%I.%I', schemaname, matviewname) AS t FROM pg_matviews LOOP EXECUTE 'REFRESH MATERIALIZED VIEW ' || r.t || ' WITH NO DATA'; END LOOP; END $$",
                         )
                         .await
                         .unwrap();
@@ -2764,7 +2836,18 @@ mod tests {
             async move {
                 let client = session(port, if ep == "ep-main" { "parent" } else { "pv_subset" }).await;
                 match client.simple_query(body["sql"].as_str().unwrap_or_default()).await {
-                    Ok(_) => (StatusCode::OK, Json(json!({ "results": [] }))),
+                    Ok(messages) => {
+                        let mut results = vec![json!({ "rows": [] })];
+                        for m in messages {
+                            match m {
+                                tokio_postgres::SimpleQueryMessage::Row(r) => results.last_mut().unwrap()["rows"].as_array_mut().unwrap().push(json!((0..r.len()).map(|i| r.get(i)).collect::<Vec<_>>())),
+                                tokio_postgres::SimpleQueryMessage::CommandComplete(_) => results.push(json!({ "rows": [] })),
+                                _ => {}
+                            }
+                        }
+                        results.pop();
+                        (StatusCode::OK, Json(json!({ "results": results })))
+                    }
                     Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()) }))),
                 }
             }
@@ -2786,8 +2869,11 @@ mod tests {
     /// partitioned table; the `WHERE`'s orders are all there with all their items; sequences go
     /// on past the copied ids; masking applies to the subset; and the `WHERE` ran as a role that
     /// only reads: the app role's function it calls, which tries to make the role a superuser
-    /// (after `RESET ROLE` too), couldn't. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints
-    /// what the subset and a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
+    /// (after `RESET ROLE` too), couldn't. The connection strings name no login (roll's hosted
+    /// fleet, where the proxy refuses the superuser's), so both sides sign in as roles of the
+    /// subset's own, and those roles are gone after. A materialized view is refreshed once the
+    /// rows are masked. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints what the subset and
+    /// a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
     /// `cargo test -p rolld --bin rolld subset_on_real_postgres -- --ignored`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs Docker"]
@@ -2829,11 +2915,12 @@ mod tests {
                    BEGIN RESET ROLE; EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
                    RETURN id % 10 = 0; END $f$;
                  ALTER FUNCTION public.pick(bigint) OWNER TO app;
+                 CREATE MATERIALIZED VIEW customer_emails AS SELECT email FROM customers;
                  ANALYZE;"
             ))
             .await
             .unwrap();
-        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await));
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await), super::Su::Route);
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
             "percent": 10,
             "tables": { "public.orders": "where public.pick(id)", "public.notes": "none" },
@@ -2848,6 +2935,7 @@ mod tests {
         let masks: std::collections::BTreeMap<String, String> = [("public.customers.email", "email"), ("public.orders.note", "redact")].into_iter().map(|(c, r)| (c.to_string(), r.to_string())).collect();
         let masking = std::time::Instant::now();
         pg.mask("proj", "br-sub", None, &masks, &salt).await.unwrap();
+        pg.settle("proj", "br-sub").await.unwrap();
         let masked_in = masking.elapsed();
 
         let branch = server.connect("pv_subset").await;
@@ -2879,7 +2967,10 @@ mod tests {
         assert!(next > orders, "orders' identity starts again at {next}");
         // Masked as a full copy is.
         assert_eq!(rows(&branch, "SELECT count(*) FROM customers WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
-        // The `WHERE` ran as a role that only reads, and its role went.
+        // The view the parent has populated, refreshed from the masked rows.
+        assert_eq!(count(&branch, "customer_emails").await, kept_customers);
+        assert_eq!(rows(&branch, "SELECT count(*) FROM customer_emails WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
+        // The `WHERE` ran as a role that only reads, and the subset's roles went.
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, "SELECT rolsuper::text FROM pg_roles WHERE rolname = 'app'").await, [["false"]], "the WHERE's function ran as a superuser");
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
@@ -2913,5 +3004,63 @@ mod tests {
             masking.elapsed(),
             size[0][0]
         );
+        drop((full, admin));
+    }
+
+    /// A [`Postgres18`] (container `rpv-subset-<test>-<pid>`) whose database `parent` holds what
+    /// `setup` makes, and previews' Postgres adapter in front of it ([`fake_pg_control_for_subset`]).
+    async fn subset_parent(test: &str, setup: &str) -> (Postgres18, super::Postgres) {
+        let server = Postgres18::start_named(format!("rpv-subset-{test}-{}", std::process::id())).await;
+        server.parent(setup).await;
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await), super::Su::Route);
+        (server, pg)
+    }
+
+    /// A `citext` key is followed by its own equality (case-insensitive, as the key is), never
+    /// pg_catalog's `=`, which compares it as text: posts that spell their author in capitals
+    /// keep the handles they name, so the foreign key holds. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_follows_a_citext_key_by_its_own_equality() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "citext",
+            "CREATE EXTENSION citext;
+             CREATE TABLE handles (handle citext PRIMARY KEY);
+             CREATE TABLE posts (id serial PRIMARY KEY, author citext NOT NULL REFERENCES handles);
+             INSERT INTO handles SELECT 'Person' || i FROM generate_series(1, 100) i;
+             INSERT INTO posts (author) SELECT 'PERSON' || (1 + i % 100) FROM generate_series(1, 1000) i;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "percent": 10, "tables": { "public.handles": "none" } })).unwrap();
+        pg.subset("proj", "pv-citext", &rules).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let posts = rows(&branch, "SELECT count(*), count(DISTINCT lower(author::text)) FROM posts").await;
+        assert_ne!(posts[0][0], "0", "a share of the posts");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM handles").await, [[posts[0][1].clone()]], "every handle a kept post names, and no other");
+        branch
+            .batch_execute("BEGIN; ALTER TABLE posts DROP CONSTRAINT posts_author_fkey; ALTER TABLE posts ADD CONSTRAINT posts_author_fkey FOREIGN KEY (author) REFERENCES handles; ROLLBACK")
+            .await
+            .unwrap_or_else(|e| panic!("posts' key to handles doesn't hold in the subset: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+    }
+
+    /// A rule that fails says its table and SQLSTATE, never Postgres's message, which names the
+    /// row's value (`invalid input syntax for type integer: "…"`); the roles the failed subset
+    /// made are gone. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_rule_error_names_no_value() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "error",
+            "CREATE TABLE customers (id serial PRIMARY KEY, email text NOT NULL);
+             INSERT INTO customers (email) SELECT 'person' || i || '@corp.example' FROM generate_series(1, 10) i;",
+        )
+        .await;
+        let bad: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.customers": "where email::int > 0" } })).unwrap();
+        let failed = format!("{:#}", pg.subset("proj", "pv-bad", &bad).await.expect_err("a rule casting emails to numbers fails"));
+        assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 22P02") && !failed.contains("corp.example"), "{failed}");
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
     }
 }

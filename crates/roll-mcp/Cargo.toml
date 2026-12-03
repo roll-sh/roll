@@ -15,6 +15,7 @@ getrandom.workspace = true
 http-body-util.workspace = true
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
+regex.workspace = true
 roll-access.workspace = true
 roll-auth.workspace = true
 roll-fetch.workspace = true

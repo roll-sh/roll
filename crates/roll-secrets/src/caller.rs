@@ -133,7 +133,9 @@ impl Secrets {
         Ok(match (&g.user, g.kind) {
             (_, roll_auth::GrantKind::Session) => Arc::new(grant),
             (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => {
-                let session = if standing { self.standing_grants_now(user)? } else { self.session_grants_now(user)? };
+                // D19: within their live elevations only for `roll login`'s connection (roll-access
+                // decides which: `Grants::try_within`), their standing rules for any other token.
+                let session = if standing { self.standing_grants_now(user)? } else { self.within_grants_now(g, user)? };
                 Arc::new(crate::access::Within(grant, session))
             }
             _ => Arc::new(grant),
@@ -194,6 +196,15 @@ impl Secrets {
             };
         }
         Ok(standing)
+    }
+
+    /// The session grant person `user`'s token `g` acts within now (D19, `Grants::try_within`).
+    fn within_grants_now(&self, g: &roll_auth::Grant, user: &str) -> Result<crate::access::GrantGrants> {
+        let found = match &self.grants {
+            Some(gs) => gs.try_within(g).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
+            None => None,
+        };
+        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
     }
 
     /// The session grant of someone who reaches nothing.

@@ -1,10 +1,10 @@
 # Members v1.1: groups, SCIM groups and time-boxed elevation (design)
 
 Status: **phase 1 built** (groups, group roles and SCIM `Groups`, with D10–D12 and D18 as option
-(a)); **phase 2's API and enforcement built** (time-boxed elevation, D13–D17 as option (a):
-docs/permissions.md, "Time-boxed elevation for people"). Still to come: the dashboard (request
-sheet, approvals inbox, policy settings), the CLI, mail to approvers, roll secrets' chain rows and
-lease clamp, and the MCP tools (part 4). This is item 6 of roll secrets' thirty-fourth product review
+(a)); **phase 2 built** (time-boxed elevation, D13–D17 and D19 as option (a): the API and
+enforcement, mail to approvers, roll secrets' chain rows and lease clamp, the dashboard and the
+CLI; docs/permissions.md, "Time-boxed elevation for people"). Still to come: the MCP tools
+(part 4) and the "Request access" offer on a 403. This is item 6 of roll secrets' thirty-fourth product review
 (docs/secrets-next.md, "Next"), and it builds on members v1 ([members.md](members.md), on main since
 #501). members.md's v1.1 also covers apps, previews and search becoming member products (previews
 is built, #524). This document is the other half: who holds a role, besides a person.
@@ -172,7 +172,7 @@ Groups live in **`roll-workspace`**, not `roll-accounts`:
 | who reads | what changes in v1.1 |
 | --- | --- |
 | `Access::session_grant` | `Workspace::memberships_of(user)` runs the query above. `Membership` gains `via: Option<String>` (the group), which the audit log uses. The grant also gets the person's live elevations ([below](#what-an-elevation-gives)). Nothing is cached, as in v1. |
-| `roll_auth::Grant` | gains `standing: Option<Arc<Scope>>`: a session's rules without its elevations (`None`: the same as `scope`). `Grant::allows_standing` reads it. Tokens never set it. |
+| `roll_auth::Grant` | **unchanged.** roll-access's `elevation::Session` holds a session's grant (standing rules plus live elevations') next to `standing`, its rules without them; `Access::standing_grant(user)` returns that grant with the standing rules only. Products ask it through `roll_auth::Grants::try_standing(user)` (roll secrets' `Secrets::standing_allows`). Tokens never carry elevations. |
 | `Workspace::role_in` | the person's highest role through their membership and their groups (what lists show). The new `Workspace::direct_role` is their own membership only (the last-owner check, the member list). |
 | `Workspace::trusts` | **unchanged.** Rule 3 reads the project's owners, and groups are never owners. Homes don't depend on who holds a role. |
 | `maker_reaches(by, needs)` (roll secrets) | unchanged in code. It reads the maker's session grant now, and that grant now includes their group roles and their live elevations. A sync, identity, backup or bound reference that a person made while their access came through a group stops as soon as the group loses the role, or the person leaves the group. |
@@ -230,7 +230,7 @@ admin's session or the operator token, listed in permissions.md's "Classificatio
   themselves. Otherwise a project admin could see the member list of any group by assigning it, and
   could put a whole company in a project its people never chose.
 - **Standing** is a new catalogue flag on a row (`.standing()`): the evaluator decides it against
-  `Grant::standing`, so an elevation's rules never count there. The workspace's member-management
+  the session's standing grant (`Session::standing_grant`), so an elevation's rules never count there. The workspace's member-management
   rows (members, invites, homes, group roles, the elevation policy) all get it in v1.1.
 - `docs/workspace.md`'s contract and `apps/dashboard/src/lib/workspace-api.ts` change together.
 
@@ -461,17 +461,22 @@ NULL`: one indexed read, never cached. It keeps only rows on projects the person
 standing member of. For each row, it adds `roles::elevation_rules(project, role, environment)`: the
 role's product rules (no workspace rule), narrowed to the environment. Then:
 
-- `Grant.scope` holds the standing rules plus the elevations' rules. `Grant.standing` holds the
-  standing rules alone.
+- The session's `Grant.scope` holds the standing rules plus the elevations' rules. roll-access's
+  `elevation::Session.standing` holds the standing rules alone (`Session::standing_grant`).
 - When the evaluator allows a request **only** because of an elevation's rule (`standing` alone
   would refuse it), it sets `roll_auth::Approved {id: <apr_…>, by: approved_by, until: Some(until)}`.
   That is what a rule remembered for a while sets today. roll secrets' audit, timeline and reach
   then say "revealed by ada, approved by ben until 14:00" with no new code.
-- The person's tokens and MCP clients act `Within` the session, so they reach the elevation too,
-  inside their own rules. A token whose rules don't name production still doesn't reach production.
+- **Who it reaches (D19).** The person's sessions, and `roll login`'s connection (roll's own CLI,
+  OAuth client `roll-cli`), within its own rules. Their other tokens (`rlt_…`, other `rlo_…`
+  clients, an agent's) act `Within` their standing rules only: an approver approves a person
+  doing a job, not every credential that person handed out. An agent that needs more asks with
+  its own token's access request, as before. A token whose rules don't name production still
+  doesn't reach production. (`roll_auth::roles::decisions::ELEVATION_REACHES_OTHER_TOKENS`,
+  decided by roll-access through `Grants::try_within`.)
 
-**What it never does: decide for others (D16).** These read `Grant::standing` (or a `.standing()`
-catalogue row):
+**What it never does: decide for others (D16).** These read the standing rules (`Access::standing_grant`,
+`Grants::try_standing`, or a `.standing()` catalogue row):
 
 - managing members, invites, homes, group roles and the elevation policy (all workspace rules,
   which an elevation doesn't have);
@@ -482,7 +487,7 @@ catalogue row):
   `bypass`);
 - previews' `visual/accept`, `regressions/accept` and `approve` (accepting a review, letting a
   fork's pull request run with the project's data);
-- seeing and planting decoys (`Caller::sees_decoys` asks `allows_standing(Admin, whole project)`).
+- seeing and planting decoys (`Secrets::sees_decoys` asks `standing_allows(Admin, whole project)`).
 
 A person who needs those for good needs a role, which a project admin gives.
 
@@ -692,7 +697,7 @@ One per flow, in the files the repo already uses for each:
 
 These are the user's to make. The design uses option (a) of each.
 
-**Decided 2026-12-02:** D13 to D17 are option (a), as docs/secrets.md ("Time-boxed elevation for people") explains. D10 to D12 and D18 were built as (a) in phase 1.
+**Decided 2026-12-02:** D13 to D17 are option (a), as docs/secrets.md ("Time-boxed elevation for people") explains. D10 to D12 and D18 were built as (a) in phase 1. **Decided 2026-12-03:** D19 is option (a), raised by roll MCP while reviewing #1669.
 
 - **D10. Groups holding `owner`.** (a) Never: owners stay people, so an IdP can't widen what a
   project trusts; (b) yes, and trust then counts every group owner's repos.
@@ -712,6 +717,10 @@ These are the user's to make. The design uses option (a) of each.
 - **D17. The longest elevation.** (a) 8 hours by default, up to a day; (b) up to 7 days by policy.
 - **D18. SCIM groups per connection.** (a) Opt-in per connection; (b) on for every connection that
   has SCIM.
+- **D19. Which of the person's credentials an elevation reaches.** (a) Their sessions and `roll
+  login`'s connection only: an approver approves a person doing a job, not every credential that
+  person handed out (D16's "doing the work only", least privilege); an agent that needs the reach
+  gets its own `ask` approved; (b) every token of theirs, within its rules.
 
 Later, not v1.1: elevation to one folder or key (Infisical's secret paths); approval chains in
 sequence (step 1 a team lead, step 2 security); elevations posted to chat; custom roles; a project
