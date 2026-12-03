@@ -485,7 +485,7 @@ export function AllowForm({
         </p>
       )}
       {rules.some((r) => r.actions.reveal === "allow") && (
-        <p className="text-[12px] text-accent">
+        <p className="text-[12px] text-danger">
           {clientName} can read values without asking you where these rules reveal. Allow it only if you started this yourself, from roll&apos;s CLI or an app you trust.
         </p>
       )}

@@ -16,6 +16,7 @@ axum = { workspace = true, features = ["ws"] }
 bytes.workspace = true
 code-control.workspace = true
 code-preview.workspace = true
+roll-net.workspace = true
 code-sql.workspace = true
 flate2.workspace = true
 futures.workspace = true

@@ -816,6 +816,23 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   binds the ciphertext to roll secrets. Rotation works the same with `ROLL_SECRET_KEY_KMS_PREVIOUS`.
   If KMS can't decrypt it, every route answers 503 with KMS's error code (never key material), and
   health reports `"key": "kms"`.
+- **The deployment key from Google Cloud KMS.** The same with a key in Cloud KMS:
+  `ROLL_SECRET_KEY_GCP_KMS` holds the key's name and the ciphertext,
+  `projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>:<base64 ciphertext>`,
+  as `roll secrets key wrap --gcp <key name> --file key` prints it (no gcloud needed; the key is
+  read from stdin without `--file`). The additional authenticated data `roll=secrets` binds the
+  ciphertext to roll secrets, as AWS's encryption context does. rolld calls `cryptoKeys.decrypt`
+  once at startup with Google's standard credentials: the metadata server on GCE and GKE
+  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key.
+  rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
+  `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
+  `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
+  Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
+  `"key": "gcp-kms"`.
+- **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
+  and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
+  new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
+  path whatever wraps the key.
 - **Split into shares.** `roll secrets key split` and `combine` hold the deployment key as N-of-M
   shares, and rolld can start sealed and be unsealed by them, with the key never in its
   environment or on its disk (see "Splitting the deployment key" and "Starting sealed").
@@ -864,8 +881,8 @@ roll secrets key combine --out key                                 # shares on s
   two holders being away or gone. Record who holds which index, never a share, in the runbook.
 - **Recovering.** Any threshold of the holders run `combine` on one machine, each typing or pasting
   their share when asked (nothing echoes; a bad share is refused and asked for again). The key goes
-  to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or encrypted for
-  `ROLL_SECRET_KEY_KMS`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
+  to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or wrapped for
+  `ROLL_SECRET_KEY_KMS` or `ROLL_SECRET_KEY_GCP_KMS`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
   rolld starts sealed and holders give it their shares themselves (next section).
 - **Rotating.** Shares follow the key: after a rotation (see "Encryption"), split the new key and
   have holders destroy the old shares once health reports `"resealed": all` and the previous key is
@@ -893,7 +910,7 @@ roll secrets unseal                                   # each holder: their share
   `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
   split means only its shares count, and naming the key means only its shares unseal, whoever
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
-  `ROLL_SECRET_KEY_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
@@ -947,17 +964,18 @@ roll secrets unseal                                   # each holder: their share
   cluster secret, in every node's environment) would then be worth the key itself.
 - **A restart starts sealed again.** Nothing of the key or the shares outlives the process, so
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
-  holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
-  unattended choice, with the shares kept for recovery.
-- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
-  of trust today. These come next, in this order:
-  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
-    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
-    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
-    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
-    Then Vault/OpenBao Transit, for teams moving from Vault.
-  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
-    The key shares stay the recovery path whatever wraps the key.
+  holders again. Where that's too much for routine restarts, a KMS (`ROLL_SECRET_KEY_KMS`,
+  `ROLL_SECRET_KEY_GCP_KMS`) is the unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the first step built).** AWS KMS and Google
+  Cloud KMS are the outside roots of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key** (built: `crates/roll-secrets-wrap`). AWS KMS
+    is one implementation of it, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`, built) another.
+    Then Azure Key Vault (Managed HSM where the customer has it), so a deployment on any of the
+    three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
+    YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware. Then Vault/OpenBao
+    Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation (built: rolld refuses to start with
+    two). The key shares stay the recovery path whatever wraps the key.
   - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
@@ -7389,8 +7407,9 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
-**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
-docs/members-v1-1.md, with option (a) of each of its open decisions:
+**Time-boxed elevation for people (decided 2026-12-02; the API and enforcement are built, the
+dashboard and CLI next).** This is the design in docs/members-v1-1.md, with option (a) of each of
+its open decisions (docs/permissions.md, "Time-boxed elevation for people", has the routes):
 - **D13, off by default:** a project admin enables an elevation policy per project.
 - **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
   requests count them.
@@ -7861,7 +7880,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |

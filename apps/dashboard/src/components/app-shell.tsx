@@ -18,7 +18,7 @@ import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
-import { NewProjectDialog } from "./workspace/new-project";
+import { NewProjectHost } from "./workspace/new-project-open";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -130,7 +130,7 @@ export function AppShell({
           </div>
         )}
 
-        <NewProjectDialog />
+        <NewProjectHost />
         <ConfirmHost />
         <ReauthDialog />
         <GoKeys />

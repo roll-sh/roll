@@ -289,6 +289,9 @@ impl Gateway {
         if !self.sets_secrets(ext, false) {
             return Err(Error::Forbidden("enterprise-managed authorization is the operator's to turn on or off, in their own session or with their own token: it hands people's enterprise sign-ins to another app".into()));
         }
+        if up.stdio.is_some() {
+            return Err(Error::BadRequest("a stdio server runs on one credential of its project's (auth shared): it takes no enterprise sign-in, which gets each person's own token at an oauth upstream".into()));
+        }
         if up.auth != Auth::Oauth {
             return Err(Error::BadRequest("an enterprise sign-in gets a person's own token: only an upstream with \"auth\": \"oauth\" takes one".into()));
         }

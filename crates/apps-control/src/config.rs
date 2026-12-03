@@ -106,6 +106,8 @@ mod tests {
             start: Some("a".into()),
             pre_deploy: Some("a".into()),
             teardown: Some("a".into()),
+            release_after: Some("a".into()),
+            release_wait_s: Some(60),
             schedule: Some("* * * * *".into()),
             timezone: Some("UTC".into()),
             timeout_s: Some(1),

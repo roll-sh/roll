@@ -116,6 +116,8 @@ pub const ID_PREFIX: &str = "mcpu";
 /// Between an upstream's name and its tool's in the name `/v1/mcp` lists (`github__search`).
 pub const SEPARATOR: &str = "__";
 pub const UPSTREAMS_MAX: i64 = 50;
+/// A stdio server's `url`: `apps://<service>/<environment>`, never one a caller can register.
+pub const STDIO_SCHEME: &str = "apps://";
 /// Tools pinned per upstream, and the size of one definition, at most.
 pub const TOOLS_MAX: usize = 256;
 pub const DEFINITION_MAX: usize = 64 << 10;
@@ -155,6 +157,12 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // A credential that's a `roll://` reference ([`Kept::Ref`]): the reference, and who chose it.
     db.add_column("mcp_upstreams", "cred_ref", "TEXT")?;
     db.add_column("mcp_upstreams", "cred_maker", "TEXT")?;
+    // A stdio server run on roll apps ([`Upstream::stdio`]): what runs, and its service.
+    db.add_column("mcp_upstreams", "stdio", "TEXT")?;
+    // Its bridge's bearer (docs/mcp.md, "stdio servers"), sealed: the current one, and the one
+    // before it while a new deployment takes over. Never in COLUMNS: never answered.
+    db.add_column("mcp_upstreams", "bridge_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")?;
     // Enterprise-Managed Authorization ([`Ema`]): the enterprise sign-in connection people's
     // tokens come through, and the authorization server it was turned on for.
     db.add_column("mcp_upstreams", "ema_connection", "TEXT")?;
@@ -358,6 +366,12 @@ pub struct Upstream {
     /// It was registered in a project: never deployment-wide, whatever its home is now.
     #[serde(skip)]
     pub in_project: bool,
+    /// A stdio server roll runs on roll apps (docs/mcp.md, "stdio servers"): what runs (`run`,
+    /// `args`), the variable its credential is in (`env`), the hosts it may reach (`hosts`) and
+    /// the apps service it runs as (`service`). The gateway writes it ([`Access::set_upstream_stdio`]);
+    /// its `url` is then `apps://<service>/<environment>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdio: Option<Value>,
 }
 
 impl Upstream {
@@ -404,6 +418,10 @@ impl Limits {
 /// An upstream's address as an answer shows it: scheme, host and port. A path or query can hold a
 /// key (a hosted server's per-user URL), so neither leaves roll once it's registered.
 fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    // A stdio server's is where it runs on roll apps: its service, nothing secret.
+    if url.starts_with(STDIO_SCHEME) {
+        return s.serialize_str(url);
+    }
     s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
 
@@ -757,7 +775,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, ema_connection, ema_issuer";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -768,7 +786,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
     let oauth = match auth {
         Auth::Oauth => {
-            let ema = match (r.get::<_, Option<String>>(19)?, r.get::<_, Option<String>>(20)?) {
+            let ema = match (r.get::<_, Option<String>>(20)?, r.get::<_, Option<String>>(21)?) {
                 (Some(connection), Some(issuer)) => Some(Ema { connection, issuer }),
                 _ => None,
             };
@@ -792,6 +810,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         // Its home is the workspace's: [`Access::homed`] reads it.
         project: None,
         in_project: r.get::<_, i64>(17)? != 0,
+        stdio: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -1026,6 +1045,38 @@ impl Access {
             Ok(Upstream { limits, ..up })
         })?;
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// Where a stdio upstream runs (`url`, `apps://…`) and what it runs (`stdio`), by id: the
+    /// upstream with them.
+    pub fn set_upstream_stdio(&self, id: &str, url: &str, stdio: &Value) -> Result<Upstream> {
+        if !url.starts_with(STDIO_SCHEME) {
+            return Err(Error::Internal("a stdio upstream runs on roll apps".into()));
+        }
+        let up = self.store.db.write(|c| {
+            if c.execute("UPDATE mcp_upstreams SET url = ?, stdio = ? WHERE id = ?", params![url, stdio.to_string(), id])? == 0 {
+                return Err(Error::NotFound(format!("no upstream {id}")));
+            }
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row)?)
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous
+    /// until the next.
+    pub fn set_upstream_bridge(&self, id: &str, sealed: &str) -> Result<()> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET bridge_prev_sealed = bridge_sealed, bridge_sealed = ? WHERE id = ?", params![sealed, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        Ok(())
+    }
+
+    /// A stdio upstream's bridge bearers, sealed: the current one and the previous one (the
+    /// instance still running may have it until its new deployment takes over).
+    pub fn upstream_bridge(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        let got = self.store.db.read(|c| c.query_row("SELECT bridge_sealed, bridge_prev_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        got.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
     }
 
     /// Remove an upstream, its pins and every person's connection to it, by id: the people whose

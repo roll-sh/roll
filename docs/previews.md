@@ -1008,7 +1008,12 @@ against `egress_hosts` before it resolves it.
 
 **Decision (2026-11-16): enforce it on the node, with a Docker internal network per preview.**
 A preview whose project chooses `"roll"` gets its own network made with `--internal`, which has
-no route out. Its service containers join that network instead of the default bridge and
+no route out, on a /26 of previews' own range (`ROLL_PREVIEWS_NETWORKS`, by default
+`10.253.0.0/16`: 1,024 previews' networks on a node; `roll_net::subnets`, shared with Postgres'
+`10.251.0.0/16` and apps' `10.252.0.0/16`). Until 2026-12-02 each took one of Docker's default
+pools, which every network on the host shares and which hold about 30, so a node ran out of
+networks at about 30 such previews, for every product on it
+(`runtime::tests::a_previews_network_takes_a_slash_26_of_its_range`). Its service containers join that network instead of the default bridge and
 publish no port. roll's proxy reaches each one at its address on that network, and a container
 reaches roll's products at that network's gateway (`host.docker.internal` points there, not at
 `docker0`). The screenshot run already joins the service's network, so the page's own code

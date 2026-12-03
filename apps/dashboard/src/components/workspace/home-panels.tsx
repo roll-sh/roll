@@ -7,7 +7,7 @@ import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 
 /** A panel on Home: the sheet's frame, a title row, then whatever it holds. */

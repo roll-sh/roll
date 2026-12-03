@@ -403,7 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap();
         let access = roll_access::Access::with_db(db, roll_access::Config::default(), roll_access::Resolvers::default()).unwrap();
-        let settings = super::super::Settings { allow_private: false, seal: None, secrets: None, locked: true, live_for: Duration::ZERO, api_url: "https://roll.test".into(), web_url: "https://roll.test".into() };
+        let settings = super::super::Settings { allow_private: false, seal: None, secrets: None, locked: true, live_for: Duration::ZERO, api_url: "https://roll.test".into(), web_url: "https://roll.test".into(), stdio: None };
         let g = Gateway::new(access, settings).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

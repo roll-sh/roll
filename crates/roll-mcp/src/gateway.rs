@@ -53,6 +53,7 @@ mod connect;
 mod ema;
 mod health;
 mod oauth;
+pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
 pub use health::Counts;
@@ -164,6 +165,8 @@ pub struct Settings {
     pub api_url: String,
     /// The dashboard's: where a person lands after signing in to an upstream.
     pub web_url: String,
+    /// roll apps, where stdio servers run ([`stdio`]); without it, upstreams are remote alone.
+    pub stdio: Option<Arc<dyn stdio::Apps>>,
 }
 
 pub struct Gateway {
@@ -584,8 +587,8 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth" | "limits" | "project")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential, oauth, limits and project")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "stdio" | "credential" | "auth" | "oauth" | "limits" | "project")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url or stdio, auth, credential, oauth, limits and project")));
     }
     let project = match fields.get("project") {
         None | Some(Value::Null) => None,
@@ -604,12 +607,23 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
     }
     let limits = upstreams::Limits::default().with(&limits_change(fields.get("limits").unwrap_or(&Value::Null))?);
     let name = body["name"].as_str().unwrap_or_default().to_string();
-    let url = body["url"].as_str().unwrap_or_default().trim().to_string();
-    g.check_url(&url).map_err(Error::BadRequest)?;
     let auth = match fields.get("auth") {
         None | Some(Value::Null) => Auth::Shared,
         Some(a) => a.as_str().and_then(Auth::parse).ok_or_else(|| Error::BadRequest("auth is \"shared\" (one credential of the operator's) or \"oauth\" (each person's own sign-in)".into()))?,
     };
+    // A stdio server: run by roll on roll apps, in the upstream's project ([`stdio`]).
+    if let Some(s) = fields.get("stdio").filter(|s| !s.is_null()) {
+        let server = stdio::Server::parse(s)?;
+        let secret = g.stdio_checks(fields, auth, project.as_deref(), &server, &ext)?;
+        let (a, who, limits) = (g.access.clone(), by(&ext), limits);
+        let pending = stdio::pending();
+        let up = blocking(move || a.create_upstream(&name, &pending, None, None, limits, upstreams::Registration { project: project.as_deref(), by: &who })).await?;
+        let up = g.stdio_create(up, server, secret).await?;
+        tracing::info!(upstream = %up.id, name = %up.name, url = %up.url, project = up.project.as_deref().unwrap_or("-"), "a stdio MCP server was registered on roll apps");
+        return Ok((StatusCode::CREATED, Json(json!(up))).into_response());
+    }
+    let url = body["url"].as_str().unwrap_or_default().trim().to_string();
+    g.check_url(&url).map_err(Error::BadRequest)?;
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
         Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
@@ -735,26 +749,34 @@ fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
 /// `PATCH /v1/mcp/upstreams/{id} {limits?: {calls_per_minute?, per_caller_per_minute?} | null,
 /// ema?: {connection} | null}`: how many calls of its tools roll lets through a minute, across
 /// every caller and for each one (a grant, or the person on an `oauth` upstream), and whether an
-/// `oauth` upstream takes people's enterprise sign-ins (`ema.rs`: the operator's alone). A limit
+/// `oauth` upstream takes people's enterprise sign-ins (`ema.rs`: the operator's alone), and
+/// `stdio?`: what a stdio server runs (deployed again first). A limit
 /// left out stays as it is, `null` clears it, and `limits: null` clears both. Limits ask nothing
 /// of the upstream; turning `ema` on reads its authorization server.
 async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     // How much of an upstream every caller gets is the operator's to say, or its project's admins'.
     let found = g.must_manage(&id, &ext).await?;
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits?, ema?}".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "limits" | "ema")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits and its enterprise-managed authorization are what change after it's registered")));
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits?, stdio?, ema?}".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "limits" | "stdio" | "ema")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits, what a stdio server runs, and its enterprise-managed authorization are what change after it's registered")));
     }
     if fields.is_empty() {
-        return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, {limits: null} for none, or {ema: {connection} | null}".into()));
+        return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, {limits: null} for none, {stdio: …}, or {ema: {connection} | null}".into()));
     }
     let change = match fields.get("limits") {
         None => None,
         Some(Value::Null) => Some(upstreams::LimitsChange { calls_per_minute: Some(None), per_caller_per_minute: Some(None) }),
         Some(l) => Some(limits_change(l)?),
     };
+    // What a stdio server runs (a new version, its arguments, its hosts): deployed again first.
+    let server = fields.get("stdio").map(stdio::Server::parse).transpose()?;
     let mut up = found;
+    if let Some(server) = server {
+        stdio::may_deploy(&ext, up.project.as_deref().unwrap_or_default())?;
+        up = g.stdio_update(&up, server).await?;
+        tracing::info!(upstream = %up.id, name = %up.name, by = %by(&ext), "a stdio MCP server's run was changed and deployed again");
+    }
     if let Some(e) = fields.get("ema") {
         up = match g.set_ema(&up, e, &ext, &by(&ext)).await? {
             Ok(u) => u,
@@ -772,6 +794,8 @@ async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
 /// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
 async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
     let up = g.must_manage(&id, &ext).await?;
+    // A stdio server's service goes first: never left running with its credential.
+    g.stdio_remove(&up).await?;
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
     let dropped = blocking(move || {
         let dropped = a.delete_upstream(&uid)?;
@@ -1610,6 +1634,47 @@ impl Gateway {
         Ok(NewCredential { view: CredentialView { header, scheme, reference }, value: secret })
     }
 
+    /// What a new stdio upstream's body may say besides `stdio`: no URL, `shared`, in a project,
+    /// and its credential's value alone (it goes in `stdio.env`): the value, when there's one.
+    fn stdio_checks(&self, fields: &serde_json::Map<String, Value>, auth: Auth, project: Option<&str>, server: &stdio::Server, ext: &Extensions) -> Result<Option<Secret>, Error> {
+        if fields.get("url").is_some_and(|u| !u.is_null()) {
+            return Err(Error::BadRequest("a stdio server has no url: roll runs it on roll apps".into()));
+        }
+        if auth == Auth::Oauth || fields.get("oauth").is_some_and(|o| !o.is_null()) {
+            return Err(Error::BadRequest("a stdio server is one process holding one credential: it's shared, never each person's own sign-in (oauth needs a remote server)".into()));
+        }
+        if project.is_none() {
+            return Err(Error::BadRequest("a stdio server runs on roll apps, in a project: register it in one (project); the deployment's upstreams are remote".into()));
+        }
+        self.settings.stdio.as_ref().ok_or_else(|| Error::BadRequest("stdio servers run on roll apps, which isn't on this server".into()))?;
+        if let Some(p) = project {
+            stdio::may_deploy(ext, p)?;
+        }
+        let Some(c) = fields.get("credential").filter(|c| !c.is_null()) else { return Ok(None) };
+        let c = c.as_object().ok_or_else(|| Error::BadRequest("credential is an object: {value}".into()))?;
+        if let Some(k) = c.keys().find(|k| k.as_str() != "value") {
+            return Err(Error::BadRequest(format!("unknown credential field {k:?}: a stdio server's credential is a value, given to it as the variable stdio.env")));
+        }
+        let value = c.get("value").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("credential needs a value".into()))?;
+        if server.env().is_none() {
+            return Err(Error::BadRequest("a stdio server's credential goes in an environment variable: name it (stdio.env)".into()));
+        }
+        // A reference would be bound by roll apps as roll, not as whoever registers it: they set
+        // one on the service's variable themselves, where apps checks that they may read it.
+        match Reference::parse(value) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Error::BadRequest("a stdio server's credential is a value here: to read a roll secret, register it with stdio.env alone and set that variable on its roll apps service to the roll:// reference".into())),
+            Err(e) => return Err(Error::BadRequest(e.0)),
+        }
+        if !self.sets_secrets(ext, true) {
+            return Err(Error::Forbidden("an upstream's credential is the operator's to set, or a project admin's in their session: a token registers a stdio server without one".into()));
+        }
+        if value.is_empty() || value.len() > CREDENTIAL_MAX || value.chars().any(char::is_control) {
+            return Err(Error::BadRequest("a credential's value is one line of at most 4 KiB".into()));
+        }
+        Ok(Some(Secret(value.to_string())))
+    }
+
     /// An upstream by id or name, and its pinned prompts and resources.
     async fn read_items(&self, id: &str) -> Result<(Upstream, Vec<PinnedItem>), Error> {
         let (a, id) = (self.access.clone(), id.to_string());
@@ -1863,7 +1928,12 @@ impl Gateway {
 
     /// One JSON-RPC message to the upstream: its HTTP status, the session it names, and the answer
     /// to the message's id, from a JSON body or an event stream. At most `limit` bytes are read.
-    async fn post(&self, url: &str, credential: &Option<(String, reqwest::header::HeaderValue)>, headers: Vec<(String, String)>, msg: &Value, limit: usize, timeout: Duration) -> Result<Posted, Failure> {
+    async fn post(&self, up: &Upstream, credential: &Option<(String, reqwest::header::HeaderValue)>, headers: Vec<(String, String)>, msg: &Value, limit: usize, timeout: Duration) -> Result<Posted, Failure> {
+        // A stdio server is reached through roll apps, never the outbound client.
+        if up.url.starts_with(upstreams::STDIO_SCHEME) {
+            return self.stdio_post(up, headers, msg, Bounds { limit, timeout }).await;
+        }
+        let url = up.url.as_str();
         // Checked on every request, as it was when it was registered.
         self.check_url(url).map_err(Failure::Unreachable)?;
         let category = |e: &reqwest::Error| Failure::Unreachable(if e.is_timeout() { "it timed out" } else if e.is_connect() { "it couldn't be connected to (a private address is never one)" } else { "the connection failed" }.to_string());
@@ -1912,7 +1982,7 @@ impl Gateway {
         let client = json!({ "name": "roll-gateway", "title": "roll", "version": env!("CARGO_PKG_VERSION") });
         if up.protocol.as_deref() != Some(MODERN) {
             let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": client_capabilities(), "clientInfo": client } });
-            let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+            let p = self.post(up, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
             if p.status == 429 {
                 return Err(Failure::Busy(p.retry_after));
             }
@@ -1931,13 +2001,13 @@ impl Gateway {
                 let caps = p.answer.as_ref().map_or(Value::Null, |a| a["result"]["capabilities"].clone());
                 let s = Session { protocol: v.to_string(), id: p.session, caps };
                 let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-                self.post(&up.url, credential, s.headers("notifications/initialized", &Value::Null), &note, 0, HANDSHAKE_TIMEOUT).await?;
+                self.post(up, credential, s.headers("notifications/initialized", &Value::Null), &note, 0, HANDSHAKE_TIMEOUT).await?;
                 return Ok(s);
             }
         }
         let mut s = Session { protocol: MODERN.to_string(), id: None, caps: Value::Null };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
-        let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+        let p = self.post(up, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
         if p.status == 429 {
             return Err(Failure::Busy(p.retry_after));
         }
@@ -2011,7 +2081,7 @@ impl Gateway {
             if session.protocol == MODERN {
                 headers.extend(extra.iter().cloned());
             }
-            let mut p = self.post(&up.url, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
+            let mut p = self.post(up, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
             if p.status == 404 && session.id.is_some() && attempt == 0 {
                 self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
                 continue;
