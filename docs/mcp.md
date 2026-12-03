@@ -3214,7 +3214,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    gateway's phase 2 leftovers decided (a person's tokens stay in roll-access; no upstreams per
    group, since a group's role on a project reaches its upstreams). From a 2026-12-03 comparison
    (AgentCore, Cloudflare's portals, Docker's gateway, Teleport, Permit, Snyk, Okta and Entra for
-   agents, the MCP roadmap): items 1 to 4, and five that landed from it: DPoP-bound tokens (docs/permissions.md, "DPoP: tokens bound to a key"), operator hooks ([Hooks](#hooks)), the adoption of an agent's other servers ([Adopting other servers](#adopting-other-servers)), definition scans before
+   agents, the MCP roadmap): items 1 and 2, and five that landed from it: DPoP-bound tokens (docs/permissions.md, "DPoP: tokens bound to a key"), operator hooks ([Hooks](#hooks)), the adoption of an agent's other servers ([Adopting other servers](#adopting-other-servers)), definition scans before
    pinning (#1716, [Scanned before pinning](#scanned-before-pinning)) and argument constraints on
    tools ([Argument constraints](#argument-constraints)).
 5. **Egress for Postgres computes.** Decided 2026-12-02 (safest; with #1635): none. A compute
