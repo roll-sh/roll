@@ -74,6 +74,8 @@ struct Inner {
     sub_searches_left: std::sync::atomic::AtomicI64,
     /// The highlighting work the request may still do under the policy.
     highlight_left: std::sync::atomic::AtomicI64,
+    /// Why the request's highlights were dropped (past the policy's highlighting limits).
+    highlights_skipped: std::sync::OnceLock<String>,
     /// The lookups ([`ReadSecurity::authorize`]) the request's reader passed, by action and
     /// name: one check each per request (a `lookup` runtime field asks for every hit).
     authorized: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
@@ -277,6 +279,7 @@ impl ReadSecurity {
             inference_left,
             sub_searches_left,
             highlight_left,
+            highlights_skipped: Default::default(),
             authorized: Default::default(),
         })))
     }
@@ -344,6 +347,17 @@ impl ReadSecurity {
             )));
         }
         Ok(())
+    }
+
+    /// Drops the request's highlights (a browser key's past its highlighting limits): its hits
+    /// answer without them, and the answer says why ([`Self::highlights_skipped`]).
+    pub fn skip_highlights(&self, why: &str) {
+        let _ = self.0.highlights_skipped.set(why.to_string());
+    }
+
+    /// Why the request's highlights were dropped, once they were.
+    pub fn highlights_skipped(&self) -> Option<&str> {
+        self.0.highlights_skipped.get().map(String::as_str)
     }
 
     /// Takes `n` distinct texts from what the request may embed (a browser key's

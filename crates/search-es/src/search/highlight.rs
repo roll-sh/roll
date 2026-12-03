@@ -50,8 +50,8 @@ impl MatchWeights {
             return Ok(q.clone());
         }
         let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
-        let q = qctx.to_query(&parsed)?;
-        check_clauses(qctx, &q)?;
+        let q = qctx.to_query(&parsed).map_err(|e| if e.kind == "too_many_nested_clauses" && qctx.browser().is_some() { limit() } else { e })?;
+        check_clauses(qctx, &q).map_err(|_| limit())?;
         self.converted.lock().push((hq.clone(), q.clone()));
         Ok(q)
     }
@@ -412,6 +412,66 @@ pub fn highlight_hit(
     stored: Option<&[(u32, search_codec::stored::OwnedStoredValue)]>,
     weights: Option<&MatchWeights>,
 ) -> EsResult<Map> {
+    // A browser key's highlights are kept within its limits: past them the request's hits
+    // answer without highlights, and the answer says so (`highlight_skipped`), never a 400.
+    let sec = match &qctx.security {
+        super::query::Reader::Restricted(s) if qctx.browser().is_some() => Some(s),
+        _ => None,
+    };
+    if sec.is_some_and(|s| s.highlights_skipped().is_some()) {
+        return Ok(Map::new());
+    }
+    match hit_highlights(qctx, spec, query, source, doc_id, searcher, doc, stored, weights) {
+        Err(e) if e.kind == HIGHLIGHT_LIMIT => {
+            if let Some(s) = sec {
+                s.skip_highlights(HIGHLIGHTS_SKIPPED);
+            }
+            Ok(Map::new())
+        }
+        r => r,
+    }
+}
+
+/// An internal error: a browser key's highlighting past its limits (never answered).
+const HIGHLIGHT_LIMIT: &str = "roll_highlight_limit";
+
+/// What a search answers in `highlight_skipped` when it dropped its highlights.
+pub const HIGHLIGHTS_SKIPPED: &str = "too many fields; name up to 10 in highlight";
+
+fn limit() -> EsError {
+    EsError::new(400, HIGHLIGHT_LIMIT, HIGHLIGHTS_SKIPPED)
+}
+
+/// Adds `highlight_skipped` to a search's answer, and takes the highlights its first hits got
+/// out, when its highlights were dropped ([`highlight_hit`]).
+pub fn note_skipped(ctx: &crate::rest::Ctx, v: &mut Value) {
+    let Some(sec) = crate::xpack::security::dls::ReadSecurity::of(ctx) else { return };
+    let Some(why) = sec.highlights_skipped() else { return };
+    let Value::Obj(m) = v else { return };
+    if let Some(Value::Obj(hits)) = m.get_mut("hits")
+        && let Some(Value::Arr(hs)) = hits.get_mut("hits")
+    {
+        for h in hs {
+            if let Value::Obj(h) = h {
+                h.shift_remove("highlight");
+            }
+        }
+    }
+    m.insert("highlight_skipped".into(), Value::from(why));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_highlights(
+    qctx: &QueryCtx,
+    spec: &Spec,
+    query: &QueryRef,
+    source: Option<&Value>,
+    doc_id: &str,
+    searcher: &search_index::Searcher,
+    doc: Option<u32>,
+    stored: Option<&[(u32, search_codec::stored::OwnedStoredValue)]>,
+    weights: Option<&MatchWeights>,
+) -> EsResult<Map> {
     let mut out = Map::new();
     let empty = Map::new();
     let mut loaded = None;
@@ -524,9 +584,9 @@ pub fn highlight_hit(
                 // A fuzzy query highlighted on every field a pattern names grows with the square
                 // of the field count (Elasticsearch 9.5.5: 32 s at 40 string fields).
                 if cost.fuzzy > 0 && (fs.pattern.contains('*') || fs.pattern.contains('?')) {
-                    return Err(crate::xpack::security::browser::refused(format!("highlighting [{}] with a fuzzy query (a pattern of fields, typo-tolerant terms): name the fields to highlight", fs.pattern)));
+                    return Err(limit());
                 }
-                sec.spend_highlight(crate::xpack::security::browser::WALK_WEIGHT.saturating_mul(cost.leaves))?;
+                sec.spend_highlight(crate::xpack::security::browser::WALK_WEIGHT.saturating_mul(cost.leaves)).map_err(|_| limit())?;
             }
             let q = match doc.and_then(|d| searcher.segment_of(d)) {
                 Some((seg, local)) if o.weight_matches && o.kind == search_index::highlight::HighlighterType::Unified => {
@@ -588,7 +648,7 @@ pub fn highlight_hit(
                 // each token against the exact terms (one lookup) and each multi-term query.
                 let bytes: i64 = values.iter().map(|v| v.len() as i64).sum();
                 let per_byte = 1 + crate::xpack::security::browser::MULTI_TERM_WEIGHT.saturating_mul(cost.multi);
-                sec.spend_highlight(bytes.saturating_mul(per_byte))?;
+                sec.spend_highlight(bytes.saturating_mul(per_byte)).map_err(|_| limit())?;
             }
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             let analyzer = f.analyzer.clone().or_else(|| qctx.table.analysis.analyzer("keyword"));

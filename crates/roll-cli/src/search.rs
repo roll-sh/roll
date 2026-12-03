@@ -1216,7 +1216,11 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                         return Ok(());
                     }
                     let app = s(&v["application"]);
-                    println!("index        {index} (preset {preset}: push any JSON, no mapping)\napplication  {app}\n");
+                    println!("index        {index} (preset {preset}: push any JSON, no mapping)\napplication  {app}");
+                    if let Some(u) = v["upgraded"].as_str() {
+                        println!("upgraded     {u}");
+                    }
+                    println!();
                     println!("push         roll search index bulk {cluster} {index} @{index}.ndjson --refresh");
                     println!("search       roll search request {cluster} POST /_application/search_application/{app}/_search '{{\"params\":{{\"q\":\"…\"}}}}'");
                     println!("browser key  roll search browser-keys create {cluster} {index}-page --application {app}");

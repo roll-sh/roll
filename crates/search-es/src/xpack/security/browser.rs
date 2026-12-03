@@ -46,10 +46,12 @@
 //!   against `max_highlight_work` per request ([`super::dls::ReadSecurity::spend_highlight`]):
 //!   [`WALK_WEIGHT`] per leaf of the query it matches (with `require_field_match`, the field's own
 //!   clauses), charged before the walk, then the bytes analyzed × (1 + [`MULTI_TERM_WEIGHT`] ×
-//!   its multi-term queries: prefixes, fuzzy words), before the analysis. Past it, a 400. A
-//!   fuzzy query highlighted on a pattern of fields (`"*"`) is refused outright: it grows with the
-//!   square of the field count. Its queries and highlight queries hold at most
-//!   [`crate::search::highlight::BROWSER_MAX_CLAUSES`] leaves.
+//!   its multi-term queries: prefixes, fuzzy words), before the analysis. A fuzzy query
+//!   highlighted on a pattern of fields (`"*"`) is past it at once: it grows with the square of
+//!   the field count. Past these, or past the clause cap in a highlight query, the request's hits
+//!   answer without highlights and the answer says `highlight_skipped`
+//!   ([`crate::search::highlight::highlight_hit`]), never a 400. Its queries hold at most
+//!   [`crate::search::highlight::BROWSER_MAX_CLAUSES`] leaves (a 400 past them).
 //! - **Items**: an `_msearch`'s searches and an `_mget`'s documents, as the engine parsed them,
 //!   are charged to the key's rate limits before they run ([`charge_items`]); more than
 //!   `max_items` is a 429.

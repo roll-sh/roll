@@ -4309,6 +4309,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
         let mut out = crate::json::raw::with_enabled(raw, || run(ctx, req.clone()))?;
         analytics_record(ctx, watch, &req, &out);
         let mut v = render_take(&mut out, &req);
+        highlight::note_skipped(ctx, &mut v);
         if let Some(p) = out.partial_aggs.take() {
             crate::remote::links::attach_partial(&mut v, &p)?;
         }
@@ -4330,6 +4331,7 @@ pub async fn search(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let out = run(ctx, req.clone())?;
     analytics_record(ctx, watch, &req, &out);
     let mut v = render(&out, &req);
+    highlight::note_skipped(ctx, &mut v);
     crate::opensearch::add_reduce_phases(ctx, &out, &req, &mut v)?;
     pipeline.transform_response(&mut v, &mut rc)?;
     crate::opensearch::add_search_extras(&out, &req, phase_took, &mut v);

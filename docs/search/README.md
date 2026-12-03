@@ -306,21 +306,27 @@ new-index editor's **Start from: app search**, or `POST …/indices/{index}/pres
 `{"preset": "app"}` (MCP `search_create_app_index`) makes the index and the search application
 `<index>-search` over it:
 - *the index*: dynamic templates (a string is `text` with `keyword` and `search_as_you_type`
-  (`prefix`) subfields; every number a `double`, so a price first sent as `10` keeps later
+  (`prefix`) subfields, and is copied into the catch-all `_app.text`, with a `prefix` subfield of
+  its own, which `q` searches; every number a `double`, so a price first sent as `10` keeps later
   decimals; a number, boolean or date gets a `keyword` subfield too), and
   `index.mapping.total_fields.ignore_dynamic_beyond_limit`, so fields past the 1,000-field limit
   (about 330 string fields) stay unmapped in `_source` instead of failing the document;
 - *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
-  checked by its dictionary (an unknown param, a wrong type, more than 20 `facets` or 10
-  `highlight` fields, a `highlight` field with `*` or `?`, an empty `filters`: a 400
+  checked by its dictionary. `q` reads only the catch-all field, so a search's clauses and cost
+  follow its words, never the record's width (150 string fields answer as 5 do). Its dictionary
+  refuses an unknown param, a wrong type, more than 20 `facets` or 10
+  `highlight` fields, a `highlight` field with `*` or `?`, an empty `filters` (a 400
   `validation_exception`; `["*"]` would highlight every field with the fuzzy query, 32 s at 40
   string fields on Elasticsearch 9.5.5). Every word is
   typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix (`bool_prefix` on
-  the `prefix` subfields); no `q` matches every document; `filters` is one query; facets are
+  the catch-all's `prefix` subfield); no `q` matches every document; `filters` is one query; facets are
   `terms` aggregations on `<field>.keyword` named after the field. Highlights mark the fields
   `highlight` names, typos included; without it, every field the words match exactly or the last
   word prefixes (a fuzzy query highlighted over every field took 14 s at 40 string fields on
-  Elasticsearch 9.5.5 and ran it out of heap at 150; this takes 0.3 s at 40). Lists render by
+  Elasticsearch 9.5.5 and ran it out of heap at 150; this takes 0.3 s at 40). A browser key's
+  highlights stay within its limits (below): past them, the hits answer without highlights and
+  the answer says `"highlight_skipped": "too many fields; name up to 10 in highlight"`, never a
+  400. Lists render by
   position (Mustache can't tell a list's last item), and the sort as `{{#sort.size}}`, so a field
   named `sort` sorts.
 
@@ -330,7 +336,9 @@ search, under the key's highlight budget (below). It reads what the application'
 now: only the cluster's admins can change the application, and a repointed application takes its
 keys along (revoke them first). Both objects are Elasticsearch's own, so a stock client calls them
 and the owner can edit them. Making the preset again answers the same, and finishes one that
-stopped between the index and the application; an index the preset didn't make (no
+stopped between the index and the application, and brings an index made before the catch-all
+field up to date (`upgraded`: its documents need an `_update_by_query` to be searched); an index
+the preset didn't make (no
 `_meta.roll_preset`), an `<index>-search` name an index or alias has, or an application of that
 name over other indices is a 409, and OpenSearch-flavor clusters a 400 (no search applications);
 the index is deleted again if this run made it and the application can't be put. `roll-access`
@@ -338,8 +346,8 @@ classes the route as a write of the index (docs/permissions.md says why that's e
 `search-es/tests/fixtures/xpack/app_preset.json` holds what Elasticsearch 9.5.5 answers for the
 preset's index and searches, its refusals included (`app_preset.rs`'s unit test checks the fixture
 is the preset); `crates/search-control/tests/control.rs`
-`an_app_preset_index_searches_pushed_json_from_the_browser` (40 string fields too, and a
-hand-written fuzzy highlight refused by the budget) and roll-cli's
+`an_app_preset_index_searches_pushed_json_from_the_browser` (150 string fields too, and a
+hand-written fuzzy highlight past the key's limits) and roll-cli's
 `an_app_preset_index_is_searchable_from_a_browser_key` cover the flow.
 
 **Search from the browser** (Algolia's search-only and secured API keys, Typesense's scoped keys,
@@ -610,9 +618,11 @@ applications). A web page calls a cluster directly, with no backend of its own i
     `limits.max_highlight_work` (10,000,000) per request: 64 per clause of the query it is
     matched with (with `require_field_match`, only the field's own clauses, cut down once per
     page), charged before the match, then its bytes × (1 + 8 × its prefix and fuzzy terms),
-    charged before the analysis; past it, a 400 that says so. A 20 KB article searched with five
+    charged before the analysis. Past it, or past the clause cap in a highlight query, the
+    request's hits answer without highlights, and the answer has `highlight_skipped` saying why
+    (highlights already made are taken out, so a page is all or nothing). A 20 KB article searched with five
     words costs about 200,000 a hit. A fuzzy query highlighted on a pattern of fields (`"*"`) is
-    refused outright: it costs the square of the field count (40 string fields: 14–32 s a search
+    skipped the same way: it costs the square of the field count (40 string fields: 14–32 s a search
     on Elasticsearch 9.5.5, which runs out of heap at 150). A browser key's query and highlight
     query hold at most 1,024 clauses (`too_many_nested_clauses`), Elasticsearch's
     `max_clause_count` at its smallest.

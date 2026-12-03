@@ -46,22 +46,35 @@ pub fn application_name(index: &str) -> String {
     format!("{index}-search")
 }
 
-/// `PUT /<index>`'s body: the dynamic templates, and new fields past the limit left unmapped.
+/// The catch-all field every string is copied into: the default search reads only it, so its
+/// clauses and cost follow the words, whatever the record's width.
+pub const CATCH_ALL: &str = "_app.text";
+
+/// `PUT /<index>`'s body: the mappings ([`mappings`]), and new fields past the limit left
+/// unmapped.
 pub fn index_body() -> Value {
-    let keyword = json!({ "keyword": { "type": "keyword", "ignore_above": 256 } });
-    let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "fields": { "keyword": { "type": "keyword" } } } });
     json!({
         "settings": { "index.mapping.total_fields.ignore_dynamic_beyond_limit": true },
-        "mappings": {
-            "_meta": { "roll_preset": "app" },
-            "dynamic_templates": [
-                { "strings": { "match_mapping_type": "string", "mapping": { "type": "text", "fields": { "keyword": keyword["keyword"], "prefix": { "type": "search_as_you_type" } } } } },
-                { "longs": typed("long", "double") },
-                { "doubles": typed("double", "double") },
-                { "booleans": typed("boolean", "boolean") },
-                { "dates": typed("date", "date") },
-            ]
-        }
+        "mappings": mappings(),
+    })
+}
+
+/// The preset's mappings: the catch-all ([`CATCH_ALL`], with a `prefix` subfield) and the
+/// dynamic templates; `PUT /<index>/_mapping` takes them as they are.
+pub fn mappings() -> Value {
+    let keyword = json!({ "keyword": { "type": "keyword", "ignore_above": 256 } });
+    let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "fields": { "keyword": { "type": "keyword" } } } });
+    let prefix = json!({ "prefix": { "type": "search_as_you_type" } });
+    json!({
+        "_meta": { "roll_preset": "app" },
+        "dynamic_templates": [
+            { "strings": { "match_mapping_type": "string", "mapping": { "type": "text", "copy_to": CATCH_ALL, "fields": { "keyword": keyword["keyword"], "prefix": prefix["prefix"] } } } },
+            { "longs": typed("long", "double") },
+            { "doubles": typed("double", "double") },
+            { "booleans": typed("boolean", "boolean") },
+            { "dates": typed("date", "date") },
+        ],
+        "properties": { "_app": { "properties": { "text": { "type": "text", "fields": prefix } } } },
     })
 }
 
@@ -74,8 +87,9 @@ fn by_position(list: &str, n: usize, item: &str) -> String {
 /// The template's source: a Mustache string (its lists and optional parts aren't JSON until
 /// rendered).
 pub fn template_source() -> String {
-    let words = json!({ "multi_match": { "query": "{{q}}", "fuzziness": "AUTO:4,8", "prefix_length": 1, "lenient": true } });
-    let prefix = json!({ "multi_match": { "query": "{{q}}", "type": "bool_prefix", "fields": ["*.prefix", "*.prefix._2gram", "*.prefix._3gram"] } });
+    // The catch-all only: a fuzzy word and a prefix per word, however many fields records have.
+    let words = json!({ "match": { CATCH_ALL: { "query": "{{q}}", "fuzziness": "AUTO:4,8", "prefix_length": 1 } } });
+    let prefix = json!({ "multi_match": { "query": "{{q}}", "type": "bool_prefix", "fields": [format!("{CATCH_ALL}.prefix"), format!("{CATCH_ALL}.prefix._2gram"), format!("{CATCH_ALL}.prefix._3gram")] } });
     let facets = by_position("facets", MAX_FACETS, &format!("\"{{{{.}}}}\":{}", json!({ "terms": { "field": "{{.}}.keyword", "size": FACET_SIZE } })));
     // Named fields: marked by the words (typos too) and the last word as a prefix, on those
     // fields only (a match in a field's `prefix` subfield marks the field itself).
@@ -161,12 +175,23 @@ impl Control {
         let seg = urlencoding::encode(index).into_owned();
         let app_path = format!("/_application/search_application/{}", urlencoding::encode(&app));
         let (status, _, mapping) = self.es(id, "GET", &format!("/{seg}/_mapping"), Some(index), None, bytes::Bytes::new()).await?;
+        // An index the preset made before the catch-all field: its mappings and application are
+        // brought up to date, and documents indexed before need a reindex to be searched.
+        let mut upgraded = false;
         let made_here = match status {
             200 => {
                 let v: Value = serde_json::from_slice(&mapping).unwrap_or(Value::Null);
-                let ours = v.as_object().and_then(|m| m.values().next()).is_some_and(|m| m["mappings"]["_meta"]["roll_preset"] == preset);
-                if !ours {
+                let m = v.as_object().and_then(|m| m.values().next()).map(|m| m["mappings"].clone()).unwrap_or(Value::Null);
+                if m["_meta"]["roll_preset"] != preset {
                     return Err(ControlError::Conflict(format!("index [{index}] exists already and wasn't made with the {preset} preset: pick another name, or delete it first")));
+                }
+                if m["properties"]["_app"].is_null() {
+                    let body = bytes::Bytes::from(serde_json::to_vec(&mappings()).unwrap_or_default());
+                    let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}/_mapping"), Some(index), Some("application/json"), body).await?;
+                    if status != 200 {
+                        return Err(refused(status, &answer));
+                    }
+                    upgraded = true;
                 }
                 false
             }
@@ -187,6 +212,13 @@ impl Control {
                 let v: Value = serde_json::from_slice(&existing.body).unwrap_or(Value::Null);
                 if v["indices"] != json!([index]) {
                     return Err(ControlError::Conflict(format!("search application [{app}] exists already over other indices: delete it, or pick another index name")));
+                }
+                if upgraded {
+                    let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
+                    let resp = self.call(&c, EsRequest::json("PUT", &app_path, put)).await;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(refused(resp.status, &resp.body));
+                    }
                 }
             }
             404 => {
@@ -211,12 +243,16 @@ impl Control {
             }
             s => return Err(refused(s, &existing.body)),
         }
-        Ok(json!({
+        let mut out = json!({
             "preset": preset,
             "index": index,
             "application": app,
             "search": format!("POST /_application/search_application/{app}/_search"),
-        }))
+        });
+        if upgraded {
+            out["upgraded"] = json!(format!("index [{index}] now copies every string into {CATCH_ALL}, which search reads: documents indexed before need a reindex to be found by it (POST /{index}/_update_by_query?conflicts=proceed)"));
+        }
+        Ok(out)
     }
 
     /// Refuses an application name an index or alias already has: putting the application would

@@ -32,10 +32,14 @@ This makes two things:
 
 - the index `products`, whose dynamic templates map each new field as it arrives: a string is
   `text` with a `keyword` subfield (facets, filters, sorting) and a `search_as_you_type` subfield,
-  `prefix` (prefix matching); every number is a `double` (a price first sent as `10` keeps the
-  decimals that come later), and a number, boolean or date gets a `keyword` subfield too, so it
-  facets the same way;
+  `prefix`, and is also copied into one catch-all field, `_app.text`, which is what `q` searches;
+  every number is a `double` (a price first sent as `10` keeps the decimals that come later),
+  and a number, boolean or date gets a `keyword` subfield too, so it facets the same way;
 - the search application `products-search` over it: the one call a page makes.
+
+An index made with the preset before the catch-all field (December 2026's first days) is brought
+up to date when you run the same command again. Its documents need a reindex to be found by `q`:
+`roll search request store POST '/products/_update_by_query?conflicts=proceed'`.
 
 ## 2. Push JSON
 
@@ -76,7 +80,7 @@ is a prefix.
 | `q` | string | `""` | The user's words. Every word may have typos (one from 4 letters, two from 8; the first letter must match); the last word is also a prefix. Empty: every document, for browsing by facets. |
 | `filters` | object | none | One Elasticsearch query every hit must match, e.g. `{"term": {"brand.keyword": "Acme"}}`, `{"range": {"price": {"lt": 100}}}`, or a `bool` of several. Use `<field>.keyword` for exact string values. Leave it out when nothing is chosen: `{}` is a 400. |
 | `facets` | array of field names | none | Up to 20 fields to count values of (each a `terms` aggregation on `<field>.keyword`, 20 values). |
-| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included (names, no `*` or `?` patterns). Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents). |
+| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included (names, no `*` or `?` patterns). Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents); on records too wide for that, the hits come back without highlights and the answer says `"highlight_skipped": "too many fields; name up to 10 in highlight"`. |
 | `sort` | array | relevance | Elasticsearch sorts, e.g. `[{"price": "asc"}]`; strings sort on `<field>.keyword`. |
 | `from`, `size` | integers | 0, 10 | Paging. |
 
@@ -158,15 +162,13 @@ budget): the README's ["Search from the browser"](../README.md).
   in `_source` and returned with the hit, but aren't searchable, facetable or sortable.
 - **One type per field.** A field's first value decides its type: after `"price": 10`,
   `"price": "n/a"` fails that document (a 400 in the bulk answer). Send ids and codes as strings.
-- **Wide records and long queries.** A browser key's search holds at most 1,024 clauses: about
-  3 to 4 per string field and word with typo tolerance and prefixes, so a two-word search spans
-  some 140 string fields and a five-word one some 60 (Elasticsearch's own limit is about the
-  same at a 1 GB heap). Past it, the search is a 400 `too_many_nested_clauses`. For wider
-  records, search fewer fields: copy the ones people search into one field with `copy_to`, or
-  edit the application's template to name them.
-- **Highlighting** a browser key's search is bounded (the key's `max_highlight_work`): a search
-  that would highlight too much is a 400 that says so. Name fewer fields in `highlight`, or ask
-  for fewer hits.
+- **Width doesn't limit search.** `q` searches the one catch-all field, so a search costs about the
+  same at 5 fields or 300. Only default highlighting (no `highlight` param) depends on width: a
+  browser key's highlights are kept within its limits (1,024 query clauses and its
+  `max_highlight_work`), and past them the hits come back without highlights, with
+  `"highlight_skipped"` saying so. Naming up to 10 fields in `highlight` works at any width.
+- **Long queries.** A browser key's query holds at most 1,024 clauses: a few per word, so only a
+  pasted page of text reaches it (a 400 `too_many_nested_clauses`).
 
 ## Change it later
 

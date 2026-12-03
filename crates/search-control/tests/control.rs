@@ -1951,9 +1951,10 @@ async fn browsers_search_with_browser_keys() {
 /// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write,
 /// and a list past its cap is refused as Elasticsearch refuses it. Making it again is a no-op and
 /// finishes a half-made one; an index made otherwise is a 409, and an OpenSearch-flavor cluster
-/// has no preset. On 40 string fields the preset's searches answer, a wildcard `highlight` is
-/// refused, and so are an owner's templates that highlight a pattern of fields with a fuzzy query
-/// or past the key's highlight budget; ten 20 KB articles highlight within it.
+/// has no preset; one made before the catch-all field is brought up to date. On 150 string fields
+/// the preset's searches answer, a wildcard `highlight` is refused, and an owner's template that
+/// highlights past the key's limits answers without highlights (`highlight_skipped`); ten 20 KB
+/// articles highlight within them.
 #[tokio::test]
 async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let e = env().await;
@@ -1997,6 +1998,13 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     assert_eq!(console("DELETE", "/_application/search_application/products-search", Value::Null).await["status"], 200);
     assert_eq!(e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await, made);
     assert_eq!(console("GET", "/_application/search_application/products-search", Value::Null).await["status"], 200);
+    // An index the preset made before the catch-all field is brought up to date, and says its
+    // documents need a reindex.
+    assert_eq!(console("PUT", "/older", json!({"mappings": {"_meta": {"roll_preset": "app"}}})).await["status"], 200);
+    let up = e.post(&format!("{path}/indices/older/preset"), json!({"preset": "app"})).await;
+    assert!(up["upgraded"].as_str().unwrap().contains("_update_by_query"), "{up}");
+    let m = body(&console("GET", "/older/_mapping", Value::Null).await);
+    assert_eq!(m["older"]["mappings"]["properties"]["_app"]["properties"]["text"]["type"], "text", "{m}");
     assert_eq!(console("PUT", "/plain", json!({})).await["status"], 200);
     let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/indices/plain/preset"), Some(json!({"preset": "app"}))).await;
     assert_eq!(s, 409, "an index the preset didn't make: {v}");
@@ -2004,11 +2012,12 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let (s, v) = e.call(reqwest::Method::POST, &format!("/v1/search/clusters/{}/indices/p/preset", os["id"].as_str().unwrap()), Some(json!({"preset": "app"}))).await;
     assert_eq!(s, 400, "{v}");
 
-    // 40 string fields, 10 documents.
+    // 150 string fields, 10 documents: the default search reads the catch-all field, so the
+    // record's width never makes it a 400.
     e.post(&format!("{path}/indices/wide/preset"), json!({"preset": "app"})).await;
     let words = ["laptop", "sleeve", "keyboard", "desk", "bag", "cable", "charger", "mouse", "screen", "stand"];
     let wide: String = (0..10)
-        .map(|d| format!("{}\n{}\n", json!({"index": {"_id": d.to_string()}}), Value::Object((0..40).map(|i| (format!("f{i}"), json!(format!("{} {} item {i}", words[(d + i) % 10], words[(d * 3 + i) % 10])))).collect())))
+        .map(|d| format!("{}\n{}\n", json!({"index": {"_id": d.to_string()}}), Value::Object((0..150).map(|i| (format!("f{i}"), json!(format!("{} {} item {i}", words[(d + i) % 10], words[(d * 3 + i) % 10])))).collect())))
         .collect();
     let r = e.http.post(format!("{}{path}/indices/wide/bulk?refresh=true", e.api)).header("content-type", "application/x-ndjson").body(wide).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
@@ -2023,17 +2032,18 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let r = run("wide-search", json!({"q": "laptp bag", "highlight": ["*"]})).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
     assert!(r.text().await.unwrap().contains("$.highlight[0]: does not match the regex pattern"));
-    // An owner's own template: a pattern with a fuzzy query is refused, and a fuzzy query that
-    // marks every term in 40 named fields runs out of the key's highlight budget.
+    // An owner's own template that highlights a pattern of fields, or 40 named ones, with a fuzzy
+    // query over every field: past the key's limits, the hits answer without highlights.
     let template = |fields: Value| json!({"indices": ["wide"], "template": {"script": {"source": {
-        "query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}},
+        "query": {"match_all": {}},
         "highlight": {"require_field_match": false, "fields": fields, "highlight_query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}}}}}}});
     let named = Value::Object((0..40).map(|i| (format!("f{i}"), json!({}))).collect());
-    for (fields, refusal) in [(json!({"*": {}}), "with a fuzzy query"), (named, "max_highlight_work")] {
+    for fields in [json!({"*": {}}), named] {
         assert_eq!(console("PUT", "/_application/search_application/wide-search", template(fields)).await["status"], 200);
-        let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
-        assert_eq!(r.status().as_u16(), 400);
-        assert!(r.text().await.unwrap().contains(refusal), "{refusal}");
+        let v: Value = run("wide-search", json!({"q": "laptp bag"})).await.unwrap().json().await.unwrap();
+        assert_eq!(v["hits"]["hits"].as_array().unwrap().len(), 10, "{v}");
+        assert_eq!(v["highlight_skipped"], "too many fields; name up to 10 in highlight", "{v}");
+        assert!(v["hits"]["hits"].as_array().unwrap().iter().all(|h| h.get("highlight").is_none()), "{v}");
     }
 
     // Long text: ten 20 KB articles, five words, highlighted within the default budget.
