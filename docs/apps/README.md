@@ -757,8 +757,9 @@ whole. The environment's log
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
   its project as its leader, so a worker never goes live on new code before web's migration ran.
-  When one landing or Git push deploys both, the follower's deploy (a push's, made for the same
-  commit in the same environment as one of the leader's) builds as before, then waits at `ready`
+  When one landing or Git push deploys both, the follower's deploy (a push's) waits for the
+  leader's newest deployment of that commit in the same environment, whatever made it (the push,
+  or a manual or API deploy of the same commit the landing matched). It builds as before, then waits at `ready`
   (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
   deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
   live; only then does it switch, through the same compare-and-swap, with the image it built (no

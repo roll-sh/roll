@@ -3525,12 +3525,17 @@ impl Store {
         Ok(self.db.query(&sql, args, deploy_row)?)
     }
 
-    /// The newest deployment a push made of `revision` in a service's environment: a leader's
-    /// for a follower's deploy of the same push (`run.release_after`).
-    pub fn push_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
+    /// The newest deployment of `revision` in a service's environment that puts it live: a
+    /// leader's for a follower's deploy of the same push (`run.release_after`), whatever made it
+    /// (a landing that matched a manual or API deploy of that revision makes none of its own).
+    pub fn leader_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
         Ok(self
             .db
-            .query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND cause = 'push' ORDER BY created_at DESC, id DESC LIMIT 1"), [service, env, revision], deploy_row)
+            .query_row(
+                &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                [service, env, revision],
+                deploy_row,
+            )
             .optional()?)
     }
 
