@@ -78,7 +78,7 @@ func (p *rollProvider) Resources(context.Context) []func() resource.Resource {
 }
 
 func (p *rollProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{newValuesDataSource, newAppServiceDataSource, newSearchClusterDataSource, newAccessCheckDataSource}
+	return []func() datasource.DataSource{newValuesDataSource, newAppServiceDataSource, newSearchClusterDataSource, newAccessCheckDataSource, newAccessSimulationDataSource}
 }
 
 // EphemeralResources are read for one run and never written to the plan or the state.
