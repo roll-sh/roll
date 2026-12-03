@@ -153,7 +153,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/output?path=` | | as `…/source`, for a static build's files as it serves them (read from its site's index); 404 for anything but a static build, or once it's pruned | read |
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment` with `pinned_at`: never pruned (its image and build log stay, so its rollback stays instant), nor counted toward the kept ones; 409 once pruned; audited | write |
 | `DELETE /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment`: pruned again as the kept ones are; audited | write |
-| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback` | `{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, or while it's live or on its way there already); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited | 202 `Deployment` (a view's `url` is its own) | deploy*; admin with `X-Roll-Override: 1` |
+| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback` | `{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited | 202 `Deployment` (a view's `url` is its own) | deploy*; admin with `X-Roll-Override: 1` |
 | `POST /v1/apps/services/{id}/environments/{env}/rollback` | `{ keep_variables?, from?: string /* the deployment the caller saw live */ }` | 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it) | deploy* |
 | `GET /v1/apps/services/{id}/environments/{env}/push` | | `PushState[]`: the environment's `run.push` rules as they stand, read on the service's owner: each group's `lag` (records past its committed offset, on the partitions it has committed on: Kafka's rule, so 0 before its first delivery), `delivered`, `dead_lettered`, `last_delivered_at`, `failing_since` and `last_error` since that node began delivering, and `off` (why nothing is delivered) | read |
 | `POST /v1/apps/services/{id}/environments/{env}/config/rotate` | | `Environment`: its runtime config gets a new read token (a leaked `ROLL_CONFIG_URL`); the old address reads until a deployment made after the rotation is live (of the service, or of its site's functions service), so a redeploy finishes it; audited as `audit.config.rotated`. 404 when it has no runtime config; 409 while the last rotation's old address still reads (redeploy first) | write |
@@ -165,7 +165,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/volume/backups` | | `Backup[]`, newest first (7 kept) | read |
 | `POST /v1/apps/services/{id}/environments/{env}/volume/backups` | | 201 `Backup` (now) | write |
 | `POST /v1/apps/services/{id}/environments/{env}/volume/backups/{bid}/restore` | `{ from?: string }` (another environment of the service, whose backup `bid` is: seeding staging from production; 404 for one it doesn't have) | `Backup` (the volume as it was; what's there now backed up first under this environment's name; the environment asleep meanwhile) | delete (it replaces the volume's files); with `from`, reveal on that environment too |
-| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/cancel` | | `Deployment` | deploy* |
+| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/cancel` | | `Deployment`: a queued or running deploy, or one waiting at `ready` for its leader's release (`release.state: "waiting"`), canceled; 409 otherwise | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollout` | `{action: "advance" \| "all" \| "abort", share?: number /* the step the caller saw it held at */ }` | 202 `{deployment}`; 409 when it isn't waiting, and with `share` when it's held at another step by now | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/restart` | | 202 `Environment` | deploy* |
 | `POST /v1/apps/services/{id}/environments/{env}/cache/purge` | `{ paths?, tags? }` (1–100 absolute paths, any query, a trailing `*` a prefix; 1–100 tags its answers carried, any case; neither: everything) | `{ purged }`: how many kept answers went (on-demand revalidation, "Public traffic"); a Next app's shared cache too (everything emptied, or those tags and the paths' own expired) | deploy* |
@@ -383,6 +383,14 @@ type Run = {
   pre_deploy?: string;      // once per deploy, in a container of the new image with its variables and
                             // the project network (no volume), before the switch: a migration. A
                             // non-zero exit fails the deploy; the old one keeps serving
+  release_after?: string;   // another service of the project (its name) this one goes live after: a push's deploy made
+                            // for the same commit and environment as one of the leader's waits at `ready`
+                            // (`release.state: "waiting"`) until the leader's has passed its pre-deploy and gone live,
+                            // then switches; one whose leader fails, is canceled or replaced, or isn't live within
+                            // `release_wait_s`, fails as `held_by_release`. A pre-deploy command the same as the
+                            // leader's runs only there. No deploy of the leader for that push (a deploy of its own, a
+                            // rollback): it goes live as now. 400: itself, a name the project hasn't, or a cycle
+  release_wait_s?: number;  // how long such a deploy waits, 60–21600 (unset: 1800)
   schedule?: string;        // cron: five fields, in `timezone` (UTC when unset)
   timezone?: string;        // cron: an IANA zone (Europe/Budapest), its daylight saving kept; 400 for an unknown one
   timeout_s?: number;       // cron: a run's limit (default 3600); web: a request's time to its answer's head, 1–3600, then a 504 (unset: 300, Cloud Run's default; upgrades and streams that began are the app's)
@@ -575,7 +583,18 @@ type EnvironmentPut = {
    *  repo, whose pages register no service worker (`Service-Worker: script` is a 403). Left out,
    *  each keeps what it was; `key_sha256: null` removes the key. Anyone but the operator gets a 403
    *  for `access: null` while either is set. */
-  access?: { token?: string; signed_in?: boolean; password?: string /* 8–200: visitors type it on roll's page (its argon2id hash only kept; a session cookie for 7 days, ended by a new password, never by the same one put again; 10 tries a client every 10 minutes) */; sso?: { provider: "github" | "google" | "sso" /* sso: the roll SSO connection that answers for the visitor's email domain (Okta, Entra ID) */; allow: string[] /* 1–100: "@acme.com" (a domain's people), "ada@acme.com" (one person), "org:acme" (a GitHub organisation's members; github only), "group:engineering@acme.com" (a group in acme.com's provider's ID token, for acme.com's people; sso only); kept in lower case */ } /* people the provider vouches for, roll's or not (409 on a node without roll's accounts) */; callers?: string[] /* other services of the project, by name or id (`/env` for one environment), let in with roll's OIDC token for audience `roll-apps:<service id>/<env>` as `x-roll-caller`; alone, a gate only they pass; at most 20 */; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; webhooks?: { path: string /* absolute, exact; no query, %, . or .. */; token_sha256: string }[] /* a preview (ephemeral) environment's only, at most 20 (roll previews' webhook URLs): a request to `path` with `?roll_hook=<token>` goes in, any method, no cookie, `roll_hook` taken out of the query the app sees; listed back as `webhook_paths` only */ } | null;
+  /** `bypass_issuers`: roll previews' too, on its `pv-` environments (400 on any other; 403 unless
+   *  the operator sends them): its project's `bypass_issuers`, each `subject` resolved for this
+   *  preview. A request with `X-Roll-Preview-Oidc: <CI's OIDC token>` that one of them takes goes
+   *  in as one with the bypass secret does (no cookie or redirect, the header never reaching the
+   *  app; `POST /__roll/snapshot` takes it too), never on an `untrusted` preview. The token is
+   *  checked by `roll-oidc` at every request: the signature against the issuer's keys (fetched
+   *  only from an issuer a rule names, through rolld's guarded client, and cached), `iss`
+   *  exactly, `aud`, `exp`, `nbf`, then `sub` against `subject` (`*` any run) and every claim
+   *  rule. A shared issuer's subject names one tenant (roll-oidc's rule: `repo:*` for GitHub's is
+   *  a 400). Without the node's fetcher no token opens anything. Left out, they keep what they
+   *  were; `null` or `[]` removes them; listed back as `bypass_issuers`. */
+  access?: { token?: string; signed_in?: boolean; password?: string /* 8–200: visitors type it on roll's page (its argon2id hash only kept; a session cookie for 7 days, ended by a new password, never by the same one put again; 10 tries a client every 10 minutes) */; sso?: { provider: "github" | "google" | "sso" /* sso: the roll SSO connection that answers for the visitor's email domain (Okta, Entra ID) */; allow: string[] /* 1–100: "@acme.com" (a domain's people), "ada@acme.com" (one person), "org:acme" (a GitHub organisation's members; github only), "group:engineering@acme.com" (a group in acme.com's provider's ID token, for acme.com's people; sso only); kept in lower case */ } /* people the provider vouches for, roll's or not (409 on a node without roll's accounts) */; callers?: string[] /* other services of the project, by name or id (`/env` for one environment), let in with roll's OIDC token for audience `roll-apps:<service id>/<env>` as `x-roll-caller`; alone, a gate only they pass; at most 20 */; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: { issuer: string /* https://, the token's iss */; audience: string /* its aud */; subject: string /* its sub, or a pattern with * */; claims?: Record<string, string> /* roll-oidc's claim rules, at most 10 */ }[] | null /* at most 5, each issuer and subject once */; webhooks?: { path: string /* absolute, exact; no query, %, . or .. */; token_sha256: string }[] /* a preview (ephemeral) environment's only, at most 20 (roll previews' webhook URLs): a request to `path` with `?roll_hook=<token>` goes in, any method, no cookie, `roll_hook` taken out of the query the app sees; listed back as `webhook_paths` only */ } | null;
   /** Creating it: start with this environment's variables, except its sealed ones (ignored when it exists). */
   variables_from?: string;
   /** A push deploys only once its commit's checks pass (statuses other than roll apps' own):
@@ -725,6 +744,7 @@ type Environment = EnvironmentSummary & {
   sso?: { provider: "github" | "google" | "sso"; allow: string[] }; // people GitHub, Google or their organisation's SSO connection vouches for, by domain, email, GitHub organisation or provider group, get in (access.sso)
   preflight?: string[];       // paths whose CORS preflights reach the app past its gate
   callers?: string[];         // other services of the project let in with roll's token (access.callers)
+  bypass_issuers?: { issuer: string; audience: string; subject: string; claims?: Record<string, string> }[]; // a preview's: CI's issuers whose tokens open it (access.bypass_issuers)
   password?: true;           // visitors may type its password (access.password; never returned)
   next_run_at: number | null; // a cron service's next scheduled run, once deployed
   volume_used?: { bytes: number; at: number }; // how full its volume was when last measured (hourly, on its owner), when it has one
@@ -827,7 +847,17 @@ type Deployment = {
   fix?: string;             // how to fix a failure roll knows (the setting and its command), read from the error
   pruned_at?: number;        // pruned (older than the environment keeps): history only, its image gone; a rollback to it is a 409
   vulnerabilities?: ScanSummary; // its image's last scan for known vulnerabilities, once one ran (a builder that scans: one node's Docker)
-  steps?: { step: "build" | "pre_deploy" | "rollout" | "live" | "failed"; at: number }[]; // when each began: on GET …/deploys/{dep} only
+  steps?: { step: "build" | "release_wait" | "pre_deploy" | "rollout" | "live" | "failed"; at: number }[]; // when each began: on GET …/deploys/{dep} only
+  release?: {                // a follower's wait for its leader's release (run.release_after): lists and a single GET
+    leader: string;          // the leader's deployment of the same push
+    leader_service: string;
+    leader_name: string;
+    state: "waiting" | "released" | "held_by_release" | "ended"; // waiting at `ready`; released (queued to go live with its
+                             // build); held_by_release (failed: its error names the leader's deployment, and its
+                             // deploy.failed event has `reason: "held_by_release"` and `leader`); ended (canceled, or
+                             // something newer went live while it waited: `superseded`)
+    until: number;           // when it stops waiting (unix ms)
+  };
   build_steps?: { name: string /* "[2/4] RUN npm ci", "[internal] load build context", "exporting to image" */; ms?: number /* once it finished */; cached: boolean /* its cache answered */; failed?: true /* where the build failed */ }[]; // its build's steps from BuildKit's progress, in order: on GET …/deploys/{dep} only
   error: string | null;
   created_at: number;

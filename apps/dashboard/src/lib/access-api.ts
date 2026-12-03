@@ -471,6 +471,7 @@ export type DecidedBy =
   | { kind: "rule"; index: number; hash: string; text: Rule }
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
+  | { kind: "elevation"; approval?: string; text: Rule }
   | { kind: "ask_otherwise" }
   | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy }
   | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy };
@@ -484,6 +485,8 @@ export function decidedByText(d: DecidedBy): string {
       return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
     case "session":
       return `Their role: ${describeRule(d.text)}`;
+    case "elevation":
+      return `Their time-boxed elevation${d.approval ? ` (${d.approval})` : ""}: ${describeRule(d.text)}`;
     case "ask_otherwise":
       return "No rule: the token asks for anything else";
     case "never":
