@@ -2095,10 +2095,10 @@ impl EnvLive {
     }
 
     /// Replace one instance (a stuck one, its pool leaked). A web service's, of the live
-    /// deployment, without a volume or `rollout.overlap: false` and below `max_instances`: a fresh one is started (outside
-    /// the wake lock, as a deploy's are) and answering first, then the two swap under the lock and
-    /// this one drains. Otherwise (a volume, a worker, an old deployment's or a canary's, at its
-    /// most) it stops first, as a volume rollout does, and the reaper or the next request starts
+    /// deployment, without a volume or `rollout.overlap: false` and below `max_instances`: a fresh
+    /// one is started (outside the wake lock, as a deploy's are) and answering first, then the two
+    /// swap under the lock and this one drains. Otherwise (a volume, no overlap, a worker, an old
+    /// deployment's or a canary's, at its most) it stops first, as a volume rollout does, and the reaper or the next request starts
     /// what's wanted. If the fresh one doesn't start, this one stays.
     pub async fn restart_instance(self: &Arc<Self>, name: &str) -> Result<(), String> {
         self.may_wake().map_err(|e| e.to_string())?;
