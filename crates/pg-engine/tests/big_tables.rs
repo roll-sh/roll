@@ -1400,8 +1400,13 @@ fn bulk_delete_rewrites_the_table() {
     const Q: &str = "SELECT count(*), sum(id), sum(c)::bigint FROM rw";
     // (The rows there should be: id and c.)
     let state = |m: &[(i64, i64)]| vec![format!("[Int8({}), Int8({}), Int8({})]", m.len(), m.iter().map(|r| r.0).sum::<i64>(), m.iter().map(|r| r.1).sum::<i64>())];
-    // (And the store's background work on it done: a rewrite starts only then.)
+    // (The UPDATE's versions over the table's files, in L0, with nothing else above the
+    // last level: what the load and earlier statements left was compacted first. Else a
+    // compaction the earlier L0 files made due could merge the UPDATE's file into the table,
+    // and the DELETE's compaction would only mark it: no rewrite. And the store's background
+    // work on it done: a rewrite starts only then.)
     let update = |s: &mut Session, m: &mut Vec<(i64, i64)>| {
+        eng.compact_for_test().unwrap();
         run(s, "UPDATE rw SET c = c + 1 WHERE id % 2 = 0");
         m.iter_mut().filter(|r| r.0 % 2 == 0).for_each(|r| r.1 += 1);
         let waited = std::time::Instant::now();

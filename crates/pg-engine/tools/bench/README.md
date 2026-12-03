@@ -181,3 +181,16 @@ for every new measurement. Old cardinality-only results are not validated retroa
 Validation is inside operation latency/throughput timing. Compare the recorded client
 CPU per operation as well as server CPU, and check whether the client limits throughput;
 no performance claim follows from the validator change alone.
+
+## Range reads over newer versions: `l0probe.sh`
+
+`l0probe.sh <bin dir> <label> <out file>` (under `tools/lane.sh`, lane b by default) loads
+`pgbench -i -s 32` into a fresh cluster and reads point selects and 64 fixed 100-row and
+1,000-row ranges in three phases: nothing above the last level, newer versions of 30 rows in
+1,000 (3 in 100) in an L0 file, and more of them in the memtable. User instructions a read
+over the server's cgroup, as `lsm-states.sh` counts them. The load ends with a known manifest:
+the server is closed and the bench store's manifest read; while L0 holds a file, a restart with
+a small write and a close merge it. Each phase checks the manifest before its reads (L0 empty
+for `none`, not empty for `l0_30`) and fails the run otherwise; every read's line carries the
+manifest as the read ended. `L0P_PROF=<period>` also keeps a per-read profile by symbol and by
+symbol and offset. `l0probe.sh table <out file>` puts the labels side by side.
