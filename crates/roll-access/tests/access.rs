@@ -4662,7 +4662,24 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let (s, asked) = d.call(&token, Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
     assert_eq!((s, asked["via"].as_str()), (StatusCode::ACCEPTED, Some("ci")), "{asked}");
     assert!(asked["summary"].as_str().is_some_and(|m| m.contains("asked through their token ci")), "{asked}");
-    assert_eq!(d.call(&token, Method::DELETE, &format!("/v1/access/elevations/{}", asked["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
+    // It waits for him (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): unconfirmed, his alone to see, and
+    // nobody's to approve until he confirms it in his own session.
+    let asked_id = asked["id"].as_str().unwrap().to_string();
+    assert_eq!(asked["state"], "unconfirmed", "{asked}");
+    assert!(asked["confirm_url"].as_str().is_some_and(|u| u.ends_with(&format!("members?confirm={asked_id}"))), "{asked}");
+    let cy_sees = || {
+        let (d, asked_id) = (&d, asked_id.clone());
+        async move { d.as_user("usr_cy", Method::GET, "/v1/access/elevations", None).await.1.to_string().contains(&asked_id) }
+    };
+    assert!(!cy_sees().await, "an approver doesn't see it yet");
+    assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
+    assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
+    let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
+    assert_eq!((s, confirmed["state"].as_str()), (StatusCode::OK, Some("pending")), "{confirmed}");
+    assert!(cy_sees().await, "confirmed, its approvers see it");
+    assert_eq!(d.call(&token, Method::DELETE, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NO_CONTENT);
     // A change under it is audited naming the elevation's rule.
     assert_eq!(d.as_user("usr_bob", Method::PUT, &format!("/v1/secrets/projects/{id}/environments/production/secrets/STRIPE"), Some(json!({ "value": "x" }))).await.0, StatusCode::OK);
     // A review decides for others: standing rules only (D16), for his session and his token.

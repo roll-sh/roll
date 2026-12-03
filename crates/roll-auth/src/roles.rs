@@ -68,6 +68,12 @@ pub mod decisions {
     /// elevation never reaches that token, so asking gains it nothing; their session and `roll
     /// login` get it once someone else approves. `false`: asking takes their session only.
     pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
+    /// A token's ask waits, `unconfirmed`, for its person to confirm it in their own session (one
+    /// click in the dashboard; a token is refused) before any approver sees it or is mailed; it
+    /// lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which
+    /// agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's
+    /// yes, and use it. A session's ask doesn't wait.
+    pub const TOKEN_ELEVATION_ASKS_NEED_THE_PERSON: bool = true;
 
     // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
     // each the safest option (decided 2026-12-03).

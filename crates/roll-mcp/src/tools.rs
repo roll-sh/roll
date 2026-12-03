@@ -822,7 +822,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_request",
         "Ask for a time-boxed elevation for your person",
-        "Ask for a role (developer or admin) on one of your person's projects, or one environment of it, for a while, saying why: someone other than them approves it under the project's policy. It's named as asked through this connection, and it never reaches this connection: their session and roll login use it (D19). For more for this connection itself, use access_request_access.",
+        "Ask for a role (developer or admin) on one of your person's projects, or one environment of it, for a while, saying why: someone other than them approves it under the project's policy. It's named as asked through this connection, and waits (unconfirmed, 15 minutes) for your person to confirm it in their own session: tell them to open the answer's confirm_url. Only then do its approvers see it. It never reaches this connection: their session and roll login use it (D19). For more for this connection itself, use access_request_access.",
         "access",
         "POST",
         "/v1/access/elevations",
@@ -834,7 +834,7 @@ static TOOLS: &[Tool] = &[
             breq("reason", Ty::Str, "Why: the approvers read it"),
         ],
     ),
-    t("access_elevations", "List your person's elevations", "Your person's time-boxed elevations, newest first: pending, active (until when), ended, denied or expired, with who approved and why.", "access", "GET", "/v1/access/elevations", &[q("project", Ty::Str, "Only this project's (prj_…)"), q("state", Ty::Choice(&["pending", "active", "ended", "denied", "expired"]), "Only elevations in this state"), q("limit", Ty::Int, "At most this many (default 100, up to 500)")]),
+    t("access_elevations", "List your person's elevations", "Your person's time-boxed elevations, newest first: unconfirmed (an ask of this connection's, waiting for your person to confirm it at confirm_url), pending, active (until when), ended, denied or expired, with who approved and why.", "access", "GET", "/v1/access/elevations", &[q("project", Ty::Str, "Only this project's (prj_…)"), q("state", Ty::Choice(&["unconfirmed", "pending", "active", "ended", "denied", "expired"]), "Only elevations in this state"), q("limit", Ty::Int, "At most this many (default 100, up to 500)")]),
     t("access_end", "End an elevation", "End one of your person's elevations now, or withdraw one still waiting: ending only narrows.", "access", "DELETE", "/v1/access/elevations/{id}", &[req("id", "The elevation (apr_…)"), b("why", Ty::Str, "Why it ends (kept with it)")]),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
     t(

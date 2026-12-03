@@ -45,7 +45,7 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
       setError((e as Error).message);
     }
   };
-  const shown = list.filter((e) => e.state === "pending" || e.state === "active");
+  const shown = list.filter((e) => e.state === "unconfirmed" || e.state === "pending" || e.state === "active");
   if (policy === null || (!policy.enabled && !manages(me) && shown.length === 0)) return null;
 
   return (
@@ -113,13 +113,20 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
                   <span className="font-medium">{e.handle}</span> <span className="text-muted">{describeElevation(e, project.name)}</span>
                 </div>
                 <div title={e.reason} className="truncate text-[12px] text-subtle">
+                  {e.state === "unconfirmed" ? `your token ${e.via ?? ""} asked: approvers see it once you confirm · ` : ""}
                   {e.state === "pending" ? `waiting: ${approvalsNeeded(e)} more approval${approvalsNeeded(e) === 1 ? "" : "s"} · ` : ""}
                   {e.reason}
                 </div>
               </div>
-              <button className={btn} onClick={() => void act(() => accessApi.endElevation(e.id))} title={e.state === "pending" ? "Withdraw" : "End now"}>
+              {e.state === "unconfirmed" && (
+                <button className={primary} onClick={() => void act(() => accessApi.confirmElevation(e.id))}>
+                  <ShieldCheck className="size-3.5" strokeWidth={1.5} />
+                  Confirm
+                </button>
+              )}
+              <button className={btn} onClick={() => void act(() => accessApi.endElevation(e.id))} title={e.state === "active" ? "End now" : "Withdraw"}>
                 <X className="size-3.5" strokeWidth={1.5} />
-                {e.state === "pending" ? "Withdraw" : "End now"}
+                {e.state === "active" ? "End now" : "Withdraw"}
               </button>
             </li>
           ))}

@@ -380,10 +380,19 @@ type Elevation = ElevationAsk & {
   the one waiting, as a token's access request does.
 - Asking takes the person's session (the dashboard) or a token of theirs (an agent's
   `access_request` tool; since part 4, `TOKENS_ASK_FOR_ELEVATION`). A token's ask says so to its
-  approvers ("asked through their token …"), and under D19 the elevation never reaches that
-  token: its person's session and `roll login` get it, once someone else approves. An agent that
-  needs more for itself still asks with its own token access request (permissions.md, "Access
-  requests"), which its person decides.
+  approvers ("asked through their token …"). Under D19 the elevation reaches only the person's
+  session and `roll login`, once someone else approves. An agent that needs more for itself still
+  asks with its own token access request (permissions.md, "Access requests"), which its person
+  decides.
+- **A token's ask waits for its person** (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`, beside D19). It
+  starts `unconfirmed`: no approver sees it (lists, its page, the approvals inbox) or is mailed,
+  and approving it is a 404, until the person confirms it in their own session (one click on the
+  Members tab; `POST /v1/access/elevations/{id}/confirm`, which a token, theirs or the operator's,
+  can't call). Then it's `pending` and its approvers are mailed. Unconfirmed, it lapses after 15
+  minutes. `access_request` answers with `confirm_url` for the agent to hand its person, and `roll
+  access elevations` prints it. Why: D19 lets an elevation reach `roll login`'s connection, which
+  agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's yes,
+  and use it. A session's ask doesn't wait.
 - **A refusal offers it.** A 403 to a member (their session, or `roll login`) on a project whose
   policy is on carries `request: {project, role, action, environments, url}`, the weakest role the
   policy lets them ask for that would allow it; the dashboard and the CLI offer it.
