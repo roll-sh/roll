@@ -109,12 +109,12 @@ pub(crate) fn over_clause_cap(n: i64) -> EsResult<()> {
     Ok(())
 }
 
-/// `q` with only the clauses that can match on `fields`: a boolean's clauses and a `dis_max`'s
-/// disjuncts on other fields go (a boolean with a `minimum_should_match` is kept whole), and so
-/// does a leaf on none of them (`None`: nothing in `q` can mark these fields). With
-/// `require_field_match`, a highlighter only marks a field's own terms, so the clauses that go
-/// mark nothing there; only a clause on other fields that a non-matching `highlight_query`
-/// required can differ (it no longer keeps the field's marks out).
+/// `q` with only the clauses that can mark `fields`: a boolean's optional clauses and a
+/// `dis_max`'s disjuncts on other fields go (a boolean with a `minimum_should_match` is kept
+/// whole), while its required clauses stay, whole when they're on other fields, since whether
+/// they match decides whether the rest marks anything (`None`: nothing in `q` is on these
+/// fields). With `require_field_match`, a highlighter only marks a field's own terms, so what
+/// goes marks nothing there.
 fn field_part(q: &QueryRef, fields: &[u32]) -> Option<QueryRef> {
     use search_index::query::{BooleanQuery, BoostQuery, ConstantScoreQuery, DisMaxQuery, FunctionScoreQuery, Occur};
     let any = q.as_any();
@@ -122,13 +122,18 @@ fn field_part(q: &QueryRef, fields: &[u32]) -> Option<QueryRef> {
         if b.minimum_should_match > 0 {
             return touches(q, fields).then(|| q.clone());
         }
-        let mut kept = BooleanQuery::new();
+        let (mut kept, mut ours) = (BooleanQuery::new(), false);
         for c in b.clauses.iter().filter(|c| c.occur != Occur::MustNot) {
-            if let Some(p) = field_part(&c.query, fields) {
-                kept = kept.add(c.occur, p);
+            match field_part(&c.query, fields) {
+                Some(p) => {
+                    ours = true;
+                    kept = kept.add(c.occur, p);
+                }
+                None if c.occur != Occur::Should => kept = kept.add(c.occur, c.query.clone()),
+                None => {}
             }
         }
-        return (!kept.clauses.is_empty()).then(|| Arc::new(kept) as QueryRef);
+        return ours.then(|| Arc::new(kept) as QueryRef);
     }
     if let Some(d) = any.downcast_ref::<DisMaxQuery>() {
         let kept: Vec<QueryRef> = d.disjuncts.iter().filter_map(|q| field_part(q, fields)).collect();
