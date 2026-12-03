@@ -420,7 +420,7 @@ the usual combinations, so this stays explicit without being tedious.
 | `delete` | destroy or make irreversible | drop a database or branch, delete a bucket or object, purge a queue, delete a topic, restore over a branch, delete a secret or a service |
 | `reveal` | see a credential or a secret value | connection strings with passwords, API keys, storage access keys, secret values |
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
-| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password for a database or cluster that its clients share (Postgres' app role, Redis, NoSQL, search's admin password: the answer is the new one, so the product asks `reveal` too) |
+| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password or new keys that cut the clients holding the old ones (Postgres' app role, Redis, NoSQL, search's admin password and a browser key's secret, a queue user that exists, storage's API keys, tasks' signing keys: the answer is the new one, so the product asks `reveal` too) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
 
 A call of an upstream MCP server's tool through roll's gateway

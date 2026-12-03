@@ -384,7 +384,7 @@ applications). A web page calls a cluster directly, with no backend of its own i
     rebound to the branch's id or moved to another key doesn't open). The API key APIs print,
     query and audit it as `::es_redacted::`; an update that sends that back, or leaves `derive`
     out, keeps it (`"derive": null` removes it). roll's list says `derivable` and
-    `secret_rotated_at`, never the secret; nothing logs it. `POST …/browser-keys/{key}/rotate`
+    `secret_rotated_at`, never the secret; nothing logs it. `POST …/browser-keys/{key}/rotate` (`admin`, and `reveal` for the answer)
     makes a new one (in its answer only): every key derived under the old one is refused from the
     next request. Each secret has a `generation`, and the cluster stores a new secret only as the
     stored one's next, inside the state update: of two rotations racing, one gets a 409 and its
