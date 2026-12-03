@@ -106,6 +106,7 @@ account_offboardings(user_id TEXT PRIMARY KEY, at INTEGER NOT NULL,  -- (Deletin
 | recovery code (16 base32, `xxxx-xxxx-xxxx-xxxx`) | sha256 | until used or replaced |
 | TOTP seed (20 bytes) | AES-256-GCM under `ROLL_SECRET_KEY`, the user id as associated data | until disabled |
 | SSO client secret | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, the connection's id as associated data | until changed or removed |
+| an SSO provider's refresh and ID tokens (connections with enterprise-managed authorization on) | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, on the session's row, the session, person and connection as associated data | the session; dropped when the toggle goes off or the connection is removed |
 | OAuth state, browser nonce | sha256 | 10 minutes, single use |
 | PKCE verifier, OIDC nonce | as is (useless without the state and the browser) | 10 minutes |
 
@@ -460,6 +461,44 @@ by their email's domain, as Linear's, Vercel's and GitHub's enterprise sign-in d
   development and tests only). Failures are logged with their detail; the browser is told only
   that the provider didn't answer.
 - Removing a connection deletes its people's links; their accounts stay and sign in other ways.
+- **Enterprise-managed authorization** (`PATCH /v1/accounts/sso/{id} {ema: true}`, off by
+  default): see below.
+
+#### Enterprise-managed authorization
+
+MCP's Enterprise-Managed Authorization (formerly Cross App Access; the IETF's Identity Assertion JWT
+Authorization Grant, "ID-JAG"): a person signed in to roll through their organisation's provider
+gets their token at another app (an MCP server roll's gateway fronts) without a browser, because
+the provider vouches for them there. roll's MCP gateway is the client (docs/mcp.md, "Through a
+person's enterprise sign-in"); roll accounts holds the provider's half (`roll_accounts::ema`).
+
+- **Off until a connection's admin turns it on** (`ema: true`). Only then does its sign-in ask for
+  `offline_access`, and only then does it keep anything from the provider: the refresh token (what
+  mints a fresh ID token later; providers' ID tokens last about an hour) and the ID token. They're
+  sealed with `ROLL_SECRET_KEY` (a key of their own) on the session's own row
+  (`sessions.sso_grant`), bound to the session, the person and the connection. A second factor
+  passed seals them again for the session that replaces it.
+- **They end with the session**: sign-out, an admin or the person ending it, a back-channel logout,
+  an admin or SCIM disabling the person, deletion and expiry all delete the row. Turning the
+  toggle off or removing the connection clears them from every session at once. Whoever holds what
+  was made from them is told (`Accounts::on_sso_ended`: rolld's MCP gateway drops the tokens they
+  gave), and checks again on every use anyway.
+- **An ID-JAG** (`Accounts::id_jag`): for a person signed in through the connection, in the
+  session the request came from (a token of theirs: their newest live session from it). A fresh
+  ID token (the kept one while it has a minute left, else one its refresh token mints, checked as
+  a sign-in's is and for the same subject, the rotated refresh token kept), then RFC 8693's token
+  exchange at the provider's token endpoint as roll's client there: `subject_token` the ID token,
+  `requested_token_type` `urn:ietf:params:oauth:token-type:id-jag`, `audience` the other app's
+  authorization server, `resource` its MCP server. One exchange per session at a time on a node,
+  so a rotating refresh token is used once. A provider that gives no refresh token: the ID token
+  from sign-in while it's fresh, then none (the gateway falls back to Connect).
+- **Refusals**: the provider's error code at most, nothing else it says. A refresh it refuses with
+  `invalid_grant` (the person was signed out or the grant withdrawn there) drops what was kept.
+- **Never shown**: no route answers what's kept or an ID-JAG, and neither is logged or printed
+  (`Debug` redacts both). The provider is fetched through the same guarded client as sign-in.
+- **At the provider** (Okta's Cross App Access): the connection's app is the requesting app, and
+  the other app's authorization server is a resource app it may get ID-JAGs for; the admin enables
+  the token exchange grant and refresh tokens for roll's app.
 
 The same provider can sign people's agents in too (enterprise sign-in, docs/permissions.md,
 "Enterprise identity providers"): an enterprise identity provider with `sso` set to the
@@ -950,10 +989,10 @@ same callback; on success it redirects to `return_to` (default `/dashboard/accou
 | `GET /v1/accounts/users/{id}/sessions` | | `Session[]`: the person's sessions (none `current`) |
 | `DELETE /v1/accounts/users/{id}/sessions/{session}` | | 204: ends that one session (a lost laptop); 404 if it isn't theirs |
 | `GET /v1/accounts/users/{id}/activity` | query `before?`, `limit?` | `{events}`: the person's security log, the same events they see of themselves (Okta's per-user System Log); "Security log" on a person in People |
-| `GET /v1/accounts/sso` | | `SsoConnection[]` (`{id, name, issuer, client_id, domains, verified, enforce, provision, created_at, redirect_uri, dns: {name, value}, scim, groups}`; never the secret) |
-| `POST /v1/accounts/sso` | `{name?, issuer, client_id, client_secret, domains, enforce?, provision?}` | 201 `SsoConnection`; 400 when the issuer's discovery doesn't answer, `public_domain`; 409 a domain has a connection already; 503 `{code: "secret_key"}` without `ROLL_SECRET_KEY` |
+| `GET /v1/accounts/sso` | | `SsoConnection[]` (`{id, name, issuer, client_id, domains, verified, enforce, provision, created_at, redirect_uri, dns: {name, value}, scim, groups, ema}`; never the secret) |
+| `POST /v1/accounts/sso` | `{name?, issuer, client_id, client_secret, domains, enforce?, provision?, ema?}` | 201 `SsoConnection`; 400 when the issuer's discovery doesn't answer, `public_domain`; 409 a domain has a connection already; 503 `{code: "secret_key"}` without `ROLL_SECRET_KEY` |
 | `POST /v1/accounts/sso/{id}/verify` | | `SsoConnection`: its claimed domains whose `_roll-sso.<domain>` TXT record has its value are verified |
-| `PATCH /v1/accounts/sso/{id}` | `{name?, client_id?, client_secret?, domains?, enforce?, provision?, session_hours?, groups?}` | `SsoConnection` |
+| `PATCH /v1/accounts/sso/{id}` | `{name?, client_id?, client_secret?, domains?, enforce?, provision?, session_hours?, groups?, ema?}` | `SsoConnection` (`ema` off drops what its sessions kept for it) |
 | `DELETE /v1/accounts/sso/{id}` | | 204: its people's links go; their accounts stay; its SCIM token stops |
 | `POST /v1/accounts/sso/{id}/scim` | | 201 `{token, base_url}`: its SCIM token, shown once (replacing the old one) |
 | `DELETE /v1/accounts/sso/{id}/scim` | | 204: SCIM off (the token stops at once) |

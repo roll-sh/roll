@@ -76,6 +76,8 @@ serde_yaml_ng.workspace = true
 roll-gateway = { workspace = true, features = ["agent"] }
 # `roll secrets key split` and `combine`.
 roll-keyshares.workspace = true
+# `roll secrets key wrap --gcp`: the deployment key wrapped by Google Cloud KMS, as rolld unwraps it.
+roll-secrets-wrap.workspace = true
 # `roll secrets scan`: the credential detectors and the allow-list's globs roll code's landings use.
 roll-auth.workspace = true
 code-review.workspace = true

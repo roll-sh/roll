@@ -170,6 +170,8 @@ POST /v1/secrets/projects/{project}/gateways                                   a
 DELETE /v1/secrets/projects/{project}/gateways/{id}                            an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/github-apps                                an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/github-apps/{id}                         an outside integration's setup: an admin's, with its credentials
+POST /v1/secrets/projects/{project}/health/dismiss                             a person's call (saying a finding, a leak alert too, isn't to fix: an agent never hides one; secrets_health lists them, dismissed or not)
+POST /v1/secrets/projects/{project}/health/reopen                              a person's call (taking back a dismissal of a finding)
 * /v1/secrets/projects/{project}/identities                                    an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/identities/{id}                          an outside integration's setup: an admin's, with its credentials
 PATCH /v1/secrets/projects/{project}/identities/{id}                           an outside integration's setup: an admin's, with its credentials

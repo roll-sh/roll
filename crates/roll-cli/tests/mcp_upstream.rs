@@ -76,7 +76,7 @@ async fn serve() -> (String, String, Fake, tempfile::TempDir) {
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
     // Loopback over plain http is the development switch (`ROLL_MCP_GATEWAY_ALLOW_PRIVATE`).
-    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into() };
+    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into(), stdio: None };
     let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
     let router = roll_access::api::router(access).merge(roll_mcp::gateway::routes(gateway)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -120,6 +120,9 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
 
     // A credential on the command line is refused, registers nothing, and isn't repeated.
     let said = refused(&roll(&api, &["mcp", "upstream", "add", "tracker", &upstream, "--credential", UPSTREAM_KEY], None));
+    assert!(said.contains("--credential-stdin") && !said.contains(UPSTREAM_KEY), "{said}");
+    // A stdio server's too: its credential is read from stdin into the variable --env names.
+    let said = refused(&roll(&api, &["mcp", "upstream", "add", "files", "--stdio", "--package", "npm:@acme/files-mcp@1.0.0", "--project", "prj_x", "--env", "FILES_TOKEN", "--credential", UPSTREAM_KEY], None));
     assert!(said.contains("--credential-stdin") && !said.contains(UPSTREAM_KEY), "{said}");
     assert_eq!(listed(&["--json", "mcp", "upstream", "list"]), json!([]));
 
@@ -187,6 +190,11 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(out(&roll(&api, &["mcp", "upstream", "connections", "linear"], None)).contains("nobody is connected"));
     assert!(out(&roll(&api, &["mcp", "upstream", "connect", "linear"], None)).contains(&format!("{WEB}/dashboard/access")));
     assert!(refused(&roll(&api, &["mcp", "upstream", "connect", "tracker"], None)).contains("nobody signs in"));
+    // Its enterprise sign-in (Enterprise-Managed Authorization) is the PATCH's `ema`: off until
+    // turned on, a shared upstream never takes one, and this server has no enterprise sign-in.
+    assert!(out(&roll(&api, &["mcp", "upstream", "ema", "linear"], None)).contains("linear: no enterprise sign-in"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "add", "other", &upstream, "--ema-connection", "sso_x"], None)).contains("--ema-connection goes with --auth oauth"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "ema", "linear", "--ema-connection", "sso_x"], None)).contains("enterprise sign-in isn't on this server"));
 
     // Removing asks, and with nobody to ask takes --yes.
     assert!(refused(&roll(&api, &["mcp", "upstream", "remove", "tracker"], None)).contains("--yes"));

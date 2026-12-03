@@ -368,6 +368,12 @@ export interface SsoConnection {
   session_hours: number | null;
   /** Its provider keeps groups over SCIM (`/Groups`; off until an admin turns it on). */
   groups: boolean;
+  /**
+   * Enterprise-managed authorization: its sign-ins ask for offline access and keep what mints a fresh ID token, so MCP
+   * servers roll fronts that the operator pointed at it give its people their token with no Connect (docs/accounts.md).
+   * Off until an admin turns it on. Absent from a rolld before it.
+   */
+  ema?: boolean;
 }
 
 export const accountsApi = {
@@ -453,7 +459,7 @@ export const accountsApi = {
   ssoConnections: () => call<SsoConnection[]>("GET", "/sso"),
   addSso: (c: { name?: string; issuer: string; client_id: string; client_secret: string; domains: string[]; enforce?: boolean; provision?: boolean }) =>
     call<SsoConnection>("POST", "/sso", c),
-  updateSso: (id: string, c: { name?: string; client_id?: string; client_secret?: string; domains?: string[]; enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean }) =>
+  updateSso: (id: string, c: { name?: string; client_id?: string; client_secret?: string; domains?: string[]; enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean; ema?: boolean }) =>
     call<SsoConnection>("PATCH", `/sso/${encodeURIComponent(id)}`, c),
   removeSso: (id: string) => call<null>("DELETE", `/sso/${encodeURIComponent(id)}`),
   /** A SCIM token for the connection (replacing its old one), shown this once. */

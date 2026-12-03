@@ -331,7 +331,10 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
         use apps_control::model::RedisLength;
         REDIS_READ.lock().push(format!("{redis} {what:?}"));
-        anyhow::ensure!(!REDIS_DOWN.load(Ordering::SeqCst), "connection refused");
+        if REDIS_DOWN.load(Ordering::SeqCst) {
+            REDIS_FAILED.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("connection refused");
+        }
         Ok(match what {
             RedisLength::List(k) if k == "queue:default" => REDIS_DEPTH.load(Ordering::SeqCst),
             RedisLength::Due(_) => 1,
@@ -353,6 +356,9 @@ static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REDIS_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reads refused while it was down: counted before the read returns, so never fewer than the
+/// failed reads scaling has seen.
+static REDIS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 struct World {
     apps: Arc<Apps>,
@@ -3907,6 +3913,89 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(send("home&head=0dd", Some(bypass), png()).await.0, StatusCode::CONFLICT, "a picture of an older head: roll previews' head check");
 }
 
+/// CI opens a private preview with its own OIDC token (roll previews' `bypass_issuers`, #1652):
+/// a token from the issuer for the rule's subject gets in and the app never sees it; a wrong
+/// subject, audience or key gets the gate's 401, as does any token with no key fetcher or on a
+/// fork's preview. Only the operator (roll previews) sets the issuers, and a shared issuer's
+/// subject names one repo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_opens_a_private_preview_with_its_oidc_token() {
+    use base64::Engine as _;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    const ISS: &str = "https://ci.acme.test";
+    struct Issuer(String);
+    impl roll_oidc::Fetch for Issuer {
+        fn get(&self, url: &str, _limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            match url.strip_prefix(ISS) {
+                Some("/.well-known/openid-configuration") => Ok(json!({ "issuer": ISS, "jwks_uri": format!("{ISS}/jwks") }).to_string().into_bytes()),
+                Some("/jwks") => Ok(self.0.clone().into_bytes()),
+                _ => Err(format!("{url} isn't this test's issuer").into()),
+            }
+        }
+    }
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let (ci_key, other_key) = (SigningKey::from_slice(&[7u8; 32]).unwrap(), SigningKey::from_slice(&[9u8; 32]).unwrap());
+    let point = ci_key.verifying_key().to_encoded_point(false);
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "ci", "use": "sig", "x": b64(point.x().unwrap()), "y": b64(point.y().unwrap()) }] }).to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let token = |key: &SigningKey, sub: &str, aud: &str| {
+        let head = b64(json!({ "alg": "ES256", "kid": "ci", "typ": "JWT" }).to_string().as_bytes());
+        let claims = json!({ "iss": ISS, "aud": aud, "sub": sub, "iat": now - 10, "nbf": now - 10, "exp": now + 300 });
+        let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
+        let sig: Signature = key.sign(signed.as_bytes());
+        format!("{signed}.{}", b64(&sig.to_bytes()))
+    };
+
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let pv = format!("/v1/apps/services/{}/environments/pv-1", svc["id"].as_str().unwrap());
+    let put = |body: Value, person: bool| {
+        let mut r = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        if person {
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+        } else {
+            r.extensions_mut().insert(roll_auth::Operator);
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let visitors = "visitor-token-0123456789abc";
+    let rule = json!({ "issuer": ISS, "audience": "roll-previews", "subject": "repo:acme/web:*" });
+    let (st, e) = put(json!({"ephemeral": true, "access": {"token": visitors, "bypass_issuers": [rule]}}), false).await;
+    assert_eq!((st, &e["bypass_issuers"]), (StatusCode::OK, &json!([rule])), "{e}");
+    assert_eq!(put(json!({"access": {"token": visitors, "bypass_issuers": [rule]}}), true).await.0, StatusCode::FORBIDDEN, "a person's");
+    let github_wide = json!({ "issuer": "https://token.actions.githubusercontent.com", "audience": "roll-previews", "subject": "repo:*" });
+    assert_eq!(put(json!({"access": {"token": visitors, "bypass_issuers": [github_wide]}}), false).await.0, StatusCode::BAD_REQUEST, "open to every repo of GitHub's");
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    settled(&w, svc["id"].as_str().unwrap(), "pv-1", d["id"].as_str().unwrap()).await;
+    let h = host(&e["url"]);
+    let open = |token: String| {
+        let req = Request::builder().uri("/hello").header("host", &h).header("x-roll-preview-oidc", token).body(Body::empty()).unwrap();
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let ours = "repo:acme/web:environment:preview/pr-1";
+    assert_eq!(open(token(&ci_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "no key fetcher: no token opens it");
+    w.apps.set_oidc_fetch(Arc::new(Issuer(jwks)));
+    let (st, body) = open(token(&ci_key, ours, "roll-previews")).await;
+    assert_eq!((st, &body["path"], &body["saw_oidc"]), (StatusCode::OK, &json!("/hello"), &json!(false)), "{body}");
+    assert_eq!(open(token(&ci_key, "repo:acme/webshop:ref:refs/heads/main", "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "another repo");
+    assert_eq!(open(token(&ci_key, ours, "sts.amazonaws.com")).await.0, StatusCode::UNAUTHORIZED, "another audience");
+    assert_eq!(open(token(&other_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "another key");
+    // A fork's preview never opens to it, as it never does to the bypass secret (the issuers
+    // kept when left out).
+    assert_eq!(put(json!({"access": {"token": visitors, "untrusted": true}}), false).await.0, StatusCode::OK);
+    assert_eq!(open(token(&ci_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "a fork's preview");
+}
+
 /// A private preview's services on roll apps reach each other as on roll's own runtime (roll
 /// previews' #1451 and #1502): the preview's key, its own pages' preflights, a visitor handed on
 /// from one service's host to the others' (a link past a sibling it doesn't open, a person's
@@ -7061,13 +7150,27 @@ async fn a_worker_follows_a_redis_queue() {
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     assert!(["List(\"queue:default\")", "Due(\"schedule\")", "Due(\"retry\")"].iter().all(|k| REDIS_READ.lock().contains(&format!("rd_jobs {k}"))), "{:?}", REDIS_READ.lock());
-    // The Redis stops answering: what it wanted stays a while, then one instance runs.
+    // The Redis stops answering: what it wanted stays a while, then one instance runs. The
+    // reaper's own pass (every ten seconds) reads it too, so count the reads that failed, not
+    // the passes made here: while fewer than FAILED_READS have (counted after `up`), three run.
+    let failed_reads = apps_control::scale::FAILED_READS;
+    REDIS_FAILED.store(0, Ordering::SeqCst);
     REDIS_DOWN.store(true, Ordering::SeqCst);
-    for _ in 0..apps_control::scale::FAILED_READS - 1 {
+    let mut kept = 0;
+    for _ in 0..300 {
         w.apps.scale_workers().await;
+        live.tick().await;
+        let n = up(&w);
+        let failed = REDIS_FAILED.load(Ordering::SeqCst);
+        if failed < failed_reads {
+            assert_eq!(n, 3, "{failed} failed reads keep what it wanted");
+            kept = failed;
+        }
+        if failed >= failed_reads - 1 {
+            break;
+        }
     }
-    live.tick().await;
-    assert_eq!(up(&w), 3, "a few failed reads keep what it wanted");
+    assert!(kept > 0, "a failed read kept what it wanted");
     settle(1).await;
     // Answering again and drained: down to none.
     REDIS_DOWN.store(false, Ordering::SeqCst);

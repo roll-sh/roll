@@ -14,6 +14,7 @@ pub mod api;
 pub mod audit;
 mod deletion;
 pub mod domains;
+pub mod ema;
 mod email_change;
 mod mail;
 mod oauth;
@@ -506,6 +507,11 @@ pub struct Accounts {
     /// What other products do when someone loses rights (disabled, no longer an admin, deleted):
     /// rolld ends their leases, shares and sandboxes' copied values, from the outbox.
     on_offboarded: std::sync::RwLock<Vec<offboarding::OnOffboarded>>,
+    /// What other products do when enterprise sign-ins end (rolld: the MCP gateway drops the
+    /// tokens they gave); best effort, since those are checked on every use as well.
+    on_sso_ended: std::sync::RwLock<Vec<ema::OnSsoEnded>>,
+    /// One ID-JAG exchange per session at a time on this node (`ema.rs`).
+    sso_grant_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sudo mode's window (`sudo::SUDO_MS`; shorter in tests).
     sudo_ms: std::sync::atomic::AtomicI64,
     /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
@@ -595,6 +601,14 @@ impl Accounts {
         if !db.has_column("sessions", "method")? {
             db.add_column("sessions", "method", "TEXT")?;
         }
+        // Enterprise-managed authorization (`ema.rs`): a connection's toggle, and what a sign-in
+        // through it keeps, sealed on its session's row (so it ends with the session).
+        if !db.has_column("sso_connections", "ema")? {
+            db.add_column("sso_connections", "ema", "INTEGER")?;
+        }
+        if !db.has_column("sessions", "sso_grant")? {
+            db.add_column("sessions", "sso_grant", "TEXT")?;
+        }
         // A sign-in mail's link (its hash), the browser that asked for it, and where it was going.
         if !db.has_column("email_codes", "link_hash")? {
             db.add_column("email_codes", "link_hash", "TEXT")?;
@@ -603,7 +617,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
+        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).
@@ -747,11 +761,16 @@ impl Accounts {
 
     /// A session for a person their company's SSO provider (connection `connection`) just signed
     /// in: no longer than the connection's session length.
-    pub(crate) fn issue_sso(&self, user: &str, user_agent: &str, connection: &str, sid: Option<&str>) -> Result<Issued> {
+    /// `grant`: what a connection doing enterprise-managed authorization keeps (`ema.rs`), sealed
+    /// on the session.
+    pub(crate) fn issue_sso(&self, user: &str, user_agent: &str, connection: &str, sid: Option<&str>, grant: Option<&ema::SsoGrant>) -> Result<Issued> {
         let cap = self.db.read(|c| c.query_row("SELECT session_hours FROM sso_connections WHERE id = ?", [connection], |r| r.get::<_, Option<i64>>(0)).optional())?.flatten().filter(|h| *h > 0);
         let issued = self.issue_capped(user, user_agent, Some("sso"), false, cap.map(|h| h * 3_600_000))?;
         // Which connection, and the provider's own session: its back-channel logout ends this one.
         self.db.write(|c| c.execute("UPDATE sessions SET sso_connection = ?, sso_sid = ? WHERE id = ?", params![connection, sid, issued.id]))?;
+        if let Some(g) = grant {
+            self.keep_sso_grant(&issued.id, user, connection, g)?;
+        }
         Ok(issued)
     }
 
@@ -805,12 +824,12 @@ impl Accounts {
         // A sign-in that began some other way while SSO was enforced (or before it was) doesn't
         // finish: the provider signs those people in.
         let row = self.db.read(|c| {
-            c.query_row("SELECT method, cap_ms, sso_connection, sso_sid FROM sessions WHERE id = ?", [owed.session.as_str()], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            c.query_row("SELECT method, cap_ms, sso_connection, sso_sid, sso_grant FROM sessions WHERE id = ?", [owed.session.as_str()], |r| {
+                Ok(((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?), (r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)))
             })
             .optional()
         })?;
-        let (method, cap_ms, sso_connection, sso_sid) = row.unwrap_or((None, None, None, None));
+        let ((method, cap_ms), (sso_connection, sso_sid, sso_grant)) = row.unwrap_or(((None, None), (None, None, None)));
         // An SSO connection's session length holds past the second factor too.
         let ttl = cap_ms.map_or(SESSION_TTL_MS, |c| c.min(SESSION_TTL_MS));
         if method.as_deref() != Some("sso") {
@@ -819,14 +838,19 @@ impl Accounts {
         let now = self.db.now_ms()?;
         let token = new_token("rls");
         let id = new_id("ses");
+        // What an enterprise sign-in kept is sealed to its session: sealed again for this one.
+        let sso_grant = match (&sso_grant, &sso_connection) {
+            (Some(g), Some(conn)) => self.reseal_sso_grant(&owed.session, &id, &owed.user, conn, g),
+            _ => None,
+        };
         self.db.write(|c| {
             let n = c.execute("DELETE FROM sessions WHERE id = ? AND user_id = ? AND level = 'mfa'", [owed.session.as_str(), owed.user.as_str()])?;
             if n == 0 {
                 return Err(Error::signed_out());
             }
             c.execute(
-                "INSERT INTO sessions (token_hash, id, user_id, level, created_at, seen_at, expires_at, user_agent, method, cap_ms, sso_connection, sso_sid) VALUES (?, ?, ?, 'full', ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![sha256_hex(&token), id, owed.user, now, now, now + ttl, user_agent, method, cap_ms, sso_connection, sso_sid],
+                "INSERT INTO sessions (token_hash, id, user_id, level, created_at, seen_at, expires_at, user_agent, method, cap_ms, sso_connection, sso_sid, sso_grant) VALUES (?, ?, ?, 'full', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![sha256_hex(&token), id, owed.user, now, now, now + ttl, user_agent, method, cap_ms, sso_connection, sso_sid, sso_grant],
             )?;
             Ok(())
         })?;
@@ -834,7 +858,15 @@ impl Accounts {
     }
 
     pub fn sign_out(&self, session: &str) -> Result<()> {
-        self.db.write(|c| c.execute("DELETE FROM sessions WHERE id = ?", [session]))?;
+        let sso = self.db.write(|c| {
+            let sso: Option<String> = c.query_row("SELECT user_id FROM sessions WHERE id = ? AND sso_grant IS NOT NULL", [session], |r| r.get(0)).optional()?;
+            c.execute("DELETE FROM sessions WHERE id = ?", [session])?;
+            Ok::<_, Error>(sso)
+        })?;
+        // An enterprise sign-in ended: what was made from it goes (docs/accounts.md, "Enterprise-managed authorization").
+        if let Some(user) = sso {
+            self.sso_ended(ema::SsoEnded::Person(user));
+        }
         Ok(())
     }
 
@@ -875,7 +907,10 @@ impl Accounts {
     pub fn revoke_session(&self, user: &str, id: &str) -> Result<()> {
         match self.db.write(|c| c.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", [id, user]))? {
             0 => Err(Error::NotFound(format!("no session {id}"))),
-            _ => Ok(()),
+            _ => {
+                self.sso_ended(ema::SsoEnded::Person(user.to_string()));
+                Ok(())
+            }
         }
     }
 
