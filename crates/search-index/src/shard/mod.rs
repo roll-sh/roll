@@ -2212,6 +2212,19 @@ impl Shard {
         }
     }
 
+    /// [`Shard::wait_for_merges`] for at most `timeout`; false if merges were still running or
+    /// queued then (tests: a merge that never settles fails fast).
+    pub fn wait_for_merges_for(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut m = self.inner.merges.lock();
+        while m.running > 0 || !m.queue.is_empty() {
+            if self.inner.merge_done.wait_until(&mut m, deadline).timed_out() {
+                return m.running == 0 && m.queue.is_empty();
+            }
+        }
+        true
+    }
+
     /// `_forcemerge`: merges down to `max_num_segments` (or only segments with deletions with
     /// `only_expunge_deletes`, or natural merges with neither), then flushes if asked.
     /// Down to `max_num_segments` covers the segments present at the call and what merging
@@ -2832,9 +2845,13 @@ fn merge_worker(weak: Weak<Inner>) {
         };
         // `run_merge` turns a merge's panic into its error; this covers the bookkeeping around it,
         // so the worker lives on (the guard gives everything back during the unwind).
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
-        // More work may have appeared (the merged segment can join a new tier).
-        let _ = shard.queue_more_merges();
+        let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).unwrap_or(false);
+        // More work may have appeared (the merged segment can join a new tier). Not after a
+        // failure: the policy would pick the same segments at once, and a merge that always fails
+        // would spin; the next refresh's pick tries again.
+        if merged {
+            let _ = shard.queue_more_merges();
+        }
         shard.inner.merge_done.notify_all();
     }
 }
@@ -2860,9 +2877,10 @@ struct RunningMerge {
 }
 
 impl RunningMerge {
-    fn run(mut self) {
+    /// Whether the merge succeeded.
+    fn run(mut self) -> bool {
         let group = self.group.take().expect("a job");
-        let _ = self.shard.run_merge(group, false, self.extra);
+        self.shard.run_merge(group, false, self.extra).is_ok()
     }
 }
 
@@ -3126,14 +3144,17 @@ mod tests {
                 s.refresh().unwrap();
             }
         }
-        s.wait_for_merges();
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)), "failing merges never settled");
         let st = s.stats();
         PANIC_IN_MERGE.store(0, Ordering::Relaxed);
         assert!(st.merges_total > 0, "merges ran and failed");
         assert_eq!((st.merges_running, st.merges_extra_threads, st.merges_memory_bytes), (0, 0, 0));
         assert_eq!((budget.lent(), budget.merging(), budget.reserved()), (0, 0, 0));
         assert!(s.inner.state.read().segments.iter().all(|e| !e.merging.load(Ordering::Acquire)), "segments released");
-        s.force_merge(Some(1), false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = s.clone();
+        std::thread::spawn(move || tx.send(f.force_merge(Some(1), false)).unwrap());
+        rx.recv_timeout(Duration::from_secs(20)).expect("_forcemerge finishes").unwrap();
         assert_eq!(s.stats().segments, 1);
         assert_eq!(s.searcher().num_docs(), 400);
     }

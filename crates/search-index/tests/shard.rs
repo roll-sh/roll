@@ -515,11 +515,11 @@ fn shards_share_the_nodes_merge_budget() {
         for w in writers {
             w.join().unwrap();
         }
+        stop.store(true, Ordering::Relaxed);
         for s in &shards {
             s.refresh().unwrap();
-            s.wait_for_merges();
+            assert!(s.wait_for_merges_for(Duration::from_secs(60)), "merges never settled");
         }
-        stop.store(true, Ordering::Relaxed);
         let most = watcher.join().unwrap();
         assert!(most <= 2, "the pool was overdrawn: {most}");
     });
