@@ -426,6 +426,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     info!(products = %on, "starting");
     cluster::cap_system_db(&args.code.cluster, on)?;
     let home = std::path::absolute(&args.home)?;
+    // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
+    secrets::check_wrappers()?;
     // A sealed start: nothing runs until the deployment key's shares unseal this node (sealed.rs).
     let mut api_listener = None;
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
