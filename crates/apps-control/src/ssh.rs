@@ -233,7 +233,7 @@ impl Apps {
                 let Some((place, pre_auth)) = limits.connect(ip, roll()) else { return };
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
-                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), pre_auth: Some(pre_auth), _place: place };
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), at_limit: false, lookup_failed: false, pre_auth: Some(pre_auth), _place: place };
                 let running = match tokio::time::timeout(BANNER, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -529,6 +529,13 @@ struct Conn {
     /// The keys offered or tried so far, each once (past [`REFUSALS`] + 1 it ends: accepted
     /// offers say a key is someone's as surely as refused ones say it isn't).
     offered: Vec<String>,
+    /// It signed in (a good signature) and was refused only for the person's other connections
+    /// ([`PER_PERSON`]): no failed sign-in, whatever it offered first (the person's [`PROBES`]
+    /// counted those).
+    at_limit: bool,
+    /// A key's lookup failed (the accounts' database): keys offered and accepted don't count then,
+    /// only ones refused.
+    lookup_failed: bool,
     /// Its place among connections not signed in yet ([`PRE_AUTH`], [`PRE_AUTH_PER_SOURCE`]),
     /// until it signs in.
     pre_auth: Option<Place>,
@@ -537,8 +544,10 @@ struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        // Keys offered and accepted count too: each said a key is someone's.
-        if (self.refused > 0 || !self.offered.is_empty()) && self.person.is_none()
+        // Keys offered and accepted count too: each said a key is someone's. Never a refusal
+        // that wasn't a failed sign-in (the person's limit, a lookup that failed).
+        let failed = self.refused > 0 || (!self.offered.is_empty() && !self.lookup_failed);
+        if failed && self.person.is_none() && !self.at_limit
             && let Some(keys) = self.apps.ssh_keys()
         {
             let ip = self.ip;
@@ -565,6 +574,7 @@ impl Conn {
                 Ok(p) => p.map(|p| (p, d)),
                 Err(e) => {
                     tracing::warn!(error = %e, "apps ssh: a key's lookup failed");
+                    self.lookup_failed = true;
                     return Err(());
                 }
             },
@@ -633,7 +643,10 @@ impl russh::server::Handler for Conn {
             return self.refuse_or(false);
         }
         // Their other connections count here only: it isn't a failed sign-in.
-        let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
+        let Some(place) = self.limits.sign_in(&person) else {
+            self.at_limit = true;
+            return Ok(Auth::reject());
+        };
         *self.signed.lock() = Some(Signed { fingerprint, person: person.clone() });
         self.person = Some((person, place));
         self.dest = Some(dest);

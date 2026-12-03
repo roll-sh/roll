@@ -11909,12 +11909,13 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
             Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
         }
     }
-    /// Keys on people's accounts by fingerprint, the failed sign-ins counted, and the addresses
-    /// asked about.
-    struct Keys(Mutex<BTreeMap<String, String>>, Mutex<u32>, Mutex<Vec<std::net::IpAddr>>);
+    /// Keys on people's accounts by fingerprint, the failed sign-ins counted, the addresses
+    /// asked about, and whether lookups fail (the accounts' database down).
+    struct Keys(Mutex<BTreeMap<String, String>>, Mutex<u32>, Mutex<Vec<std::net::IpAddr>>, std::sync::atomic::AtomicBool);
     #[async_trait]
     impl apps_control::integrations::SshKeys for Keys {
         async fn person(&self, fingerprint: &str, _used: bool) -> anyhow::Result<Option<String>> {
+            anyhow::ensure!(!self.3.load(Ordering::SeqCst), "the accounts' database is down");
             Ok(self.0.lock().get(fingerprint).cloned())
         }
         async fn failed(&self, _ip: std::net::IpAddr) -> bool {
@@ -11950,7 +11951,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     let key = |n: u8| Arc::new(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[n; 32])));
     let (ada, mallory, nobody) = (key(1), key(2), key(3));
     let fp = |k: &PrivateKey| k.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let keys = Arc::new(Keys(Mutex::new(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())])), Mutex::new(0), Mutex::new(Vec::new())));
+    let keys = Arc::new(Keys(Mutex::new(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())])), Mutex::new(0), Mutex::new(Vec::new()), Default::default()));
 
     let w = world().await;
     let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
@@ -12062,6 +12063,25 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(*keys.1.lock(), failed, "a connection that signed in counts no failure");
+    // Neither does one refused for her other connections (ten at most: `ansible -f 20`), nor one
+    // whose key couldn't be looked up: neither locks her address out.
+    let mut held = Vec::new();
+    loop {
+        let (h, ok) = connect(ada.clone(), slug.clone()).await;
+        if !ok {
+            break;
+        }
+        held.push(h);
+        assert!(held.len() <= 10, "past her limit");
+    }
+    for h in held {
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+    keys.3.store(true, Ordering::SeqCst);
+    assert!(!connect(ada.clone(), slug.clone()).await.1);
+    keys.3.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*keys.1.lock(), failed, "a refusal that wasn't a failed sign-in counts none");
 
     // Keys probed one by one, offered and never signed with: the seventh refused ends it.
     let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
