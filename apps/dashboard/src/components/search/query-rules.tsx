@@ -22,8 +22,8 @@ import {
   type RulesetSummary,
 } from "@/lib/search-relevance";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, Connecting, enterSubmits, ErrorNote, input, Panel, primary } from "../ui";
-import { BackTo, Empty, errText, LoadError, useLoad } from "./relevance-shared";
+import { btn, Confirm, Connecting, enterSubmits, ErrorNote, input, LoadError, Panel, primary } from "../ui";
+import { BackTo, Empty, errText, useLoad } from "./relevance-shared";
 
 const enc = encodeURIComponent;
 

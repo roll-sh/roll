@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { Deployment, Environment, Service } from "@/lib/apps-api";
@@ -51,6 +51,9 @@ const deploy: Deployment = {
 
 const later = <T,>() => new Promise<T>(() => {});
 
+// What the next read of deployments does: the real list, or a failure.
+const reads = vi.hoisted(() => ({ deploys: async (): Promise<unknown> => [] }));
+
 vi.mock("@/lib/apps-api", async (orig) => {
   const real = await orig<typeof import("@/lib/apps-api")>();
   const fake = new Proxy({} as typeof real.appsApi, {
@@ -58,7 +61,7 @@ vi.mock("@/lib/apps-api", async (orig) => {
       ({
         service: async () => service,
         environment: async () => env,
-        deploys: async () => [deploy],
+        deploys: () => reads.deploys(),
       })[key as string] ?? (() => later()),
   });
   return { ...real, appsApi: fake, followChanges: () => () => {} };
@@ -83,6 +86,7 @@ describe("ServicePage", () => {
   // The page renders "Connecting" first and the service once it loads: every hook has to run on
   // both renders (a hook after an early return throws React's #310 on the second).
   it("loads a service and shows its environment and deployments", async () => {
+    reads.deploys = async () => [deploy];
     render(
       <MarkStateProvider>
         <ServicePage id="svc_1" />
@@ -90,5 +94,23 @@ describe("ServicePage", () => {
     );
     expect(await screen.findByText("First deploy")).toBeInTheDocument();
     expect(screen.getAllByText("web").length).toBeGreaterThan(0);
+  });
+
+  // A failed read is a failure with a Retry, never "nothing deployed".
+  it("says a failed read of deployments and reads them again on Retry", async () => {
+    reads.deploys = async () => {
+      throw new Error("rolld answered 500");
+    };
+    render(
+      <MarkStateProvider>
+        <ServicePage id="svc_1" />
+      </MarkStateProvider>,
+    );
+    expect(await screen.findByText(/Couldn't load deployments: rolld answered 500/)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing deployed/)).not.toBeInTheDocument();
+    reads.deploys = async () => [deploy];
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("First deploy")).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn't load deployments/)).not.toBeInTheDocument();
   });
 });

@@ -3,7 +3,7 @@ import { useReducedMotion } from "@roll/brand";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appsApi, SERVICE_NAME, type Build, type Environment, type MetricAlert, type RouteAlert, type RouteSlo, type Prices, type PushState, type Reset, type Run, type Service, type ServicePatch, type Source } from "@/lib/apps-api";
 import { Field, Segmented } from "../redis/shared";
-import { btn, Confirm, danger, input, Panel, panel, primary } from "../ui";
+import { btn, Confirm, danger, input, LoadError, Panel, panel, primary } from "../ui";
 import { Link } from "@/components/link";
 import { ActivityPanel } from "./activity";
 import { TransferOffer } from "./transfers";
@@ -11,7 +11,7 @@ import { DuplicatePanel } from "./duplicate";
 import { EnvironmentPanel, InstancesPanel } from "./environment";
 import { resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { CPU, MEMORY, mb, since, type Runner } from "./shared";
+import { CPU, MEMORY, mb, message, since, type Runner } from "./shared";
 import { SidecarsPanel } from "./sidecars";
 import { ChecksPanel } from "./checks";
 import { HeartbeatsPanel } from "./heartbeats";
@@ -1640,17 +1640,28 @@ function RegistryLogin({ service, runner }: { service: Service; runner: Runner }
 /** Each push rule as it stands on the service's owner: how far behind, delivered, failing. */
 function PushStatus({ service, envs }: { service: string; envs: string[] }) {
   const [states, setStates] = useState<PushState[] | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [retries, setRetries] = useState(0);
   const key = envs.join(",");
   useEffect(() => {
     let live = true;
-    const load = () => Promise.all(envs.map((e) => appsApi.pushStates(service, e).catch(() => [] as PushState[]))).then((all) => live && setStates(all.flat()));
+    const load = () =>
+      Promise.all(envs.map((e) => appsApi.pushStates(service, e))).then(
+        (all) => {
+          if (!live) return;
+          setStates(all.flat());
+          setFailed(null);
+        },
+        (e: unknown) => live && setFailed(message(e)),
+      );
     void load();
     const t = setInterval(load, 15000);
     return () => {
       live = false;
       clearInterval(t);
     };
-  }, [service, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [service, key, retries]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (failed) return <LoadError what="how its pushes stand" error={failed} onRetry={() => setRetries((n) => n + 1)} className="col-span-full" />;
   if (!states?.length) return null;
   const now = Date.now();
   return (

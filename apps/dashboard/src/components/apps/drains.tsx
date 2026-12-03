@@ -1,8 +1,8 @@
 import { Pencil, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { appsApi, type DrainFormat, type DrainSource, type LogDrain } from "@/lib/apps-api";
-import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
-import { since, SureButton, type Runner } from "./shared";
+import { btn, CopyButton, input, LoadError, Panel, primary, useCopy } from "../ui";
+import { message, since, SureButton, type Runner } from "./shared";
 
 const SOURCES: { value: DrainSource; label: string; title: string }[] = [
   { value: "runtime", label: "Runtime output", title: "What its instances write, and roll's lines about them" },
@@ -41,6 +41,16 @@ const FORMATS: { value: DrainFormat; label: string; placeholder: string; url: Re
 export function DrainsPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [drains, setDrains] = useState<LogDrain[] | null>(null);
   const [all, setAll] = useState<{ id: string; name: string }[]>([]);
+  // The services to pick from; a failed read says so beside the picker.
+  const [allError, setAllError] = useState<string | null>(null);
+  const loadAll = () =>
+    appsApi.services(project).then(
+      (s) => {
+        setAll(s.map((x) => ({ id: x.id, name: x.name })));
+        setAllError(null);
+      },
+      (e: unknown) => setAllError(message(e)),
+    );
   const [url, setUrl] = useState("");
   const [format, setFormat] = useState<DrainFormat>("ndjson");
   const [sources, setSources] = useState<DrainSource[]>(["runtime"]);
@@ -71,7 +81,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
   );
   useEffect(() => {
     void load();
-    appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name }))), () => setAll([]));
+    void loadAll();
   }, [load, project]);
   const parsed = parseHeaders(headerText);
   const ok = (editing !== null || fmt.url.test(url.trim())) && sources.length > 0 && parsed.bad.length === 0 && (fmt.value !== "syslog" || !Object.keys(parsed.headers).length);
@@ -249,6 +259,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" spellCheck={false} className={`${input} w-44 font-mono text-[12px]`} />
+            {allError && <LoadError what="its services" error={allError} onRetry={() => void loadAll()} className="" />}
             {all.length > 1 && (
               <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these services (none: every one)">
                 {all.map((s) => (

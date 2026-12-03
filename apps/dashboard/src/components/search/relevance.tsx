@@ -19,12 +19,12 @@ import {
 } from "@/lib/search-relevance";
 import { rulePrefill, synonymPrefill } from "@/lib/search-analytics";
 import { Segmented } from "../redis/shared";
-import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, LoadError, Panel, primary, useCopy } from "../ui";
 import { SearchAnalyticsPanel } from "./analytics";
 import { AutocompletePanel } from "./autocomplete";
 import { EvaluatePanel } from "./evaluate";
 import { QueryRules, RuleEditor, RulesetView } from "./query-rules";
-import { BackTo, Empty, errText, LoadError, useLoad } from "./relevance-shared";
+import { BackTo, Empty, errText, useLoad } from "./relevance-shared";
 
 /**
  * What the tab shows: the lists (analytics, synonym sets, rulesets), one synonym set or ruleset

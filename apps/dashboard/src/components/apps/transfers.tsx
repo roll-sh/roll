@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { appsApi, refused, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
 import { loadWorkspace } from "@/lib/workspace-store";
-import { btn, input, Panel } from "../ui";
-import { until, type Runner } from "./shared";
+import { btn, input, LoadError, Panel } from "../ui";
+import { message, until, type Runner } from "./shared";
 
 /** Where a service's code comes from, in a few words. */
 function sourceText(s: Source): string {
@@ -17,14 +17,20 @@ function sourceText(s: Source): string {
 export function TransferOffer({ service, runner }: { service: string; runner: Runner }) {
   const [to, setTo] = useState("");
   const [pending, setPending] = useState<Transfer | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const load = () =>
-    appsApi
-      .serviceTransfers(service)
-      .then((ts) => setPending(ts.find((t) => t.state === "pending") ?? null))
-      .catch(() => setPending(null));
+    appsApi.serviceTransfers(service).then(
+      (ts) => {
+        setPending(ts.find((t) => t.state === "pending") ?? null);
+        setError(null);
+      },
+      (e: unknown) => setError(message(e)),
+    );
   useEffect(() => {
     void load();
   }, [service]);
+  // Unknown whether an offer is out: never the form that would make a second one.
+  if (error && !pending) return <LoadError what="its transfers" error={error} onRetry={() => void load()} className="border-b border-line p-5" />;
   if (pending)
     return (
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-5">
@@ -57,14 +63,24 @@ export function TransferOffer({ service, runner }: { service: string; runner: Ru
 export function TransfersPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [incoming, setIncoming] = useState<Transfer[]>([]);
   const [done, setDone] = useState<TransferAccepted | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const load = () =>
-    appsApi
-      .projectTransfers(project)
-      .then((ts) => setIncoming(ts.filter((t) => t.state === "pending" && t.to_project === project)))
-      .catch(() => setIncoming([]));
+    appsApi.projectTransfers(project).then(
+      (ts) => {
+        setIncoming(ts.filter((t) => t.state === "pending" && t.to_project === project));
+        setError(null);
+      },
+      (e: unknown) => setError(message(e)),
+    );
   useEffect(() => {
     void load();
   }, [project]);
+  if (error && !incoming.length && !done)
+    return (
+      <Panel title="Transfers to it">
+        <LoadError what="transfers offered to it" error={error} onRetry={() => void load()} />
+      </Panel>
+    );
   if (!incoming.length && !done) return null;
   const accept = (t: Transfer) =>
     runner.run(`accept:${t.id}`, async () => {
