@@ -261,7 +261,7 @@ impl Api {
 }
 
 /// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
-/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`: a ciphertext,
+/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`, `_PKCS11`: a ciphertext,
 /// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
     use roll_secrets_wrap::{Chosen, Kind};
@@ -279,6 +279,7 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
                     Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
                     Kind::AzureKeyVault => Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env()?),
                     Kind::VaultTransit => Box::new(roll_secrets_wrap::vault::VaultTransit::from_env()?),
+                    Kind::Pkcs11 => Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env()?),
                 };
                 let (key, previous) = chosen.unwrap(&*wrapper).await?;
                 Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
@@ -289,6 +290,7 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
                 Kind::GcpKms => KeySource::GcpKms,
                 Kind::AzureKeyVault => KeySource::AzureKv,
                 Kind::VaultTransit => KeySource::VaultTransit,
+                Kind::Pkcs11 => KeySource::Pkcs11,
             };
             return (keyring, source);
         }
@@ -3563,6 +3565,8 @@ mod tests {
     /// project `shop` with it on the canvas.
     struct Queues {
         broker: Arc<mq_core::Broker>,
+        /// roll queues' own API, as the operator.
+        queues: axum::Router,
         secrets: Arc<roll_secrets::Secrets>,
         ws: Arc<roll_workspace::Workspace>,
         project: String,
@@ -3584,9 +3588,9 @@ mod tests {
             let router = mq_control::api::router(control);
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
-            api.set(router);
+            api.set(router.clone());
             let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
-            Queues { broker, secrets, ws, project, _dir: dir }
+            Queues { broker, queues: router, secrets, ws, project, _dir: dir }
         }
 
         /// A request to the project's routes (`/environments/…`) as the operator.
@@ -3691,6 +3695,8 @@ mod tests {
         assert_eq!(users[0].1.as_deref(), Some(".* .* .*"), "configure by default, on its vhost only");
         let first = users[0].0.clone();
         assert!(v["AMQP_URL"].as_str().unwrap().starts_with(&format!("amqp://{first}:")), "{v}");
+        // roll queues won't re-password the link's user (nor widen it to `.*`): the link rotates it.
+        assert_eq!(send(&q.queues, "POST", "/v1/queues/vhosts/orders/credentials", Some(json!({ "user": first }))).await.0, 409);
 
         // Rotating makes a new user; the old one is a retired lease until its grace ends, then goes.
         q.ok("POST", "/environments/production/secrets/AMQP_URL/rotate", None).await;

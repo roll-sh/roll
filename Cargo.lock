@@ -2682,6 +2682,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptoki"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
+dependencies = [
+ "bitflags",
+ "cryptoki-sys",
+ "libloading",
+ "log",
+ "secrecy",
+]
+
+[[package]]
+name = "cryptoki-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "cssparser"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6748,6 +6770,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -8434,6 +8457,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "cryptoki",
  "rand 0.8.8",
  "reqwest",
  "ring",
@@ -9515,6 +9539,7 @@ dependencies = [
  "regex-syntax",
  "reqwest",
  "roll-net",
+ "roll-oidc",
  "roll-tls",
  "rsa 0.9.10",
  "rustls-native-certs",
@@ -9611,6 +9636,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "roll-tls",
  "search-codec",
  "search-embed",

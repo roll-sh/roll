@@ -6,6 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
+use crate::login::RollAuth as _;
 use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -2329,7 +2330,8 @@ pub(crate) async fn tunnels(url: String, headers: Vec<(String, String)>, l: toki
     loop {
         let (conn, _) = l.accept().await?;
         let mut req = url.as_str().into_client_request()?;
-        for (k, v) in &headers {
+        // A proof per connection: each opens its own tunnel.
+        for (k, v) in &crate::login::with_proof("GET", &url, &headers) {
             req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
         tokio::spawn(async move {
@@ -2389,7 +2391,9 @@ async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
     let base = api.base.strip_prefix("http").map(|rest| format!("ws{rest}")).unwrap_or_else(|| api.base.clone());
     let mut req = format!("{base}{path}").into_client_request()?;
     if let Some(k) = &api.key {
-        req.headers_mut().insert("authorization", format!("Bearer {k}").parse()?);
+        for (name, v) in crate::login::authorization("GET", &format!("{base}{path}"), k) {
+            req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(name.as_bytes())?, v.parse()?);
+        }
     }
     for (k, v) in &api.headers {
         req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
@@ -2833,7 +2837,7 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
     let grep = grep.map(str::to_lowercase);
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     if !res.status().is_success() {
@@ -3180,7 +3184,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     eprintln!("uploading {} KiB", bundle.len() / 1024);
     let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     if u.no_cache {
         req = req.header("x-roll-no-cache", "1");
@@ -3523,7 +3527,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let bundle = tokio::task::spawn_blocking(move || pack(&tree)).await??;
                 let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
                 if let Some(k) = &api.key {
-                    req = req.bearer_auth(k);
+                    req = req.roll_auth(k);
                 }
                 if u.no_cache {
                     req = req.header("x-roll-no-cache", "1");
@@ -3673,7 +3677,7 @@ async fn upload_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Valu
         req = req.header("x-roll-override", "1");
     }
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
@@ -4013,6 +4017,10 @@ pub enum DataCmd {
     /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
     /// then the totals; exits as the copy did.
     ///
+    /// `--follow` keeps the target following the source (logical replication) after the copy,
+    /// until `--cutover <copy>` moves the environment onto it with minutes of downtime, or
+    /// `--cancel <copy>` stops it; `--status <copy>` says how far behind it is.
+    ///
     /// A `redis://` or `rediss://` source is copied into the roll Redis the service is linked to
     /// instead: every key with `DUMP` and `RESTORE`, with what's left of its time to live, and a
     /// line of keys copied every two seconds. Not one transaction: a copy that fails leaves the
@@ -4041,16 +4049,111 @@ pub enum DataCmd {
         /// Which linked Postgres database or Redis, when the service is linked to several.
         #[arg(long, value_name = "DATABASE")]
         link: Option<String>,
+        /// Keep following the source after the copy (its `wal_level` must be `logical`): its
+        /// changes stream into the target until `--cutover`.
+        #[arg(long)]
+        follow: bool,
+        /// With `--follow`: a publication of the source's own to follow (`CREATE PUBLICATION …
+        /// FOR ALL TABLES` there), when the source's role may not make one.
+        #[arg(long, value_name = "NAME", requires = "follow")]
+        publication: Option<String>,
+        /// How a copy that follows its source is doing (its id: the copy's job).
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cutover", "cancel", "follow"])]
+        status: Option<String>,
+        /// Move the environment onto the database a copy followed into: maintenance on, wait for
+        /// the target to catch up, sequences set, the follow ended, redeployed with the linked
+        /// database's DATABASE_URL, maintenance off. Prints each step.
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cancel", "follow"])]
+        cutover: Option<String>,
+        /// With `--cutover`: seconds to wait for the target to catch up (1–600; default 60).
+        #[arg(long, value_name = "SECONDS", requires = "cutover")]
+        timeout: Option<u32>,
+        /// Stop a copy that follows its source: its subscription and the source's slot dropped.
+        #[arg(long, value_name = "COPY", conflicts_with = "follow")]
+        cancel: Option<String>,
+        /// With `--cancel`: a copy left with only the source's slot to drop, its source gone for
+        /// good, forgotten without reaching it (so its service can be deleted). Prints what to
+        /// drop there should it come back.
+        #[arg(long, requires = "cancel")]
+        forget: bool,
     },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link } = cmd;
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel, forget } = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
+    // A copy that follows its source: how it is, its cutover, its cancel.
+    let said = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
+    if let Some(id) = status {
+        let f = api.get(&format!("{env}/data/copy/{}", enc(&id))).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&f)?);
+            return Ok(());
+        }
+        println!("{}: {} into postgres {} (subscription {}, publication {})", id, s(&f["state"]).replace('_', " "), s(&f["database"]), s(&f["subscription"]), s(&f["publication"]));
+        match f["lag"].as_object() {
+            Some(l) if l["worker"] == true => println!("receiving the source's changes: {} bytes behind (received {}, applied {})", l["behind_bytes"].as_i64().unwrap_or(0), s(&l["received_lsn"]), s(&l["applied_lsn"])),
+            Some(l) => println!("not receiving the source's changes{}", if l["apply_errors"].as_i64().unwrap_or(0) > 0 { format!(" ({} apply errors)", l["apply_errors"]) } else { String::new() }),
+            None => {}
+        }
+        if let Some(t) = f["ends_at"].as_i64() {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let hours = (t - now).max(0) / 3_600_000;
+            println!("ended as abandoned in {} unless you cut over (--cutover {id}) or cancel it (--cancel {id})", if hours >= 48 { format!("{} days", hours / 24) } else { format!("{hours} hours") });
+        }
+        if let Some(w) = f["said"].as_str() {
+            println!("{w}");
+        }
+        return Ok(());
+    }
+    if let Some(id) = cutover {
+        let mut body = json!({});
+        if let Some(t) = timeout {
+            body["timeout_s"] = json!(t);
+        }
+        let out = api.post(&format!("{env}/data/copy/{}/cutover", enc(&id)), body).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            for step in out["steps"].as_array().into_iter().flatten() {
+                println!("{} {}: {}", if step["ok"] == true { "ok    " } else { "failed" }, s(&step["step"]).replace('_', " "), said(&step["said"]));
+            }
+        }
+        if out["ok"] != true {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(id) = cancel {
+        let out = api.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{}{}", enc(&id), if forget { "?forget=1" } else { "" }), None).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else if out["forgotten"] == true {
+            println!("{id} is forgotten. {}", out["said"].as_str().unwrap_or_default());
+        } else if out["ended"] == true {
+            println!("{id} no longer follows its source: subscription dropped, the source's {}", said(&out["source"]));
+        } else {
+            for k in ["said", "subscription", "source"] {
+                if let Some(v) = out[k].as_str().filter(|v| *v != "dropped") {
+                    eprintln!("{v}");
+                }
+            }
+        }
+        if out["ended"] != true && out["said"].is_null() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut body = json!({ "into_existing": into_existing });
     if let Some(l) = link {
         body["link"] = json!(l);
+    }
+    if keep_following {
+        body["follow"] = json!(true);
+    }
+    if let Some(p) = publication {
+        body["publication"] = json!(p);
     }
     match (from_url, from_var, from_secret) {
         (true, name, _) => {
@@ -4206,7 +4309,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
         SandboxCmd::Cp { id, src, dst, .. } => {
             let url = |path: &str| format!("{}{base}/{}/files?path={}", api.base, enc(&id), enc(path));
             let auth = |req: reqwest::RequestBuilder| match &api.key {
-                Some(k) => req.bearer_auth(k),
+                Some(k) => req.roll_auth(k),
                 None => req,
             };
             let check = |res: reqwest::Response| async {
@@ -5054,7 +5157,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let url = |path: &str| format!("{}{}/files?path={}{inst}", api.base, env_path(&svc, &target.env), enc(path));
             let send = |req: reqwest::RequestBuilder| async {
                 let req = match &api.key {
-                    Some(k) => req.bearer_auth(k),
+                    Some(k) => req.roll_auth(k),
                     None => req,
                 };
                 let res = req.send().await?;
@@ -6582,7 +6685,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             let mut req = api.http.get(format!("{}{}/deploys/{}/image", api.base, env_path(&svc, &target.env), enc(&deployment)));
             if let Some(k) = &api.key {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
             if !res.status().is_success() {

@@ -823,7 +823,17 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   read from stdin without `--file`). The additional authenticated data `roll=secrets` binds the
   ciphertext to roll secrets, as AWS's encryption context does. rolld calls `cryptoKeys.decrypt`
   once at startup with Google's standard credentials: the metadata server on GCE and GKE
-  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key.
+  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key or
+  an external account's (workload identity federation, Google's advice off Google Cloud: no key
+  file to leak). An external account reads its subject token from a file (`credential_source.file`,
+  text or a JSON field: a workload's OIDC token) or from AWS (`environment_id: aws1`: a signed
+  `GetCallerIdentity`, with keys from the environment, then the ECS task role, then the instance's
+  metadata server, IMDSv2 when the file names its token URL), exchanges it at Google's STS, then,
+  with `service_account_impersonation_url`, for the service account's own token. The calls go to
+  Google's own hosts whatever the file says (its `token_url` isn't used, and impersonation only
+  through `iamcredentials.googleapis.com`); a URL credential source isn't read. Every Cloud KMS call
+  carries its integrity fields (`…Crc32c`, as Google advises): a key or ciphertext damaged on the
+  way is refused, so `key wrap --gcp` never prints a setting that wouldn't open.
   rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
   `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
   `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
@@ -867,6 +877,23 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
   route answers 503 with Vault's status and error (`403 permission denied`, never key material),
   and health reports `"key": "vault-transit"`.
+- **The deployment key from a PKCS#11 HSM.** The same with a key that never leaves a hardware
+  security module: AWS CloudHSM, Thales Luna, YubiHSM 2, or SoftHSM for trying it.
+  `ROLL_SECRET_KEY_PKCS11` holds the key's RFC 7512 URI and the wrapped key,
+  `pkcs11:token=<token label>;object=<key label>#aes-gcm:<iv>.<ciphertext>`, as
+  `roll secrets key wrap --pkcs11 'pkcs11:token=roll;object=roll-deployment' --file key` prints it.
+  rolld loads the vendor's module from `ROLL_PKCS11_MODULE` at startup (nothing PKCS#11 is linked
+  into roll, so no build needs it) and logs in as the token's user with `ROLL_PKCS11_PIN` (or
+  `ROLL_PKCS11_PIN_FILE`); the URI never holds a PIN. An AES key wraps with `CKM_AES_GCM`,
+  `roll=secrets` as the additional authenticated data. An RSA key pair wraps with
+  `CKM_RSA_PKCS_OAEP` and SHA-256 (the public key wraps, the private key unwraps); OAEP takes no
+  associated data, so `roll=secrets` is sealed in front of the key and checked when it's unwrapped.
+  A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
+  `rsa-oaep-sha1:`. Make the key on the HSM with its own tools, sensitive and not extractable.
+  Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
+  every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
+  EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
+  Windows on Arm doesn't speak PKCS#11 (no bindings for it): wrap the key on another machine.
 - **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
   and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
   new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
@@ -920,8 +947,8 @@ roll secrets key combine --out key                                 # shares on s
 - **Recovering.** Any threshold of the holders run `combine` on one machine, each typing or pasting
   their share when asked (nothing echoes; a bad share is refused and asked for again). The key goes
   to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or wrapped for
-  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV` or
-  `ROLL_SECRET_KEY_VAULT_TRANSIT`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
+  `ROLL_SECRET_KEY_VAULT_TRANSIT` or `ROLL_SECRET_KEY_PKCS11`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
   rolld starts sealed and holders give it their shares themselves (next section).
 - **Rotating.** Shares follow the key: after a rotation (see "Encryption"), split the new key and
   have holders destroy the old shares once health reports `"resealed": all` and the previous key is
@@ -950,7 +977,7 @@ roll secrets unseal                                   # each holder: their share
   split means only its shares count, and naming the key means only its shares unseal, whoever
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
-  `ROLL_SECRET_KEY_VAULT_TRANSIT` or their
+  `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11` or their
   `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
@@ -1006,16 +1033,16 @@ roll secrets unseal                                   # each holder: their share
 - **A restart starts sealed again.** Nothing of the key or the shares outlives the process, so
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, a KMS (`ROLL_SECRET_KEY_KMS`,
-  `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`, `ROLL_SECRET_KEY_VAULT_TRANSIT`) is the unattended choice, with the shares
+  `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`, `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11`) is the unattended choice, with the shares
   kept for recovery.
-- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the clouds and Vault Transit built).** AWS KMS,
-  Google Cloud KMS, Azure Key Vault and Vault Transit are the outside roots of trust today. These
-  come next, in this order:
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the wrappers built, the FIPS build next).** AWS
+  KMS, Google Cloud KMS, Azure Key Vault, PKCS#11 HSMs and Vault Transit are the outside roots of
+  trust today. These come next, in this order:
   - **One wrapper interface for the deployment key** (built: `crates/roll-secrets-wrap`). AWS KMS
     is one implementation of it, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`, built) another.
     Then Azure Key Vault (built: `ROLL_SECRET_KEY_AZURE_KV`, Managed HSM where the customer has
     it), so a deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
-    YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware. Then Vault/OpenBao
+    YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware (built: `ROLL_SECRET_KEY_PKCS11`). Then Vault/OpenBao
     Transit, for teams moving from Vault (built ahead of PKCS#11: `ROLL_SECRET_KEY_VAULT_TRANSIT`).
   - **One wrapper at a time,** with `_PREVIOUS` for rotation (built: rolld refuses to start with
     two). The key shares stay the recovery path whatever wraps the key.
@@ -3446,7 +3473,7 @@ the labels are for an operator's `kubectl delete -l roll.sh/lease=…`.
 ### Certificates
 A project's own certificate authority, as Vault's PKI engine and Infisical's PKI give: short-lived
 TLS certificates for services (mTLS between them), with no CA to run.
-- `POST …/cas {name, domains, allow_ip?, max_days?}` (admin; `roll secrets cas add NAME --domain
+- `POST …/cas {name, domains, allow_ip?, max_days?, environments?}` (admin; `roll secrets cas add NAME --domain
   svc.internal`, the Keys & certificates tab) makes an ECDSA P-256 key and a self-signed certificate for ten
   years. The key is sealed with the project's data key, bound to the CA, and never leaves roll; the
   certificate (`GET …/cas`, `roll secrets cas cert NAME`) is what clients trust. It carries name
@@ -3461,6 +3488,14 @@ TLS certificates for services (mTLS between them), with no CA to run.
   `rotate_days` (required, and at most half the CA's `max_days`; the Link dialog asks), valid for
   twice that, so a rotation always comes first. Both are at most `max_days` (90 by default, 397 at
   most) and never past the CA's own end. A link's names and rotation are checked when it's written.
+  Linking a CA takes what `…/sign` takes, `write` on the whole project (a certificate for
+  `api.svc.internal` is good wherever that name is served, so an admin of `development` alone can't
+  mint production's), unless the CA lists `environments` (`--environment`): it then links only in
+  those (any other is a 400), each by whoever may write that environment (and, as every link,
+  administer the key's folder). A change to a key that
+  keeps such a link asks the same (its writer vouches for the link), and each dynamic issue asks it
+  again of whoever wrote the link, as they are now (`maker_reaches`): someone removed or demoted
+  stops issuing at once.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
 - `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?}` (`write`, audited; `roll secrets cas
@@ -3972,7 +4007,7 @@ the names with dns-01, renews them, and keys link to the result.
 A project's own SSH CA, as Vault's SSH engine signs them: short-lived user certificates instead of
 long-lived public keys on every server. Servers trust one CA key (`TrustedUserCAKeys`).
 
-- `POST …/ssh-cas {name, principals, max_hours?, host_domains?, max_host_days?}` (admin; `roll secrets ssh-cas add NAME --principal
+- `POST …/ssh-cas {name, principals, max_hours?, host_domains?, max_host_days?, environments?}` (admin; `roll secrets ssh-cas add NAME --principal
   deploy`, the Keys & certificates tab) makes an Ed25519 key, sealed with the project's data key and bound to
   the CA. Its public key (`ssh-ed25519 …`, `roll secrets ssh-cas key NAME`) is what servers trust.
   `principals` are the logins it signs for; `max_hours` (24 by default, a week at most) is the longest
@@ -3982,7 +4017,20 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   login the CA doesn't allow is refused when it's linked. Each lease gets a new Ed25519 key and a
   user certificate (`permit-pty`, `permit-port-forwarding`; the key id names the lease) for its TTL
   plus five minutes, at most `max_hours`. Links are `dynamic` only: a certificate lives hours, and a
-  managed rotation counts in days.
+  managed rotation counts in days. Critical options narrow it, as Vault's SSH roles' do:
+  `options.source_address` (the addresses it logs in from, CIDRs, a list or comma-separated; 32 at
+  most) and `options.force_command` (the one command it runs). sshd refuses a certificate whose
+  options it can't honour; an address that isn't one is refused when it's linked.
+- **Who links it:** linking an SSH CA takes what `sign-user` takes, `reveal` and `write` on the whole
+  project (besides `admin` on the key's folder, as every link), since every resolve of the link is a login as its principals (`root`, `deploy`) on each
+  server that trusts the CA, production's too. An admin who wants a CA linked by one environment's
+  writers lists it in `environments` (`--environment development`): the CA then links only there
+  (another environment is a 400), by whoever may reveal and write that environment (and, as every
+  link, administer the key's folder), so a CA made
+  for production never issues in development. A change to a key that keeps such a link (its
+  comment, its tags) asks the same, since the row's writer vouches for the link, and each issue
+  asks it again of whoever wrote the link, as they are now (`maker_reaches`). Code nobody vetted
+  (a check, a sandbox, a fork's preview) never gets a dynamic credential, so never a certificate.
 - The certificate and key formats are OpenSSH's (`PROTOCOL.certkeys`, `PROTOCOL.key`), written by roll
   and checked against OpenSSH 10: `ssh-keygen -L` reads them, and `sshd` with `TrustedUserCAKeys`
   takes the certificate for its principal and nobody else's. A certificate can't be taken back, so
@@ -3997,10 +4045,10 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   use. `--key` and `sign-user` read only a public key line: given a private key's path they read
   `<path>.pub`, and anything else is refused before it leaves the machine.
 - **A key you already have** (in an agent, on a hardware token): `POST …/ssh-cas/{id}/sign-user
-  {public_key, principals, ttl_minutes?}` (`reveal`, as resolving an SSH link is, since a certificate
-  is a login, and `write`, since otherwise a principal comes only from a link a writer made;
+  {public_key, principals, ttl_minutes?, source_address?, force_command?}` (`reveal`, as resolving an SSH link is, since a certificate
+  is a login, and `write`, both on the whole project, as linking the CA asks;
   audited, and refused if the audit row can't be written; `roll secrets ssh-cas sign-user NAME ~/.ssh/id_ed25519.pub --principal
-  deploy`) certifies its public key for logins the CA allows, 60 minutes by default and the CA's
+  deploy`, `--source-address 10.0.0.0/8` and `--force-command …` for the critical options) certifies its public key for logins the CA allows, 60 minutes by default and the CA's
   `max_hours` at most; only the public key comes to roll. `roll ssh --key ~/.ssh/id_ed25519.pub
   --ca ops --principal deploy -- deploy@host` does it per session (the private file next to it,
   or else the agent's matching key). Checked with OpenSSH 10: an RSA key held only in `ssh-agent`
@@ -8057,7 +8105,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -8246,7 +8294,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |
-| `POST /cas` | `{name, domains, allow_ip?, max_days?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
+| `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
 | `PUT /cas/{id}/chain` | `{certificate, chain?, unconstrained?}` | `Ca`, now `active` with `ca_chain` (`admin`, audited); 400 for a certificate that isn't for the CA's key, isn't a CA's (`keyCertSign`, `cRLSign`), isn't valid now, doesn't chain to a self-signed root, or has no critical name constraints within the CA's domains (in it or below the root) without `unconstrained: true`; 409 for a root CA |
 | `DELETE /cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /cas/{id}/certificates` | | `CaCertificate[]`: `{serial, names, source, not_after, issued_at, issued_by, revoked_at?}`, what it signed that hasn't expired, newest first (`read`) |
@@ -8273,9 +8321,9 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
-| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?}` | 201 `SshCa` (`admin`) |
+| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
-| `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?}` | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
+| `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?, source_address?, force_command?}` (critical options, as a link's) | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |
 | `GET /transit` | | `TransitKey[]` (`read`; versions and dates, never key material) |
 | `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64, and `reveal` too) |

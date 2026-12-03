@@ -3,6 +3,7 @@ import { MessageSquare } from "lucide-react";
 import { useEffect, useState } from "react";
 import { codeApi } from "@/lib/code-api";
 import { noteDraft, previewsApi, type NoteDraft, type Preview } from "@/lib/previews-api";
+import { MentionTextarea } from "./preview-mentions";
 import { errorText } from "./previews-common";
 
 /** A note from the preview page's feedback button (docs/previews.md): what it pins and where. */
@@ -271,9 +272,10 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
       <p className="truncate font-mono text-[11px] text-subtle" title={`${f.path} · ${f.selector}`}>
         {f.path} · {f.selector}
       </p>
-      <textarea
+      <MentionTextarea
+        project={p.project}
         value={note}
-        onChange={(e) => setNote(e.target.value)}
+        onValue={setNote}
         aria-label="Feedback"
         maxLength={4000}
         className="min-h-20 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[12.5px] outline-none transition-colors focus:border-accent/60"

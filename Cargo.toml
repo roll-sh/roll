@@ -66,6 +66,9 @@ croner = "3"
 aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc"] }
 # (Cargo.lock keeps prettyplease at 0.2: aws-lc-fips-sys's bindgen 0.73 also accepts 0.3, which needs
 # syn 3 while bindgen gets syn 2, and then doesn't compile.)
+# roll secrets' deployment key on a PKCS#11 HSM: the vendor's module is loaded at run time
+# (libloading), with committed bindings, so no build needs a PKCS#11 library.
+cryptoki = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 url = "2"

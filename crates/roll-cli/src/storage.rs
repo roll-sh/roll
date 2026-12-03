@@ -1,5 +1,6 @@
 //! `roll storage …`: S3-compatible object storage, through the control-plane API (`/v1/storage`).
 
+use crate::login::RollAuth as _;
 use crate::Api;
 use crate::queues::fmt::{Align::L, Align::R, Table, count, date, f, price, size, usd};
 use crate::s;
@@ -488,7 +489,7 @@ impl Api {
     /// A request whose response isn't JSON (uploads and downloads); errors still are.
     async fn raw(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
         let mut req = match &self.key {
-            Some(k) => req.bearer_auth(k),
+            Some(k) => req.roll_auth(k),
             None => req,
         };
         for (k, v) in &self.headers {

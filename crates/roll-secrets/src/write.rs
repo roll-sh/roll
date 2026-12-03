@@ -1031,8 +1031,8 @@ impl Secrets {
     /// Issue the managed credentials `items` link to (outside any transaction), and check every
     /// link: its kind, field, mode, and that the resource is in the project.
     pub(crate) fn prepare(&self, project: &str, env_slug: &str, items: &[Item], caller: &Caller) -> Result<Prepared> {
-        let _ = caller;
         let mut out = Prepared { items: items.to_vec(), fresh: vec![] };
+        self.keeps_links_reached(project, env_slug, items, caller)?;
         let wants_link = items.iter().any(|i| matches!(&i.action, ItemAction::Set { link: Some(Some(_)), .. }));
         if !wants_link {
             return Ok(out);
@@ -1061,7 +1061,7 @@ impl Secrets {
                 result = Err(Error::BadRequest(self.not_linkable(project, &link.kind, &link.r#ref)));
                 break;
             }
-            if let Err(e) = self.links.check(&link) {
+            if let Err(e) = self.links.check(&link).and_then(|()| self.may_link(project, env_slug, &item.key, &link, caller)) {
                 result = Err(e);
                 break;
             }
@@ -1125,6 +1125,57 @@ impl Secrets {
             return Err(e);
         }
         Ok(out)
+    }
+
+    /// What linking `link` in `env` asks beyond writing the key ([`crate::links::LinkProvider::link_needs`]),
+    /// as (action, scope) pairs: none for most kinds.
+    pub(crate) fn link_needs<'a>(&self, project: &'a str, env: &'a str, link: &Link) -> Result<Vec<(Action, Scope<'a>)>> {
+        let Some(n) = self.links.get(&link.kind)?.link_needs(link, env)? else { return Ok(vec![]) };
+        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) };
+        Ok(n.actions.iter().map(|a| (*a, at)).collect())
+    }
+
+    /// Refuse `caller` writing `link` on `key` in `env` unless they reach what linking it asks: a
+    /// CA's links ask what signing with it directly does.
+    fn may_link(&self, project: &str, env: &str, key: &str, link: &Link, caller: &Caller) -> Result<()> {
+        let needs = self.link_needs(project, env, link)?;
+        let Some((action, at)) = needs.iter().find(|(a, at)| !caller.allows(*a, at)) else { return Ok(()) };
+        // Not found for a project the caller can't see, as `need` answers.
+        if let Err(e @ Error::NotFound(_)) = caller.need(*action, at) {
+            return Err(e);
+        }
+        let name = self.links.get(&link.kind).ok().and_then(|p| p.name(&link.r#ref)).unwrap_or_else(|| link.r#ref.clone());
+        let asks: Vec<&str> = needs.iter().map(|(a, _)| a.as_str()).collect();
+        let place = if at.env.is_some() { format!("environment {env}") } else { "the whole project".to_string() };
+        Err(Error::Forbidden(format!(
+            "{key}: linking {} {name} takes {} on {place}, as signing with it directly does (its certificates are good wherever it's trusted){}",
+            link.kind,
+            asks.join(" and "),
+            if at.env.is_some() { "" } else { ", or its admin names the environments it links in" }
+        )))
+    }
+
+    /// A write to a key that keeps a link [`Secrets::link_needs`] guards (a comment, tags) makes
+    /// `caller` the row's writer, who vouches for the link when it issues: refused unless they may
+    /// link it themselves.
+    fn keeps_links_reached(&self, project: &str, env: &str, items: &[Item], caller: &Caller) -> Result<()> {
+        if !items.iter().any(|i| matches!(i.action, ItemAction::Set { link: None, .. })) {
+            return Ok(());
+        }
+        let linked: BTreeMap<(String, String, String), Link> = self.db.read(|c| {
+            let Ok(env) = envs::by_slug(c, project, env) else { return Ok::<_, Error>(BTreeMap::new()) };
+            let rows: Vec<(String, String, String, String)> =
+                c.query("SELECT path, key, owner, link FROM secrets WHERE env_id = ? AND link IS NOT NULL", [&env.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.into_iter().filter_map(|(p, k, o, l)| Some(((p, k, o), serde_json::from_str(&l).ok()?))).collect())
+        })?;
+        for i in items {
+            if let ItemAction::Set { link: None, .. } = i.action
+                && let Some(l) = linked.get(&(i.path.clone(), i.key.clone(), i.owner.clone()))
+            {
+                self.may_link(project, env, &i.key, l, caller)?;
+            }
+        }
+        Ok(())
     }
 
     /// A linked key's field, when its provider says it's secret: `a postgres password`.
