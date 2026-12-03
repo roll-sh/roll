@@ -10863,3 +10863,51 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
 }
+
+/// docs/members-v1-1.md, "Ending" and "Audit": what roll secrets issues under an approval that ends
+/// (a time-boxed elevation's `until`) ends by then: a dynamic lease (and its renewal) and a one-time
+/// share. Each elevation's start and end is a row in the project's chain, with who asked, who
+/// approved, the role, the environment and why.
+#[tokio::test]
+async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained() {
+    use base64::Engine as _;
+    let api = Api::new().await;
+    let p = api.project.clone();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{p}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 120 } } }))).await;
+    let token = api.token(json!({ "actions": ["read", "reveal", "write"] }));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 30 * 60_000;
+    let approved = |path: String, body: Value| {
+        let (api, token) = (&api, token.clone());
+        async move {
+            let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/json").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::Approved { id: "apr_fakeelevation".into(), by: vec!["usr_cy".into()], until: Some(until) });
+            let resp = api.router.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let (s, got) = approved(format!("/v1/secrets/projects/{p}/environments/staging/resolve"), json!({ "consumer": "app:laptop" })).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let lease = got["leases"][0].as_str().unwrap().to_string();
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let expires = leases.as_array().unwrap().iter().find(|l| l["id"] == lease.as_str()).unwrap()["expires_at"].as_i64().unwrap();
+    assert!(expires <= until, "a 2-hour lease ends with the elevation: {expires} > {until}");
+    let (s, renewed) = approved(format!("/v1/secrets/projects/{p}/leases/{lease}/renew"), json!({ "ttl_minutes": 120 })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "never renewed past it: {renewed}");
+    let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 40]);
+    let (s, share) = approved(format!("/v1/secrets/projects/{p}/shares"), json!({ "ciphertext": blob })).await;
+    assert_eq!(s, StatusCode::CREATED, "{share}");
+    assert!(share["expires_at"].as_i64().unwrap() <= until, "{share}");
+
+    let by = vec!["usr_cy".to_string()];
+    let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&e).unwrap();
+    e.ended = Some(roll_secrets::Ended { by: Some("usr_bob"), why: Some("done") });
+    api.secrets.elevation_changed(&e).unwrap();
+    let audit = api.ok(Method::GET, "/audit?action=elevation", None).await;
+    let rows: Vec<(&str, &str)> = audit.as_array().unwrap().iter().map(|r| (r["action"].as_str().unwrap(), r["summary"].as_str().unwrap())).collect();
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.start" && s.contains("usr_bob elevated to admin in production") && s.contains("approved by usr_cy") && s.contains("rotate the leaked key")), "{audit}");
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.end" && s.contains("by usr_bob: done")), "{audit}");
+}

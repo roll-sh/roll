@@ -288,6 +288,11 @@ impl Secrets {
         if until <= expires_at {
             return Err(Error::Conflict("conflict", format!("{id} can't live past 30 days from when it was issued: resolve again for a new credential")));
         }
+        // Renewed under an approval that ends (an elevation): never past its end.
+        let until = until.min(caller.approved_until().unwrap_or(i64::MAX));
+        if until <= expires_at {
+            return Err(Error::Conflict("conflict", format!("{id} can't outlive the approval that lets you renew it: it ends when that does")));
+        }
         let handle: Json = handle.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or_default();
         // The product first: if recording fails, the old expiry stands and the sweeper revokes then.
         self.provider_for(&link.kind, &link.r#ref)?.renew(&link.r#ref, &handle, until)?;
