@@ -70,7 +70,7 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     // "load balancer") names the client.
     let opts = search_server::ListenOptions { client: search_server::ClientAddresses::new(Some("x-test-client"), Some("127.0.0.0/8")).unwrap(), ..Default::default() };
     let front = control.clone();
-    tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, std::future::pending()).await });
+    tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, search_server::Shutdown::new()).await });
     Node { control, cluster, api, rest, events, _home: home }
 }
 
@@ -961,4 +961,111 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     })
     .await
     .expect("the notification follows the follower's cluster to its new owner");
+}
+
+/// A fleet node's front holds an HTTP/2 client to the node listener's limits
+/// (`search_server::http`'s module docs): a header list over 16 KiB is refused and the
+/// connection goes on; one that runs on in CONTINUATION frames, and calls reset as soon as
+/// they're opened (Rapid Reset, CVE-2023-44487), end the connection with ENHANCE_YOUR_CALM long
+/// before the client is through them, so the front never holds what they send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_front_cuts_off_http2_floods() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-h2");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let a = node("a", &leases, &objects, &catalog).await;
+    let addr = a.rest.trim_start_matches("http://").to_string();
+    let connect = || async {
+        let io = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let (send, conn) = h2::client::handshake(io).await.unwrap();
+        (send, tokio::spawn(conn))
+    };
+    // The front ends the connection: its GOAWAY, or the socket closed under a client still
+    // writing what the front stopped reading.
+    let cut_off = |conn: tokio::task::JoinHandle<Result<(), h2::Error>>| async move {
+        let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
+        assert!(e.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM) || e.is_io(), "{e}");
+    };
+    let get = |header: usize| {
+        let mut r = axum::http::Request::get(format!("http://{addr}/"));
+        if header > 0 {
+            r = r.header("x-big", "a".repeat(header));
+        }
+        r.body(()).unwrap()
+    };
+
+    let (send, conn) = connect().await;
+    let mut send = send.ready().await.unwrap();
+    let (refused, _) = send.send_request(get(20 << 10), true).unwrap();
+    match refused.await {
+        Ok(r) => assert_eq!(r.status(), 431),
+        Err(e) => assert_eq!(e.reason(), Some(h2::Reason::REFUSED_STREAM), "{e}"),
+    }
+    let mut send = send.ready().await.unwrap();
+    let (next, _) = send.send_request(get(0), true).unwrap();
+    assert_eq!(next.await.unwrap().status(), 415, "the connection goes on, and HTTP/2 carries gRPC only");
+    let (flood, _) = send.ready().await.unwrap().send_request(get(1 << 20), true).unwrap();
+    assert!(flood.await.is_err());
+    cut_off(conn).await;
+
+    let (mut send, conn) = connect().await;
+    let mut opened = 0;
+    while opened < 10_000 {
+        send = match send.ready().await {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        // The answer and the stream dropped at once: RST_STREAM right behind the HEADERS.
+        match send.send_request(get(0), true) {
+            Ok(_) => opened += 1,
+            Err(_) => break,
+        }
+    }
+    cut_off(conn).await;
+    assert!(opened < 10_000, "a client got through 10,000 resets");
+
+    // Anyone else is served as before.
+    let r = reqwest::get(format!("{}/", a.rest)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+/// A call whose cluster's owner can't be reached never runs there, so the node that tried to
+/// forward it records it, as it ended (#1539 L5): here a branch of a cluster held by a node
+/// whose address answers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_that_cant_reach_the_owner_is_recorded_where_it_was_tried() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-unreached");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let a = node("a", &leases, &objects, &catalog).await;
+    let http = reqwest::Client::new();
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "far"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let key = search_control::cluster::key("far");
+    if a.cluster.owns(&key) {
+        assert!(a.cluster.retire(&key));
+    }
+    // A node that holds the cluster's lease at an address nothing listens on.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let backend: Box<dyn roll_cluster::Backend> = Box::new(Memory::new(leases.clone()));
+    let mut cc = ClusterConfig::for_tests("ghost", format!("http://{dead}"), SECRET.as_bytes());
+    // It keeps what it takes (no rebalancing hands it to `a`).
+    cc.rebalance_every = Duration::from_secs(3600);
+    let ghost = tokio::task::spawn_blocking(move || Cluster::join(backend, cc)).await.unwrap().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (g, k) = (ghost.clone(), key.clone());
+        if !a.cluster.owns(&key) && tokio::task::spawn_blocking(move || g.acquire(&k)).await.unwrap().unwrap().is_some() && a.cluster.nodes().len() == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the ghost never took the cluster");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.events.0.lock().clear();
+    let r = http.post(format!("{}/v1/search/clusters/far/branches", a.api)).header("x-test-from", "203.0.113.5").header("x-test-as", "ana").json(&json!({"name": "far-dev"})).send().await.unwrap();
+    let status = r.status().as_u16();
+    assert!(status == 502 || status == 503, "{status}");
+    let rows: Vec<_> = a.events.0.lock().iter().map(|(by, e)| (by.user.clone(), by.ip.map(|i| i.to_string()), e.action.clone(), e.resource.clone(), e.outcome)).collect();
+    assert_eq!(rows, [(Some("usr_ana".to_string()), Some("203.0.113.5".to_string()), "cluster.branch.create".to_string(), Some(c["id"].as_str().unwrap().to_string()), roll_auth::EventOutcome::Failed)]);
+    drop(ghost);
 }

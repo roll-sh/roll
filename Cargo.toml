@@ -38,6 +38,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 tower = { version = "0.5", features = ["util"] }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+h2 = "0.4"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "server", "server-auto"] }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"

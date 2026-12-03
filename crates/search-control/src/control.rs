@@ -177,6 +177,9 @@ pub struct SearchConfig {
     /// How long and how much each cluster's security audit log keeps (rolld:
     /// `--search-audit-retention-days`, `--search-audit-max-mb`).
     pub audit: search_server::audit::AuditConfig,
+    /// How long refused reads from one caller are coalesced into one audit entry
+    /// ([`crate::audit::REFUSED_WINDOW`]; shorter in tests).
+    pub refused_window: Duration,
     /// The node's embedding pool (`multilingual-e5-small` for the E5 inference endpoints;
     /// rolld: `--search-embed-*`), its CPU metered to each cluster as inference. `None`: E5
     /// endpoints answer as on a cluster without ML nodes.
@@ -241,6 +244,7 @@ impl SearchConfig {
             default_repository: Some("found-snapshots".into()),
             person_caps: Caps { clusters: 50, always_on: 2 },
             audit: search_server::audit::AuditConfig::default(),
+            refused_window: crate::audit::REFUSED_WINDOW,
             embed: None,
         }
     }
@@ -1030,6 +1034,11 @@ pub struct Control {
     pub(crate) alerts: crate::alerts::Alerts,
     /// When each loaded cluster's figures were last read from storage (ms), by catalog id.
     refreshed: Mutex<HashMap<String, i64>>,
+    /// Refused reads being coalesced into one audit entry a minute ([`crate::audit::record`]).
+    pub(crate) refusals: crate::audit::Refusals,
+    /// Request bodies the fleet front keeps to send again, in bytes
+    /// ([`crate::cluster::REPLAY_BUDGET`]).
+    pub(crate) front_bodies: Arc<tokio::sync::Semaphore>,
     /// The default window and maximum this node keeps by (seconds): its configuration's, raised
     /// to what the fleet's catalog recorded ([`Control::refresh_history_windows`]).
     history_windows: Mutex<(i64, i64)>,
@@ -1165,6 +1174,8 @@ impl Control {
             me: OnceLock::new(),
             alerts,
             refreshed: Mutex::new(HashMap::new()),
+            refusals: Default::default(),
+            front_bodies: Arc::new(tokio::sync::Semaphore::new(crate::cluster::REPLAY_BUDGET)),
             history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
             secret_refs,
@@ -1370,6 +1381,8 @@ impl Control {
     }
 
     pub async fn shutdown_within(&self, timeout: Duration) -> anyhow::Result<()> {
+        // Refused reads still being counted go with the node's last audit flush.
+        crate::audit::flush_refusals(self).await;
         let r = self.node.shutdown(timeout).await;
         if let Err(e) = self.sample().await {
             tracing::warn!(error = %e, "search metering failed");

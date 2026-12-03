@@ -15,13 +15,30 @@
 //!   entries ([`attach`]), and the cluster's IP allowlist decides it as it decides a request
 //!   from that address to the endpoint ([`Via::admitted`]). A refusal is an entry too: the
 //!   caller is signed in and may see the cluster, so it can't be used to fill the log from
-//!   outside. Managing the cluster (its settings, the allowlist itself, keys, deleting it) isn't
+//!   outside. Refused reads are coalesced: the first from one caller, token, address and route
+//!   is an entry at once, and the rest in the [`REFUSED_WINDOW`] after it are one entry at its
+//!   end with their count (`"repeated"`; written at a stop too), so a dashboard tab or a script
+//!   polling from outside the list costs an entry a minute in each log, not one a request.
+//!   Managing the cluster (its settings, the allowlist itself, keys, deleting it) isn't
 //!   filtered: somebody the list locks out can still change the list.
-//! - **roll's own work** (jobs, sampling, migrations' copies, in-process calls with nobody's
-//!   address) is exempt from the allowlist and named [`SYSTEM`].
+//! - **roll's own work** is exempt from the allowlist, two ways ([`Via::of`]):
+//!   - in process: jobs, sampling, migrations' copies, calls with nobody's address, and
+//!     rolld's own calls, which carry [`InProcess`] (secrets' link providers and syncs,
+//!     `rolld::secrets::Api`; a forward carries it as [`crate::cluster::INTERNAL_CLIENT`]).
+//!     These are named [`SYSTEM`];
+//!   - for now, the operator's token from a loopback peer with no grant or person: rolld calling
+//!     itself over HTTP, as roll previews do until their search calls go in process (#1668) and
+//!     roll apps' preview branches until apps sends them with `.in_process(…)`. These are named
+//!     [`OPERATOR`], with no address; the rule goes once both carry [`InProcess`].
+//!
+//!   A call rolld makes in process for somebody (an inference endpoint keyed by a roll secret)
+//!   goes through rolld's gate as them, with their address, so it's theirs and the allowlist
+//!   decides it.
 //! - **A deleted cluster's entry** goes with its kept storage (back with a restore, gone with its
-//!   purge), and every entry is also a line of the operator's log (`search audit`), which is
-//!   what outlives the cluster's data.
+//!   purge), written at once so a purge can't come before it, and every entry is also a line of
+//!   the operator's log (`search audit`), which is what outlives the cluster's data. Other
+//!   entries are written with the node's next audit batch (`AuditConfig::flush_every`), loaded
+//!   cluster or not.
 //!
 //! - **roll's own audit log** (roll-access, `source: "product"`, and its SIEM sinks) gets the
 //!   same entry as a [`roll_auth::ProductEvent`]: product `search`, the action, the cluster's id
@@ -34,9 +51,11 @@ use parking_lot::Mutex;
 use search_es::EsRequest;
 use search_es::xpack::security::audit::{ACTOR_HEADER, CLIENT_ADDRESS_HEADER, ControlEvent, Outcome};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// roll itself: nobody asked.
 pub const SYSTEM: &str = search_es::xpack::security::audit::SYSTEM_ACTOR;
@@ -46,12 +65,34 @@ pub const OPERATOR: &str = "operator";
 /// The part of a path parameter an entry keeps.
 const MAX_PARAM: usize = 256;
 
+/// How long refused reads from one caller, token, address and route are coalesced into one
+/// entry (`SearchConfig::refused_window`).
+pub const REFUSED_WINDOW: Duration = Duration::from_secs(60);
+
 /// On a request rolld makes in process for roll's own work (`rolld::secrets::Api`): named
 /// [`SYSTEM`], whatever else it carries (`Operator`, which rolld's products need), and not asked
 /// by the allowlist. Extensions never come from the wire; a forward to the cluster's owner
 /// carries it as [`crate::cluster::INTERNAL_CLIENT`], signed.
 #[derive(Clone, Copy, Debug)]
 pub struct InProcess;
+
+/// Refused reads being coalesced ([`REFUSED_WINDOW`]): for each, the first one's caller and
+/// request, and how many came after it.
+#[derive(Default)]
+pub(crate) struct Refusals(Mutex<HashMap<RefusalKey, Waiting>>);
+
+/// A cluster's id, a caller ([`Via::actor`]), their token, their address and the route's pattern.
+type RefusalKey = (String, String, Option<String>, Option<IpAddr>, String);
+
+/// A refused read's window: who, about what, and how many more came in it.
+struct Waiting {
+    via: Via,
+    cluster: SearchCluster,
+    method: String,
+    path: String,
+    status: u16,
+    repeated: u64,
+}
 
 /// A request about one cluster: who makes it, from where, and what it turned out to do.
 #[derive(Debug)]
@@ -105,6 +146,20 @@ impl Via {
         Via { actor, actor_name, token, address, audit: roll_auth::Audit::on(ext), relayed, noted: Mutex::new(Vec::new()), elsewhere: AtomicBool::new(false) }
     }
 
+    /// The same caller again, with nothing noted (a coalesced refusal's entry).
+    fn again(&self) -> Via {
+        Via {
+            actor: self.actor.clone(),
+            actor_name: self.actor_name.clone(),
+            token: self.token.clone(),
+            address: self.address,
+            audit: self.audit.clone(),
+            relayed: self.relayed,
+            noted: Mutex::new(Vec::new()),
+            elsewhere: AtomicBool::new(false),
+        }
+    }
+
     /// Whether the cluster's IP allowlist lets this request through to the cluster's API: as it
     /// would a request from the same address to the endpoint. Managing the cluster and roll's own
     /// calls aren't asked.
@@ -152,6 +207,11 @@ pub fn note(action: &'static str, detail: Option<Value>) {
 /// The address the running request came from, for a call that hands it on to another node.
 pub fn address() -> Option<IpAddr> {
     current().and_then(|v| v.address)
+}
+
+/// Whether the running request is roll's own ([`SYSTEM`]), for a call that hands it on.
+pub fn is_roll() -> bool {
+    current().is_some_and(|v| v.actor == SYSTEM)
 }
 
 /// The running request was answered by the cluster's owner, another node: its entry is there.
@@ -339,28 +399,84 @@ pub struct Finished<'a> {
 }
 
 /// Records a finished request in its cluster's audit log and the operator's: one entry per
-/// thing it did (what the handler [`note`]d, else the route's action).
+/// thing it did (what the handler [`note`]d, else the route's action). A refused read is
+/// coalesced with the caller's others ([`REFUSED_WINDOW`]).
 pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Finished<'_>) {
     if via.elsewhere.load(Ordering::Relaxed) {
         return;
     }
     let noted = std::mem::take(&mut *via.noted.lock());
-    let named = params(f.route, f.path);
-    let mut events: Vec<(&'static str, Option<Value>)> = match (f.action, noted.is_empty() || f.outcome != Outcome::Success) {
+    let events: Vec<(&'static str, Option<Value>)> = match (f.action, noted.is_empty() || f.outcome != Outcome::Success) {
         // A request that failed did none of what it meant to: one entry, the route's.
         (Some(a), true) => vec![(a, noted.into_iter().find(|(n, _)| *n == a).and_then(|(_, d)| d))],
         (Some(_), false) => noted,
-        (None, _) if f.outcome == Outcome::Refused => vec![(READ, None)],
+        (None, _) if f.outcome == Outcome::Refused => {
+            if !first_refusal(control, via, &kept, &f) {
+                return;
+            }
+            vec![(READ, None)]
+        }
         (None, _) => return,
     };
+    write(control, via, &kept, &f, events).await;
+}
+
+/// Whether a refused read is the first from its caller, token, address and route in a while, to
+/// be recorded; the next ones in the window are counted, and at its end their count is an entry.
+fn first_refusal(control: &crate::Control, via: &Via, kept: &Kept<'_>, f: &Finished<'_>) -> bool {
+    let Kept::Live(c) = kept else { return true };
+    let key = (c.id.clone(), via.actor.clone(), via.token.clone(), via.address, f.route.to_string());
+    {
+        let mut waiting = control.refusals.0.lock();
+        if let Some(w) = waiting.get_mut(&key) {
+            w.repeated += 1;
+            return false;
+        }
+        let w = Waiting { via: via.again(), cluster: (*c).clone(), method: f.method.to_string(), path: f.path.to_string(), status: f.status, repeated: 0 };
+        waiting.insert(key.clone(), w);
+    }
+    let me = control.me.get().cloned().unwrap_or_default();
+    let window = control.cfg.refused_window;
+    tokio::spawn(async move {
+        tokio::time::sleep(window).await;
+        if let Some(control) = me.upgrade() {
+            let w = control.refusals.0.lock().remove(&key);
+            if let Some(w) = w {
+                write_repeated(&control, &key.4, w).await;
+            }
+        }
+    });
+    true
+}
+
+/// The entry of a window's refused reads after its first, if there were any.
+async fn write_repeated(control: &crate::Control, route: &str, w: Waiting) {
+    if w.repeated == 0 {
+        return;
+    }
+    let f = Finished { method: &w.method, route, path: &w.path, action: None, outcome: Outcome::Refused, status: w.status };
+    write(control, &w.via, &Kept::Live(&w.cluster), &f, vec![(READ, Some(json!({ "repeated": w.repeated })))]).await;
+}
+
+/// Writes the counts of every window still open (a stop, before the node's last audit flush).
+pub(crate) async fn flush_refusals(control: &crate::Control) {
+    let open: Vec<(RefusalKey, Waiting)> = control.refusals.0.lock().drain().collect();
+    for (key, w) in open {
+        write_repeated(control, &key.4, w).await;
+    }
+}
+
+/// Writes a finished request's entries: the cluster's log, the operator's and roll's own.
+async fn write(control: &crate::Control, via: &Via, kept: &Kept<'_>, f: &Finished<'_>, events: Vec<(&'static str, Option<Value>)>) {
+    let named = params(f.route, f.path);
     let address = via.address.map(|a| a.to_string());
-    let (c, under) = match &kept {
+    let (c, under) = match kept {
         Kept::Live(c) => (*c, Some(c.name.as_str())),
         Kept::Deleted(c, stored_as) => (*c, Some(*stored_as)),
         Kept::Gone(c) => (*c, None),
     };
     let dialect = crate::control::dialect(&c.flavor).unwrap_or(search_es::Dialect::Elasticsearch);
-    for (action, detail) in events.drain(..) {
+    for (action, detail) in events {
         // The route's parameters and what the handler named, in one object.
         let detail = match (named.clone(), detail) {
             (Some(Value::Object(mut n)), Some(Value::Object(d))) => {
@@ -405,12 +521,10 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
             Outcome::Refused => e.refused(),
         });
     }
-    // Nothing flushes a cluster that isn't loaded here for long (a deleted one never loads
-    // again, a sleeping one may wake on another node): written now.
-    if let Some(under) = under
-        && control.node.loaded_as(&c.name, Some(&c.id)).is_none()
-    {
-        control.node.audit.write_now(under).await;
+    // A deleted cluster's entry is written now, before a purge can take its storage; the rest go
+    // with the node's next batch, loaded cluster or not.
+    if let Kept::Deleted(_, stored_as) = kept {
+        control.node.audit.write_now(stored_as).await;
     }
 }
 

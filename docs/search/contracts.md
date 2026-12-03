@@ -1587,6 +1587,11 @@ pub async fn http::serve_request(node, Request<B>, Origin) -> Result<Response, D
 pub fn http::filtered() -> Response;   // 403 {"ok":false,"message":"Forbidden due to traffic filtering"}
 pub async fn serve_until(listener, node, opts, Shutdown) -> Result<()>;  // Shutdown::new()/trigger(): stop accepting, finish in-flight requests
                                                                          // for DRAIN_TIMEOUT (10 s), then Node::cancel_tasks() and as long again
+pub async fn http::serve_with(listener, node, opts, Shutdown, handler: Fn(Request<Incoming>, http::Peer { client: SocketAddr, sni }) -> Future<Result<Response<B>, E>>)
+    -> Result<()>;   // serve_until's listener (TLS, PROXY header, client addresses, the HTTP/1.1 and HTTP/2 limits and timeouts:
+                     // H2_MAX_STREAMS, MAX_HEADER_SIZE, H2_HEADER_TABLE, H2_MAX_FRAME, H2_WINDOW, H2_PENDING_RESETS, H2_ERROR_RESETS,
+                     // H2_SEND_BUFFER, IDLE_TIMEOUT), each request answered by `handler` (a fleet node's front)
+pub async fn http::read_whole(body, max, charged) -> Result<Bytes, StatusCode>;   // a body of at most max, in a buffer of charged bytes, within BODY_IDLE_TIMEOUT / BODY_TIMEOUT (408 if slower, else 400)
 // Node::cancel_tasks() -> usize: cancels every cancellable task of the loaded clusters (also at the start of Node::shutdown)
 // lease::{Leases (acquire(cluster, node, ttl) -> Result<Result<epoch, Owner>>, renew, renew_many(&[(cluster, epoch)], node, ttl) -> Vec<bool>
 //   /* the renewer's one round trip per period for every held lease; default loops over renew */, release, owner),
@@ -1813,7 +1818,9 @@ pub fn cluster::rest_router(Arc<Control>) -> axum::Router;   // the ES REST API 
                                        // checking credentials (search_server::auth::cluster_named), Cluster::dispatch to its owner,
                                        // bodies up to 4 MiB re-sent while the cluster moves (508 / unavailable)
 pub fn cluster::internal_router(Arc<Control>, Arc<Cluster>) -> axum::Router;   // /internal/search/rest/…, signed hops only (require_signed: 401 otherwise)
-pub async fn cluster::serve_front(TcpListener, Arc<Control>, &ListenOptions, stop) -> io::Result<()>;   // a fleet node's REST port: PROXY header
+pub async fn cluster::serve_front(TcpListener, Arc<Control>, &ListenOptions, Shutdown) -> anyhow::Result<()>;   // a fleet node's REST port on
+                                       // http::serve_with (the node listener's limits; HTTP/2 carries gRPC only): PROXY header
+                                       // bodies <= 4 MiB kept to resend come out of cluster::REPLAY_BUDGET (16 MiB a node), else streamed once;
                                        // and trusted header decide ConnectInfo, which a forward carries signed (x-roll-code-client)
 pub fn cluster::origin_of(&Extensions) -> Origin;   // Forwarded.client (INTERNAL_CLIENT: roll's own), else ConnectInfo, else Unknown
 // /v1/search/clusters/{id}/… runs on the cluster's owner (cluster::on_owner); idle leases of unloaded clusters are given up.

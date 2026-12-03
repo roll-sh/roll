@@ -499,9 +499,7 @@ impl Search {
         // decides the client's address (for IP allowlists) and dispatches it, the address
         // signed (`search_control::cluster`).
         if self.cluster.is_some() {
-            let stop = self.stop.clone();
-            search_control::cluster::serve_front(listener, self.control.clone(), &self.opts, async move { stop.wait().await }).await?;
-            return Ok(());
+            return search_control::cluster::serve_front(listener, self.control.clone(), &self.opts, self.stop.clone()).await;
         }
         search_server::serve_until(listener, self.control.node.clone(), self.opts.clone(), self.stop.clone()).await
     }
