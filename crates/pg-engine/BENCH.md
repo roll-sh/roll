@@ -2062,6 +2062,84 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 33: a bulk DELETE's deletions kept by keyspace; the step by phase next to PostgreSQL 18.6 and pgrust (2026-12-02, agent 351)
+
+HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain
+dist builds:
+- **b10**: `cand/a351-7` (`81b8c549c4`, origin's `ca9bbcb9b9` tree), sha256 `65676ebf...`.
+- **n27**: the candidate on it, sha256 `3d62e67a...`.
+- **b11**: origin's `994a7bb2b5`, sha256 `75ab2a72...`; **n28**: the candidate handed in, on it,
+  sha256 `684882ca...`.
+
+Figures are G user instructions of the server's cgroup. PostgreSQL 18.6 (`postgres@sha256:77f585114c32...`) and pgrust
+(`malisper/pgrust@sha256:9ec8cbd68b42...`) run on the same harness and settings. `prof4.sh` is
+`perf record -e instructions:upp -c 20011` of the step's window, then `perf report --sort
+comm,sym`. PostgreSQL's symbols come from its image's binary (`--symfs`); pgrust's binary is
+stripped.
+
+### The DELETE of 250,000 of 1M rows with its compaction, by phase (one run each)
+
+| phase | roll b10 | PostgreSQL 18.6 |
+|---|---:|---:|
+| finding the rows (roll: two sources merged, `zip_rows` 0.43) | 0.89 | 0.72 |
+| the filter `id % 4 = 1` | 0.28 | 0.16 |
+| the rows' deletion (roll: tombstones and the batch's loop, row locks, size model, kept-row record) | 0.50 | 0.15 |
+| WAL | (in the runs) | 0.21 |
+| index entries (roll: statement, keys and tombstones) | 0.63 | 0 |
+| index entries (roll: background, marking the two index files) | 0.82 | 0 |
+| the UPDATE's leftovers (roll: the rewrite of the 750,000 rows kept; PostgreSQL: pruning) | 2.19 | 0.25 |
+| other | 0.62 | 0.18 |
+| total (profile) | 5.93 | 1.67 |
+| total (perf stat) | 5.931 | 1.87 |
+
+pgrust: 1.48 in the profile (backend 1.37, pool purge 0.09; 1.54 by perf stat). There is no
+split by phase: 0.12 is in JIT code and 0.09 in libc. roll's shipped build (`cand/a351-7`,
+merged profiles) is 5.28: statement 2.04, background 3.23.
+
+### The bulk script, b10 / n27 (two runs an arm, both orders; each repeats to 0.001 G)
+
+| | b10 | n27 | % |
+|---|---:|---:|---:|
+| UPDATE half | 12.174 | 12.174 | 0.00 |
+| **DELETE a quarter, with its compaction** | **5.931** | **5.511** | **-7.08** |
+| of it the statement's thread (profile) | 2.54 | 2.00 | -21 |
+| index keys (profile) | 0.24 | 0.02 | |
+| deletion entries and their sort (profile) | 0.58 | 0.43 | |
+| size model (profile) | 0.10 | 0.03 | |
+| count after | 0.348 | 0.348 | 0.00 |
+| the statement, s (`\timing`, foreign load 2.8-3.7 cores) | 1.119 / 1.189 | 0.952 / 0.832 | |
+| the step's peak memory, MB | 202.4 / 197.0 | 163.1 / 161.7 | |
+
+Rows, sums and ctid hashes are equal (750,000 rows). On `994a7bb2b5` (b11 / n28, both orders) the
+same: UPDATE 12.174 / 12.174, DELETE 5.931 / 5.511, count 0.348 / 0.347-0.348, the step's peak
+198.6 / 209.4 -> 163.2 / 162.0 MB. TPC-H's 22 once there, interleaved: b11 12.4868 / 12.4846 /
+12.4835, n28 12.4915 / 12.4835 / 12.4828 (+0.01%), hashes equal, plans 22 / 22 equal.
+
+TPC-H SF 0.1's 22 once (`tpch01.sh`, four runs an arm in two holds, both orders):
+- b10: 12.4879 / 12.4884 / 12.4886 / 12.4848.
+- n27: 12.4899 / 12.5095 / 12.4848 / 12.4928.
+- Means 12.4874 → 12.4943 (+0.05%; one n27 run high, its others inside or under the base's range).
+- Hashes equal; plans 22 / 22 equal to the text and the costs (`tplans.sh`).
+
+### The rewrite's blocks compressed again, offline (`~/.cache/a351/zck/zck2.c`)
+
+The rewrite's 5,230 blocks of b10's file (37,656,058 bytes raw), against roll's zstd 1.5.7 and
+C LZ4 1.10, in user instructions. "Compress" is a pass over all blocks; "decompress" is one block
+from the file. Bytes are as stored (raw when not under 7/8).
+
+| | compress | decompress a block | bytes |
+|---|---:|---:|---:|
+| zstd 1 + dictionary (roll's) | 1.540 G | 93.1k | 11,725,189 |
+| zstd 3 + dictionary | 1.643 G | 93.1k | 11,403,545 |
+| zstd -1 + dictionary | 1.237 G | 68.8k | 12,913,966 |
+| zstd -3 + dictionary | 0.974 G | 64.9k | 15,022,052 |
+| zstd -5 + dictionary | 0.802 G | 53.1k | 18,429,035 |
+| zstd 1 + dictionary, literals raw | 1.222 G | 63.9k | 13,436,719 |
+| zstd 1, no dictionary | 1.258 G | 101.2k | 12,175,729 |
+| LZ4 | 0.467 G | 21.4k | 17,499,274 |
+| LZ4, the dictionary as prefix | 0.815 G | 24.3k | 17,162,885 |
+| LZ4 by `lz4_flex` 0.11.6 (roll's writer) | 0.434 G | 28.9k | 17,269,081 |
+
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64 (2026-12-01, agent 351)
 
 HANDOFF "Bulk writes, round 32" has what changed and why. Lane C, `~/.cache/a351/bench`: `dpair.sh`

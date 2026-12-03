@@ -10635,6 +10635,129 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 33: a bulk DELETE's deletions kept by keyspace; where the step goes next to PostgreSQL's (agent 351)
+
+`cand/a351-8`: one code commit on origin's `994a7bb2b5` and this section, measured on
+`ca9bbcb9b9` (`cand/a351-7`) and again on `994a7bb2b5`. BENCH "Bulk writes, round 33" has the
+tables.
+
+**Where the step goes**, next to PostgreSQL 18.6 and pgrust on the same harness. Each column is
+one run of `prof4.sh` (`perf record -e instructions:upp` of the server's cgroup, then `perf
+report --sort comm,sym`), in G user instructions. The roll column is plain dist on `cand/a351-7`
+(5.93 G by perf stat). Tombstones written for rows and index entries together are split by their
+count: a third for the rows, two thirds for the entries.
+
+| Phase | roll | PostgreSQL 18.6 |
+|---|---|---|
+| Finding the rows | 0.89 (the table's L1 file and the UPDATE's L0 file merged; `zip_rows` 0.43) | 0.72 (seq scan and visibility over 1.5M tuples, buffers, hint bits) |
+| The filter `id % 4 = 1` | 0.28 | 0.16 |
+| The rows' deletion | 0.50 (tombstones and the batch's loop 0.20, row locks 0.14, size model 0.10, the kept-row record 0.06) | 0.15 (`heap_delete`, `ExecDelete`) |
+| WAL / commit | (inside the deletion runs written at the commit) | 0.21 |
+| Index entries | 1.45 (statement 0.63: keys decoded and encoded 0.24, their tombstones 0.39; marking the two index files, background, 0.82) | none |
+| Cleaning up the UPDATE's leftovers | 2.19 (the rewrite of the 750,000 rows kept; zstd 1.62) | 0.25 (pruning during the scan) |
+| Other | 0.62 (statement 0.25; background 0.37, unresolved copies inside the rewrite and the marking) | 0.18 |
+| Total | 5.93 | 1.67 (1.87 by perf stat) |
+
+pgrust measured 1.48 here (backend 1.37, its pool purge 0.09; 1.54 by perf stat). Its binary is
+stripped, so there is no split by phase: 0.12 G of it is in JIT code (its compiled filter) and
+0.09 G in libc. On the shipped build (`cand/a351-7`, both arms from merged profiles) roll's step
+is 5.28: statement 2.04 and background 3.23 (rewrite 2.13, marking 0.74, other 0.36).
+
+What is roll's to close:
+- **On the statement:** about 1.1 G (2.55 against PostgreSQL's 1.42 without its pruning). This
+  round takes about half of it.
+- **In the background:** 3.38 against 0.25. That is VACUUM's work done at the DELETE: roll's
+  VACUUM step is 1.33 against PostgreSQL's 2.53 and pgrust's 3.14. Over DELETE + VACUUM, roll
+  is 6.61 shipped against PostgreSQL's 4.40 and pgrust's 4.68; most of the excess is compressing
+  the kept rows again.
+
+**Decisions** (the coordinator's, 2026-12-02):
+- **Suspect ranges are dropped.** That design left a bulk DELETE's index entries for VACUUM and
+  recorded the key ranges that may hold entries without rows. It changes what an index entry
+  means for every reader above the store: index scans, index-only scans and counts, unique
+  checks, ON CONFLICT, exclusion constraints, foreign keys, replication and DDL entry scans. A
+  missed site returns a deleted row or raises a false unique violation. It would have taken the
+  cell from 3.84x pgrust to about 3.2x.
+- **The deletion's compaction stays at the DELETE.** Moving it to VACUUM only moves 3.2 G from
+  the DELETE cell to the VACUUM cell (1.33 → about 4.5, against pgrust's 3.14).
+- **Range deletions for contiguous deletes come later, as their own feature.** The store already
+  has them (`storage::rdel`, for TRUNCATE, DROP, index rebuilds and replication), and every
+  store read honours them, so readers above the store don't change. They do nothing for this
+  script:
+  - `id % 4 = 1` deletes every fourth data key and every fourth `bulk_id` entry: runs of one key.
+  - `bulk_a` gets 25,000 runs of 10 entries, and an index run is valid only after a read of the
+    index over it.
+
+  For a DELETE they need four changes to the store:
+  1. A marker hides only versions at or before the DELETE's snapshot, not every version before
+     its commit. Otherwise a kept row updated concurrently between the two vanishes.
+  2. A row the DELETE checked again after a concurrent update gets a tombstone of its own.
+  3. Index runs are checked by a read of the index.
+  4. The fast paths of `first_in_l1` and `walk::range`, which any live marker in the store turns
+     off today (`!view.rdels.is_empty()`), check only the markers in the read's range.
+
+**Built** (`exec::dml`, the bulk DELETE of `BulkDelete`):
+- **Deletions kept by keyspace.** The statement keeps its own deletions (`BulkDels`): its rows'
+  keys in the order the scan read them, which is the table's key order (sorted only when they
+  aren't: a table small enough to model is scanned in heap order), and each index's entries
+  apart. Each index's are sorted by themselves, and not at all when they came in order (an index
+  on the column the rows were loaded by). They go in as one sorted list
+  (`Txn::put_sorted_deletes`, the rest of `put_entry_deletes` without its sort). Before, every
+  key was copied into the transaction's list of deferred deletes, and all 750,000 were sorted
+  together. Index keys of 25 bytes past their 8-byte prefix fell into runs equal in the sort's 24
+  bytes, which were then sorted again with a comparison sort.
+- **Integer keys from the stored bytes.** An index whose keys are integer columns (no predicate,
+  no collation, built-in operator classes) has its entries' keys made from the stored row's
+  values in place, through `keys::encode_index_value` as before, without decoding the row. A
+  row with a NULL, another value there, or fewer stored columns takes the decoded way. Debug
+  builds check each key against the decoded way.
+- **The TOAST question from the stored bytes.** Whether a deleted row's values went out of line
+  (`toast_gone`, asked of each row until one has) is answered from the stored row's length when
+  the table's column types bound its tuple: fixed types and text / varchar, every column stored,
+  nothing out of line. Such a tuple is at most 16 bytes a column, plus the header, past the
+  stored bytes. Debug builds check the bound against the exact size.
+
+**Results** (plain dist, lane C; b10 = `cand/a351-7`, n27 = the candidate on it; b11 = origin's
+`994a7bb2b5`, n28 = the candidate handed in):
+- The bulk script, both orders:
+  - The DELETE with its compaction: 5.931 → 5.511 G (−7.1%).
+  - The statement's thread: about 2.54 → 2.00 G. The index keys 0.24 → 0.02, the deletion
+    entries and their sort 0.58 → 0.43, the size model 0.10 → 0.03.
+  - The statement: 1.10–1.19 → 0.83–0.95 s.
+  - The step's peak memory: 197–202 → 162–163 MB.
+  - The UPDATE and the count after it: level. Rows, sums and ctid hashes: equal.
+  - On `994a7bb2b5` (b11 / n28, both orders): the same, 5.931 -> 5.511 G, the UPDATE and the
+    count level, the step's peak 199-209 -> 162-163 MB.
+- TPC-H SF 0.1 on `994a7bb2b5`: the 22 plans equal to the text and the costs
+  (`tools/bench/plancmp.py` between the two builds); the 22 once, three runs an arm
+  interleaved, 12.4835-12.4868 -> 12.4828-12.4915 (means 12.4850 -> 12.4859, +0.01%), hashes
+  equal. On `ca9bbcb9b9`: plans equal, four runs an arm in both orders, 12.4848-12.4886 ->
+  12.4848-12.5095 (means +0.05%: one run high), hashes equal.
+
+Verification:
+- Debug: `big_tables bulk_delete` and `crash_bulk kill_` (with the debug checks above).
+- `crash_random power_cut_at_every_point`.
+- `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk storage_linked_gc
+  disk_full"`) on the candidate on `994a7bb2b5`: 487 tests in 26 binaries, the checked build too,
+  crash seeds 1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648,
+  pg_dump_tap 14,609: all ok.
+
+**Left:**
+- The background (the coordinator's item 2, a written answer first). Measured offline on the
+  rewrite's own 5,230 blocks (`~/.cache/a351/zck/zck2.c`):
+  - No codec is cheaper at equal bytes.
+  - LZ4 (the format's `Codec::Lz4`, written by `lz4_flex` 0.11.6) compresses for 0.43 G against
+    zstd's 1.54 G and decompresses a block for 29k instructions against 93k, but the file is 47%
+    larger (17.27 against 11.73 MB).
+  - zstd −1 is −20% and +10% bytes.
+  - Marking the table's deleted rows dead instead of the rewrite doesn't apply while the
+    UPDATE's L0 file overlaps the table: its versions have to be merged.
+- On the statement:
+  - The scan's two sources: `zip_rows` 0.43.
+  - The deletion runs' writer: `SstWriter::add_from` 0.20, the general writer, for tombstones in
+    order.
+  - Row locks: 0.13, two hash lookups a row to lock and two more to mark it modified.
+
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64; the bulk DELETE's gap that is left (agent 351)
 
 `cand/a351-7` (in the place of `cand/a351-6`): one code commit on origin's `02ea0b529c` and this
