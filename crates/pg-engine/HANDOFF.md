@@ -25299,6 +25299,84 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes; the key a group shows under a hashed DISTINCT aggregate (`cand/a362-3`, on `cand/a362`; agent 362)
+
+`cand/a362-3`: one code commit on `cand/a362` (it depends on it only for these sections' place:
+the code is `exec/agg.rs` alone, measured on origin's `994a7bb2b5`) and this section; BENCH
+"Analytic CPU, round 24, second part" has the tables. q16 of the rows behind (1.83 G against
+pgrust's 1.79 in "Standing, 2026-12-01").
+
+**Where q16's connection thread went** (plain dist, 2.17 G a run; 0.61 on the connection thread,
+the rest the index-only scan of partsupp and the probe on the scan threads, `exec/parscan.rs` and
+`exec/pipe.rs`): `AggNode::run` 0.33 G for 118,568 joined rows in 18,314 groups by (p_brand, p_type,
+p_size) with `count(DISTINCT ps_suppkey)`: each row made its normalised key (`group_key`: p_brand is
+a bpchar, compared trimmed), hashed three values, probed the table and compared the key; fed the
+DISTINCT value through two lookups of the group's set (`contains`, then `insert`); the 18,314
+groups were then put in key order by PostgreSQL's quicksort calling `compare_values` for three
+keys a comparison (0.09 G); the final Sort 0.03.
+
+**What changed.**
+- **The last row's group.** The joined rows come by part (the probe side is partsupp's index in
+  key order): 6.5 rows a group, one after another. A row whose key values equal the own key of the
+  group the row before went to is of that group: no normalised key, hash or lookup
+  (`AggNode::run`'s `last`). The comparison is the table's own (`groups[g].0 == key`, the values'
+  equality; under a normalised key equal values normalise alike), the model of PostgreSQL's hash
+  table still sees every row (`hashed.lookup`), and a table past hash_mem treats the row as a found
+  group, as it was. `last` starts empty for each batch of spilled rows.
+- **The groups' order under a DISTINCT or ordered aggregate** (`group_order`): by the keys'
+  order-preserving bytes where every key encodes (`fastsort::order_with`, what a Sort node's rows
+  use), which is the quicksort's order whenever no two groups' keys compare equal; where two do
+  (-0 and 0 as two groups cannot be; a key that doesn't encode) the quicksort runs as before.
+- **A hashed DISTINCT value** is looked up once (`insert`, fed when it was new).
+
+**Measured** (TPC-H SF1, plain dist on `994a7bb2b5`, lane C, user instructions): q16 2.171 -> 2.034 G
+(-6.3%); the last row's group alone -2.96% (n3c), the order and the one lookup the rest (n3d). The
+22 -0.14%; q11 +0.5 to +0.7% (0.004 G, in both forms: 32,400 rows in 29,818 groups, a key
+comparison a row that fails) and q13 +0.4% (inside its run-to-run range, 3.849-3.882 on one
+binary); every other query within 0.15%; hashes equal. The pair on the shipped build follows.
+
+**The key a group shows under a hashed DISTINCT aggregate: a difference from PostgreSQL 18.6 the
+new golden found, fixed here.** Recording `a362_group_runs` on PostgreSQL 18.6, `SELECT n,
+count(DISTINCT v) ... GROUP BY n` over numerics of two scales gave `7` where roll gave `7.00` (the
+base too: `~/.cache/a362/runs/rep-{pg,b1}.txt`). PostgreSQL's plan is a GroupAggregate over `Sort
+Key: n, v` (the keys, then the first DISTINCT aggregate's argument), and a group shows the key of
+its first row in that order. roll sorts its input the same way for an aggregate it feeds presorted,
+but a DISTINCT aggregate it hashes (`hash_distinct`: counts and exact sums over scalar types) was
+not "presortable", so the input was sorted by the plan's group keys alone (`presort.or_else`) and
+another of the group's rows came first. Now such an aggregate is presortable when a group key's
+equal values can look different (`shows_alike` says not: numeric, float, interval, an unbounded
+bpchar, a nondeterministic collation): the Sort is PostgreSQL's, the aggregate still counts
+through its set. Where every key shows alike (q16's char(10), varchar and integer) nothing
+changes. Golden `a362_group_runs` (PostgreSQL 18.6): three such queries, with runs of rows a
+group, bpchar and float and date and NULL keys, a join's rows by outer row, ordered aggregates,
+hash tables in and past work_mem.
+
+**Found and not fixed: a spilled HashAggregate's group order.** The same recording: `SET work_mem =
+'64kB'; SELECT string_agg(k::text, ',') FROM (SELECT id / 2 AS k, count(*) FROM a362_g GROUP BY 1)
+t` (3,005 rows, 1,503 groups) gives the groups in another order on roll than on PostgreSQL 18.6
+(md5 `abf38644...` against `f17c3252...`; the counts and sums equal; the base the same). The plan
+defines no order there, and `a132_hashagg_spill`'s cases match, so it is one the model of the
+spilled batches (`exec/hashspill.rs`) does not cover (the key is an expression: the planner's group
+estimate sets the table's first size and the partitions); the golden holds the query with its
+groups ordered. Not looked into further.
+
+**Dropped.** (1) The first eight DISTINCT values of a group in a list searched by comparison
+instead of a hash set: -3.02% with it against -2.96% without (within a run's noise);
+`~/.cache/a362/patches/q16-seen-list-and-last-group.patch`. (2) The last row's group only where
+the aggregation sorted its own input: q16's rows come from a hash join, not a Sort, and the gain
+went (q16 +0.09%).
+
+**A measuring mistake on the way, for the next agent.** The first two builds of this candidate
+were branched from `origin/docs/postgres-architecture-strategy` by name and paired against a base
+built from the head read an hour before; another session's fetch had moved the ref in between
+(remote-tracking refs are one set for every worktree), so the pair read q03 +1.3%, q09 +1.0%, q21
++1.1% for a change that touches none of them: the two commits that had landed. Branch a candidate
+and build its base from one SHA written down.
+
+**Left in q16** (2.03 G): the scan threads 1.55 (the index-only scan's entries made rows before the
+probe drops 85% of them: round 22-23's item 3, `exec/parscan.rs`); on the connection thread the
+aggregation 0.20, the hash join's step and build 0.09, the Sort of 18,314 result rows 0.03.
+
 ## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (`cand/a362`, agent 362)
 
 `cand/a362`: one code commit on origin's `994a7bb2b5` and this section; BENCH "Analytic CPU, round
