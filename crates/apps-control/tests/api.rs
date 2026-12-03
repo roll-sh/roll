@@ -3838,7 +3838,6 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
 async fn ci_opens_a_private_preview_with_its_oidc_token() {
     use base64::Engine as _;
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
     const ISS: &str = "https://ci.acme.test";
     struct Issuer(String);
     impl roll_oidc::Fetch for Issuer {
