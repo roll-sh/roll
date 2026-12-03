@@ -309,7 +309,8 @@ of them; a body past either budget gets Elasticsearch's indexing-pressure 429.
 One memory account per request: what a request holds is charged as it is built to the
 cluster's `request` breaker, and through it (a parent budget, `search_aggs::memory`) to the
 node's budget, `Node::request_memory`, which only the operator sets. It is one budget with what
-the loaded clusters hold resident: `--search-memory-mb` (else half of the host's memory) covers
+the loaded clusters hold resident: `--search-memory-mb` (else half of the host's memory, or of its cgroup's `memory.max` when
+lower) covers
 both, the reaper telling the budget what residents hold, so requests get what residents leave.
 The node shares that room fairly (a cluster over its share grows only while an eighth stays
 free) and refuses as Elasticsearch's `[parent]` breaker, in the cluster's own numbers; the
