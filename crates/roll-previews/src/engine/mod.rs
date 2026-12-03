@@ -310,6 +310,9 @@ pub struct Engine {
     deploying_since: Mutex<HashMap<(String, String), i64>>,
     /// The unresolved secrets last told per preview (each set once in its activity).
     secrets_told: Mutex<HashMap<String, Vec<String>>>,
+    /// The `required` rules last told roll code per open change, by project
+    /// ([`Source::hold`](crate::ports::Source::hold)).
+    holds_told: Mutex<HashMap<String, (String, Vec<String>)>>,
     /// The rules' references last left out per preview, their writers unable to now (told once).
     refs_told: Mutex<HashMap<String, Vec<String>>>,
     /// Code run on roll's runtime on a copy of a preview's data, by (preview, service as it runs:
@@ -395,6 +398,7 @@ impl Engine {
                 k
             },
             secrets_told: Mutex::new(HashMap::new()),
+            holds_told: Mutex::new(HashMap::new()),
             refs_told: Mutex::new(HashMap::new()),
             main_runs: Mutex::new(HashMap::new()),
             bound_told: Mutex::new(HashMap::new()),

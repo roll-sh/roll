@@ -612,6 +612,7 @@ export interface AuditEntry {
     | "review_app_update"
     | "review_app_rotate"
     | "review_app_delete"
+    | "preview_bypass"
     | (string & {});
   detail: Record<string, unknown>;
 }

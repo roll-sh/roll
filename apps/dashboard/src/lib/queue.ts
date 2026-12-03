@@ -253,6 +253,8 @@ export function auditLabel(action: string) {
       return "rotated a review app's credentials";
     case "review_app_delete":
       return "deleted a review app";
+    case "preview_bypass":
+      return "landed past its previews rules";
     default:
       return action.replace(/_/g, " ");
   }

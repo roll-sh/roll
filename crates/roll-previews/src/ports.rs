@@ -680,6 +680,14 @@ pub trait Source: Send + Sync {
     async fn report(&self, preview: &Preview, settings: &crate::Settings);
     /// The preview is gone; `teardown`: what the project's teardown said when it failed.
     async fn forget(&self, preview: &Preview, teardown: Option<&str>);
+    /// The project's rules that keep `change` from landing (`required`, [`Settings::required_rules`];
+    /// none: nothing does): they hold it whether it has a preview or not, so taking the preview
+    /// away never switches them off. Told once per change of them.
+    ///
+    /// [`Settings::required_rules`]: crate::Settings::required_rules
+    async fn hold(&self, _change: &str, _rules: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// What a Git URL service's preview (no roll code change) says on its repository: the
     /// `roll/preview` status and the pull request's comment, as a roll code change's preview
     /// says them (`None`: nothing, e.g. a preview being deleted's status). `deleted`: its last

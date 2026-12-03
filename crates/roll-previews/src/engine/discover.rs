@@ -217,6 +217,7 @@ impl Engine {
                 info!(preview = %r.id, change = %c.id, "previews: new preview");
             }
         }
+        self.tell_holds(project_id, &open, s).await;
         self.keep_baseline(&project, &repos, s).await?;
         // What changed for the previews this project has.
         let rows = self.store.rows(Some(project_id))?;
@@ -547,6 +548,38 @@ impl Engine {
             self.store.log(&r.id, &format!("the project's baseline: its changes' screenshots are compared with {default}'s (github.baseline)"))?;
         }
         Ok(())
+    }
+
+    /// Tell roll code which of the project's rules hold each of its open changes, preview or
+    /// not, once per change of them; a change no longer open here (landed, closed, its repo off
+    /// the project) is told none, so no hold outlives it. A failure is told again next pass.
+    async fn tell_holds(&self, project_id: &str, open: &HashMap<String, ChangeInfo>, s: &Settings) {
+        let rules = s.required_rules();
+        let mut tell: Vec<(String, Vec<String>)> = Vec::new();
+        {
+            let told = self.holds_told.lock();
+            for id in open.keys() {
+                if told.get(id).is_none_or(|(p, r)| p != project_id || *r != rules) {
+                    tell.push((id.clone(), rules.clone()));
+                }
+            }
+            for (id, (p, _)) in told.iter() {
+                if p == project_id && !open.contains_key(id) {
+                    tell.push((id.clone(), Vec::new()));
+                }
+            }
+        }
+        for (id, rules) in tell {
+            match self.source.hold(&id, &rules).await {
+                Ok(()) if open.contains_key(&id) => {
+                    self.holds_told.lock().insert(id, (project_id.to_string(), rules));
+                }
+                Ok(()) => {
+                    self.holds_told.lock().remove(&id);
+                }
+                Err(e) => warn!(change = %id, error = %e, "previews: telling roll code the rules that hold a change"),
+            }
+        }
     }
 
     pub fn mark_deleted(&self, id: &str, why: &str) -> Result<Row> {

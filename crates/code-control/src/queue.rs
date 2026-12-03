@@ -176,72 +176,13 @@ impl Code {
         if !c.trusted && !c.run_approved {
             out.push(Blocker::new("untrusted", "from someone without write access: a writer must approve running it"));
         }
-        // The project's previews ask for a visual review (`visual_review = "required"`, the
-        // project's rule, not the change's): pages that differ from main wait for someone.
-        // Accepted by its own author doesn't count (as with approvals).
-        if let Some(v) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.visual_review.as_ref()).filter(|v| v.required) {
-            let own = v.by.as_deref().is_some_and(|by| by.eq_ignore_ascii_case(&c.author) || by.eq_ignore_ascii_case(c.author.trim_start_matches('@')));
-            match v.state.as_str() {
-                // Only stories it touched that its run didn't take: said as that.
-                "changed" if !v.pages_waiting() && v.untaken_waiting().is_some() => {
-                    let n = v.untaken_waiting().unwrap_or(0);
-                    out.push(Blocker::new("visual", format!("{n} {} it touched {} taken by its preview's run: someone must accept {} as not taken", if n == 1 { "story" } else { "stories" }, if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })))
-                }
-                "changed" => out.push(Blocker::new("visual", format!("its pages differ from {} by {:.1}%: someone must accept them on its preview", v.branch, v.percent.max(0.1)))),
-                "accepted" if own => out.push(Blocker::new("visual", "its visual change was accepted by its own author: someone else must accept it")),
-                "refused" => out.push(Blocker::new("visual", format!("{} refused its visual change: push again, or someone accepts it on its preview", v.by.as_deref().unwrap_or("someone")))),
-                _ => {}
-            }
-        }
-        // The project's previews hold it while reviewers' notes on its preview are open (`notes =
-        // "required"`, the project's rule): resolved on its preview, it's free.
-        if let Some(n) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.open_notes.as_ref()).filter(|n| n.required && n.open > 0) {
-            out.push(Blocker::new("notes", format!("{} on its preview: resolve them there", n.said())));
-        }
-        // The project's previews check its release at each head (`release_checks = "required"`):
-        // rehearsed on the parents' data as it is now, and main's code on its migrated data
-        // (pgroll's expand/contract), both at its head, before it lands.
-        if let Some(e) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).filter(|e| e.release_checks.as_deref() == Some("required")) {
-            // Settled at its head: main's code on its migrated data runs before a preview settles,
-            // so a report sent while it converges says nothing of it yet.
-            let current = e.head.as_deref().is_none_or(|h| h == c.head) && matches!(e.state.as_str(), "ready" | "sleeping");
-            let broke: Vec<String> = e.main_on_change.as_ref().map(|m| m.broke.iter().take(3).map(|(path, status, _)| format!("{path} ({})", if *status == 0 { "no answer".to_string() } else { status.to_string() })).collect()).unwrap_or_default();
-            match e.rehearsal.as_ref().filter(|_| current) {
-                None | Some(crate::model::PreviewRehearsal { ok: None, .. }) => out.push(Blocker::new("release", "its release hasn't been rehearsed on today's data at its head yet")),
-                Some(crate::model::PreviewRehearsal { ok: Some(false), error, .. }) => out.push(Blocker::new("release", format!("its release failed on today's data: {}", error.as_deref().unwrap_or("see its preview")))),
-                Some(_) if !broke.is_empty() => out.push(Blocker::new("release", format!("main's code breaks on its migrated data: {}: expand first, contract in a later change", broke.join(", ")))),
-                Some(_) => {}
-            }
-        }
-        // The project's previews require production's browser checks to pass (`browser_checks =
-        // "required"`): failing, still running, or not yet run at its head, it waits.
-        if let Some(e) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).filter(|e| e.browser_checks_rule.as_deref() == Some("required")) && !e.browser_checks.is_empty() {
-            let current = e.head.as_deref().is_none_or(|h| h == c.head);
-            let failed: Vec<String> = e.browser_checks.iter().filter(|x| x.state == "failed").map(|x| format!("{}: {}", x.service, x.name)).collect();
-            if !current || e.browser_checks.iter().any(|x| x.state == "pending") {
-                out.push(Blocker::new("browser", "production's browser checks haven't finished on its preview's head yet"));
-            } else if !failed.is_empty() {
-                out.push(Blocker::new("browser", format!("production's browser checks failed on its preview: {}", failed.join(", "))));
-            }
-        }
-        // The project's previews keep regressions against main from landing (`regressions =
-        // "required"`): routes slower or errors new, until someone other than the author accepts them.
-        if let Some(e) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).filter(|e| e.regressions.as_deref() == Some("required")) {
-            let routes = e.slower_routes.as_ref().map_or(0, |s| s.routes.len());
-            let errors = e.new_errors.as_ref().map_or(0, |n| n.total);
-            let own = e.regressions_accepted_by.as_deref().is_some_and(|by| by.eq_ignore_ascii_case(&c.author) || by.eq_ignore_ascii_case(c.author.trim_start_matches('@')));
-            let over_budget = e.slower_routes.as_ref().is_some_and(|s| s.routes.iter().any(|x| x.budget_ms.is_some()));
-            let accepted = e.regressions_accepted_by.is_some() && !own;
-            let current = e.head.as_deref().is_none_or(|h| h == c.head);
-            // A route over its budget needs no comparison with main: it waits now.
-            if over_budget && current && !accepted {
-                out.push(Blocker::new("regressions", format!("against its budgets and main's preview: {routes} route(s) over budget or slower, {errors} new error(s): fix them, or someone else accepts them on its preview")));
-            // Not compared at the change's own head isn't clean: it waits for the comparison.
-            } else if !e.regressions_compared || !current {
-                out.push(Blocker::new("regressions", "not compared with main's preview at its head yet (a few minutes after its preview is ready, while main's preview is kept)"));
-            } else if routes + errors > 0 && (e.regressions_accepted_by.is_none() || own) {
-                out.push(Blocker::new("regressions", format!("against main's preview: {routes} route(s) slower, {errors} new error(s): fix them, or someone else accepts them on its preview")));
-            }
+        // The project's previews rules that are `required` (the project's, not the change's): read
+        // from its preview environment, or, with none (never made, skipped, past its TTL,
+        // deleted), from what holds it (`PreviewHold`): what its last preview said at its head.
+        match (c.preview.as_ref().and_then(|p| p.environment.as_ref()), c.preview_hold.as_ref()) {
+            (Some(e), _) => out.extend(e.required_rules().iter().filter_map(|rule| Self::preview_rule(c, e, rule))),
+            (None, Some(h)) => out.extend(Self::preview_held(c, h)),
+            (None, None) => {}
         }
         if r.land_policy == LandPolicy::Queue {
             let pending: Vec<String> = settings
@@ -258,6 +199,103 @@ impl Code {
             }
         }
         out
+    }
+
+    /// What one `required` previews rule says of `c` from its preview environment `e`.
+    fn preview_rule(c: &Change, e: &crate::model::PreviewEnvironment, rule: &str) -> Option<Blocker> {
+        let own = |by: Option<&str>| by.is_some_and(|by| by.eq_ignore_ascii_case(&c.author) || by.eq_ignore_ascii_case(c.author.trim_start_matches('@')));
+        match rule {
+            // Pages that differ from main wait for someone. Accepted by its own author doesn't
+            // count (as with approvals).
+            "visual" => {
+                let Some(v) = e.visual_review.as_ref() else { return Some(Blocker::new("visual", "its pages haven't been compared with main's yet")) };
+                match v.state.as_str() {
+                    // Only stories it touched that its run didn't take: said as that.
+                    "changed" if !v.pages_waiting() && v.untaken_waiting().is_some() => {
+                        let n = v.untaken_waiting().unwrap_or(0);
+                        Some(Blocker::new("visual", format!("{n} {} it touched {} taken by its preview's run: someone must accept {} as not taken", if n == 1 { "story" } else { "stories" }, if n == 1 { "wasn't" } else { "weren't" }, if n == 1 { "it" } else { "them" })))
+                    }
+                    "changed" => Some(Blocker::new("visual", format!("its pages differ from {} by {:.1}%: someone must accept them on its preview", v.branch, v.percent.max(0.1)))),
+                    "accepted" if own(v.by.as_deref()) => Some(Blocker::new("visual", "its visual change was accepted by its own author: someone else must accept it")),
+                    "refused" => Some(Blocker::new("visual", format!("{} refused its visual change: push again, or someone accepts it on its preview", v.by.as_deref().unwrap_or("someone")))),
+                    _ => None,
+                }
+            }
+            // Reviewers' notes on its preview that are open: resolved there, it's free.
+            "notes" => match e.open_notes.as_ref() {
+                None => Some(Blocker::new("notes", "its preview's notes haven't been counted yet")),
+                Some(n) if n.open > 0 => Some(Blocker::new("notes", format!("{} on its preview: resolve them there", n.said()))),
+                Some(_) => None,
+            },
+            // Its release, rehearsed on the parents' data as it is now, and main's code on its
+            // migrated data (pgroll's expand/contract), both at its head, before it lands.
+            "release" => {
+                // Settled at its head: main's code on its migrated data runs before a preview
+                // settles, so a report sent while it converges says nothing of it yet.
+                let current = e.head.as_deref().is_none_or(|h| h == c.head) && matches!(e.state.as_str(), "ready" | "sleeping");
+                let broke: Vec<String> = e.main_on_change.as_ref().map(|m| m.broke.iter().take(3).map(|(path, status, _)| format!("{path} ({})", if *status == 0 { "no answer".to_string() } else { status.to_string() })).collect()).unwrap_or_default();
+                match e.rehearsal.as_ref().filter(|_| current) {
+                    None | Some(crate::model::PreviewRehearsal { ok: None, .. }) => Some(Blocker::new("release", "its release hasn't been rehearsed on today's data at its head yet")),
+                    Some(crate::model::PreviewRehearsal { ok: Some(false), error, .. }) => Some(Blocker::new("release", format!("its release failed on today's data: {}", error.as_deref().unwrap_or("see its preview")))),
+                    Some(_) if !broke.is_empty() => Some(Blocker::new("release", format!("main's code breaks on its migrated data: {}: expand first, contract in a later change", broke.join(", ")))),
+                    Some(_) => None,
+                }
+            }
+            // Production's browser checks: failing, still running, or not yet run at its head,
+            // it waits (none in production: nothing to wait for).
+            "browser" => {
+                if e.browser_checks.is_empty() {
+                    return None;
+                }
+                let current = e.head.as_deref().is_none_or(|h| h == c.head);
+                let failed: Vec<String> = e.browser_checks.iter().filter(|x| x.state == "failed").map(|x| format!("{}: {}", x.service, x.name)).collect();
+                if !current || e.browser_checks.iter().any(|x| x.state == "pending") {
+                    Some(Blocker::new("browser", "production's browser checks haven't finished on its preview's head yet"))
+                } else if !failed.is_empty() {
+                    Some(Blocker::new("browser", format!("production's browser checks failed on its preview: {}", failed.join(", "))))
+                } else {
+                    None
+                }
+            }
+            // Regressions against main: routes slower or errors new, until someone other than
+            // the author accepts them.
+            "regressions" => {
+                let routes = e.slower_routes.as_ref().map_or(0, |s| s.routes.len());
+                let errors = e.new_errors.as_ref().map_or(0, |n| n.total);
+                let own = own(e.regressions_accepted_by.as_deref());
+                let over_budget = e.slower_routes.as_ref().is_some_and(|s| s.routes.iter().any(|x| x.budget_ms.is_some()));
+                let accepted = e.regressions_accepted_by.is_some() && !own;
+                let current = e.head.as_deref().is_none_or(|h| h == c.head);
+                // A route over its budget needs no comparison with main: it waits now.
+                if over_budget && current && !accepted {
+                    Some(Blocker::new("regressions", format!("against its budgets and main's preview: {routes} route(s) over budget or slower, {errors} new error(s): fix them, or someone else accepts them on its preview")))
+                // Not compared at the change's own head isn't clean: it waits for the comparison.
+                } else if !e.regressions_compared || !current {
+                    Some(Blocker::new("regressions", "not compared with main's preview at its head yet (a few minutes after its preview is ready, while main's preview is kept)"))
+                } else if routes + errors > 0 && (e.regressions_accepted_by.is_none() || own) {
+                    Some(Blocker::new("regressions", format!("against main's preview: {routes} route(s) slower, {errors} new error(s): fix them, or someone else accepts them on its preview")))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The `required` previews rules of a change that has no preview environment: each holds
+    /// unless its last preview passed it at the change's head (a preview past its TTL at a head
+    /// that passed doesn't hold it); the author can't switch a rule off by taking the preview away.
+    fn preview_held(c: &Change, h: &crate::model::PreviewHold) -> Vec<Blocker> {
+        const GONE: &str = "it has no preview: take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title, or push again after its preview was deleted; or an admin lands it over the rule";
+        let last = h.last.as_ref().filter(|e| e.head.as_deref() == Some(c.head.as_str()));
+        h.rules
+            .iter()
+            .filter(|r| crate::model::PREVIEW_RULES.contains(&r.as_str()))
+            .filter_map(|rule| match last {
+                None => Some(Blocker::new(rule, format!("no preview has passed it at its head; {GONE}"))),
+                Some(e) => Self::preview_rule(c, e, rule).map(|b| Blocker::new(rule, format!("{}; {GONE}", b.message))),
+            })
+            .collect()
     }
 
     /// Can `c` be queued (or land)? The extension point for landing rules: every rule adds

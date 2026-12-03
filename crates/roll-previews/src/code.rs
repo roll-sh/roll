@@ -633,6 +633,10 @@ impl Source for CodeSource {
         }
     }
 
+    async fn hold(&self, change: &str, rules: &[String]) -> anyhow::Result<()> {
+        Ok(self.code.report_preview_rules(change, rules)?)
+    }
+
     fn nudges(&self) -> Option<broadcast::Receiver<()>> {
         Some(self.nudge.subscribe())
     }

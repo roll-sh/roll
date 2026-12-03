@@ -1214,6 +1214,23 @@ pub fn is_production(env: &str) -> bool {
 }
 
 impl Settings {
+    /// The rules that keep a change from landing in roll (`required`), named as roll code's
+    /// blockers are (`code_control::model::PREVIEW_RULES`): only those a preview can meet
+    /// (a visual review needs screenshots; a release check, a `release`).
+    pub fn required_rules(&self) -> Vec<String> {
+        [
+            ("visual", self.visual_review == VisualReviewRule::Required && self.github.screenshot),
+            ("notes", self.notes == NotesRule::Required),
+            ("release", self.release_checks == ReleaseChecksRule::Required && self.release.is_some()),
+            ("browser", self.browser_checks == BrowserChecksRule::Required),
+            ("regressions", self.regressions == RegressionsRule::Required),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(r, _)| r.to_string())
+        .collect()
+    }
+
     /// What a preview's code may reach: the project's rule, and for a fork's head (`trusted`
     /// false) `egress_forks` where the project's is open.
     pub fn egress_for(&self, trusted: bool) -> EgressRule {

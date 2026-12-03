@@ -964,16 +964,26 @@ impl Code {
             let blockers: Vec<Blocker> =
                 self.blockers(r, c, &settings).into_iter().filter(|b| b.kind != "untrusted" && b.kind != "checks").collect();
             // An admin may land over reviews, over a `secret_leak` that's a false positive (a
-            // value that only looks like a secret's) and over a `secret_unstored` (a repo's
-            // `roll.toml` blocking credentials roll doesn't hold); each is audited.
+            // value that only looks like a secret's), over a `secret_unstored` (a repo's
+            // `roll.toml` blocking credentials roll doesn't hold) and over the project's previews
+            // rules (a change with no preview a rule can't pass); each is audited.
             const SECRET: [&str; 2] = ["secret_leak", "secret_unstored"];
-            let bypassable = |k: &str| crate::review::REVIEW_BLOCKERS.contains(&k) || SECRET.contains(&k);
+            let admin_only = |k: &str| SECRET.contains(&k) || crate::model::PREVIEW_RULES.contains(&k);
+            let bypassable = |k: &str| crate::review::REVIEW_BLOCKERS.contains(&k) || admin_only(k);
             let (review, other): (Vec<Blocker>, Vec<Blocker>) = blockers.into_iter().partition(|b| bypassable(&b.kind));
             if !other.is_empty() || (!review.is_empty() && !bypass) {
                 return Err(Error::Blocked(other.into_iter().chain(review).collect()));
             }
             if review.iter().any(|b| SECRET.contains(&b.kind.as_str())) && *caller != Caller::Admin {
                 return Err(Error::Forbidden("landing a change that adds a secret's value or a credential needs the admin token".into()));
+            }
+            if review.iter().any(|b| admin_only(&b.kind)) && *caller != Caller::Admin {
+                return Err(Error::Forbidden("landing a change over its project's previews rules needs the admin token".into()));
+            }
+            let held: Vec<&str> = review.iter().filter(|b| crate::model::PREVIEW_RULES.contains(&b.kind.as_str())).map(|b| b.message.as_str()).collect();
+            if !held.is_empty() {
+                self.db.audit(&r.id, "admin", "preview_bypass", &json!({ "change": c.id, "changeset": cs_id(&head), "blockers": held }))?;
+                tracing::warn!(repo = %r.full_name(), change = %c.id, "landed over its project's previews rules (admin bypass)");
             }
             for kind in SECRET {
                 let found: Vec<&str> = review.iter().filter(|b| b.kind == kind).map(|b| b.message.as_str()).collect();
@@ -982,7 +992,7 @@ impl Code {
                     tracing::warn!(repo = %r.full_name(), change = %c.id, blocker = kind, "landed over a secrets blocker (admin bypass)");
                 }
             }
-            if review.iter().any(|b| !SECRET.contains(&b.kind.as_str())) {
+            if review.iter().any(|b| !admin_only(&b.kind)) {
                 self.audit_review_bypass(r, caller, Some(&c.id), &head)?;
             }
         }
@@ -1090,6 +1100,17 @@ impl Code {
     /// with `teardown`: the pull request's comment and the `preview` event say so.
     pub fn report_environment_gone(&self, change_id: &str, teardown: Option<&str>) -> Result<()> {
         self.report_environment_with(change_id, None, teardown)
+    }
+
+    /// roll previews: which of the change's project's previews rules are `required` (none: off).
+    /// They hold it whenever it has no preview environment (`PreviewHold`); cheap to repeat.
+    pub fn report_preview_rules(&self, change_id: &str, rules: &[String]) -> Result<()> {
+        if self.db.set_preview_rules(change_id, rules)?
+            && let Ok(c) = self.change_or_404(change_id)
+        {
+            self.emit_change(&c);
+        }
+        Ok(())
     }
 
     fn report_environment_with(&self, change_id: &str, preview: Option<&Preview>, teardown: Option<&str>) -> Result<()> {
