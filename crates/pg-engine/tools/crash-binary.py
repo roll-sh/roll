@@ -76,7 +76,19 @@ through three more kinds:
                 acknowledged PREPARE is in pg_prepared_xacts after the restart (then committed
                 by the check), an acknowledged COMMIT PREPARED is in history, under
                 synchronous_commit=off too (both flush in PostgreSQL);
-and the end's clean shutdown is followed by a cut as well. With `--set synchronous_commit=off`
+and the end's clean shutdown is followed by a cut as well.
+
+One more kind runs only when `--kinds` names it (the default rounds are as they were):
+  rewrite       a table `rw_r<round>` of 600,000 rows (past the size model, a unique index on id,
+                one on a), half of them updated, then `DELETE ... WHERE id % 4 = 1`, a bulk DELETE
+                whose rows the background writes again as the table's file (`storage::rewrite`,
+                LZ4 blocks; the round's writers stop before it, as a rewrite starts only when no
+                older snapshot is held); the kill a seeded 0-8 s into the DELETE: during the statement, its
+                commit, the rewrite's writing or its install, or after. The table then has its
+                rows before the DELETE or after it, never a mix (and after it once acknowledged),
+                and both its indexes return what a sequential scan does. Later rounds read it again.
+                With RUST_LOG=pg_engine::storage::rewrite=info, server.log says when a rewrite
+                went in. With `--set synchronous_commit=off`
 the check allows acknowledged transactions (and bulk batches, indexes, DDL steps) to be lost,
 but only as a suffix: one may be missing only when nothing that survived was sent after it was
 acknowledged; any other loss, and every torn or half state, is still a failure. A failure of the
@@ -103,6 +115,8 @@ import time
 
 KINDS = ['tpcb', 'file', 'create-index', 'copy', 'vacuum', 'checkpoint', 'close']
 POWER_KINDS = KINDS + ['ack', 'ddl', 'prepare']
+EXTRA_KINDS = ['rewrite']  # only when --kinds names them
+RW_ROWS = 600_000
 SYS_GUC = 'log_min_duration_statement'  # ALTER SYSTEM's: a value of 100,000+ ms changes nothing here
 DDL_STEPS = 5  # levels of a round's ddl_r<r> table: 1 made, 2 a row, 3 column x, 4 an index, 5 dropped
 ACCOUNTS, TELLERS, BRANCHES = 60_000, 60, 6
@@ -312,6 +326,7 @@ class Model:
         self.step_evt = threading.Event()  # set when the round's ddl / prepare worker sent the step asked for
         self.step_want = 0
         self.steps = 0
+        self.rw = {}  # rewrite round -> its table's rows: 'deleted', 'kept' or 'either' (DELETE in flight)
 
     def mark(self, key, sent=False):
         (self.sent if sent else self.ackt)[key] = time.monotonic()
@@ -665,6 +680,24 @@ def check(port, model, where):
                 model.batches[b] = 'all' if n else 'none'
         for b in have.keys() - model.batches.keys():
             bad.append(f'bulk batch {b}: {have[b]} rows no client wrote')
+        rw = sorted(model.rw.items())
+    # Rewrite rounds' tables: their rows before the DELETE or after it (by a sequential scan).
+    for rr, state in rw:
+        t = f'rw_r{rr}'
+        got = tuple(int(x) for x in c.query(f'SELECT count(*), sum(c), sum(id), sum(a) FROM {t}')[0][0])
+        ids = range(1, RW_ROWS + 1)
+        before = (RW_ROWS, sum(i + (i % 2 == 0) for i in ids), sum(ids), sum(i * 7919 % 100000 for i in ids))
+        kept = [i for i in ids if i % 4 != 1]
+        after = (len(kept), sum(i + (i % 2 == 0) for i in kept), sum(kept), sum(i * 7919 % 100000 for i in kept))
+        with model.lock:
+            if got not in (before, after):
+                bad.append(f'{t}: count, sum(c), sum(id), sum(a) {got}: neither before its DELETE {before} nor after it {after}')
+            elif got == before and state == 'deleted' and not model.lost_ok(('rw', rr), alive):
+                bad.append(f'{t}: its DELETE acknowledged, its rows as before it')
+            elif got == after and state == 'kept':
+                bad.append(f'{t}: its DELETE not committed at an earlier check, its rows deleted now')
+            else:
+                model.rw[rr] = 'deleted' if got == after else 'kept'
     # Unique keys, by a sequential scan.
     for table, cols in (('accounts', 'aid'), ('accounts', 'code'), ('history', 'txid'), ('bulk', 'batch, n')):
         n, d = c.query(f'SELECT count(*), count(DISTINCT ({cols})) FROM {table}')[0][0]
@@ -698,6 +731,9 @@ def check(port, model, where):
               ('bulk', 'bulk_payload', "payload >= ''", "batch::text || ':' || n || ':' || payload", 'payload, batch, n')]
     with model.lock:
         probes += [('history', name, 'tid >= 0', "txid::text || ':' || tid", 'tid, txid') for name, s in model.indexes.items() if s == 'there']
+        for rr in model.rw:
+            t = f'rw_r{rr}'
+            probes += [(t, f'{t}_id', 'id >= 0', "id::text || ':' || c", 'id'), (t, f'{t}_a', 'a >= 0', "id::text || ':' || a", 'a, id')]
     for table, index, cond, row, order in probes:
         q = f'SELECT count(*), md5(string_agg({row}, \',\' ORDER BY {order})) FROM {table} WHERE {cond}'
         c.query('RESET ALL; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off')
@@ -739,7 +775,8 @@ def check(port, model, where):
     with model.lock:
         return (f'{len(hist)} history rows (in flight at the kill: {model.resolved[0]} committed, {model.resolved[1]} not), '
                 f'{sum(1 for s in model.batches.values() if s == "all")} '
-                f'bulk batches, sums {sums[0]}')
+                f'bulk batches, sums {sums[0]}'
+                + (f', rewrite tables {" ".join(f"r{rr} {st}" for rr, st in sorted(model.rw.items()))}' if model.rw else ''))
 
 
 def check_ddl(c, model, alive):
@@ -901,6 +938,31 @@ def run_round(srv, model, rng, r, kind, batch0):
         hit = model.ack_evt.wait(10)
         time.sleep(us / 1e6)
         what = f'{us} us after a COMMIT was acknowledged' if hit else '10 s (no COMMIT acknowledged)'
+    elif kind == 'rewrite':
+        t = f'rw_r{r}'
+        c = Conn(port, 'crash')
+        c.query(f'CREATE TABLE {t} (id int NOT NULL, a int NOT NULL, c bigint NOT NULL) WITH (autovacuum_enabled = off)')
+        c.query(f'INSERT INTO {t} SELECT g, (g::bigint * 7919 % 100000)::int, g FROM generate_series(1, {RW_ROWS}) g')
+        c.query(f'CREATE UNIQUE INDEX {t}_id ON {t} (id); CREATE INDEX {t}_a ON {t} (a)')
+        c.query(f'UPDATE {t} SET c = c + 1 WHERE id % 2 = 0')
+        c.close()
+        # (The round's writers stop first: a rewrite starts only when no snapshot older than the
+        # DELETE's is held, `storage::rewrite`, which their transactions always are.)
+        stop.set()
+        for th in ths:
+            th.join(30)
+        with model.lock:
+            model.rw[r] = 'either'
+            model.mark(('rw', r), sent=True)
+
+        def deleted():
+            with model.lock:
+                model.rw[r] = 'deleted'
+                model.mark(('rw', r))
+        d = rng.random() * 8
+        act = action(f'DELETE FROM {t} WHERE id % 4 = 1', mark=deleted)
+        time.sleep(d)
+        what = f'{d * 1000:.0f} ms into DELETE FROM {t} (a quarter of {RW_ROWS} rows)'
     elif kind in ('ddl', 'prepare'):
         n = rng.randrange(1, 19 if kind == 'ddl' else 41)
         us = rng.randrange(0, 3000 if kind == 'ddl' else 2000)
@@ -949,8 +1011,8 @@ def main():
     kinds = POWER_KINDS if a.power else KINDS
     if a.kinds:
         kinds = a.kinds.split(',')
-        if set(kinds) - set(POWER_KINDS if a.power else KINDS):
-            ap.error(f'--kinds: one of {",".join(POWER_KINDS if a.power else KINDS)}')
+        if set(kinds) - set((POWER_KINDS if a.power else KINDS) + EXTRA_KINDS):
+            ap.error(f'--kinds: one of {",".join((POWER_KINDS if a.power else KINDS) + EXTRA_KINDS)}')
     rounds = a.rounds if a.rounds is not None else len(kinds)
     port, release = a.port, None
     if port is None:

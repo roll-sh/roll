@@ -4902,6 +4902,18 @@ impl SstReader {
         Ok(())
     }
 
+    /// How many of its blocks are stored compressed with LZ4 (`Codec::Lz4`), for tests.
+    #[doc(hidden)]
+    pub fn lz4_blocks(&self) -> Result<usize> {
+        let mut buf = Vec::new();
+        let mut n = 0;
+        for i in 0..self.block_count() {
+            self.stored_block(i, &mut buf)?;
+            n += (buf.first() == Some(&2)) as usize;
+        }
+        Ok(n)
+    }
+
     /// Block `i`'s last key (from the index).
     pub fn block_last_key(&self, i: usize) -> &[u8] {
         self.index.key(i)
