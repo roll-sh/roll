@@ -1070,7 +1070,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
     let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext };
     if let Err(r) = g.hook_before(&hooked).await {
-        return Ok(r);
+        return Ok(*r);
     }
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
@@ -1081,7 +1081,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             // was answered all the same, and counts so).
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
                 g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-                return Ok(refused);
+                return Ok(*refused);
             }
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
             (r["isError"] == true, blocks, if r["structuredContent"].is_object() { r["structuredContent"].clone() } else { Value::Null })
@@ -1091,7 +1091,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             let mut r = json!({ "error": { "code": code, "message": message } });
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
                 g.health.record(&up.id, Outcome::ToolError(sent.elapsed(), "its answer was withheld by its hook"));
-                return Ok(refused);
+                return Ok(*refused);
             }
             let message = r["error"]["message"].as_str().unwrap_or_default().to_string();
             (true, vec![json!({ "type": "text", "upstream_text": Failure::Rpc { code, message }.words(), "outside": true })], Value::Null)
@@ -1102,7 +1102,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
             let mut r = json!({ "elicitations": pages });
             if let Err(refused) = g.hook_after(&hooked, &mut r).await {
-                return Ok(refused);
+                return Ok(*refused);
             }
             return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": r["elicitations"] })).into_response());
         }
@@ -1884,12 +1884,12 @@ impl Gateway {
         // ([`hook`]), as for a tool's call; for a prompt or a resource what's sent is the request's
         // `params`.
         let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext };
-        self.hook_before(&hooked).await.map_err(Box::new)?;
+        self.hook_before(&hooked).await?;
         let sent = Instant::now();
         match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {
             Ok(mut r) => {
                 self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-                self.hook_after(&hooked, &mut r).await.map_err(Box::new)?;
+                self.hook_after(&hooked, &mut r).await?;
                 Ok(r)
             }
             // Its own error, in its words, marked as its answers are.
@@ -1898,7 +1898,7 @@ impl Gateway {
                 let hooked = self.hook_after(&hooked, &mut r).await;
                 let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
-                hooked.map_err(Box::new)?;
+                hooked?;
                 Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
             }
             Err(Failure::Busy(wait)) => {

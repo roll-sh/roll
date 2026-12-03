@@ -210,17 +210,17 @@ impl Gateway {
     }
 
     /// What `c`'s upstream's hook says before the call is sent: `Ok` to send it, or the refusal.
-    pub(super) async fn hook_before(&self, c: &Call<'_>) -> Result<(), Response> {
+    pub(super) async fn hook_before(&self, c: &Call<'_>) -> Result<(), Box<Response>> {
         self.hook(c, Phase::Before, None).await
     }
 
     /// What it says about the answer, before anyone reads it: `Ok` with `answer` as it may be read
     /// (redacted in place), or the refusal (the call was sent; its answer is withheld).
-    pub(super) async fn hook_after(&self, c: &Call<'_>, answer: &mut Value) -> Result<(), Response> {
+    pub(super) async fn hook_after(&self, c: &Call<'_>, answer: &mut Value) -> Result<(), Box<Response>> {
         self.hook(c, Phase::After, Some(answer)).await
     }
 
-    async fn hook(&self, c: &Call<'_>, phase: Phase, answer: Option<&mut Value>) -> Result<(), Response> {
+    async fn hook(&self, c: &Call<'_>, phase: Phase, answer: Option<&mut Value>) -> Result<(), Box<Response>> {
         if c.up.hook.is_none() {
             return Ok(());
         }
@@ -229,12 +229,12 @@ impl Gateway {
         let (a, id) = (self.access.clone(), c.up.id.clone());
         let stored = match blocking(move || a.upstream_hook(&id)).await {
             Ok(s) => s,
-            Err(_) => return Err(self.hook_refusal(c, phase, Err("its settings couldn't be read".into()), started)),
+            Err(_) => return Err(Box::new(self.hook_refusal(c, phase, Err("its settings couldn't be read".into()), started))),
         };
         let Some((url, sealed)) = stored else { return Ok(()) };
         let secret = match self.settings.seal.as_ref().map(|s| s.open(&upstreams::hook_bound(&c.up.id), &sealed)) {
             Some(Ok(s)) => s,
-            _ => return Err(self.hook_refusal(c, phase, Err("its secret can't be opened with this server's ROLL_SECRET_KEY: set the hook again".into()), started)),
+            _ => return Err(Box::new(self.hook_refusal(c, phase, Err("its secret can't be opened with this server's ROLL_SECRET_KEY: set the hook again".into()), started))),
         };
         let body = json!({
             "type": "mcp.gateway.call",
@@ -249,11 +249,11 @@ impl Gateway {
         });
         let decided = match self.ask_hook(&url, &secret, &body).await.and_then(|v| verdict(&v, phase)) {
             Ok(v) => v,
-            Err(why) => return Err(self.hook_refusal(c, phase, Err(why), started)),
+            Err(why) => return Err(Box::new(self.hook_refusal(c, phase, Err(why), started))),
         };
         match decided {
             Verdict::Allow => Ok(()),
-            Verdict::Deny(reason) => Err(self.hook_refusal(c, phase, Ok(reason), started)),
+            Verdict::Deny(reason) => Err(Box::new(self.hook_refusal(c, phase, Ok(reason), started))),
             Verdict::Redact(spans) => {
                 let Some(answer) = answer else { return Ok(()) };
                 let (replaced, strings) = redact(answer, &spans);
