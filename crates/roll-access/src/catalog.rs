@@ -60,6 +60,15 @@ pub enum EnvFrom {
     None,
     Param(&'static str),
     Fixed(&'static str),
+    /// A string field of the JSON body ([`body_field`]: `from.environment`), for a route whose path
+    /// names no environment (secrets' shares' `from`). Without it the request is about every
+    /// environment, as [`EnvFrom::None`]'s are.
+    Body(&'static str),
+}
+
+/// A field of a JSON body: dots name a field of an object in it (`from.path`).
+pub fn body_field<'a>(body: &'a Value, field: &str) -> Option<&'a Value> {
+    field.split('.').try_fold(body, |v, name| v.get(name))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +91,9 @@ pub struct Row {
     /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`). An upstream MCP server's `{tool}`
     /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
+    /// What goes before [`Row::index`]'s value to make the index's name (search's judgment
+    /// lists: `{name}` is index `roll-judgments-<name>`).
+    pub index_prefix: &'static str,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
     pub filters_itself: bool,
@@ -110,8 +122,9 @@ pub struct Row {
     /// `X-Roll-Project`: the gate decides it by that project, and refuses a body and a header
     /// that name two (previews' `project`).
     pub project_in_body: Option<&'static str>,
-    /// A secrets folder its JSON body names (this top-level field; absent is `/`), as
-    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads.
+    /// A secrets folder its JSON body names (this field, [`body_field`]; absent is `/`), as
+    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads. On a
+    /// row whose environment is the body's ([`EnvFrom::Body`]), only beside that environment.
     pub path_body: Option<&'static str>,
     /// Its body is a JSON array (secrets' imports), not the object every other row decided from its
     /// body reads by field name.
@@ -328,7 +341,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -336,6 +349,12 @@ impl Row {
     /// where the gate's reads by name find nothing: a `links` or `replace` the gate never saw.
     pub fn body_shape_ok(&self, body: Option<&Value>) -> bool {
         !self.needs_body() || matches!(self.act, Act::Raw(_) | Act::GitPush) || body.is_none_or(|b| b.is_object() || (self.array_body && b.is_array()))
+    }
+
+    /// The environment its JSON body names ([`EnvFrom::Body`]), as the product reads it: a string.
+    pub fn env_in_body(&self, body: Option<&Value>) -> Option<String> {
+        let EnvFrom::Body(field) = self.env else { return None };
+        body.and_then(|b| body_field(b, field)).and_then(Value::as_str).map(str::to_string)
     }
 
     pub fn action(&self, method: &str, params: &[(String, String)], body: Option<&Value>) -> Action {
@@ -361,7 +380,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -465,6 +484,12 @@ impl Row {
     }
     const fn index(mut self, param: &'static str) -> Row {
         self.index = Some(param);
+        self
+    }
+    /// [`Row::index`] for a route whose parameter names the index under a prefix.
+    const fn index_named(mut self, param: &'static str, prefix: &'static str) -> Row {
+        self.index = Some(param);
+        self.index_prefix = prefix;
         self
     }
     const fn copies_from(mut self, from: CopyFrom) -> Row {
@@ -1264,6 +1289,8 @@ const SEARCH_SECRETS: &[&str] = &["password"];
 const PREVIEW: &[&str] = &["share_url"];
 
 const PG: &[&str] = &["id"];
+/// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).
+const JUDGMENTS: &str = "roll-judgments-";
 const REPO: &[&str] = &["owner", "repo"];
 
 static ROWS: &[Row] = &[
@@ -1754,14 +1781,16 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
-    // Judgment lists are indices of the cluster (`roll-judgments-<name>`); their routes name no
-    // index, so they're for a grant on the whole cluster.
-    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")),
-    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")),
-    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")),
-    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")),
-    // Reads the index's click analytics and writes the list.
-    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")),
+    // Judgment lists are indices of the cluster (`roll-judgments-<name>`): a list's routes are
+    // about its index, so a rule can grant some of a cluster's lists (`"index":
+    // "roll-judgments-shop-*"`); the list of lists answers those the grant reaches.
+    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")).filters_index(),
+    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    // Writes the list; reading the body's `index`'s click analytics needs read there too, which
+    // the product asks (`roll_auth::OtherIndex`).
+    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
     row("GET", "/v1/search/clusters/{id}/query_rules", "search", R, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", W, one(PG, "cluster")),
@@ -1999,7 +2028,8 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/identities/{id}/jwks", "secrets", ADMIN, one(&["project"], "project")),
     // A machine identity's bootstrap token: the identity's admin, and the answer is a credential.
     row("POST", "/v1/secrets/projects/{project}/identities/{id}/bootstrap", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
-    // Renewing a lease extends a credential whoever could read it holds.
+    // Renewing a lease extends a credential whoever could read it holds. Its environment is the
+    // lease's, which only roll secrets knows: decided about the project, and asked again there.
     row("POST", "/v1/secrets/projects/{project}/leases/{id}/renew", "secrets", REVEAL, one(&["project"], "project")),
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
@@ -2011,7 +2041,8 @@ static ROWS: &[Row] = &[
     // locks readers out until an admin lifts it: both the project admin's, as reach is.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")),
+    // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
+    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as
     // the asker, so asking is a write there; the list shows names only; cancelling is the asker's
     // (or the folder admin's: the product checks).
@@ -2049,6 +2080,8 @@ static ROWS: &[Row] = &[
     // secret comes back once, so making one is reveal (Slack and Discord ones are write).
     // A project's spend limits: at the hard limit the whole project pauses, so setting one is admin.
     row("GET", "/v1/apps/projects/{project}/limits", "apps", R, one(&["project"], "project")),
+    // A project's audit log: who changed what, never a value (variables by name).
+    row("GET", "/v1/apps/projects/{project}/activity", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/usage", "apps", R, one(&["project"], "project")),
     row("PUT", "/v1/apps/projects/{project}/limits", "apps", ADMIN, one(&["project"], "project")),
     // Which images may run (signed ones): a supply-chain policy, an admin's call; reading it is read.

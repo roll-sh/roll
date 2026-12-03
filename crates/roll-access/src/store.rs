@@ -1130,6 +1130,9 @@ impl Store {
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;
+        // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
+        db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("elevations", "told_end", "INTEGER NOT NULL DEFAULT 0")?;
         crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.

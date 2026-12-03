@@ -150,6 +150,10 @@ enum Cmd {
     /// Invites to projects waiting for you (accepting one takes signing in, in the dashboard).
     #[command(subcommand, alias = "invite")]
     Invites(members::Invites),
+    /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
+    /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
+    #[command(subcommand)]
+    Access(members::Access),
     /// Scoped tokens: what an agent, a CI job or a script may do (`create`, `list`, `revoke`, …).
     #[command(subcommand, alias = "tokens")]
     Token(access::Token),
@@ -832,6 +836,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Preview(cmd) => return preview::run(&api, cli.json, cmd).await,
         Cmd::Projects(cmd) => return members::projects(&api, cli.json, cmd).await,
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
+        Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,
         Cmd::Login(l) => return login::login(&api.base, cli.json, l).await,

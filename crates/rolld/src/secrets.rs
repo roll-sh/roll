@@ -103,6 +103,14 @@ fn rotation_answer((status, v): (axum::http::StatusCode, Json), what: &str, swap
     Err(SourceFailed { error, changed: swapped(status.as_u16()) })
 }
 
+/// What rolld puts on a call it makes in process for roll's own work: the operator (products
+/// answer it as theirs), marked as roll's own (roll search names it `roll` in a cluster's audit
+/// log, and no cluster's IP allowlist asks it).
+fn roll_own(e: &mut axum::http::Extensions) {
+    e.insert(roll_auth::Operator);
+    e.insert(search_control::audit::InProcess);
+}
+
 impl Api {
     pub fn set(&self, router: axum::Router) {
         let _ = self.0.set(router);
@@ -133,11 +141,10 @@ impl Api {
     }
 
     /// Call a product's route as the operator: its status and JSON answer, whatever the status.
-    /// Runs on the store's blocking threads.
+    /// Runs on the store's blocking threads. roll's own work: roll search records it as `roll`
+    /// (`search_control::audit::InProcess`), not as the operator's token.
     pub(crate) fn call_status(&self, method: Method, path: &str, body: Option<Json>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        self.call_status_as(method, path, body, |e| {
-            e.insert(roll_auth::Operator);
-        })
+        self.call_status_as(method, path, body, roll_own)
     }
 
     /// [`Api::call_status`] as whoever `who` puts on the request (`Operator`, `SignedIn`), so the
@@ -164,7 +171,9 @@ impl Api {
     fn post_raw(&self, path: &str, content_type: &str, body: Vec<u8>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
         let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
         let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", content_type);
-        req.extensions_mut().map(|e| e.insert(roll_auth::Operator));
+        if let Some(e) = req.extensions_mut() {
+            roll_own(e);
+        }
         let req = req.body(Body::from(body)).map_err(|e| Error::Internal(e.to_string()))?;
         tokio::runtime::Handle::current().block_on(async move {
             let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
@@ -190,7 +199,9 @@ impl Api {
     pub(crate) fn get_bounded(&self, path: &str, limit: usize) -> roll_secrets::Result<Json> {
         let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
         let mut req = Request::builder().method(Method::GET).uri(path);
-        req.extensions_mut().map(|e| e.insert(roll_auth::Operator));
+        if let Some(e) = req.extensions_mut() {
+            roll_own(e);
+        }
         let req = req.body(Body::empty()).map_err(|e| Error::Internal(e.to_string()))?;
         let route = path.split('?').next().unwrap_or(path).to_string();
         tokio::runtime::Handle::current().block_on(async move {
@@ -608,6 +619,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     let canaries = roll_secrets::validity::Canaries::parse(&std::env::var("ROLL_SECRETS_VALIDITY_CANARIES").unwrap_or_default()).map_err(|e| anyhow::anyhow!("ROLL_SECRETS_VALIDITY_CANARIES: {e}"))?;
     secrets.set_validity_settings(roll_secrets::validity::Settings { aws_live, canaries });
     tell_decoys(&access, secrets.clone());
+    tell_elevations(&access, secrets.clone());
     cap_token_lifetimes(&access, secrets.clone());
     // ACME's http-01 and dns-01 checks: public addresses only, as webhooks.
     secrets.set_acme_checks(Arc::new(acme::Checks::new(allow_private)));
@@ -706,6 +718,27 @@ fn cap_token_lifetimes(access: &roll_access::Access, secrets: Arc<Secrets>) {
 /// `*` rule.
 fn reaches_secrets(rules: &roll_auth::scope::Scope) -> bool {
     rules.0.iter().any(|r| r.product == "secrets" || r.product == "*")
+}
+
+/// A time-boxed elevation started or ended (roll-access's outbox, docs/members-v1-1.md "Audit"):
+/// roll secrets writes it in the project's chain, and an end re-checks what the person made. An
+/// error has roll-access tell it again on its next round.
+fn tell_elevations(access: &roll_access::Access, secrets: Arc<Secrets>) {
+    access.on_elevation(move |row, end| {
+        let ended = row.ended_at.map(|_| roll_secrets::Ended { by: row.ended_by.as_deref(), why: row.ended_why.as_deref() }).or_else(|| end.then_some(roll_secrets::Ended { by: None, why: None }));
+        let e = roll_secrets::ElevationChange {
+            id: &row.id,
+            user: &row.user_id,
+            project: &row.project_id,
+            role: &row.role,
+            environment: row.environment.as_deref(),
+            reason: &row.reason,
+            approved_by: &row.approved_by,
+            until: row.until,
+            ended: if end { ended } else { None },
+        };
+        secrets.elevation_changed(&e).map_err(|e| e.to_string())
+    });
 }
 
 /// A decoy key's token was used: roll-access tells roll secrets, which raises `decoy_used` on its

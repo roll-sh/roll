@@ -1,6 +1,7 @@
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
+  blockedRows,
   curationChange,
   definitionText,
   diffLines,
@@ -8,10 +9,12 @@ import {
   lastErrorText,
   limitField,
   limitsChange,
+  needsAcknowledgement,
   newUpstream,
   NO_CURATION,
   NO_LIMITS,
   offeredKeys,
+  refusedRow,
   reviewBody,
   reviewChanges,
   reviewRows,
@@ -20,6 +23,7 @@ import {
   stricterThan,
   type CuratedItem,
   type CuratedTool,
+  type FindingKind,
   type Limits,
   type ReviewKind,
   type ReviewRow,
@@ -277,6 +281,8 @@ function pinning(rows: ReviewRow[], picked: ReadonlySet<string>): string {
 export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstream; refresh: () => Promise<void>; onGone: () => void }) {
   const [detail, setDetail] = useState<UpstreamDetail | null>(null);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  // Tools whose findings the reviewer acknowledged, by `rowKey`: for what was read, so a new read clears them.
+  const [acknowledged, setAcknowledged] = useState<ReadonlySet<string>>(new Set());
   const [shown, setShown] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -286,6 +292,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   const take = (d: UpstreamDetail) => {
     setDetail(d);
     setPicked(new Set(offeredKeys(reviewRows(d))));
+    setAcknowledged(new Set());
   };
   const read = useCallback(async () => {
     setBusy(true);
@@ -310,19 +317,23 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
     );
   }
   const rows = reviewRows(detail);
-  const pinnable = rows.filter((r) => r.hash);
-  const toggle = (key: string) =>
-    setPicked((p) => {
+  // "Tick all" leaves out what can't be pinned as it stands: findings not yet acknowledged, or hidden characters.
+  const pinnable = rows.filter((r) => r.hash && !refusedRow(r) && (!needsAcknowledgement(r) || acknowledged.has(rowKey(r))));
+  const withFindings = rows.filter((r) => r.hash && (refusedRow(r) || needsAcknowledgement(r)) && !pinnable.includes(r));
+  const blocked = blockedRows(rows, picked, acknowledged);
+  const flip = (set: (f: (p: ReadonlySet<string>) => ReadonlySet<string>) => void, key: string) =>
+    set((p) => {
       const next = new Set(p);
       if (!next.delete(key)) next.add(key);
       return next;
     });
+  const toggle = (key: string) => flip(setPicked, key);
   const pin = async () => {
     setBusy(true);
     setError(null);
     setNote(null);
     try {
-      take(await gatewayApi.review(upstream.id, reviewBody(rows, picked)));
+      take(await gatewayApi.review(upstream.id, reviewBody(rows, picked, acknowledged)));
       setNote("Pinned. Agents are offered exactly what's ticked.");
       await refresh();
     } catch (e) {
@@ -331,6 +342,10 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         // from what's offered (nothing that moved stays ticked unread).
         await read();
         setNote(`${upstream.name} changed what it lists while you were reading, so nothing was pinned. This is what it lists now: read it again.`);
+      } else if (e instanceof ApiError && e.status === 409 && (e.code === "unacknowledged" || e.code === "hidden_characters")) {
+        // A tool's findings aren't the ones read here (what it shadows moved too): read them again.
+        await read();
+        setNote(`A tool's findings changed while you were reading, so nothing was pinned. These are its findings now: read them again.`);
       } else {
         setError(said(e));
       }
@@ -413,6 +428,8 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
                       open={shown === rowKey(r)}
                       onOpen={() => setShown((s) => (s === rowKey(r) ? null : rowKey(r)))}
                       onCurated={curated}
+                      acknowledged={acknowledged.has(rowKey(r))}
+                      onAcknowledge={() => flip(setAcknowledged, rowKey(r))}
                     />
                   ))}
                 </ul>
@@ -421,8 +438,18 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           })}
         </div>
       )}
+      {blocked.length > 0 && (
+        <p className="text-muted">
+          Not pinned until you untick or acknowledge: <span className="font-mono">{blocked.map((r) => r.name).join(", ")}</span>. Each one&apos;s findings are under it.
+        </p>
+      )}
+      {withFindings.length > 0 && blocked.length === 0 && (
+        <p className="text-subtle">
+          Tick all leaves out {withFindings.length === 1 ? "a tool" : `${withFindings.length} tools`} with findings: <span className="font-mono">{withFindings.map((r) => r.name).join(", ")}</span>.
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={() => void pin()} disabled={busy || !detail.reachable || !reviewChanges(rows, picked)} className={primary}>
+        <button onClick={() => void pin()} disabled={busy || !detail.reachable || blocked.length > 0 || !reviewChanges(rows, picked)} className={primary}>
           {busy ? <span className="shimmer">Working…</span> : `Pin ${pinning(rows, picked)}`}
         </button>
         {pinnable.length > 1 && (
@@ -576,6 +603,8 @@ function ToolRow({
   open,
   onOpen,
   onCurated,
+  acknowledged,
+  onAcknowledge,
 }: {
   upstream: Upstream;
   r: ReviewRow;
@@ -584,6 +613,8 @@ function ToolRow({
   open: boolean;
   onOpen: () => void;
   onCurated: (c: CuratedTool | CuratedItem) => void;
+  acknowledged: boolean;
+  onAcknowledge: () => void;
 }) {
   const held = r.state === "changed" || r.state === "gone" || r.state === "unreachable";
   const listedAs = r.listedAs ?? `${upstream.name}__${r.name}`;
@@ -591,7 +622,13 @@ function ToolRow({
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-        <input type="checkbox" checked={picked && Boolean(r.hash)} disabled={!r.hash} onChange={onPick} aria-label={r.kind === "tool" ? `Offer ${listedAs}` : `Offer ${r.kind} ${listedAs}`} />
+        <input
+          type="checkbox"
+          checked={picked && Boolean(r.hash)}
+          disabled={!r.hash || (refusedRow(r) && !picked)}
+          onChange={onPick}
+          aria-label={r.kind === "tool" ? `Offer ${listedAs}` : `Offer ${r.kind} ${listedAs}`}
+        />
         <button onClick={onOpen} aria-expanded={open} className="flex min-w-0 items-center gap-1.5 text-left">
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
           <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
@@ -619,6 +656,7 @@ function ToolRow({
           {r.state === "skipped" && r.reason ? `: ${r.reason}` : ""}
         </span>
       </div>
+      {r.findings && r.findings.length > 0 && <Findings r={r} listedAs={listedAs} acknowledged={acknowledged} onAcknowledge={onAcknowledge} />}
       {open && r.pinned && <Curate upstream={upstream} r={r} onCurated={onCurated} />}
       {open && <Definition r={r} />}
     </li>
@@ -745,6 +783,47 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
  * own words, and a model's instructions if it's pinned). A changed one shows what was pinned
  * against what it lists now, line by line.
  */
+const FINDING_LABEL: Record<FindingKind, string> = {
+  hidden_characters: "hidden characters",
+  instructions: "instructions to the model",
+  shadowing: "names or replaces another tool",
+  links: "link or address",
+  asks_for_context: "asks for the conversation",
+  outsized: "outsized",
+};
+
+/**
+ * What roll's scan found in a tool's definition (docs/mcp.md, "Scanned before pinning"), next to the tool. Each span is
+ * text from outside roll, escaped by roll and shown as text only (never HTML or markdown). One with findings that changed
+ * or is new is pinned only once the reviewer acknowledges them; hidden characters can't be acknowledged.
+ */
+function Findings({ r, listedAs, acknowledged, onAcknowledge }: { r: ReviewRow; listedAs: string; acknowledged: boolean; onAcknowledge: () => void }) {
+  const refused = refusedRow(r);
+  return (
+    <div className="border-t border-line px-3 py-2" aria-label={`Findings for ${listedAs}`}>
+      <ul className="space-y-1">
+        {(r.findings ?? []).map((f, i) => (
+          <li key={i} className="flex min-w-0 flex-wrap gap-x-2">
+            <span className={f.kind === "hidden_characters" ? "text-danger" : "text-fg"}>{FINDING_LABEL[f.kind] ?? f.kind}</span>
+            <span className="font-mono text-subtle">{seen(f.field)}</span>
+            <code className="min-w-0 font-mono break-all text-muted">{seen(f.span)}</code>
+          </li>
+        ))}
+      </ul>
+      {refused ? (
+        <p className="mt-1.5 text-muted">It holds characters nobody reviewing it can see, so roll won&apos;t pin it. Its vendor fixes the definition.</p>
+      ) : (
+        needsAcknowledgement(r) && (
+          <label className="mt-1.5 flex items-center gap-2 text-muted">
+            <input type="checkbox" checked={acknowledged} onChange={onAcknowledge} aria-label={`I've read the findings for ${listedAs}`} />
+            I&apos;ve read these findings: pin it with them.
+          </label>
+        )
+      )}
+    </div>
+  );
+}
+
 function Definition({ r }: { r: ReviewRow }) {
   const pre = "max-h-96 overflow-auto border-t border-line bg-bg px-3 py-2 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words";
   if (r.state === "skipped") return <p className="border-t border-line px-3 py-2 text-subtle">roll can&apos;t pin it as it&apos;s listed, so it&apos;s never offered.</p>;
