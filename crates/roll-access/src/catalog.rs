@@ -60,6 +60,15 @@ pub enum EnvFrom {
     None,
     Param(&'static str),
     Fixed(&'static str),
+    /// A string field of the JSON body ([`body_field`]: `from.environment`), for a route whose path
+    /// names no environment (secrets' shares' `from`). Without it the request is about every
+    /// environment, as [`EnvFrom::None`]'s are.
+    Body(&'static str),
+}
+
+/// A field of a JSON body: dots name a field of an object in it (`from.path`).
+pub fn body_field<'a>(body: &'a Value, field: &str) -> Option<&'a Value> {
+    field.split('.').try_fold(body, |v, name| v.get(name))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,8 +119,9 @@ pub struct Row {
     /// `X-Roll-Project`: the gate decides it by that project, and refuses a body and a header
     /// that name two (previews' `project`).
     pub project_in_body: Option<&'static str>,
-    /// A secrets folder its JSON body names (this top-level field; absent is `/`), as
-    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads.
+    /// A secrets folder its JSON body names (this field, [`body_field`]; absent is `/`), as
+    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads. On a
+    /// row whose environment is the body's ([`EnvFrom::Body`]), only beside that environment.
     pub path_body: Option<&'static str>,
     /// Its body is a JSON array (secrets' imports), not the object every other row decided from its
     /// body reads by field name.
@@ -325,7 +335,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -333,6 +343,12 @@ impl Row {
     /// where the gate's reads by name find nothing: a `links` or `replace` the gate never saw.
     pub fn body_shape_ok(&self, body: Option<&Value>) -> bool {
         !self.needs_body() || matches!(self.act, Act::Raw(_) | Act::GitPush) || body.is_none_or(|b| b.is_object() || (self.array_body && b.is_array()))
+    }
+
+    /// The environment its JSON body names ([`EnvFrom::Body`]), as the product reads it: a string.
+    pub fn env_in_body(&self, body: Option<&Value>) -> Option<String> {
+        let EnvFrom::Body(field) = self.env else { return None };
+        body.and_then(|b| body_field(b, field)).and_then(Value::as_str).map(str::to_string)
     }
 
     pub fn action(&self, method: &str, params: &[(String, String)], body: Option<&Value>) -> Action {
@@ -1980,7 +1996,8 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/identities/{id}/jwks", "secrets", ADMIN, one(&["project"], "project")),
     // A machine identity's bootstrap token: the identity's admin, and the answer is a credential.
     row("POST", "/v1/secrets/projects/{project}/identities/{id}/bootstrap", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
-    // Renewing a lease extends a credential whoever could read it holds.
+    // Renewing a lease extends a credential whoever could read it holds. Its environment is the
+    // lease's, which only roll secrets knows: decided about the project, and asked again there.
     row("POST", "/v1/secrets/projects/{project}/leases/{id}/renew", "secrets", REVEAL, one(&["project"], "project")),
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
@@ -1992,7 +2009,8 @@ static ROWS: &[Row] = &[
     // locks readers out until an admin lifts it: both the project admin's, as reach is.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")),
+    // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
+    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as
     // the asker, so asking is a write there; the list shows names only; cancelling is the asker's
     // (or the folder admin's: the product checks).
