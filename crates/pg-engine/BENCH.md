@@ -2900,6 +2900,28 @@ and batch files). The range read's pairs both have c2 the slower-run arm; not re
 
 `tools/crash-binary.py` on c2 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 24, second part: a hashed aggregation's rows of the last row's group, its groups ordered by their keys' bytes (2026-12-03, agent 362)
+
+HANDOFF "Analytic CPU, round 24, second part" has what changed and why. Lane C,
+`~/.cache/a362/bench/pair22.sh`. G user instructions of the server's cgroup, plain dist: **b1**
+origin's `994a7bb2b5` (sha256 `76958fde...`), **n3c** the last row's group alone on it (sha256
+`88bf6c77...`), **n3d** with the groups' order by bytes and the one lookup (sha256
+`2dd6f655...`). The commit handed in adds the fix of the key a group shows (HANDOFF): off q16's
+path (a boolean an aggregation node; its keys show alike), not built again for a pair. Quick-check
+with the checked build ran on the commit handed in (its code and golden on `994a7bb2b5`).
+
+| query | b1 | n3c | % | b1 | n3d | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q16 | 2.171 | 2.107 | -2.96 | 2.171 | 2.034 | -6.31 |
+| q11 | 0.638 | 0.641 | +0.50 | 0.637 | 0.642 | +0.66 |
+| q13 | 3.869 | 3.882 | +0.34 | 3.859 | 3.873 | +0.37 |
+| the other 19, each | | | -0.15 to +0.11 | | | -0.03 to +0.15 |
+| the 22 | 72.090 | 72.046 | -0.06 | 72.080 | 71.976 | -0.14 |
+
+One pair each (2026-12-03 12:14 and 15:32 UTC), result hashes and row counts equal; foreign load
+on the server CPUs 1.8 / 2.2 and 1.2 / 1.7 cores, 5.2 and 3.8 on the lane (`lane.sh`). q13's count
+on b1 over six passes: 3.849-3.882.
+
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23" has what it means. Plain dist builds (`tools/dist.sh`): **b1** = origin's
