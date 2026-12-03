@@ -211,7 +211,7 @@ struct Split<'a> {
     rows: &'a [&'a [u8]],
     tid: bool,
     hdr: Vec<[u64; 3]>,
-    /// Per row, per column: (start, end) in the row.
+    /// Per column, per row: (start, end) in the row, a column's together.
     spans: Vec<(u32, u32)>,
     /// Per column, per row: the value's tag (its first byte), a column's together.
     tags: Vec<u8>,
@@ -244,7 +244,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         hdr.push(h);
         let c = get_varint(v, &mut p).ok()? as usize;
         if ncols.is_none() {
-            spans.reserve(n * c);
+            spans.resize(n * c, (0, 0));
             tags.resize(n * c, 0);
         }
         if *ncols.get_or_insert(c) != c {
@@ -253,7 +253,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         for x in 0..c {
             let s = p;
             super::row::skip_value_fast(v, &mut p).ok()?;
-            spans.push((s as u32, p as u32));
+            spans[x * n + r] = (s as u32, p as u32);
             tags[x * n + r] = v[s];
         }
         if p != v.len() {
@@ -384,9 +384,12 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         put_ints(&mut dir, &mut pay, vers.iter().copied());
     }
     let val = |r: usize, c: usize| {
-        let (a, b) = s.spans[r * s.ncols + c];
+        let (a, b) = s.spans[c * n + r];
         &s.rows[r][a as usize..b as usize]
     };
+    // (Kept from column to column: a numeric column's parts, a string column's bodies.)
+    let mut parts: Vec<(u32, i64, usize)> = Vec::new();
+    let mut bodies: Vec<&[u8]> = Vec::new();
     for c in 0..s.ncols {
         // (The column's tags in one pass over them, `Split::tags`: any NULL, the first other, all
         // that one, all booleans.)
@@ -454,19 +457,33 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
             continue;
         }
         if t == tag::NUMERIC {
-            let parts: Option<Vec<(u32, i64, usize)>> = (0..n).filter(|&r| !null(r)).map(|r| num_parts(val(r, c))).collect();
-            if let Some(parts) = parts
-                && parts.iter().all(|p| p.0 == parts[0].0)
-            {
+            parts.clear();
+            let mut fits = true;
+            for r in 0..n {
+                if null(r) {
+                    continue;
+                }
+                match num_parts(val(r, c)) {
+                    Some(p) if parts.first().is_none_or(|f| f.0 == p.0) => parts.push(p),
+                    _ => {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            if fits {
                 let w = parts.iter().map(|p| p.2).max().unwrap_or(1) as u8;
                 dir.push(3);
                 put_varint(&mut dir, parts[0].0 as u64);
                 dir.extend_from_slice(&[w, any_null as u8]);
                 put_nulls(&mut pay);
+                // (Each value's 8 bytes written, its last `8 - w` cut off: no copy of `w` bytes.)
+                let cut = 8 - w as usize;
                 let mut it = parts.iter();
                 for r in 0..n {
                     let x = if null(r) { 0 } else { it.next().unwrap().1 };
-                    pay.extend_from_slice(&x.to_le_bytes()[..w as usize]);
+                    pay.extend_from_slice(&x.to_le_bytes());
+                    pay.truncate(pay.len() - cut);
                 }
                 continue;
             }
@@ -474,11 +491,24 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
             continue;
         }
         if matches!(t, tag::TEXT | tag::BYTEA) {
-            let bodies: Option<Vec<&[u8]>> = (0..n).map(|r| if null(r) { Some(&[][..]) } else { str_body(val(r, c)) }).collect();
-            let Some(bodies) = bodies else {
+            bodies.clear();
+            let mut fits = true;
+            for r in 0..n {
+                match null(r) {
+                    true => bodies.push(&[]),
+                    false => match str_body(val(r, c)) {
+                        Some(b) => bodies.push(b),
+                        None => {
+                            fits = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if !fits {
                 raw(&mut dir, &mut pay);
                 continue;
-            };
+            }
             // (Few distinct strings: a dictionary.)
             let mut distinct: Vec<&[u8]> = Vec::new();
             let mut codes = Vec::with_capacity(n);
