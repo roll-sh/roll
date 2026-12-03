@@ -61,6 +61,9 @@ zxcvbn = { version = "3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 croner = "3"
+# A FIPS build (`--features fips` on rolld and roll): roll-tls and roll secrets' keys on aws-lc's FIPS
+# module. Without the feature nothing here builds aws-lc-fips-sys.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc"] }
 hmac = "0.12"
 sha2 = "0.10"
 url = "2"
@@ -201,6 +204,7 @@ roll-secrets = { path = "crates/roll-secrets" }
 roll-secrets-chain = { path = "crates/roll-secrets-chain" }
 roll-secrets-ref = { path = "crates/roll-secrets-ref" }
 roll-secrets-wrap = { path = "crates/roll-secrets-wrap" }
+roll-tls = { path = "crates/roll-tls" }
 roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
 code-store = { path = "crates/code-store" }
