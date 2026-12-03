@@ -6,6 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
+use crate::login::RollAuth as _;
 use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -2322,7 +2323,8 @@ pub(crate) async fn tunnels(url: String, headers: Vec<(String, String)>, l: toki
     loop {
         let (conn, _) = l.accept().await?;
         let mut req = url.as_str().into_client_request()?;
-        for (k, v) in &headers {
+        // A proof per connection: each opens its own tunnel.
+        for (k, v) in &crate::login::with_proof("GET", &url, &headers) {
             req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
         tokio::spawn(async move {
@@ -2382,7 +2384,9 @@ async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
     let base = api.base.strip_prefix("http").map(|rest| format!("ws{rest}")).unwrap_or_else(|| api.base.clone());
     let mut req = format!("{base}{path}").into_client_request()?;
     if let Some(k) = &api.key {
-        req.headers_mut().insert("authorization", format!("Bearer {k}").parse()?);
+        for (name, v) in crate::login::authorization("GET", &format!("{base}{path}"), k) {
+            req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(name.as_bytes())?, v.parse()?);
+        }
     }
     for (k, v) in &api.headers {
         req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
@@ -2826,7 +2830,7 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
     let grep = grep.map(str::to_lowercase);
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     if !res.status().is_success() {
@@ -3173,7 +3177,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     eprintln!("uploading {} KiB", bundle.len() / 1024);
     let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     if u.no_cache {
         req = req.header("x-roll-no-cache", "1");
@@ -3516,7 +3520,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let bundle = tokio::task::spawn_blocking(move || pack(&tree)).await??;
                 let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
                 if let Some(k) = &api.key {
-                    req = req.bearer_auth(k);
+                    req = req.roll_auth(k);
                 }
                 if u.no_cache {
                     req = req.header("x-roll-no-cache", "1");
@@ -3666,7 +3670,7 @@ async fn upload_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Valu
         req = req.header("x-roll-override", "1");
     }
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
@@ -4199,7 +4203,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
         SandboxCmd::Cp { id, src, dst, .. } => {
             let url = |path: &str| format!("{}{base}/{}/files?path={}", api.base, enc(&id), enc(path));
             let auth = |req: reqwest::RequestBuilder| match &api.key {
-                Some(k) => req.bearer_auth(k),
+                Some(k) => req.roll_auth(k),
                 None => req,
             };
             let check = |res: reqwest::Response| async {
@@ -5047,7 +5051,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let url = |path: &str| format!("{}{}/files?path={}{inst}", api.base, env_path(&svc, &target.env), enc(path));
             let send = |req: reqwest::RequestBuilder| async {
                 let req = match &api.key {
-                    Some(k) => req.bearer_auth(k),
+                    Some(k) => req.roll_auth(k),
                     None => req,
                 };
                 let res = req.send().await?;
@@ -6556,7 +6560,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             let mut req = api.http.get(format!("{}{}/deploys/{}/image", api.base, env_path(&svc, &target.env), enc(&deployment)));
             if let Some(k) = &api.key {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
             if !res.status().is_success() {

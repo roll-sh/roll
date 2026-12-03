@@ -8,6 +8,7 @@ mod repo;
 #[cfg(windows)]
 pub mod service;
 
+use crate::login::RollAuth as _;
 use crate::Api;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -3464,7 +3465,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let mut req = c.api.http.get(url);
             if let Some(k) = &c.api.bearer().await? {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let res = req.send().await?;
             let status = res.status();
@@ -5729,7 +5730,7 @@ fn import_body(text: &str, path: &str, overwrite: bool, request: bool) -> anyhow
 async fn text_of(api: &Api, path: &str) -> anyhow::Result<String> {
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.bearer().await? {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await?;
     let status = res.status();

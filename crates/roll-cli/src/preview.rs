@@ -2000,6 +2000,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
 async fn swap_to(url: String, headers: Vec<(String, String)>, port: u16) -> anyhow::Result<()> {
     use http_body_util::{BodyExt, Full};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let headers = crate::login::with_proof("GET", &url, &headers);
     let mut req = url.as_str().into_client_request()?;
     for (k, v) in &headers {
         req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);

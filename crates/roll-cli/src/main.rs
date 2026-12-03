@@ -10,6 +10,7 @@ mod gateway;
 mod stream;
 mod tasks;
 
+use crate::login::RollAuth as _;
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use serde_json::{Value, json};
@@ -352,7 +353,7 @@ impl Api {
     async fn open_stream(&self, path: &str) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.get(format!("{}{path}", self.base));
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -375,7 +376,7 @@ impl Api {
     async fn open_post_stream(&self, path: &str, body: &Value) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.post(format!("{}{path}", self.base)).json(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -398,7 +399,7 @@ impl Api {
     async fn put_bytes(&self, path: &str, content_type: &str, body: Vec<u8>) -> anyhow::Result<Value> {
         let mut req = self.http.put(format!("{}{path}", self.base)).header("content-type", content_type).body(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -496,7 +497,7 @@ impl Api {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         let used = self.bearer().await?;
         if let Some(k) = &used {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -556,7 +557,7 @@ impl Api {
     async fn get_text(&self, p: &str) -> anyhow::Result<String> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -574,7 +575,7 @@ impl Api {
     async fn get_bytes(&self, p: &str) -> anyhow::Result<Vec<u8>> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
