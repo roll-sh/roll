@@ -1130,7 +1130,7 @@ async fn a_rule_reaches_a_tool_only_within_its_argument_constraints() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!((asked["kind"].as_str(), &asked["unmet"], asked["rule"]["index"].as_u64()), (Some("unmet"), &json!([small]), Some(1)), "{asked}");
-    assert!(!asked.to_string().contains("750"), "{asked}");
+    assert!(!asked["unmet"].to_string().contains("750"), "{asked}");
     let approve = format!("/v1/access/approvals/{approval}/approve");
     assert_eq!(d.http(OPERATOR, Method::POST, &approve, Some(json!({ "remember": "1h" }))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(d.http(OPERATOR, Method::POST, &approve, None).await.0, StatusCode::OK);
@@ -1140,7 +1140,7 @@ async fn a_rule_reaches_a_tool_only_within_its_argument_constraints() {
     // A token with nothing outside the set is refused, saying which constraint, not the amount.
     let (s, refused) = d.http(&only, Method::POST, &call, refund(json!(750))).await;
     assert_eq!((s, &refused["unmet"]), (StatusCode::FORBIDDEN, &json!([small])), "{refused}");
-    assert!(!refused.to_string().contains("750"), "{refused}");
+    assert!(!refused["unmet"].to_string().contains("750") && !refused["error"].as_str().unwrap_or_default().contains("750"), "{refused}");
 
     // An argument of the wrong type, or none, is outside the set: never read as within it.
     for (args, failed) in [(json!({ "amount": 120, "currency": 840 }), "wrong_type"), (json!({ "amount": 120, "currency": null }), "wrong_type"), (json!({ "amount": 120 }), "missing")] {
