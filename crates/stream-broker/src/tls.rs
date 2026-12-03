@@ -24,7 +24,7 @@ pub fn load_key(pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
 }
 
 pub fn acceptor_from(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> anyhow::Result<TlsAcceptor> {
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(tokio_rustls::rustls::crypto::ring::default_provider);
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

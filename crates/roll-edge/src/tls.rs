@@ -49,7 +49,7 @@ impl CertPem {
         let chain = CertificateDer::pem_slice_iter(self.chain.as_bytes()).collect::<Result<Vec<_>, _>>().context("certificate chain")?;
         let leaf = chain.first().context("no certificate in the chain")?.clone();
         let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes()).context("private key")?;
-        let signer = rustls::crypto::ring::sign::any_supported_type(&key).context("private key type")?;
+        let signer = roll_tls::provider(rustls::crypto::ring::default_provider).key_provider.load_private_key(key.clone_key()).context("private key type")?;
         let (_, x) = x509_parser::parse_x509_certificate(&leaf).map_err(|e| anyhow::anyhow!("certificate: {e}"))?;
         let mut names: Vec<String> = match x.subject_alternative_name() {
             Ok(Some(san)) => san
@@ -165,7 +165,7 @@ impl ResolvesServerCert for CertStore {
 /// A server config that picks certificates from `store`. `alpn`: the protocols to offer (a
 /// client offering others is refused; none offered is fine).
 pub fn server_config(store: Arc<CertStore>, alpn: &[&[u8]]) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("ring supports the default versions")
@@ -177,7 +177,7 @@ pub fn server_config(store: Arc<CertStore>, alpn: &[&[u8]]) -> Arc<ServerConfig>
 
 /// [`server_config`], requiring a client certificate that chains to one of `client_roots`.
 pub fn server_config_verifying_clients(store: Arc<CertStore>, alpn: &[&[u8]], client_roots: &[CertificateDer<'static>]) -> anyhow::Result<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let mut roots = rustls::RootCertStore::empty();
     for r in client_roots {
         roots.add(r.clone())?;

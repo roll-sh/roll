@@ -1052,7 +1052,7 @@ fn syslog_tls() -> Arc<tokio_rustls::rustls::ClientConfig> {
             for c in rustls_native_certs::load_native_certs().certs {
                 let _ = roots.add(c);
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
             Arc::new(rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("ring's TLS versions").with_root_certificates(roots).with_no_client_auth())
         })
         .clone()
