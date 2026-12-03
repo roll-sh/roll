@@ -447,14 +447,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Weight that crept back.** What each page downloads grew while other threads' features
-   landed on 2026-12-02 (`weight.mjs`, the same rolld): Home 424 → 433 KiB, secrets 531 → 544,
-   search 462 → 480, apps 467 → 474. Find what joined the entry or a page's first chunk, and send
-   it back to its tab or load it on demand (`onDemand`, `prefetchVia`).
-2. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
+1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
    (#1658) and search's cost that follows use (#1604) once they land; then search's cluster list's
    id line, cut on a phone like storage's was (#1689), which waits on #1604's edit of that file.
-3. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
+2. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
    `Teach`'s wrapped commands, the restore and reauth dialogs.
 
 Looked at and fixed on 2026-12-02:
@@ -521,6 +517,13 @@ Looked at and fixed on 2026-12-02:
   way to read it on a phone, where there's no hover: Home's "No computer connected yet: run roll
   agen…", the stat hints in queues, streams, Postgres and tasks, and a bucket's id line. They wrap
   on a phone and keep a tooltip above it (#1689).
+- What each page downloads had crept back up as other threads' features landed: Home 424 → 433
+  KiB, search 462 → 480. Two builds with source maps, compared by source over the chunks a page
+  loads, put nearly all of it on one dialog: New project, which the shell mounts on every page,
+  had gained a repository picker (about 28 KiB minified of picker, roll code's names and the
+  queue client). It loads when it first opens or once the page is idle now
+  (`workspace/new-project-open.tsx`), and `conventions.test.ts` fails on a static import of it.
+  Home 420, secrets 531, search 461, apps 461, access 409 KiB: under the morning's (#1692).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
