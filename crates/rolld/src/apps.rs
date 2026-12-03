@@ -765,7 +765,7 @@ impl Resources for RollResources {
                 let (c, b) = self.postgres_branch(r#ref, branch).await?;
                 let history = c.history(&b).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                 let (c2, b2) = (c.clone(), b.clone());
-                let ep = blocking(move || Ok(c2.store.endpoint_for_branch(&b2)?)).await?.ok_or_else(|| anyhow::anyhow!("its branch has no endpoint"))?;
+                let ep = blocking(move || c2.store.endpoint_for_branch(&b2)).await?.ok_or_else(|| anyhow::anyhow!("its branch has no endpoint"))?;
                 let live = match ep.state {
                     pg_control::store::EndpointState::Running => {
                         let r = c.query(&ep.id, "SELECT pg_catalog.pg_current_wal_lsn()::text", pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;

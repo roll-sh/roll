@@ -174,6 +174,7 @@ impl Apps {
     /// `POST …/rollback {data: true}`: checked as [`Apps::data_rollback_plan`] says, refused
     /// before anything changes, then driven in the background on this node (the service's
     /// owner). The record as it began.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_data_rollback(self: &Arc<Self>, service: &str, env: &str, to: Option<&str>, from: Option<&str>, who: Acting, actor: Option<String>, keep_variables: bool) -> Result<DataRollback> {
         let plan = self.data_rollback_plan(service, env, to, from, &who).await?;
         if plan.databases.is_empty() {

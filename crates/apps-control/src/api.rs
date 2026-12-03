@@ -1818,6 +1818,9 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 
 async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let o = with_override(body(&b)?, &headers)?;
+    if o.get("data") == Some(&Value::Bool(true)) && (o.get("no_traffic").is_some() || o.get("variables").is_some()) {
+        return Err(Error::BadRequest("data rolls back what's live with its databases; a view (no_traffic, variables) changes neither".into()));
+    }
     // A view with values of its own (roll previews' earlier pushes): never live.
     if let Some(vars) = o.get("variables").filter(|v| !v.is_null()) {
         if o.get("no_traffic") != Some(&Value::Bool(true)) {
