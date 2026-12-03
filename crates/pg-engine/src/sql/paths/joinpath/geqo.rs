@@ -302,9 +302,7 @@ fn spread_chromo(chromo: &Chromo, pool: &mut Vec<Chromo>) {
             break top;
         } else if chromo.worth == pool[mid].worth {
             break mid;
-        } else if chromo.worth == pool[bot].worth {
-            break bot;
-        } else if bot - top <= 1 {
+        } else if chromo.worth == pool[bot].worth || bot - top <= 1 {
             break bot;
         } else if chromo.worth < pool[mid].worth {
             bot = mid;
