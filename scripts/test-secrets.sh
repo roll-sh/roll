@@ -55,6 +55,18 @@ else
   echo "secrets: Rust unchanged since its last green run; skipping it (--force to run anyway)"
 fi
 
+# rolld's own lint, for its secrets code only: gate.sh leaves rolld out of the package set's clippy
+# (it would lint every service it links), and CI lints no rolld, so a lint in
+# crates/rolld/src/secrets.rs's tests reached main (#1727) and failed every other thread's gate.
+# `--no-deps` lints rolld alone.
+ROLLD_PATHS=(crates/rolld/src/secrets.rs crates/rolld/src/secrets crates/rolld/src/sealed.rs crates/rolld/tests/secrets.rs
+             Cargo.toml Cargo.lock scripts/test-secrets.sh)
+rolld_hash=$(hash_of "${ROLLD_PATHS[@]}")
+if [[ ${RUST_CLIPPY:-1} == 1 ]] && stale "$TARGET/.test-secrets-rolld-clippy.hash" "$rolld_hash"; then
+  cargo clippy -p rolld --all-targets --no-deps -- -D warnings
+  echo "$rolld_hash" > "$TARGET/.test-secrets-rolld-clippy.hash"
+fi
+
 web_hash=$(hash_of "${WEB_PATHS_SECRETS[@]}")
 if stale "$TARGET/.test-secrets-web.hash" "$web_hash"; then
   pnpm typecheck
