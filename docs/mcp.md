@@ -1459,8 +1459,12 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   is sent before Add) and reviews it: every tool it lists now against what was pinned (offered; held:
   changed, gone or unreachable; new; or why it can't be pinned), ticked or not, and pinned with
   the hashes that `GET` answered. A changed tool shows what moved, line by line. A 409 `moved`
-  pins nothing and reads the upstream again. Below it: who is connected, with Drop, and removing
-  the upstream (its name typed to confirm).
+  pins nothing and reads the upstream again. Below it, on an `oauth` upstream: "Enterprise sign-in"
+  (turn it on through a single sign-on connection whose own toggle is on, switch connection, or turn
+  it off; how many sign-ins it refused lately: [Through a person's enterprise
+  sign-in](#through-a-persons-enterprise-sign-in)); who is connected (through enterprise sign-in or
+  not), with Drop; and removing the upstream (its name typed to confirm). Single sign-on's own
+  setting is "Sign its people in to MCP servers too" on the account page.
 - **Prompts and resources are reviewed beside the tools** ([Prompts and resources](#prompts-and-resources)):
   an upstream that lists them shows "Tools", "Prompts" and "Resources", each ticked and pinned
   with the hashes `GET` answered, a template marked as one; a pinned one takes an alias and
@@ -1509,6 +1513,7 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream show <id\|name>` | the upstream read again now (its prompts and resources too, each line starting `prompt` or `resource`): its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action (what a call is decided as) and hash, how it was curated (`listed as`, `hidden`, the action you hold it at beside what its annotations say, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
 | `roll mcp upstream review <id\|name> --tool NAME… --prompt NAME… --resource NAME… \| --all` | pin exactly the named tools, prompts and resources (a kind not named pins none), or everything it lists now; whatever else was pinned stops being offered |
 | `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`, `--action write\|delete` (decide its calls as a stricter action than it was pinned; a looser one is refused) or `--no-action`, `--resource-arg NAME` (the string argument a call is about, so a rule can name its values: [A tool's resource](#a-tools-resource)) or `--no-resource-arg`. `<tool>` is the upstream's own name; what isn't named stays as it is |
+| `roll mcp upstream ema <id\|name>` | whether people signed in to roll through an enterprise SSO connection get their token at an `oauth` upstream through it ([Through a person's enterprise sign-in](#through-a-persons-enterprise-sign-in)): `--ema-connection SSO_ID` turns it on, `--off` turns it off (every token it made goes); without a flag it prints what it is. `add … --auth oauth --ema-connection SSO_ID` registers and turns it on (it's the operator's) |
 | `roll mcp upstream limits <id\|name>` | its limits ([Limits and health](#limits-and-health)): `--per-minute N` (calls a minute across every caller), `--per-caller N` (for each caller), either as `0` for none, or `--none` for no limits. What isn't named stays as it is; without a flag it prints the limits it has |
 | `roll mcp upstream remove <id\|name>` | remove it, its pins and every person's connection; its name is typed back to confirm, or `--yes` |
 | `roll mcp upstream connections <id\|name>` | who is connected to an `oauth` upstream |
