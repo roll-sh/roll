@@ -595,8 +595,6 @@ enum ResetTo<'a> {
     At { at: i64, made_by: Option<&'a str>, caps: Caps },
 }
 
-/// The storage name of the point-in-time copy a reset to a moment of cluster `id` reads from:
-/// derived from the id, so a reset's leftovers are found again; `_` keeps every cluster off it.
 /// The longest any node waits between saying its history settings are still its own
 /// ([`Control::refresh_history_windows`]): what the fleet's freshness and a raise's lag are
 /// counted from, whatever each node's `purge_interval`.
@@ -606,6 +604,8 @@ const HISTORY_REFRESH_MAX: Duration = Duration::from_secs(600);
 /// reset still running elsewhere (a node that stalled past its lease) is long over by then.
 const RESET_STALE_MS: i64 = 3_600_000;
 
+/// The storage name of the point-in-time copy a reset to a moment of cluster `id` reads from:
+/// derived from the id, so a reset's leftovers are found again; `_` keeps every cluster off it.
 fn reset_copy(id: &str, started_ms: i64) -> String {
     format!("reset_{id}_{started_ms}")
 }
