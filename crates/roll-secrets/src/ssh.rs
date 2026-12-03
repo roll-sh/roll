@@ -9,7 +9,9 @@
 //!   `…-cert.pub` line) and `private_key` (an unencrypted OpenSSH key) are one credential. Each issue
 //!   makes a new Ed25519 key and a user certificate for it, for the lease's TTL plus five minutes
 //!   and at most the CA's `max_hours` (`dynamic` only: a certificate lives hours, and a managed
-//!   rotation counts in days).
+//!   rotation counts in days). Linking it asks what `…/sign-user` does, reveal and write on the
+//!   whole project, unless the CA names the `environments` it links in (then that environment's);
+//!   each issue asks it again of whoever wrote the link, as they are now.
 //! - A key someone already has (in an agent, on a hardware token) gets a user certificate too
 //!   (`…/sign-user`, `reveal`, as resolving a linked one is; audited): only its public key comes
 //!   to roll.
@@ -63,6 +65,11 @@ pub struct SshPolicy {
     /// The longest a host certificate lives, in days (397 at most).
     #[serde(default = "max_host_days")]
     pub max_host_days: u32,
+    /// The environments a link to it may be in, each linked by whoever may reveal and write that
+    /// environment. None: any environment, linked by whoever may reveal and write the whole
+    /// project, as `…/sign-user` asks (its logins are every environment's servers').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 impl SshPolicy {
@@ -91,7 +98,7 @@ impl SshPolicy {
         if !(1..=397).contains(&self.max_host_days) {
             return Err(Error::BadRequest("max_host_days is 1–397".into()));
         }
-        Ok(())
+        crate::links::check_environments(&self.environments)
     }
 }
 
@@ -484,6 +491,15 @@ impl LinkProvider for Provider {
         allowed(&name, &principals_of(link), &policy)
     }
 
+    /// What `…/sign-user` asks (reveal and write), on the whole project unless the CA names the
+    /// environments it links in: a link's certificates are logins on every server that trusts it.
+    fn link_needs(&self, link: &Link, env: &str) -> Result<Option<crate::links::LinkNeeds>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM ssh_cas WHERE id = ?", [&link.r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (name, policy) = row.ok_or_else(|| Error::Link(format!("SSH CA {} doesn't exist any more", link.r#ref)))?;
+        let policy: SshPolicy = serde_json::from_str(&policy).map_err(|_| Error::Internal("an SSH CA's policy isn't JSON".into()))?;
+        crate::links::needs_in(&policy.environments, env, &[Action::Reveal, Action::Write], &format!("SSH CA {name}"))
+    }
+
     fn issue(&self, r#ref: &str, _credential: &str, link: &Link, label: &str, ttl_minutes: Option<u64>) -> Result<Issued> {
         let (name, ca, policy) = self.open(r#ref)?;
         let principals = principals_of(link);
@@ -574,8 +590,8 @@ impl Secrets {
     /// Certify a user's own key for logins the CA allows: `reveal`, as resolving an SSH link is
     /// (a certificate is a login), and audited.
     pub fn sign_user_key(&self, project: &str, id: &str, req: UserKey, caller: &Caller) -> Result<UserCert> {
-        // Reveal (a certificate is a login) and write: without this route, a login for a principal
-        // takes a link, which someone who may write names.
+        // Reveal (a certificate is a login) and write, on the whole project: what linking the CA
+        // asks too (`link_needs`), since a link's resolves get the same logins.
         caller.need(Action::Reveal, &Scope::project(project))?;
         caller.need(Action::Write, &Scope::project(project))?;
         self.project(project)?;

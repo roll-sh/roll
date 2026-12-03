@@ -214,6 +214,9 @@ pub struct Runtime {
     oidc: OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
     /// Their issuers' keys, cached by roll-oidc's rules. A token's verdict is never kept.
     oidc_keys: Arc<roll_oidc::Keys>,
+    /// What each preview's activity said here of why a token GitHub signed wasn't let in by a
+    /// rule with no subject (the mirror can't say which repository that is): each reason once.
+    oidc_told: Mutex<std::collections::HashSet<(String, &'static str)>>,
     /// Each preview's interception socket being served here: what it covers, and its listener.
     intercepting: Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>,
     /// The latest requests to each preview's services through this node (newest last), at most
@@ -386,6 +389,7 @@ impl Runtime {
             intercepts: OnceLock::new(),
             oidc: OnceLock::new(),
             oidc_keys: Arc::default(),
+            oidc_told: Mutex::default(),
             intercepting: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
             swaps: Mutex::new(HashMap::new()),
@@ -1113,7 +1117,16 @@ impl Runtime {
         let Ok(now) = self.store.now_ms() else { return false };
         let (keys, token) = (self.oidc_keys.clone(), token.to_string());
         // A key fetch is blocking I/O (bounded by the guarded client).
-        tokio::task::spawn_blocking(move || crate::visit::oidc_admits(&rules, &keys, &*fetch, &token, github.as_deref(), now / 1000)).await.unwrap_or(false)
+        match tokio::task::spawn_blocking(move || crate::visit::oidc_admits(&rules, &keys, &*fetch, &token, github.as_ref(), now / 1000)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(Some(why))) => {
+                if self.oidc_told.lock().insert((preview.to_string(), why)) {
+                    let _ = self.store.log(preview, why);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has

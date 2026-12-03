@@ -19,7 +19,7 @@ mod bootstrap;
 mod reach;
 mod exchange;
 mod elevations;
-pub use elevations::{ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
+pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -1147,6 +1147,9 @@ impl Store {
         // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
         db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("elevations", "told_end", "INTEGER NOT NULL DEFAULT 0")?;
+        // A node's claim on telling them, retaken once stale (a node that stopped meanwhile).
+        db.add_column("elevations", "claim_start", "INTEGER")?;
+        db.add_column("elevations", "claim_end", "INTEGER")?;
         crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.

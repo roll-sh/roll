@@ -7619,6 +7619,7 @@ async fn a_service_moves_to_another_project() {
     let (st, moved) = call(&w.api, "POST", &mv, Some(json!({"project": other}))).await;
     assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(other.as_str())), "{moved}");
     assert_eq!(moved["redeployed"][0]["environment"], "production", "{moved}");
+    assert_eq!(*w.fake.builders_removed.lock(), std::slice::from_ref(&w.project), "the project it left has no service: its builders go");
     // Its redeploy holds nothing: the next push still goes live.
     let e = call(&w.api, "GET", &env, None).await.1;
     assert!(e["held"] != true, "{e}");
@@ -11714,6 +11715,275 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let (_, ev) = call(&w.api, "GET", "/v1/apps/events?after=0", None).await;
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
+}
+
+/// Plain SSH (docs/apps/README.md, "Plain SSH, scp and rsync"): a person's own SSH client, signed
+/// in with a key on their account and naming the environment by its slug, runs a command in its
+/// instance (stdout, stdin to its end, stderr and the exit status), through the gate as that
+/// person. A key that's nobody's doesn't sign in; someone the gate doesn't let open a shell is
+/// told so and runs nothing; port forwarding is refused either way. Each session is audited,
+/// never with its command. Signing in: a key tried after a refused one counts no failure, keys
+/// probed one by one end the connection at the seventh, a key removed ends the connection it
+/// signed in, and a balancer's connections need a PROXY v2 header whose client is the address
+/// used. A client's signal reaches the command, a closed session hangs its command up, and one
+/// person takes at most 4 of an environment's shell places.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
+    use russh::ChannelMsg;
+    use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        // Ada may use roll apps (an admin); Mallory may not.
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
+        }
+    }
+    /// Keys on people's accounts by fingerprint, the failed sign-ins counted, and the addresses
+    /// asked about.
+    struct Keys(Mutex<BTreeMap<String, String>>, Mutex<u32>, Mutex<Vec<std::net::IpAddr>>);
+    #[async_trait]
+    impl apps_control::integrations::SshKeys for Keys {
+        async fn person(&self, fingerprint: &str, _used: bool) -> anyhow::Result<Option<String>> {
+            Ok(self.0.lock().get(fingerprint).cloned())
+        }
+        async fn failed(&self, _ip: std::net::IpAddr) -> bool {
+            *self.1.lock() += 1;
+            true
+        }
+        async fn allowed(&self, ip: std::net::IpAddr) -> bool {
+            self.2.lock().push(ip);
+            true
+        }
+    }
+    /// A signer for keys offered and never signed with (a probe).
+    struct NoSign;
+    struct Unsigned;
+    impl From<russh::SendError> for Unsigned {
+        fn from(_: russh::SendError) -> Self {
+            Unsigned
+        }
+    }
+    impl russh::Signer for NoSign {
+        type Error = Unsigned;
+        async fn auth_sign(&mut self, _: &russh::keys::agent::AgentIdentity, _: Option<HashAlg>, _: Vec<u8>) -> Result<Vec<u8>, Unsigned> {
+            Err(Unsigned)
+        }
+    }
+    struct Client;
+    impl russh::client::Handler for Client {
+        type Error = russh::Error;
+        async fn check_server_key(&mut self, _: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    let key = |n: u8| Arc::new(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[n; 32])));
+    let (ada, mallory, nobody) = (key(1), key(2), key(3));
+    let fp = |k: &PrivateKey| k.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let keys = Arc::new(Keys(Mutex::new(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())])), Mutex::new(0), Mutex::new(Vec::new())));
+
+    let w = world().await;
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    w.apps.set_ssh_keys(keys.clone());
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let slug = host(&svc["environments"][0]["url"]).split('.').next().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(w.apps.clone().serve_ssh(listener, Vec::new()));
+    // The host key it serves is the one `GET /v1/apps/ssh` shows to pin.
+    let (_, info) = call(&w.api, "GET", "/v1/apps/ssh", None).await;
+    assert!(info["host_key"].as_str().is_some_and(|k| k.starts_with("ssh-ed25519 ")) && info["fingerprint"].as_str().is_some_and(|f| f.starts_with("SHA256:")), "{info}");
+
+    let connect = |k: Arc<PrivateKey>, user: String| async move {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        let ok = h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(k, None)).await.unwrap().success();
+        (h, ok)
+    };
+    /// `command` on a session of its own: its stdout, its stderr and its exit status.
+    async fn run(h: &russh::client::Handle<Client>, command: &str, stdin: Option<&[u8]>) -> (String, String, Option<u32>) {
+        let (out, err, code) = run_bytes(h, command, stdin.map(<[u8]>::to_vec)).await;
+        (String::from_utf8_lossy(&out).to_string(), err, code)
+    }
+    /// The same, its stdin written while its stdout is read (as `ssh host cmd < in > out` does).
+    async fn run_bytes(h: &russh::client::Handle<Client>, command: &str, stdin: Option<Vec<u8>>) -> (Vec<u8>, String, Option<u32>) {
+        let ch = h.channel_open_session().await.unwrap();
+        ch.exec(true, command).await.unwrap();
+        let (mut ch, writer) = ch.split();
+        if let Some(input) = stdin {
+            tokio::spawn(async move {
+                writer.data(&input[..]).await.unwrap();
+                writer.eof().await.unwrap();
+                writer
+            });
+        }
+        let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
+        while let Some(m) = tokio::time::timeout(Duration::from_secs(20), ch.wait()).await.expect("the session went quiet") {
+            match m {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        (out, String::from_utf8_lossy(&err).to_string(), code)
+    }
+
+    // Ada: a command, one reading its stdin to the end, one that fails.
+    let (h, ok) = connect(ada.clone(), slug.clone()).await;
+    assert!(ok, "a registered key signs in");
+    assert_eq!(run(&h, "echo hello there", None).await, ("hello there\n".to_string(), String::new(), Some(0)));
+    assert_eq!(run(&h, "cat", Some(&b"bytes in, bytes out"[..])).await, ("bytes in, bytes out".to_string(), String::new(), Some(0)));
+    // Lots in and lots out at once (`ssh host cat < big > copy`): neither side waits on the other.
+    let big: Vec<u8> = (0..24u32 << 20).map(|i| (i % 251) as u8).collect();
+    let (out, err, code) = run_bytes(&h, "cat", Some(big.clone())).await;
+    assert!(out == big && code == Some(0), "{} of {} bytes back, {code:?}: {err}", out.len(), big.len());
+    let (out, err, code) = run(&h, "nosuch", None).await;
+    assert_eq!((out.as_str(), code), ("", Some(127)), "{err}");
+    assert!(err.contains("nosuch: not found"), "{err}");
+    // Never port forwarding, either way.
+    assert!(h.channel_open_direct_tcpip("127.0.0.1", 80, "127.0.0.1", 40000).await.is_err());
+    assert!(h.tcpip_forward("127.0.0.1", 0).await.is_err());
+
+    // A key that's nobody's doesn't sign in, and counts against the address once its connection
+    // ends.
+    let (_, ok) = connect(nobody.clone(), slug.clone()).await;
+    assert!(!ok);
+    for _ in 0..100 {
+        if *keys.1.lock() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(*keys.1.lock() >= 1);
+
+    // Mallory signs in with her key, but the gate doesn't let her open a shell: told, nothing runs.
+    let (h, ok) = connect(mallory, format!("{id}.production")).await;
+    assert!(ok);
+    let before = w.fake.commands_run.lock().len();
+    let (out, err, code) = run(&h, "echo mine now", None).await;
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.starts_with("roll: "), "{err}");
+    assert_eq!(w.fake.commands_run.lock().len(), before);
+    // A name that's nothing reads as one she can't reach.
+    let (h, _) = connect(ada.clone(), "no-such-slug".into()).await;
+    let (_, err, code) = run(&h, "echo hi", None).await;
+    assert!(err.contains("no environment no-such-slug that you can reach") && code == Some(1), "{err}");
+
+    // Ada's sessions are in the service's trail: who, the instance, the bytes; never the command.
+    let trail = get_until(&w.api, &format!("/v1/apps/services/{id}/activity"), |a| a.as_array().is_some_and(|a| a.iter().filter(|e| e["kind"] == "audit.exec.session").count() >= 3)).await;
+    let ran: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.exec.session").collect();
+    assert!(ran.iter().all(|e| e["data"]["actor"] == "usr_ada" && e["data"]["instance"].as_str().is_some_and(|i| i.starts_with("roll-apps-"))), "{trail}");
+    assert!(ran.iter().any(|e| e["data"]["bytes_in"] == 19 && e["data"]["bytes_out"] == 19 && e["data"]["exit"] == 0), "{trail}");
+    assert!(!trail.to_string().contains("hello there") && !trail.to_string().contains("nosuch"), "{trail}");
+    assert!(trail.as_array().unwrap().iter().any(|e| e["kind"] == "audit.exec.opened" && e["data"]["actor"] == "usr_ada"), "{trail}");
+
+    // An agent's keys offered in turn, a stranger's then hers, forty times: no failure counted.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let failed = *keys.1.lock();
+    for _ in 0..40 {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        assert!(!h.authenticate_publickey(slug.clone(), PrivateKeyWithHashAlg::new(nobody.clone(), None)).await.unwrap().success());
+        assert!(h.authenticate_publickey(slug.clone(), PrivateKeyWithHashAlg::new(ada.clone(), None)).await.unwrap().success());
+        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*keys.1.lock(), failed, "a connection that signed in counts no failure");
+
+    // Keys probed one by one, offered and never signed with: the seventh refused ends it.
+    let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+    let mut refused = 0;
+    for n in 0..10u8 {
+        match h.authenticate_publickey_with(slug.clone(), key(100 + n).public_key().clone(), None, &mut NoSign).await {
+            Ok(r) if !r.success() && !h.is_closed() => refused += 1,
+            _ => break,
+        }
+    }
+    assert_eq!(refused, 6, "six refused offers, then the connection ended");
+
+    // A key removed from her account mid-connection: the next session is refused and the
+    // connection ends.
+    let (h, ok) = connect(ada.clone(), slug.clone()).await;
+    assert!(ok);
+    assert_eq!(run(&h, "echo still hers", None).await.2, Some(0));
+    keys.0.lock().remove(&fp(&ada));
+    assert!(h.channel_open_session().await.is_err(), "a removed key opens nothing");
+    for _ in 0..100 {
+        if h.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.is_closed(), "and its connection ended");
+    keys.0.lock().insert(fp(&ada), "usr_ada".into());
+
+    // A client's signal reaches the command (the fake sleep ends with 128 + SIGINT); a session
+    // closed while its command runs hangs it up.
+    let (h, _) = connect(ada.clone(), slug.clone()).await;
+    let ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "sleep 300").await.unwrap();
+    let (mut rx, tx) = ch.split();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tx.signal(russh::Sig::INT).await.unwrap();
+    let mut code = None;
+    while let Some(m) = tokio::time::timeout(Duration::from_secs(10), rx.wait()).await.expect("the session went quiet") {
+        match m {
+            ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(code, Some(130));
+    let hups = || w.fake.signals.lock().iter().filter(|(_, s)| *s == apps_control::runtime::ExecSignal::Hup).count();
+    let ch = h.channel_open_session().await.unwrap();
+    ch.exec(true, "sleep 300").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = hups();
+    ch.close().await.unwrap();
+    for _ in 0..100 {
+        if hups() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hups(), before + 1, "the closed session's sleep was hung up");
+
+    // Her sessions take at most 4 of the environment's 8 shell places.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let ch = h.channel_open_session().await.unwrap();
+        ch.exec(true, "sleep 300").await.unwrap();
+        held.push(ch);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, err, code) = run(&h, "echo a fifth", None).await;
+    assert!(code == Some(1) && err.contains("you have 4 sessions open"), "{err}");
+    for ch in held {
+        ch.close().await.unwrap();
+    }
+
+    // Behind a balancer: its connections start with a PROXY v2 header, or are refused, and its
+    // client's address is the one every rule sees.
+    let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb_addr = lb.local_addr().unwrap();
+    tokio::spawn(w.apps.clone().serve_ssh(lb, vec!["127.0.0.1/32".parse().unwrap()]));
+    assert!(russh::client::connect(Arc::new(russh::client::Config::default()), lb_addr, Client).await.is_err(), "no header, no connection");
+    let mut s = tokio::net::TcpStream::connect(lb_addr).await.unwrap();
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    header.extend([198, 51, 100, 9, 127, 0, 0, 1, 0xd4, 0x31, 0, 22]);
+    tokio::io::AsyncWriteExt::write_all(&mut s, &header).await.unwrap();
+    let mut h = russh::client::connect_stream(Arc::new(russh::client::Config::default()), s, Client).await.unwrap();
+    assert!(h.authenticate_publickey(slug.clone(), PrivateKeyWithHashAlg::new(ada.clone(), None)).await.unwrap().success());
+    assert!(keys.2.lock().contains(&"198.51.100.9".parse().unwrap()), "the header's client was the address");
 }
 
 /// A project's audit log (Vercel's, Render's team audit logs): its own changes (drains, limits)

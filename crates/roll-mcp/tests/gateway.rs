@@ -2095,3 +2095,155 @@ async fn a_poisoned_tool_is_pinned_only_with_its_findings_acknowledged() {
     assert_eq!(d.names(OPERATOR).await, ["tracker__add", "tracker__search"]);
     assert!(tool(&again, "tools", "add")["findings_digest"] == digest, "a pinned tool's findings still show: {again}");
 }
+
+/// The fake hook (docs/mcp.md, "Hooks"): what it decides, and every request it got (headers, the
+/// body as sent).
+#[derive(Default)]
+struct Hook {
+    /// `""` allows, `"deny"` refuses, `"redact"` redacts `found` after the call, `"slow"` answers
+    /// too late, `"down"` a 500.
+    mode: &'static str,
+    seen: Vec<(HeaderMap, String)>,
+}
+
+async fn hook(axum::extract::State(h): axum::extract::State<Arc<Mutex<Hook>>>, headers: HeaderMap, body: String) -> axum::response::Response {
+    let after = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["phase"] == "after");
+    let mode = {
+        let mut h = h.lock().unwrap();
+        h.seen.push((headers, body));
+        h.mode
+    };
+    match mode {
+        "deny" => axum::Json(json!({ "decision": "deny", "reason": "no tickets on Fridays\u{200b}" })).into_response(),
+        "redact" if after => axum::Json(json!({ "decision": "redact", "replace": [{ "text": "found" }] })).into_response(),
+        "slow" => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            axum::Json(json!({ "decision": "allow" })).into_response()
+        }
+        "down" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => axum::Json(json!({ "decision": "allow" })).into_response(),
+    }
+}
+
+/// An upstream's hook sees each call before it's sent and its answer before the caller does,
+/// signed with the secret shown once, with credentials taken out of what it's sent. It allows,
+/// refuses (the upstream is never called, the reason passed on escaped) or redacts; a hook that
+/// answers too late or with a 500 refuses the call. Only the operator or a person sets it, and
+/// it's audited and counted apart from the calls.
+#[tokio::test]
+async fn an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let hooked: Arc<Mutex<Hook>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/hook", axum::routing::post(hook)).with_state(hooked.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Loopback over plain http is the gateway's development switch (`ROLL_MCP_GATEWAY_ALLOW_PRIVATE`).
+    let d = Daemon::new(true);
+    let sent = || fake.lock().unwrap().calls;
+    let mode = |m: &'static str| hooked.lock().unwrap().mode = m;
+
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made["hook"], Value::Null, "off until it's set");
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+
+    // A token never sets one, even one that manages the upstream; the operator does, and its
+    // secret is answered that once.
+    let admin = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow", "admin": "allow" } }])).await;
+    let at = format!("/v1/mcp/upstreams/{id}/hook");
+    assert_eq!(d.http(&admin, Method::PUT, &at, Some(json!({ "url": format!("{hook_base}/hook") }))).await.0, StatusCode::FORBIDDEN);
+    let (s, set) = d.http(OPERATOR, Method::PUT, &at, Some(json!({ "url": format!("{hook_base}/hook") }))).await;
+    assert_eq!((s, set["hook"]["origin"].as_str()), (StatusCode::OK, Some(hook_base.as_str())), "{set}");
+    let secret = set["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_"), "{set}");
+    let (_, shown) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert!(shown["hook"]["set_at"].is_i64() && !shown.to_string().contains(&secret), "{shown}");
+
+    // Allowed: it saw the call, then the answer, each signed with that secret (Standard
+    // Webhooks), and never a credential: not the one in the arguments, nor the upstream's.
+    let call = format!("/v1/mcp/upstreams/{id}/tools/search/call");
+    let leak = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let (s, ok) = d.http(OPERATOR, Method::POST, &call, Some(json!({ "arguments": { "q": format!("issues by {leak}") } }))).await;
+    assert_eq!((s, ok["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("found")), "{ok}");
+    let seen = std::mem::take(&mut hooked.lock().unwrap().seen);
+    assert_eq!(seen.len(), 2);
+    let key = roll_access::event_subs::secret_key(&secret).unwrap();
+    for (headers, body) in &seen {
+        let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        assert_eq!(h("webhook-signature"), roll_access::event_subs::sign(&key, &h("webhook-id"), h("webhook-timestamp").parse().unwrap(), body.as_bytes()), "signed with the secret shown");
+        assert!(!body.contains(&leak) && !body.contains(UPSTREAM_KEY), "{body}");
+    }
+    let (before, after): (Value, Value) = (serde_json::from_str(&seen[0].1).unwrap(), serde_json::from_str(&seen[1].1).unwrap());
+    assert_eq!((before["phase"].as_str(), before["name"].as_str(), before["arguments"]["q"].as_str()), (Some("before"), Some("search"), Some("issues by [redacted: a GitHub token]")), "{before}");
+    assert_eq!((before["caller"]["operator"].as_bool(), before["upstream"]["id"].as_str()), (Some(true), Some(id.as_str())), "{before}");
+    assert_eq!((after["phase"].as_str(), after["answer"]["content"][0]["text"].as_str()), (Some("after"), Some("found")), "{after}");
+
+    // Refused before the call: the upstream is never called, and the reason is passed on with
+    // what it hides written out, as outside text.
+    mode("deny");
+    let reached = sent();
+    let (s, refused) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    assert_eq!((s, refused["refused"].as_str(), refused["phase"].as_str()), (StatusCode::FORBIDDEN, Some("hook"), Some("before")), "{refused}");
+    assert_eq!(refused["reason"], json!({ "upstream_text": "no tickets on Fridays\\u200b", "outside": true }));
+    assert_eq!(sent(), reached, "a call its hook refused never reaches the upstream");
+    let through = d.tool(OPERATOR, "tracker__search").await;
+    let text = through["content"][0]["text"].as_str().unwrap();
+    assert!(through["isError"] == true && text.contains("hook refused") && text.contains(r#""no tickets on Fridays\\u200b""#), "{through}");
+
+    // Redacted after: what the caller reads has the span replaced with roll's own words.
+    mode("redact");
+    let (s, redacted) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+    assert_eq!((s, redacted["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(roll_mcp::gateway::REDACTED)), "{redacted}");
+
+    // A hook that answers too late, or answers a 500, refuses the call: it fails closed, and
+    // says so in roll's words.
+    for m in ["slow", "down"] {
+        mode(m);
+        let reached = sent();
+        let (s, failed) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
+        assert_eq!((s, failed["code"].as_str(), failed["refused"].as_str()), (StatusCode::BAD_GATEWAY, Some("hook_failed"), Some("hook")), "{failed}");
+        assert_eq!(sent(), reached, "{m}");
+    }
+    let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
+    assert_eq!(["hook_denied", "hook_failed", "hook_redacted"].map(|k| stats[k].as_u64()), [Some(2), Some(2), Some(1)], "{stats}");
+    assert!(stats["last_hook_failure"]["text"].as_str().is_some_and(|t| t.contains("HTTP 500")), "{stats}");
+
+    // Each refusal and redaction is in the audit log as the hook's, never with the content.
+    let mut rules = Vec::new();
+    for _ in 0..50 {
+        let log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await.1;
+        rules = log.as_array().into_iter().flatten().filter(|e| e["route"] == "mcp.hook").map(|e| e["rule"].clone()).collect();
+        if rules.len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(rules.iter().all(|r| r["kind"] == "hook") && rules.iter().any(|r| r["outcome"] == "redacted" && r["replaced"] == 1), "{rules:?}");
+
+    // Off: its calls go unhooked from the next one.
+    assert_eq!(d.http(&admin, Method::DELETE, &at, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.http(OPERATOR, Method::DELETE, &at, None).await.0, StatusCode::NO_CONTENT);
+    mode("deny");
+    assert_eq!(d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await.0, StatusCode::OK);
+}
+
+/// A hook is https on a public address: one written out as a private address, or plain http,
+/// is refused when it's set.
+#[tokio::test]
+async fn a_hook_on_a_private_address_is_refused() {
+    let d = Daemon::new(false);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": "https://tracker.example/mcp" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let at = format!("/v1/mcp/upstreams/{}/hook", made["id"].as_str().unwrap());
+    for url in ["https://127.0.0.1/hook", "https://[::1]/hook", "https://localhost./hook", "https://169.254.169.254/latest", "http://hooks.example/roll", "https://ops:pw@hooks.example/roll"] {
+        let (s, said) = d.http(OPERATOR, Method::PUT, &at, Some(json!({ "url": url }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{url}: {said}");
+    }
+    assert_eq!(d.http(OPERATOR, Method::PUT, &at, Some(json!({ "url": "https://hooks.example/roll" }))).await.0, StatusCode::OK);
+}

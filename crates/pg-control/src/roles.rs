@@ -342,7 +342,8 @@ pub const TOOK_BACK: &str = "01R0L";
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
 /// transaction. It starts by forgetting the statements that set a password
 /// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
-/// and superusers' tables' triggers' and rules' functions ([`take_back!`]).
+/// and superusers' tables' triggers' and rules' functions ([`take_back!`]); and it ends by
+/// forgetting its own, which holds the role's verifier.
 pub const ROLE_SQL: &str = concat!(
     no_triggers!(),
     forget_passwords!(),
@@ -374,7 +375,8 @@ BEGIN
   FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
-    "  END LOOP;\nEND\n$roll$;"
+    "  END LOOP;\nEND\n$roll$; ",
+    forget_passwords!()
 );
 
 /// The database's owner role (`roll_owner`, no login, never a superuser): it takes the

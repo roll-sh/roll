@@ -99,6 +99,12 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
+    exits: Arc<Mutex<HashMap<String, i32>>>,
+    /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
+    pub signals: Mutex<Vec<(String, super::ExecSignal)>>,
+    /// Streamed `sleep`s, which end only when signalled: what ends them, by exec id.
+    sleepers: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<i32>>>>,
     /// Where a browser check's page is loaded (the apps listener's router; `crate::browser`): its
     /// runner, faked, GETs the check's URL there with the run's token, then fails if the script
     /// says `throw`, saying the rest of that line.
@@ -124,6 +130,8 @@ pub struct Fake {
     pub loaded: Mutex<Vec<String>>,
     /// Images removed ([`Builder::remove_image`]).
     pub removed: Mutex<Vec<String>>,
+    /// Projects whose builders went ([`Runtime::remove_build_egress`]).
+    pub builders_removed: Mutex<Vec<String>>,
     /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
     mcp_images: Mutex<std::collections::HashSet<String>>,
     /// Whether each request to such an instance carried its bearer, in order.
@@ -994,6 +1002,10 @@ impl Runtime for Fake {
         Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
     }
 
+    async fn remove_build_egress(&self, project: &str) {
+        self.builders_removed.lock().push(project.to_string());
+    }
+
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
         self.refused.lock().clone()
     }
@@ -1037,6 +1049,64 @@ impl Runtime for Fake {
             }
         });
         Ok(super::Shell { id: format!("exec-{name}"), io: Box::new(ours) })
+    }
+
+    /// A command as a shell would take the ones the tests use: `echo <words>` (its stdout),
+    /// `cat` (its stdin back, to its end), `exit <n>`, `sleep <n>` (until it's signalled: 128 and
+    /// the signal's number); anything else isn't found (127, on stderr).
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        anyhow::ensure!(self.state(name) == Some(FakeState::Running), "{name} isn't running");
+        self.commands_run.lock().push((name.to_string(), command.to_string()));
+        let id = format!("exec-{name}-{}", self.commands_run.lock().len());
+        let (stdin, mut theirs) = tokio::io::duplex(64 << 10);
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        let (exits, eid, command) = (self.exits.clone(), id.clone(), command.to_string());
+        let slept = command.starts_with("sleep ").then(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.sleepers.lock().insert(id.clone(), tx);
+            rx
+        });
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let code = match command.split_once(' ').unwrap_or((command.as_str(), "")) {
+                ("echo", words) => {
+                    let _ = tx.send((1, bytes::Bytes::from(format!("{words}\n")))).await;
+                    0
+                }
+                ("cat", "") => {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = theirs.read(&mut buf).await {
+                        if n == 0 || tx.send((1, bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+                ("exit", n) => n.trim().parse().unwrap_or(1),
+                ("sleep", _) => match slept {
+                    Some(rx) => rx.await.unwrap_or(137),
+                    None => 0,
+                },
+                (other, _) => {
+                    let _ = tx.send((2, bytes::Bytes::from(format!("sh: {other}: not found\n")))).await;
+                    127
+                }
+            };
+            exits.lock().insert(eid, code);
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.exits.lock().get(id).copied()
+    }
+
+    async fn exec_signal(&self, id: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        self.signals.lock().push((id.to_string(), signal));
+        if let Some(tx) = self.sleepers.lock().remove(id) {
+            let _ = tx.send(128 + signal.number());
+        }
+        Ok(())
     }
 }
 

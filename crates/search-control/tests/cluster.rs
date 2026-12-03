@@ -814,24 +814,27 @@ async fn ilm_rolls_an_index_over_on_its_own() {
 
 /// A node still on a shorter history configuration keeps what another node's promises: every
 /// node keeps the largest window of the nodes recently seen, in its checks and in its store, from
-/// its next refresh on (every node refreshes, whatever singletons it holds).
+/// its next refresh on, whatever singletons it holds (b and c start first: one takes them, the
+/// other holds none).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_node_keeps_the_longest_window_the_fleet_promises() {
     let leases = MemoryStore::new();
     let objects = search_store::test_objects("windows");
     let catalog = Arc::new(search_control::store::Store::memory().unwrap());
     let (tick, two_days) = (Duration::from_millis(200), Duration::from_secs(2 * 86_400));
-    // b first, on the defaults: what it saw at its start is only its own.
     let b = node_with("b", &leases, &objects, &catalog, |c| c.purge_interval = Some(tick)).await;
-    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
-    assert_eq!((s, &c["history_window_s"]), (200, &json!(86_400)), "{c}");
-    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max, c.purge_interval) = (two_days, two_days, Some(tick))).await;
-    let seen = eventually(10, async || {
-        let w = (b.control.history_max_s(), b.control.data.history_window("win"));
-        (w == (172_800, 172_800_000), w)
-    })
-    .await;
-    assert!(seen.is_ok(), "b never kept a's window: {seen:?}");
+    let c = node_with("c", &leases, &objects, &catalog, |c| c.purge_interval = Some(tick)).await;
+    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
+    assert_eq!((s, &v["history_window_s"]), (200, &json!(86_400)), "{v}");
+    let a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max, c.purge_interval) = (two_days, two_days, Some(tick))).await;
+    for (n, name) in [(&a, "a"), (&b, "b"), (&c, "c")] {
+        let seen = eventually(10, async || {
+            let w = (n.control.history_max_s(), n.control.data.history_window("win"), n.control.data.history_window("never-registered"));
+            (w == (172_800, 172_800_000, 172_800_000), w)
+        })
+        .await;
+        assert!(seen.is_ok(), "{name} never kept a's window: {seen:?}");
+    }
 }
 
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
@@ -961,4 +964,101 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     })
     .await
     .expect("the notification follows the follower's cluster to its new owner");
+}
+
+/// A resume whose follower cluster's owner drains while it runs: whatever the resume answered,
+/// the record and what follows agree. An answered resume follows on the next owner; one that
+/// didn't get that far leaves the follower paused, and a resume there works. Either way the
+/// follower then has every document its leader has (told by the leader's owner: its poll is an
+/// hour away).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_whose_owner_drains_mid_settle_follows_on_the_next_owner() {
+    let (a, b) = two_nodes("fleet-ccr-resume-drain", |c| {
+        c.follow.poll = Duration::from_secs(3600);
+        c.follow.idle_poll = Duration::from_secs(3600);
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let owner_of = |name: &str| if a.cluster.owns(&search_control::cluster::key(name)) { "a" } else { "b" };
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "lead"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let lead_pw = c["password"].as_str().unwrap().to_string();
+    for i in 0..50 {
+        let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/{i}", a.rest), Some(("lead", &lead_pw)), Some(json!({"n": i}))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    let mut copy = None;
+    for i in 0..16 {
+        let name = format!("copy-{i}");
+        let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": name}))).await;
+        assert_eq!(s, 200, "{c}");
+        let pw = c["password"].as_str().unwrap().to_string();
+        assert_eq!(call(&http, reqwest::Method::GET, format!("{}/", a.rest), Some((&name, &pw)), None).await.0, 200);
+        if owner_of(&name) != owner_of("lead") {
+            copy = Some((name, pw));
+            break;
+        }
+    }
+    let (copy, copy_pw) = copy.expect("some cluster lands on the other node");
+    let auth = Some((copy.as_str(), copy_pw.as_str()));
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/v1/search/clusters/{copy}/remotes/leader", b.api), None, Some(json!({"cluster": "lead", "access": {"replication": [{"names": ["logs"]}]}}))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs-copy/_ccr/follow?wait_for_active_shards=1", a.rest), auth, Some(json!({"remote_cluster": "leader", "leader_index": "logs"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let (lead_node, copy_node) = if owner_of("lead") == "a" { (&a, &b) } else { (&b, &a) };
+    let (s, v) = call(&http, reqwest::Method::POST, format!("{}/logs-copy/_ccr/pause_follow", copy_node.rest), auth, None).await;
+    assert_eq!(s, 200, "{v}");
+    // Paused: the leader goes on, with a flush in between (the resume rebases).
+    for i in 50..100 {
+        let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/{i}", lead_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": i}))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    call(&http, reqwest::Method::POST, format!("{}/logs/_flush", lead_node.rest), Some(("lead", &lead_pw)), None).await;
+    for i in 100..120 {
+        let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/{i}?refresh=true", lead_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": i}))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    // The resume, to the follower's owner, and its drain at once.
+    let resume_url = format!("{}/logs-copy/_ccr/resume_follow", copy_node.rest);
+    let t = std::time::Instant::now();
+    let resume = {
+        let (http, url, auth) = (http.clone(), resume_url.clone(), (copy.clone(), copy_pw.clone()));
+        tokio::spawn(async move {
+            let r = call(&http, reqwest::Method::POST, url, Some((&auth.0, &auth.1)), None).await;
+            (r, t.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let drain_at = t.elapsed();
+    copy_node.cluster.drain(Duration::from_secs(20)).await;
+    let drained = t.elapsed();
+    let ((s, v), took) = resume.await.unwrap();
+    let _ = (took, drain_at, drained);
+    let info = |front: &Node| {
+        let (http, url) = (http.clone(), format!("{}/logs-copy/_ccr/info", front.rest));
+        let auth = (copy.clone(), copy_pw.clone());
+        async move { call(&http, reqwest::Method::GET, url, Some((&auth.0, &auth.1)), None).await.1["follower_indices"][0]["status"].as_str().map(str::to_string) }
+    };
+    let count = |front: &Node| {
+        let (http, url) = (http.clone(), format!("{}/logs-copy/_count", front.rest));
+        let auth = (copy.clone(), copy_pw.clone());
+        async move { call(&http, reqwest::Method::GET, url, Some((&auth.0, &auth.1)), None).await.1["count"].as_i64() }
+    };
+    let status = info(lead_node).await;
+    assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
+    if s == 200 {
+        assert_eq!(status.as_deref(), Some("active"), "an answered resume follows on the next owner: {v}");
+    } else if status.as_deref() != Some("active") {
+        assert_eq!(status.as_deref(), Some("paused"), "{v}");
+        let (s2, v2) = call(&http, reqwest::Method::POST, format!("{}/logs-copy/_ccr/resume_follow", lead_node.rest), auth, None).await;
+        assert_eq!(s2, 200, "a resume on the next owner: {v2}");
+    }
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/120?refresh=true", lead_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": 120}))).await;
+    assert_eq!(s, 201, "{v}");
+    eventually(30, async || {
+        let n = count(lead_node).await;
+        (n == Some(121), n)
+    })
+    .await
+    .expect("the follower follows on the next owner, caught up");
 }

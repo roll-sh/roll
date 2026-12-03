@@ -451,11 +451,12 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **What else every page carries.** The agents client brings automations', Linear's and
-   integrations' clients (about 12 KiB minified; their decoders may be what the stream needs), and
-   `search-api` brings search's relevance tooling (`search-analytics` → `search-relevance`,
-   `emptyDraft`; 5 KiB) once #1683 and #1604, which edit those files, land. Measure with
-   `review-1203/w` (`tools/srcdiff.cjs`) and load what only a settings page or a tab uses with it.
+2. **What else every page carries**, now that motion is gone: by source over Home's first load,
+   React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
+   framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
+   call or two each, the agents client's automations, Linear and integrations clients (12), and
+   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683 and
+   #1604, which edit those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -568,6 +569,12 @@ Looked at and fixed on 2026-12-02:
 - The agents client every page needs built the model gateway's relay API from `agents-gateway.ts`,
   whose other 650 lines (settings presets, checks, usage maths) serve only the gateway's screens:
   the 19-line factory has a module of its own now (`agents-gateway-api.ts`). Home 418 KiB (#1722).
+- The motion library rode on every page (126 KiB minified, second only to React): the agents
+  popup's frame lived in the header button, and the shared Dialog, which the shell mounts, imported
+  its title crossfade and its height glides from one module. The frame loads with the surface, the
+  crossfade with the first dialog that opens, and the glides never needed motion (the browser's
+  own animations). 41 KiB less on every page: Home 425 → 383 KiB, storage 412 → 370. A test walks
+  the shell's static imports and names the path if motion comes back (#1733).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
