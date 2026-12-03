@@ -1370,8 +1370,17 @@ async fn background_work_is_charged() {
     let task = v["task"].as_str().unwrap().to_string();
     let (s, v) = e.es(bu, bp, reqwest::Method::GET, &format!("/_tasks/{task}?wait_for_completion=true&timeout=60s"), None).await;
     assert_eq!((s, v["response"]["updated"].as_i64()), (200, Some(20)), "{v}");
+    // A poll's CPU is charged as the poll returns, which can be just after the task said it was
+    // done: metering passes take it until it's there (5 s at most).
     e.control.sample().await.unwrap();
-    let (fg, bg) = (cpu(&ids[0].2).await - before.0, cpu(&ids[1].2).await - before.1);
+    let fg = cpu(&ids[0].2).await - before.0;
+    let mut bg = cpu(&ids[1].2).await - before.1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while bg < fg * 0.5 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        e.control.sample().await.unwrap();
+        bg = cpu(&ids[1].2).await - before.1;
+    }
     assert!(fg > 0.05 && bg >= fg * 0.5, "foreground {fg:.4}s, background {bg:.4}s");
 }
 
