@@ -2,22 +2,32 @@ import { RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type DeletedService } from "@/lib/apps-api";
 import { loadWorkspace } from "@/lib/workspace-store";
-import { btn, Confirm, danger, Panel } from "../ui";
-import { since, until, type Runner } from "./shared";
+import { btn, Confirm, danger, LoadError, Panel } from "../ui";
+import { message, since, until, type Runner } from "./shared";
 
 /** A project's deleted services, kept stopped for 48 hours (Railway's): each restored as it was,
  *  or deleted for good now (which frees its name). Shown only while there are some. */
 export function DeletedPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [deleted, setDeleted] = useState<DeletedService[] | null>(null);
   const [purging, setPurging] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const load = () =>
-    appsApi
-      .deletedServices(project)
-      .then(setDeleted)
-      .catch(() => setDeleted([]));
+    appsApi.deletedServices(project).then(
+      (d) => {
+        setDeleted(d);
+        setError(null);
+      },
+      (e: unknown) => setError(message(e)),
+    );
   useEffect(() => {
     void load();
   }, [project]);
+  if (error && !deleted?.length)
+    return (
+      <Panel title="Recently deleted">
+        <LoadError what="deleted services" error={error} onRetry={() => void load()} />
+      </Panel>
+    );
   if (!deleted?.length) return null;
   const restore = (s: DeletedService) =>
     runner.run(`restore:${s.id}`, async () => {

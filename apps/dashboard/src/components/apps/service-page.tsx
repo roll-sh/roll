@@ -29,7 +29,7 @@ import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { clock, message, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { absent, clock, message, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -59,10 +59,10 @@ interface Loaded {
 }
 
 type Read<T> = { value: T; error: null } | { value: null; error: string };
-const read = <T,>(p: Promise<T>, missing?: T): Promise<Read<T>> =>
+const read = <T,>(p: Promise<T>): Promise<Read<T>> =>
   p.then(
     (value) => ({ value, error: null }),
-    (e: unknown) => (missing !== undefined && e instanceof ApiError && e.status === 404 ? { value: missing, error: null } : { value: null, error: message(e) }),
+    (e: unknown) => ({ value: null, error: message(e) }),
   );
 
 /**
@@ -84,7 +84,7 @@ function useService(id: string, envName: string | undefined) {
       // An environment that isn't there (a typed `?env=`) is "nothing deployed"; any other
       // failure says so.
       const [env, deploys] = name
-        ? await Promise.all([read<Environment | null>(appsApi.environment(id, name), null), read(appsApi.deploys(id, name))])
+        ? await Promise.all([read(appsApi.environment(id, name).catch(absent)), read(appsApi.deploys(id, name))])
         : [{ value: null, error: null }, { value: [], error: null }];
       const next = { service, env: env.value, deploys: deploys.value, envError: env.error, deploysError: deploys.error };
       setData(next);
