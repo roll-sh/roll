@@ -45,6 +45,7 @@ pub mod registry;
 pub mod config;
 pub mod cron;
 pub mod data_copy;
+pub mod data_rollback;
 pub mod redis_copy;
 pub mod ci_hosts;
 pub mod deploy;
@@ -465,6 +466,8 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
+    data_rollbacks: Mutex<std::collections::HashSet<String>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -947,6 +950,7 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            data_rollbacks: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),

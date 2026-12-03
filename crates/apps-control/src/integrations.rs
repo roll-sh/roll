@@ -831,7 +831,7 @@ pub trait Resources: Send + Sync {
     /// Rewind `point`'s database through its product's own restore route, called as `who` through
     /// the gate: what keeps the state it had until now (a branch, an archive), named.
     async fn rewind(&self, _who: &Acting, point: &crate::model::RestorePoint) -> anyhow::Result<String> {
-        anyhow::bail!("roll {} isn't on this node", point.kind)
+        anyhow::bail!("roll {} isn't on this node", point.kind.as_str())
     }
 }
 

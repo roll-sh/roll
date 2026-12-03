@@ -363,6 +363,28 @@ CREATE TABLE IF NOT EXISTS deploy_secrets (
     deployment TEXT PRIMARY KEY,
     digest TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Where each linked roll Postgres branch and Redis was before a deployment's pre-deploy ran
+-- (`data_rollback.rs`): a JSON list of `RestorePoint`s.
+CREATE TABLE IF NOT EXISTS deploy_restore_points (
+    deployment TEXT PRIMARY KEY,
+    points TEXT NOT NULL
+) WITHOUT ROWID;
+-- Rollbacks with their data (`data_rollback.rs`): `body` is the `DataRollback` as its GET answers,
+-- `acting` who its products' restore routes are called as (`Acting::as_kept`), `prior` the
+-- environment's maintenance before it (JSON: null, or its message) once read (`prior_read`), so a
+-- resumed one puts back what was there. `finished` is 0 until it's done or failed.
+CREATE TABLE IF NOT EXISTS data_rollbacks (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    acting TEXT NOT NULL,
+    prior TEXT,
+    prior_read INTEGER NOT NULL DEFAULT 0,
+    finished INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    body TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS data_rollbacks_env ON data_rollbacks (service, env, started_at);
 CREATE TABLE IF NOT EXISTS status_pages (
     project TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
@@ -1522,6 +1544,7 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         git: None,
         url: None,
         release: None,
+        restore_points: Vec::new(),
     })
 }
 
@@ -2364,13 +2387,14 @@ impl Store {
                 [id],
             )?;
             c.execute("DELETE FROM deploy_steps WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
+            c.execute("DELETE FROM deploy_restore_points WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_closed WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_overrides WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -3312,6 +3336,85 @@ impl Store {
     pub fn build_steps(&self, id: &str) -> Result<Vec<crate::build_steps::BuildStep>> {
         let j: Option<String> = self.db.query_row("SELECT build_steps FROM deployments WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
         Ok(j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+    }
+
+    /// A deployment's restore points, kept once (a retried deploy keeps the first: what was there
+    /// before anything of it ran).
+    pub fn put_restore_points(&self, deployment: &str, points: &[crate::model::RestorePoint]) -> Result<()> {
+        self.db.execute("INSERT INTO deploy_restore_points (deployment, points) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, to_json(&points)])?;
+        Ok(())
+    }
+
+    /// `None`: it recorded none (it never reached its pre-deploy step, or it's from before them).
+    pub fn restore_points(&self, deployment: &str) -> Result<Option<Vec<crate::model::RestorePoint>>> {
+        let raw: Option<String> = self.db.query_row("SELECT points FROM deploy_restore_points WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?;
+        Ok(raw.map(|r| serde_json::from_str(&r).unwrap_or_default()))
+    }
+
+    /// The restore points a rollback to a deployment made at `after` (unix ms) rewinds to: the
+    /// first deployment of the environment made after it that recorded them (the first whose
+    /// pre-deploy could have changed the data), and its points.
+    pub fn restore_points_after(&self, service: &str, env: &str, after: i64) -> Result<Option<(String, Vec<crate::model::RestorePoint>)>> {
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT d.id, p.points FROM deployments d JOIN deploy_restore_points p ON p.deployment = d.id WHERE d.service = ? AND d.env = ? AND d.created_at > ? ORDER BY d.created_at, d.id LIMIT 1",
+                params![service, env, after],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(d, p)| (d, serde_json::from_str(&p).unwrap_or_default())))
+    }
+
+    /// A rollback with its data begun, unless one of the environment's is still going (then
+    /// that one's id): checked and written together.
+    pub fn start_data_rollback(&self, d: &crate::model::DataRollback, acting: &str) -> Result<std::result::Result<(), String>> {
+        let body = to_json(d);
+        self.db.write(|c| {
+            if let Some(going) = c.query_row("SELECT id FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0", [&d.service, &d.environment], |r| r.get::<_, String>(0)).optional()? {
+                return Ok(Err(going));
+            }
+            c.execute("INSERT INTO data_rollbacks (id, service, env, acting, started_at, body) VALUES (?, ?, ?, ?, ?, ?)", params![d.id, d.service, d.environment, acting, d.started_at, body])?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// A rollback with its data, and who its calls are made as.
+    pub fn data_rollback(&self, id: &str) -> Result<Option<(crate::model::DataRollback, String)>> {
+        let row: Option<(String, String)> = self.db.query_row("SELECT body, acting FROM data_rollbacks WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        row.map(|(b, a)| Ok((serde_json::from_str(&b).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))?, a))).transpose()
+    }
+
+    /// The environment's newest rollback with its data.
+    pub fn latest_data_rollback(&self, service: &str, env: &str) -> Result<Option<crate::model::DataRollback>> {
+        let b: Option<String> = self.db.query_row("SELECT body FROM data_rollbacks WHERE service = ? AND env = ? ORDER BY started_at DESC, id DESC LIMIT 1", [service, env], |r| r.get(0)).optional()?;
+        b.map(|b| serde_json::from_str(&b).map_err(|e| Error::Internal(format!("a data rollback of {service}/{env}: {e}")))).transpose()
+    }
+
+    /// The service's rollbacks with their data that haven't finished, oldest first.
+    pub fn unfinished_data_rollbacks(&self, service: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT id FROM data_rollbacks WHERE service = ? AND finished = 0 ORDER BY started_at", [service], |r| r.get(0))?)
+    }
+
+    /// `f` applied to the rollback in one write (it may run more than once): the record after.
+    pub fn update_data_rollback(&self, id: &str, mut f: impl FnMut(&mut crate::model::DataRollback)) -> Result<crate::model::DataRollback> {
+        self.db.write(|c| {
+            let b: String = c.query_row("SELECT body FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("no data rollback {id}")))?;
+            let mut d: crate::model::DataRollback = serde_json::from_str(&b).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))?;
+            f(&mut d);
+            c.execute("UPDATE data_rollbacks SET body = ?, finished = ? WHERE id = ?", params![to_json(&d), d.state.finished() as i64, id])?;
+            Ok(d)
+        })
+    }
+
+    /// The environment's maintenance before the rollback, kept the first time (`prior`): what's
+    /// kept, whichever call kept it.
+    pub fn keep_prior_maintenance(&self, id: &str, prior: Option<&str>) -> Result<Option<String>> {
+        self.db.write(|c| {
+            c.execute("UPDATE data_rollbacks SET prior = ?, prior_read = 1 WHERE id = ? AND prior_read = 0", params![to_json(&prior), id])?;
+            let kept: Option<String> = c.query_row("SELECT prior FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+            Ok(kept.and_then(|k| serde_json::from_str::<Option<String>>(&k).ok()).flatten())
+        })
     }
 
     pub fn steps(&self, deployment: &str) -> Result<Vec<Step>> {
