@@ -85,6 +85,14 @@ pub trait Brancher: Send + Sync {
         anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
     }
 
+    /// Once a [`Self::subset`] branch's rows are final (masked, when its rules mask any): make
+    /// what the product derives from rows, from those rows only (Postgres refreshes the
+    /// materialized views its parent has populated, never before masking, which would run each
+    /// view's query over the rows as they were).
+    async fn settle(&self, _parent: &str, _branch: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Make `branch` the parent's current state again. Its ref may be new.
     async fn reset(&self, parent: &str, branch: &str, kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 

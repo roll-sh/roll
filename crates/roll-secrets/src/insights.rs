@@ -35,6 +35,10 @@ pub struct KeyInsight {
     /// Why its value is easy to guess (a credential's): only for a caller who may reveal it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weak: Option<String>,
+    /// Its value was found leaked (leak_alerts.rs), and nobody dismissed that: where, and whether
+    /// roll can rotate it. Gone once the value changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leak: Option<crate::leak_alerts::Leak>,
 }
 
 /// How far ahead an expiry is flagged and announced.
@@ -83,6 +87,19 @@ impl Secrets {
             }
         }
         let entries = self.view(project, slug, &path, caller, false, Action::Read)?;
+        // Open leaks in this folder nobody dismissed (a dismissal holds for the value that leaked).
+        let leaks: HashMap<String, crate::leak_alerts::Leak> = self.db.read(|c| {
+            let dismissed = crate::dismissals::of(c, project)?;
+            let leaked = crate::health::Issue::Leaked.as_str();
+            Ok::<_, crate::Error>(
+                crate::leak_alerts::open(c, project)?
+                    .into_iter()
+                    .filter(|a| a.env_id == env.id && a.path == path)
+                    .filter(|a| dismissed.get(&(leaked.clone(), slug.to_string(), a.path.clone(), a.key.clone())).is_none_or(|(mark, _)| *mark != a.mark))
+                    .map(|a| (a.key, a.leak))
+                    .collect(),
+            )
+        })?;
         // Newest first: the first row naming a key is its last read.
         let rows: Vec<(i64, String, String)> = self.db.read(|c| {
             c.query(
@@ -106,12 +123,16 @@ impl Secrets {
             .into_iter()
             .map(|e| {
                 let read = last.get(&e.row.key);
+                let own = e.source == crate::read::Source::Own;
+                // Configuration (`names::PLAIN`) is never exposed or weak.
+                let config = names::plain(&e.row.tags);
                 KeyInsight {
                     stale: max_age_days.is_some_and(|d| now - e.row.updated_at > d * 86_400_000),
                     expires_at: e.row.expires_at,
                     expiring: e.row.expires_at.is_some_and(|t| t < now + EXPIRING_DAYS * 86_400_000),
-                    weak: e.row.weak.clone().filter(|_| caller.allows(Action::Reveal, &Scope::at(project, &e.env, &e.row.path))),
-                    exposed_in: if e.source == crate::read::Source::Own { exposed.get(&e.row.key).cloned().unwrap_or_default() } else { vec![] },
+                    weak: e.row.weak.clone().filter(|_| !config && caller.allows(Action::Reveal, &Scope::at(project, &e.env, &e.row.path))),
+                    exposed_in: if own && !config { exposed.get(&e.row.key).cloned().unwrap_or_default() } else { vec![] },
+                    leak: if own && e.row.owner.is_empty() { leaks.get(&e.row.key).cloned() } else { None },
                     last_read_at: read.map(|r| r.0),
                     last_read_by: read.map(|r| r.1.clone()),
                     reads_30d: month.get(&e.row.key).copied().unwrap_or(0),

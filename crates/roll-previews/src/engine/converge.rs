@@ -166,7 +166,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(x) = crate::mask::suggest(*kind, c) {
-                    suggestions.push(serde_json::json!({ "resource": key, "path": c.path, "rule": x.rule, "why": x.why }));
+                    suggestions.push(serde_json::json!({ "resource": key, "path": c.path, "rule": x.rule, "why": x.why, "carries": x.carries }));
                 }
             }
         }
@@ -245,6 +245,9 @@ impl Engine {
                     self.store.set_mask_digest(&r.id, res.kind, &res.parent, &rules_digest(s, &key))?;
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
+                }
+                if res.mode == Mode::Subset && !from_base {
+                    b.settle(&res.parent, &made.r#ref).await.map_err(|e| anyhow::anyhow!("settling {key}'s subset: {e:#}"))?;
                 }
                 self.keep_base(&r.id, &b, &res, &made.r#ref, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Ready)?;

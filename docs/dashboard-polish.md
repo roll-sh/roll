@@ -447,12 +447,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Empty states' command lines on a phone.** `Teach`'s CLI block (an environment with no
-   secrets: `curl … install.sh |`, `roll secrets set … KEY=valu`) cuts its lines at 390 px with no
-   sign of more, where the shared command block wraps them (#1528).
-2. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
-   and Kubernetes allowlists (#1658, #1654), search's cost that follows use (#1604), previews' CI
-   OIDC (#1652), once they land.
+1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
+   (#1658) and search's cost that follows use (#1604) once they land; then search's cluster list's
+   id line, cut on a phone like storage's was (#1689), which waits on #1604's edit of that file.
+2. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
+   `Teach`'s wrapped commands, the restore and reauth dialogs.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -504,11 +503,32 @@ Looked at and fixed on 2026-12-02:
   MCP gateway's "Start from" catalogue. Previews' Subset field (#1623) dropped a line it couldn't
   read when the field lost focus ("public.users all" vanished, "* = ten" was taken in as NaN%). It
   keeps the text and says which lines aren't rules until every line reads (#1667).
+- Secrets' Kubernetes clusters (#1654) take an allowlist of namespaces; one the pattern refuses
+  (`Team-A`, `team_b`) left Add and Save greyed out with nothing to say why. The field names the
+  ones it can't take and what a namespace is. The consent page's "can read values without asking
+  you" caution (#1637) was in the accent, which reads as a status here; it's red, like the page's
+  other "only if you meant to" line.
 - Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
   not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
   a line of its own on a phone. A protected environment's empty state said "Writes here apply at
   once" under "Protected: writes open a change request", and "(1 approvals)" read for an
   environment saved with 0 (#1672).
+- An empty state's commands (secrets' `Teach`: an environment with no secrets) ran off a phone's
+  edge: `roll secrets set … KEY=valu`, and the install line's `| sh`. They wrap now, a wrapped
+  command's rest indented under it so it never reads as the next command; copying still gives one
+  command a line.
+- A sweep of every main page at 390 and 1440 px (`review-1203/sweep.mjs`: page overflow, anything
+  past the right edge, text cut with no tooltip, page errors) found no overflow. Text cut with no
+  way to read it on a phone, where there's no hover: Home's "No computer connected yet: run roll
+  agen…", the stat hints in queues, streams, Postgres and tasks, and a bucket's id line. They wrap
+  on a phone and keep a tooltip above it (#1689).
+- What each page downloads had crept back up as other threads' features landed: Home 424 → 433
+  KiB, search 462 → 480. Two builds with source maps, compared by source over the chunks a page
+  loads, put nearly all of it on one dialog: New project, which the shell mounts on every page,
+  had gained a repository picker (about 28 KiB minified of picker, roll code's names and the
+  queue client). It loads when it first opens or once the page is idle now
+  (`workspace/new-project-open.tsx`), and `conventions.test.ts` fails on a static import of it.
+  Home 420, secrets 531, search 461, apps 461, access 409 KiB: under the morning's (#1692).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

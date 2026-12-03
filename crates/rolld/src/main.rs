@@ -91,6 +91,10 @@ struct Args {
     /// branch's own role and the proxy refuses the superuser's logins.
     #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     postgres_tenant_superuser: Option<bool>,
+    /// The IPv4 range Postgres projects' networks take a /26 each from (1,024 projects in a /16).
+    /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
+    #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
+    pg_compute_networks: pg_control::compute::NetworkPool,
     /// Redis (RESP) listen address.
     #[arg(long, env = "ROLL_REDIS", default_value = "127.0.0.1:56380")]
     redis: SocketAddr,
@@ -174,6 +178,11 @@ struct Args {
     /// it low.
     #[arg(long, env = "ROLL_PREVIEWS_COMPARE_EVERY")]
     previews_compare_every: Option<u64>,
+    /// The range each preview's own network (its services' when its project limits egress) takes
+    /// a /26 from: one the nodes don't route, clear of Postgres' and apps' (docs/previews.md,
+    /// "Egress").
+    #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
+    previews_networks: roll_net::subnets::Pool,
     /// roll code checks running at once from this node (each in its own container or Fargate
     /// task; `ROLL_CODE_RUNNER`, see `isolation.rs`).
     #[arg(long, env = "ROLL_CODE_RUNNER_CONCURRENCY", default_value_t = 2)]
@@ -417,6 +426,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     info!(products = %on, "starting");
     cluster::cap_system_db(&args.code.cluster, on)?;
     let home = std::path::absolute(&args.home)?;
+    // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
+    secrets::check_wrappers()?;
     // A sealed start: nothing runs until the deployment key's shares unseal this node (sealed.rs).
     let mut api_listener = None;
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -570,7 +581,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let preview_hosts = match &code {
         Some(c) => {
             let on_products = previews::Products {
-                postgres: postgres.is_some(),
+                postgres: postgres.as_ref().map(|p| p.control.clone()),
                 redis: redis.is_some(),
                 nosql: nosql.is_some(),
                 storage: storage_svc.is_some(),
@@ -877,7 +888,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // makes for an upstream's tools pass the gate like any other tool's.
     // A project upstream's roll:// credential is read through roll secrets, as whoever chose it.
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    // Its stdio servers run on roll apps, as services of their projects.
+    let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);
@@ -1114,6 +1127,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     });
     config.storage = storage.clone();
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
+    config.compute_networks = args.pg_compute_networks;
     if !config.tenant_superuser {
         info!("postgres: tenants never hold a project's superuser (SQL runs as the branch's own role; the proxy refuses the superuser's logins)");
     }
