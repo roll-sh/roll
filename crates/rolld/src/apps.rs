@@ -9,7 +9,7 @@
 //! handed to the edge's HTTP-01 orders and their state handed back).
 
 use apps_control::integrations::{DomainTls, Doh, EdgeTls, Landing, Minted, NoTls, Resources, Revision, Sources};
-use apps_control::model::{LinkKind, TlsStatus};
+use apps_control::model::{LinkKind, RestorePoint, TlsStatus};
 use apps_control::store::{Sealer, Store};
 use apps_control::{Apps, AppsConfig, Deps};
 use async_trait::async_trait;
@@ -453,9 +453,33 @@ struct RollResources {
     /// What a search link reads and issues through: a cluster owned by someone outside the
     /// project it's at home in isn't linked (roll secrets' `SearchGuard`). None in tests.
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
+    /// roll-access, once rolld has opened it (after roll apps): what decides whether a caller may
+    /// rewind a database before a rollback with its data changes anything.
+    access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
+}
+
+/// A restore point's database: its product's restore route and the body that goes back to it.
+fn restore_call(p: &RestorePoint) -> anyhow::Result<(String, serde_json::Value)> {
+    match p.kind {
+        LinkKind::Postgres => {
+            let branch = p.branch.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point names no branch"))?;
+            let lsn = p.lsn.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point has no WAL position"))?;
+            Ok((format!("/v1/projects/{}/branches/{branch}/restore", p.r#ref), serde_json::json!({ "lsn": lsn, "timeline": p.timeline })))
+        }
+        LinkKind::Redis => Ok((format!("/v1/redis/databases/{}/restore", p.branch.as_deref().unwrap_or(&p.r#ref)), serde_json::json!({ "at": p.at }))),
+        k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
+    }
 }
 
 impl RollResources {
+    /// The Postgres branch a link's restore point is on: the environment's own, else the main one.
+    async fn postgres_branch(&self, r#ref: &str, branch: Option<&str>) -> anyhow::Result<(Arc<pg_control::Control>, String)> {
+        match branch {
+            Some(b) => Ok((self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?, b.to_string())),
+            None => self.postgres_main(r#ref).await.map(|(c, main, _)| (c, main.id)),
+        }
+    }
+
     /// A Postgres project's main (root) branch and its primary endpoint's id, from roll
     /// postgres' own records: nothing here wakes the compute.
     async fn postgres_main(&self, r#ref: &str) -> anyhow::Result<(Arc<pg_control::Control>, pg_control::store::Branch, String)> {
@@ -730,6 +754,87 @@ impl Resources for RollResources {
     /// An environment's own branch of a linked resource, named `name` (apps' own, unguessable):
     /// made through roll previews' adapter for its kind, connected with the branch's own
     /// credentials. `kept`: what deletes it again, the branch's id and name and what it kept.
+    /// Postgres: the branch's WAL position now, from its running compute (`pg_current_wal_lsn`, as
+    /// the project's superuser through `SqlAs::Internal`), else where its WAL in object storage
+    /// ends (a suspended compute writes nothing). Redis: the time now, which its point-in-time
+    /// restore goes back to. Neither copies anything.
+    async fn restore_point(&self, kind: LinkKind, r#ref: &str, branch: Option<&str>) -> anyhow::Result<Option<RestorePoint>> {
+        let at = code_sql::now_ms() / 1000;
+        match kind {
+            LinkKind::Postgres => {
+                let (c, b) = self.postgres_branch(r#ref, branch).await?;
+                let history = c.history(&b).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                let (c2, b2) = (c.clone(), b.clone());
+                let ep = blocking(move || Ok(c2.store.endpoint_for_branch(&b2)?)).await?.ok_or_else(|| anyhow::anyhow!("its branch has no endpoint"))?;
+                let live = match ep.state {
+                    pg_control::store::EndpointState::Running => {
+                        let r = c.query(&ep.id, "SELECT pg_catalog.pg_current_wal_lsn()::text", pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten())
+                    }
+                    _ => None,
+                };
+                let lsn = live.or(history.flush_lsn).ok_or_else(|| anyhow::anyhow!("its branch has no history yet"))?;
+                Ok(Some(RestorePoint { kind, r#ref: r#ref.to_string(), branch: Some(b), at, lsn: Some(lsn), timeline: history.timeline, error: None }))
+            }
+            LinkKind::Redis => {
+                let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
+                let db = branch.unwrap_or(r#ref).to_string();
+                blocking(move || c.get(&db).map(drop).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+                Ok(Some(RestorePoint { kind, r#ref: r#ref.to_string(), branch: branch.map(str::to_string), at, lsn: None, timeline: None, error: None }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Inside the product's history window: what its restore route would refuse, asked first.
+    async fn rewindable(&self, p: &RestorePoint) -> anyhow::Result<()> {
+        match p.kind {
+            LinkKind::Postgres => {
+                let (c, b) = self.postgres_branch(&p.r#ref, p.branch.as_deref()).await?;
+                let history = c.history(&b).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                match history.start {
+                    Some(start) if start <= p.at => Ok(()),
+                    Some(start) => anyhow::bail!("its history now starts at {start}, after the restore point"),
+                    None => anyhow::bail!("it has no history to rewind through"),
+                }
+            }
+            LinkKind::Redis => {
+                let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
+                let db = p.branch.clone().unwrap_or_else(|| p.r#ref.clone());
+                let d = blocking(move || c.get(&db).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+                let oldest = (code_sql::now_ms() / 1000 - d.history_retention_s).max(d.created_at);
+                anyhow::ensure!(p.at >= oldest, "its restore window now starts at {oldest}, after the restore point");
+                Ok(())
+            }
+            k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
+        }
+    }
+
+    /// roll-access decides it as it would `who`'s own request to the restore route (the
+    /// catalogue's row: `delete` on the database, since a rewind drops what came since).
+    async fn may_rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint) -> bool {
+        use apps_control::integrations::Acting as A;
+        let acting = match who {
+            A::Operator => return true,
+            A::Person(u) => u.clone(),
+            A::Grant(g) => g.clone(),
+        };
+        let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p)) else { return false };
+        blocking(move || Ok(access.acting_may(&acting, "POST", &path, Some(&body)))).await.unwrap_or(false)
+    }
+
+    /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
+    /// branch held as a branch (`<name>_old_<time>`), Redis as an archive to branch from.
+    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint) -> anyhow::Result<String> {
+        let (path, body) = restore_call(p)?;
+        let (status, answer) = self.products.post_as(&path, body, who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(status.is_success(), "its product answered {}: {}", status.as_u16(), answer["error"].as_str().unwrap_or("no reason given"));
+        Ok(match p.kind {
+            LinkKind::Postgres => format!("branch {} ({})", answer["backup_branch"]["name"].as_str().unwrap_or("?"), answer["backup_branch"]["id"].as_str().unwrap_or("?")),
+            _ => format!("archive {} (branch from it to get it back)", answer["previous_state"].as_str().unwrap_or("?")),
+        })
+    }
+
     async fn branch(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
         let made = b.branch(r#ref, name, roll_previews::Mode::Branch).await?;
@@ -1032,6 +1137,8 @@ pub struct AppsNode {
     pub apps: Arc<Apps>,
     listen: SocketAddr,
     ports_host: std::net::IpAddr,
+    /// roll-access for roll apps' links, set once rolld opens it.
+    pub access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
 }
 
 /// The variable-sealing key: the deployment key (`Args::secret_key`), else a key of this node's
@@ -1175,6 +1282,7 @@ pub async fn start(
     // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it), after what a probe of a
     // process stopped mid-probe left is removed.
     runtime.check_node().await?;
+    let access_slot = Arc::new(std::sync::OnceLock::new());
     let deps = Deps {
         runtime,
         builder,
@@ -1192,6 +1300,7 @@ pub async fn start(
             products,
             branches: Some(Arc::new(crate::previews::Api::new(args.api))),
             search_guard,
+            access: access_slot.clone(),
         }),
         resolver: Arc::new(Doh::new(&a.doh)),
         tls: domain_tls(args, single)?,
@@ -1217,7 +1326,7 @@ pub async fn start(
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
+    Ok(AppsNode { apps, listen: a.listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()), access: access_slot })
 }
 
 impl AppsNode {
@@ -1510,7 +1619,7 @@ mod tests {
         ] });
         let st = http.post(format!("{base}/v1/streams/{sid}/topics/orders/records")).json(&sent).send().await.unwrap().status();
         assert!(st.is_success(), "{st}");
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         let got = r.read_group(&sid, "orders", "web", "c1", 1000, 10).await.unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         let first = got.iter().find(|x| x.partition == 0).unwrap();
@@ -1556,7 +1665,7 @@ mod tests {
             );
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Bucket, "photos", "svc_a", &Default::default()).await.unwrap().expect("credentials of its own");
         // Only what it issued is kept with the link: the rest is read at each deploy.
         assert_eq!(m.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
@@ -1595,7 +1704,7 @@ mod tests {
             }));
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Queue, "orders", "svc_a", &Default::default()).await.unwrap().expect("a user of its own");
         let url = &m.vars.iter().find(|(k, _)| k == "AMQP_URL").expect("AMQP_URL").1;
         assert!(url.starts_with("amqp://roll-") && url.ends_with("@127.0.0.1:5672/orders") && !url.contains("admin"), "{url}");
@@ -1621,7 +1730,7 @@ mod tests {
             let st = post("/v1/queues/vhosts/orders/publish", serde_json::json!({ "routing_key": "jobs", "body": format!("job {i}") })).await.unwrap().status();
             assert!(st.is_success(), "{st}");
         }
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         assert_eq!(r.depth("orders", "jobs").await.unwrap(), 3);
         assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
@@ -1643,7 +1752,7 @@ mod tests {
         let run = |cmd: serde_json::Value| http.post(format!("{base}/v1/redis/databases/{id}/command")).json(&serde_json::json!({ "command": cmd })).send();
         assert!(run(serde_json::json!(["RPUSH", "queue:default", "a", "b", "c"])).await.unwrap().status().is_success());
         assert!(run(serde_json::json!(["ZADD", "retry", "1", "due", "99999999999", "later"])).await.unwrap().status().is_success());
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:default".into())).await.unwrap(), 3);
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:none".into())).await.unwrap(), 0, "an empty queue");
         assert_eq!(r.redis_length(&id, &RedisLength::Due("retry".into())).await.unwrap(), 1, "only the job whose time has come");
@@ -1680,7 +1789,7 @@ mod tests {
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Tasks, "shop", "svc_a", &Default::default()).await.unwrap().expect("a key of its own");
         assert_eq!(m.vars, [("ROLL_TASKS_TOKEN".to_string(), "rtk_own".to_string())]);
         let vars: std::collections::BTreeMap<String, String> = r.link_vars_as(LinkKind::Tasks, "shop", &m.vars).await.unwrap().into_iter().collect();

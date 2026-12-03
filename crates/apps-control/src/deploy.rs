@@ -764,6 +764,8 @@ impl Apps {
         d.git = self.db(move |s| s.upload_git(&id)).await?;
         let id = dep.to_string();
         d.release = self.db(move |s| s.release_wait(&id)).await?;
+        let id = dep.to_string();
+        d.restore_points = self.db(move |s| s.restore_points(&id)).await?.unwrap_or_default();
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         d.url = self.deployment_url(&svc, &row, &d);
