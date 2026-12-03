@@ -1106,7 +1106,7 @@ pub(crate) async fn ema_consent(a: &Arc<Access>, ext: &axum::http::Extensions, c
     }
     // roll's policy may list the clients that connect: Claude is one of them, or not this either
     // (checked here, as express setup's code never makes a stored client the token endpoint reads).
-    let claude = crate::store::Client { id: CLAUDE_CLIENT.into(), name: "Claude".into(), uri: Some("https://claude.ai".into()), redirect_uris: vec![CLAUDE_CALLBACK.into()], created_at: 0, last_used_at: None };
+    let claude = crate::store::Client { id: CLAUDE_CLIENT.into(), name: "Claude".into(), uri: Some("https://claude.ai".into()), redirect_uris: vec![CLAUDE_CALLBACK.into()], created_at: 0, last_used_at: None, facts: None };
     if !a.policy_now().allows_client(&claude) {
         return Err(Error::Forbidden(crate::evaluate::CLIENT_NOT_ALLOWED.into()));
     }
