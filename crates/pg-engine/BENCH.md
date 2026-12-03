@@ -2922,6 +2922,57 @@ One pair each (2026-12-03 12:14 and 15:32 UTC), result hashes and row counts equ
 on the server CPUs 1.8 / 2.2 and 1.2 / 1.7 cores, 5.2 and 3.8 on the lane (`lane.sh`). q13's count
 on b1 over six passes: 3.849-3.882.
 
+**n3f**, the candidate's second commit (the try of the last row's group given up where it seldom
+hits; sha256 `a09f9e70...`), two pairs, the second with n3f first (20:22 and 20:26 UTC):
+
+| query | b1 | n3f | % | b1 | n3f | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q16 | 2.172 | 2.038 | -6.17 | 2.172 | 2.037 | -6.22 |
+| q13 | 3.885 | 3.851 | -0.89 | 3.851 | 3.861 | +0.25 |
+| q11 | 0.637 | 0.639 | +0.33 | 0.638 | 0.638 | +0.07 |
+| the other 19, each | | | -0.08 to +0.13 | | | |
+| the 22 | 72.112 | 71.970 | -0.20 | 72.079 | 71.962 | -0.16 |
+
+### The shipped build: agent 362's four candidates together against origin
+
+One merged-profile pair (HANDOFF "Reproducible PGO training"): **pB** origin's `994a7bb2b5`, **pN**
+the code of `cand/a362`, `cand/a362-2`, `cand/a362-4` and `cand/a362-3`'s first commit on it
+(`d4de93669`, not a candidate), both built by `tools/dist-pgo.sh --profdata tb --profdata tn`: tb
+agent 360's training of `994a7bb2b5` (profile `f7285011...`), tn the training of `d4de93669`
+(`556b8752...`: bulk 9.370 G counts against 9.700, tpch 58.20 against 58.97); staleness 0 of 3,120
+hot functions in both; binaries sha256 `be1e1ecb...` / `17f7b85c...`. `tools/pgo-layout.py diff`: 8
+of the 300 hottest functions differ, 2.45% of the counts: `Plan::run` (parbuild), `Partials::
+batch_run` (37,154 -> 30,732 bytes), `FreshRun::push`, `AggNode::run`, `partial_chunk`, and three
+`Value` drop / clone functions by 8 to 32 bytes. G user instructions, lane C, 2026-12-03 19:28-19:39
+UTC; "best other" is the standing's (PostgreSQL 18.6 and pgrust as measured 2026-11-24).
+
+| row | pB | pN | % | pB (pN first) | pN | % | best other | pN ÷ best other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H q01 | 7.395 | 5.956 | -19.45 | 7.395 | 5.956 | -19.45 | pgrust 6.76 | 0.88x |
+| TPC-H q16 | 1.843 | 1.714 | -7.00 | 1.842 | 1.715 | -6.93 | pgrust 1.79 | 0.96x |
+| TPC-H q18 | 13.375 | 13.233 | -1.06 | 13.369 | 13.240 | -0.97 | pgrust 16.22 | 0.82x |
+| TPC-H q15 | 1.070 | 1.057 | -1.12 | 1.070 | 1.057 | -1.14 | pgrust 2.95 | 0.36x |
+| TPC-H q13 (the first form of `cand/a362-3`; above) | 3.396 | 3.420 | +0.71 | 3.415 | 3.457 | +1.22 | pgrust 3.63 | 0.94x |
+| TPC-H q11 | 0.562 | 0.566 | +0.62 | 0.564 | 0.565 | +0.14 | PostgreSQL 0.38 | 1.49x |
+| TPC-H q08 (not changed) | 1.029 | 1.029 | +0.07 | | | | PostgreSQL 0.93 | 1.11x |
+| TPC-H q19 (not changed) | 0.427 | 0.427 | +0.07 | | | | PostgreSQL 0.40 | 1.07x |
+| TPC-H, the other 14, each | | | -0.53 to +0.07 | | | | | |
+| TPC-H SF1, the 22 | 66.097 | 64.389 | -2.58 | 66.119 | 64.440 | -2.54 | pgrust 86.56 | 0.74x |
+| bulk CREATE UNIQUE INDEX | 2.224 | 1.543 | -30.62 | | | | pgrust 1.912 | 0.81x |
+| bulk CREATE INDEX | 2.585 | 2.111 | -18.34 | | | | PostgreSQL 2.888 | 0.73x |
+| bulk count after the DELETE | 0.344 | 0.338 | -1.74 | | | | pgrust 0.204 | 1.66x |
+| bulk, the other 12 steps, each | | | 0.00 to +0.02 | | | | | |
+| bulk script + indexed COPYs, all steps | 59.677 | 58.518 | -1.94 | | | | pgrust 86.14 | 0.68x |
+
+Result hashes, row sums and ctid hashes equal in every run; the index builds wrote 10.1 and 7.0 MB
+in both arms. Foreign load 2.0-3.0 cores on the server CPUs for the 22, 2.3-3.9 for the bulk
+steps, 6.6-6.7 on the lane (`lane.sh`): instruction counts only. Select-only, 8 clients, user
+instructions a read, three pairs (lane A, 1.4-2.2 foreign cores on the server CPUs): pB 28,464 /
+30,884 / 30,562, pN 31,387 / 30,044 / 30,407; the 100-row range, one pair, pN first: 239,891 /
+253,024 (pN / pB): level inside what a read's count moves with the load. `tools/crash-binary.py`
+on pN, 14 rounds: ok.
+
+
 ## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23" has what it means. Plain dist builds (`tools/dist.sh`): **b1** = origin's
