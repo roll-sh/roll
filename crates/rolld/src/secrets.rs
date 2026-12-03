@@ -224,7 +224,7 @@ impl Api {
 }
 
 /// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
-/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`: a ciphertext,
+/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`: a ciphertext,
 /// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
     use roll_secrets_wrap::{Chosen, Kind};
@@ -240,6 +240,7 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
                 let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match chosen.kind {
                     Kind::AwsKms => Box::new(AwsKms(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)),
                     Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
+                    Kind::AzureKeyVault => Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env()?),
                 };
                 let (key, previous) = chosen.unwrap(&*wrapper).await?;
                 Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
@@ -248,6 +249,7 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
             let source = match chosen.kind {
                 Kind::AwsKms => KeySource::Kms,
                 Kind::GcpKms => KeySource::GcpKms,
+                Kind::AzureKeyVault => KeySource::AzureKv,
             };
             return (keyring, source);
         }
@@ -3759,7 +3761,7 @@ mod tests {
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
-        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
@@ -3996,7 +3998,7 @@ mod tests {
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
-            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
             roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);

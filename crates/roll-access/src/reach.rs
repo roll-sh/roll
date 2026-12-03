@@ -157,6 +157,11 @@ impl Access {
             r.environment = Some(self.resolvers.environment(&ask.product, id, e));
         }
         r.index = ask.index.clone();
+        // A tool of an upstream, asked about with no call's arguments: whoever reaches it for
+        // some arguments (a rule within one of its constraint sets) can, so they're listed.
+        if ask.product == "mcp" && r.index.is_some() {
+            r.args = roll_auth::scope::Args::Any;
+        }
         Ok(Target::One(r))
     }
 

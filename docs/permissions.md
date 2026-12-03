@@ -386,6 +386,7 @@ type Rule = {
   paths?: string[];                 // only resources under these paths (secrets' folders)
   keys?: string[];                  // secrets only: only these keys of those folders (exact names)
   hours?: Hours;                    // only during this window ("Time windows")
+  within?: string;                  // mcp only: only calls whose arguments meet the tool's constraint set of this name
   actions: Partial<Record<Action, "allow" | "ask">>;
 };
 
@@ -420,7 +421,7 @@ the usual combinations, so this stays explicit without being tedious.
 | `delete` | destroy or make irreversible | drop a database or branch, delete a bucket or object, purge a queue, delete a topic, restore over a branch, delete a secret or a service |
 | `reveal` | see a credential or a secret value | connection strings with passwords, API keys, storage access keys, secret values |
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
-| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password for a database or cluster that its clients share (Postgres' app role, Redis, NoSQL, search's admin password: the answer is the new one, so the product asks `reveal` too) |
+| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password or new keys that cut the clients holding the old ones (Postgres' app role, Redis, NoSQL, search's admin password and a browser key's secret, a queue user that exists, storage's API keys, tasks' signing keys: the answer is the new one, so the product asks `reveal` too) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
 
 A call of an upstream MCP server's tool through roll's gateway
@@ -937,6 +938,24 @@ more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site
   with the tool as `index` and `filters_index`, which on a tool's name means "value by value".
   `Scope::values_reaching` is what the grant is then told.
 
+A tool the operator gave argument constraint sets (docs/mcp.md, "Argument constraints") is
+narrowed by its arguments: a rule `"within": "small"` reaches only calls whose arguments meet the
+tool's set `small`, and a call outside it is decided as if that rule didn't match.
+
+- **Why a rule field, as `unprotected` and `hours` are, and not `index`.** A set narrows by what a
+  call sends, not by what it's about, so it isn't a name under the resource: a field leaves
+  `index`, its covering, approvals and widening as they are, and `Rule::matches` decides it with
+  the rest of the rule. It only narrows: a rule within a set covers only rules within the same
+  set, so tightening and an exchanged child keep it, and the builder shows such rules as they are
+  rather than editing them without it.
+- **What it reads.** The gate checks the call's `arguments` (parsed once, as for a resource
+  argument) against the tool's sets (`upstreams::Pinned::met`) and hands the evaluator which held
+  (`roll_auth::scope::Args::Checked`). Listing hands it `Args::Any` (a rule within a set lists the
+  tool), anything else `Args::None` (it reaches nothing that isn't a call). An argument that's
+  missing or of the wrong type isn't within a set that names it.
+- **Not remembered.** An approval of a call of a tool with constraints is approved once: a rule
+  remembered from it would name the tool, and so reach every argument.
+
 - It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
   `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
   the operator holds it at: `read` on `search` runs it only if it was pinned as a read and isn't
@@ -1274,12 +1293,18 @@ was to audit every grant.
 ```
 
 - **An entry is a rule's shape with no effect:** `{product, resources?, actions, environments?,
-  paths?, keys?, agents_only?, reason?}`. `resources` is a rule's (`"*"` when left out; an `index`
+  paths?, keys?, agents_only?, outside?, reason?}`. `resources` is a rule's (`"*"` when left out; an `index`
   goes on an `{id}` selector, as in a rule), and it's matched by the rule's own matching
   (`Rule::matches`), checked by the rule's own checks (a shape a rule can't have, an entry can't
   either), so what an entry names is exactly what a rule naming the same would reach. Up to 50.
   `agents_only` limits it to requests made through roll's MCP server, as `agents_ask` is.
-  `reason` is the operator's words, in the refusal.
+  `reason` is the operator's words, in the refusal. `outside` (mcp only) names a tool's argument
+  constraint set (docs/mcp.md, "Argument constraints"): the entry refuses only calls whose
+  arguments don't meet it, so "never refund more than 10,000" is
+  `{"product": "mcp", "resources": [{"id": "mcpu_x", "index": "create_refund"}], "actions":
+  ["write"], "outside": "cap"}`. A call whose argument is missing or of the wrong type isn't within
+  the set, so it's refused; anything that isn't a call isn't about it. The refusal names the set's
+  constraint the call missed (`guardrail.unmet`), never the value.
 - **Checked last, by the one evaluator,** after the grant's outcome: an entry matching the
   request's resource and action (any of them, for a request that needs several: a push's ref
   updates), a copy's source or a link's lent credentials refuses it with 403 `policy_never`,
@@ -1622,12 +1647,22 @@ type AuditEvent = {
                                                                  // project `text` names, or what they own
     | { kind: "ask_otherwise" }                                  // no rule: the token asks for the rest
     | { kind: "over_quota"; action: Action; quota: number;       // the rule's daily quota was spent, so it
-        used: number; grant?: string; rule: Decided };           // asked ("Quotas"; grant: an ancestor's)
+        used: number; grant?: string; rule: Decided }            // asked ("Quotas"; grant: an ancestor's)
+    | { kind: "unmet"; unmet: Unmet[]; rule?: Decided };         // a rule `within` a constraint set would
+                                                                 // have decided, but the call's arguments
+                                                                 // missed the set: `rule` is what decided
+                                                                 // instead (none for a denial)
+  type Unmet = { tool: string; set: string; argument?: string;  // the set's first failed constraint, as
+    constraint?: object; failed: "missing" | "wrong_type"        // the operator wrote it; never the value
+      | "given" | "outside" | "no_such_set" };
   ```
 
   - **How it's found:** the evaluator finds it as it decides (`Scope::decide`: the first rule
     whose effect is the outcome), never by deciding again; a denial has none, because no rule
-    refuses. A request that needs several actions names the rule of the action its row is about
+    refuses, unless a call's arguments missed the constraint set of a rule that would have allowed
+    or asked (`unmet` with no `rule`: docs/mcp.md, "Argument constraints"). `unmet` lists only the
+    rules within a set that would have decided more permissively, each set once; a guardrail's
+    refusal (`never`) names the set an entry `outside` one found unmet as its own `unmet`. A request that needs several actions names the rule of the action its row is about
     (the weakest), and each second check (a copy's or a link's `reveal`) names its own.
   - **Its rule, as it was:** `text` is the rule itself, so a row still says what allowed it after
     the token changes; a `hash` other than the one its rules have now says they've changed since.
@@ -2455,7 +2490,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas") |

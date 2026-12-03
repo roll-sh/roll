@@ -1551,7 +1551,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/tasks/runs/{id}/cancel", "tasks", D, Tgt::Product),
     row("POST", "/v1/tasks/runs/{id}/rerun", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/keys", "tasks", REVEAL, Tgt::Product),
-    row("POST", "/v1/tasks/keys/rotate", "tasks", REVEAL, Tgt::Product),
+    // New signing keys for every receiver: admin, with reveal for the answer (`capable`; roll
+    // tasks checks it on the node the request came in on, where the gate's mark is).
+    row("POST", "/v1/tasks/keys/rotate", "tasks", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("GET", "/v1/tasks/api-keys", "tasks", R, Tgt::Product),
     row("POST", "/v1/tasks/api-keys", "tasks", REVEAL, Tgt::Product),
     row("DELETE", "/v1/tasks/api-keys/{id}", "tasks", ADMIN, Tgt::Product),
@@ -1565,7 +1567,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
-    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")),
+    // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A
+    // named user, or a new password for one that exists, re-passwords it and widens it to the whole
+    // vhost (roll secrets' queue links' users too), as `PUT /v1/queues/users/{name}` does: admin.
+    // Only roll queues knows whether the vhost's own user exists yet, so it asks both (`capable`).
+    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")).admin_if_field(&["user"]).capable(&[Action::Admin, Action::Reveal]),
     row("POST", "/v1/queues/vhosts/{vhost}/suspend", "queues", W, one(&["vhost"], "vhost")),
     row("POST", "/v1/queues/vhosts/{vhost}/wake", "queues", W, one(&["vhost"], "vhost")),
     row("*", "/v1/queues/vhosts/{vhost}/", "queues", M, one(&["vhost"], "vhost")),
@@ -1624,7 +1630,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/iam", "storage", Act::Body(iam_action), Tgt::Product),
     row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
-    row("POST", "/v1/storage/api/keys/rotate", "storage", REVEAL, Tgt::Product),
+    // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
+    // answer (`capable`), as a new Redis password.
+    row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -1686,7 +1694,9 @@ static ROWS: &[Row] = &[
     // A browser key's usage: counts and reasons, top users and origins (never a body or address).
     row("GET", "/v1/search/clusters/{id}/browser-keys/{key}/usage", "search", R, one(PG, "cluster")),
     // A derivable browser key's new signing secret: a credential, in the answer.
-    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", REVEAL, one(PG, "cluster")),
+    // A new signing secret: keys derived under the old one stop working at once. Admin, with reveal
+    // for the answer (`capable`).
+    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]),
     // A branch's own browser keys after its parent's (roll previews): it revokes the ones it made
     // before (admin, as a revoke is), and the keys and secrets are in the answer (search asks
     // reveal too, the row's `capable`).
@@ -2614,10 +2624,17 @@ mod tests {
         assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         assert_eq!(f.row.capable, &[Action::Reveal][..], "a rotated app role's answer asks reveal too");
         // So is a new Redis or NoSQL password, and the product asks reveal too for its answer.
-        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password"] {
+        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password", "/v1/storage/api/keys/rotate", "/v1/tasks/keys/rotate", "/v1/search/clusters/{id}/browser-keys/{key}/rotate"] {
             let f = find("POST", p, "x").unwrap();
             assert_eq!((f.row.action("POST", &[], None), f.row.capable), (Action::Admin, &[Action::Reveal][..]), "{p}");
         }
+        // A queue vhost's credentials re-password a named user: admin. Without one it's reveal, and
+        // roll queues asks admin itself when the vhost's own user exists (`capable`).
+        let f = find("POST", "/v1/queues/vhosts/{vhost}/credentials", "x").unwrap();
+        let none = axum::http::HeaderMap::new();
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({})), &none), Action::Reveal);
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({ "user": "fake-user" })), &none), Action::Admin);
+        assert_eq!(f.row.capable, &[Action::Admin, Action::Reveal][..]);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();
