@@ -213,6 +213,8 @@ struct Split<'a> {
     hdr: Vec<[u64; 3]>,
     /// Per row, per column: (start, end) in the row.
     spans: Vec<(u32, u32)>,
+    /// Per column, per row: the value's tag (its first byte), a column's together.
+    tags: Vec<u8>,
     ncols: usize,
 }
 
@@ -223,10 +225,12 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         ROW_HEADER_TID => true,
         _ => return None,
     };
-    let mut hdr = Vec::with_capacity(rows.len());
+    let n = rows.len();
+    let mut hdr = Vec::with_capacity(n);
     let mut spans = Vec::new();
+    let mut tags = Vec::new();
     let mut ncols = None;
-    for v in rows {
+    for (r, v) in rows.iter().enumerate() {
         if v.first() != Some(&first) {
             return None;
         }
@@ -239,19 +243,24 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         }
         hdr.push(h);
         let c = get_varint(v, &mut p).ok()? as usize;
+        if ncols.is_none() {
+            spans.reserve(n * c);
+            tags.resize(n * c, 0);
+        }
         if *ncols.get_or_insert(c) != c {
             return None;
         }
-        for _ in 0..c {
+        for x in 0..c {
             let s = p;
             super::row::skip_value_fast(v, &mut p).ok()?;
             spans.push((s as u32, p as u32));
+            tags[x * n + r] = v[s];
         }
         if p != v.len() {
             return None;
         }
     }
-    Some(Split { rows, tid, hdr, spans, ncols: ncols.unwrap_or(0) })
+    Some(Split { rows, tid, hdr, spans, tags, ncols: ncols.unwrap_or(0) })
 }
 
 fn put_ints(dir: &mut Vec<u8>, pay: &mut Vec<u8>, vals: impl Iterator<Item = u64> + Clone) {
@@ -264,6 +273,23 @@ fn put_ints(dir: &mut Vec<u8>, pay: &mut Vec<u8>, vals: impl Iterator<Item = u64
             pay.extend_from_slice(&(v - base).to_le_bytes()[..w as usize]);
         }
     }
+}
+
+/// A fixed-width column's values (`W` bytes after the tag; a NULL `W` zero bytes) onto `pay`,
+/// the `n` rows' in order. False: a value not of `W` bytes (not a column block).
+#[inline(always)]
+fn fixed_into<'a, const W: usize>(pay: &mut Vec<u8>, n: usize, tags: &[u8], val: impl Fn(usize) -> &'a [u8]) -> bool {
+    let at = pay.len();
+    pay.resize(at + n * W, 0);
+    let out = &mut pay[at..];
+    for (r, dst) in out.chunks_exact_mut(W).enumerate() {
+        if tags[r] == tag::NULL {
+            continue;
+        }
+        let Some(b) = val(r).get(1..).and_then(|b| <&[u8; W]>::try_from(b).ok()) else { return false };
+        dst.copy_from_slice(b);
+    }
+    true
 }
 
 fn fixed_width(t: u8) -> Option<u8> {
@@ -362,20 +388,18 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         &s.rows[r][a as usize..b as usize]
     };
     for c in 0..s.ncols {
-        // (The column's tags in one pass: any NULL, the first other, all that one, all booleans.)
-        let null = |r: usize| val(r, c)[0] == tag::NULL;
-        let (mut any_null, mut first, mut same, mut bools) = (false, None, true, true);
-        for r in 0..n {
-            let t = val(r, c)[0];
-            if t == tag::NULL {
-                any_null = true;
-                continue;
+        // (The column's tags in one pass over them, `Split::tags`: any NULL, the first other, all
+        // that one, all booleans.)
+        let tags = &s.tags[c * n..(c + 1) * n];
+        let null = |r: usize| tags[r] == tag::NULL;
+        let any_null = tags.contains(&tag::NULL);
+        let first = tags.iter().copied().find(|&t| t != tag::NULL);
+        let (mut same, mut bools) = (true, true);
+        if let Some(f) = first {
+            for &t in tags {
+                same &= t == f || t == tag::NULL;
+                bools &= matches!(t, tag::TRUE | tag::FALSE | tag::NULL);
             }
-            match first {
-                None => first = Some(t),
-                Some(f) => same &= t == f,
-            }
-            bools &= matches!(t, tag::TRUE | tag::FALSE);
         }
         let put_nulls = |pay: &mut Vec<u8>| {
             if any_null {
@@ -408,7 +432,7 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         if bools {
             dir.extend_from_slice(&[2, any_null as u8]);
             put_nulls(&mut pay);
-            pay.extend((0..n).map(|r| val(r, c)[0]));
+            pay.extend_from_slice(tags);
             continue;
         }
         if !same {
@@ -418,11 +442,14 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
         if let Some(w) = fixed_width(t) {
             dir.extend_from_slice(&[1, t, w, any_null as u8]);
             put_nulls(&mut pay);
-            for r in 0..n {
-                match null(r) {
-                    true => pay.extend(std::iter::repeat_n(0, w as usize)),
-                    false => pay.extend_from_slice(&val(r, c)[1..]),
-                }
+            // (Each value's bytes moved as `w` bytes, not a copy call a value.)
+            let ok = match w {
+                2 => fixed_into::<2>(&mut pay, n, tags, |r| val(r, c)),
+                4 => fixed_into::<4>(&mut pay, n, tags, |r| val(r, c)),
+                _ => fixed_into::<8>(&mut pay, n, tags, |r| val(r, c)),
+            };
+            if !ok {
+                return false;
             }
             continue;
         }
