@@ -29,6 +29,7 @@ mod swift;
 mod dart;
 mod golang;
 mod java;
+pub mod mcp_stdio;
 mod node;
 pub mod otel;
 pub mod profiling;

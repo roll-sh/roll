@@ -159,11 +159,53 @@ impl roll_workspace::People for Addresses {
     }
 }
 
+/// roll apps in process with its fake runtime, as rolld hands it to the gateway (`apps::ForMcp`):
+/// its routes as the operator, and its waking proxy.
+struct TestApps {
+    apps: Arc<apps_control::Apps>,
+    api: Router,
+    fake: Arc<apps_control::runtime::fake::Fake>,
+    access: Arc<Access>,
+}
+
+impl roll_mcp::gateway::stdio::Apps for TestApps {
+    fn route(&self, upstream: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        let (api, access) = (self.api.clone(), self.access.clone());
+        Box::pin(async move {
+            let mut req = match roll_mcp::gateway::stdio::narrow(access, upstream, req).await {
+                Ok(r) => r,
+                Err(refused) => return *refused,
+            };
+            req.extensions_mut().insert(roll_auth::Operator);
+            api.oneshot(req).await.unwrap()
+        })
+    }
+    fn serve(&self, service: String, env: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
+    }
+}
+
+fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
+    use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
+    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
+    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+    let fake = apps_control::runtime::fake::Fake::new();
+    let mut cfg = apps_control::AppsConfig::new(dir.join("apps"));
+    cfg.allow_private = true;
+    let deps = apps_control::Deps { runtime: fake.clone(), builder: fake.clone(), sources: None, secrets: Arc::new(NoSecrets), resources: Arc::new(NoResources), resolver: Arc::new(StaticDns::default()), tls: Arc::new(NoTls), objects: None, cluster, workspace: Some(workspace) };
+    let apps = apps_control::Apps::new(cfg, store, deps);
+    apps.start();
+    Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake, access })
+}
+
 struct Daemon {
     router: Router,
     people: Arc<People>,
     workspace: Arc<roll_workspace::Workspace>,
     gateway: Arc<roll_mcp::gateway::Gateway>,
+    /// roll apps, where stdio servers run ([`Daemon::with_apps`]).
+    apps: Option<Arc<TestApps>>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
     _dir: tempfile::TempDir,
@@ -175,6 +217,14 @@ impl Daemon {
     }
 
     fn with_secrets(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>) -> Daemon {
+        Daemon::full(allow_private, secrets, false)
+    }
+
+    fn with_apps() -> Daemon {
+        Daemon::full(true, None, true)
+    }
+
+    fn full(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, with_apps: bool) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
@@ -203,12 +253,14 @@ impl Daemon {
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into() };
+        let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
+        let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
         let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, Vec::new());
-        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, apps, said: Default::default(), _dir: dir }
     }
 
     async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
@@ -1467,4 +1519,177 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(log.as_array().unwrap().iter().any(|e| e["tool"] == "public__create_issue" && e["decision"] == "ask (flow guard)" && e["status"] == 200), "{log}");
+}
+
+impl Daemon {
+    /// One of roll apps' routes, as the operator.
+    async fn apps(&self, method: Method, path: &str) -> (StatusCode, Value) {
+        let apps = self.apps.as_ref().unwrap();
+        let req = Request::builder().method(method).uri(path).extension(roll_auth::Operator).body(Body::empty()).unwrap();
+        let resp = apps.api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+
+    /// `POST` to one of roll apps' routes, as the operator.
+    async fn apps_post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let apps = self.apps.as_ref().unwrap();
+        let req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/json").extension(roll_auth::Operator).body(Body::from(body.to_string())).unwrap();
+        let resp = apps.api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+
+    /// Wait until a stdio upstream's service has a live deployment (its build done).
+    async fn deployed(&self, service: &str, builds: usize) {
+        for _ in 0..1000 {
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+            let live = deps.as_array().into_iter().flatten().filter(|d| d["status"] == "active").count();
+            if live == 1 && self.apps.as_ref().unwrap().fake.built.lock().len() >= builds {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{service} wasn't deployed");
+    }
+}
+
+/// A stdio server (docs/mcp.md, "stdio servers") runs as a roll apps service of its project,
+/// `mcp-<name>`: not public, closed to all but its listed hosts, built from roll's Dockerfile
+/// with the bridge, its credential a sealed variable its instance gets by name and nothing else
+/// shows. The gateway reaches it through apps' waking proxy, reviews and calls it as any
+/// upstream, deploys a new version when it's changed, and removes the service with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_server_runs_on_apps_in_its_project() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let server = json!({ "package": "npm:@acme/tracker-mcp@1.4.2", "args": ["--read-only"], "env": "TRACKER_TOKEN", "hosts": ["api.tracker.example"] });
+    let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server, "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    assert_eq!(up["origin"], format!("apps://{service}/mcp"), "{up}");
+    assert_eq!(up["stdio"]["package"], "npm:@acme/tracker-mcp@1.4.2");
+
+    // The service: its project's, named for the upstream, private, one instance, closed.
+    let (_, svc) = d.apps(Method::GET, &format!("/v1/apps/services/{service}")).await;
+    assert_eq!((svc["name"].as_str(), svc["project"].as_str()), (Some("mcp-tracker"), Some(project.as_str())), "{svc}");
+    assert_eq!((&svc["run"]["public"], &svc["run"]["max_instances"]), (&json!(false), &json!(1)), "{svc}");
+    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp")).await;
+    assert_eq!(env["egress"], json!({ "mode": "roll", "hosts": ["api.tracker.example"] }), "{env}");
+    d.deployed(&service, 1).await;
+    // Its own environment, with its variables; production has none of them and nothing deployed.
+    let (_, vars) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/variables")).await;
+    assert!(vars.to_string().contains("TRACKER_TOKEN") && vars.to_string().contains(roll_mcp_bridge::TOKEN_VAR), "{vars}");
+    let (_, prod) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production/variables")).await;
+    assert!(!prod.to_string().contains("TRACKER_TOKEN") && !prod.to_string().contains(roll_mcp_bridge::TOKEN_VAR), "{prod}");
+    // The gateway's way into apps reaches nothing but this service: another service, or a
+    // service made under another name, is a 403 before anything runs as the operator.
+    let (_, other) = d.apps_post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
+    let other = other["id"].as_str().unwrap().to_string();
+    let apps = d.apps.as_ref().unwrap().clone();
+    let through = |method: Method, path: String, body: Value| {
+        let apps = apps.clone();
+        let id = id.clone();
+        async move {
+            let req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            roll_mcp::gateway::stdio::Apps::route(&*apps, id, req).await.status()
+        }
+    };
+    assert_eq!(through(Method::DELETE, format!("/v1/apps/services/{other}"), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, format!("/v1/apps/services/{other}/environments/production/variables"), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::POST, "/v1/apps/services".into(), json!({ "project": project, "name": "web-2", "source": { "kind": "upload" } })).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, "/v1/apps/services".into(), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, format!("/v1/apps/services/{service}"), Value::Null).await, StatusCode::OK);
+    assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services/{other}")).await.0, StatusCode::OK, "the other service is untouched");
+    {
+        let fake = &d.apps.as_ref().unwrap().fake;
+        let dockerfile = fake.built.lock()[0].1.clone();
+        assert!(dockerfile.contains(r#"ENTRYPOINT ["/usr/local/bin/roll-mcp-bridge","--","npx","--offline","--yes","@acme/tracker-mcp@1.4.2","--read-only"]"#), "{dockerfile}");
+        assert!(fake.build_trees.lock()[0].contains(&roll_mcp_bridge::FILE.to_string()));
+        assert!(!dockerfile.contains(UPSTREAM_KEY) && !fake.build_vars.lock()[0].contains(&"TRACKER_TOKEN".to_string()), "the credential is the instances' alone");
+    }
+
+    // Reviewed and called as any upstream, through apps' proxy (which wakes it).
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!(s, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["tools"][0]["name"], "echo", "{reviewed}");
+    let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hello" } }))).await;
+    assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("hello")), "{out}");
+    // Its instance has the credential as a variable, never in its command.
+    let fake = d.apps.as_ref().unwrap().fake.clone();
+    let inst = fake.instances(&service).into_iter().map(|(n, _, _)| n).next().expect("an instance woke");
+    let spec = fake.spec(&inst).unwrap();
+    assert!(spec.vars.iter().any(|(k, v)| k == "TRACKER_TOKEN" && v == UPSTREAM_KEY) && spec.command.is_none());
+    // Its bridge takes only the gateway's bearer (its project's other closed services share its
+    // network): a sealed variable of 32 random bytes, sent on every request.
+    let bridge = |spec: &apps_control::runtime::InstanceSpec| spec.vars.iter().find(|(k, _)| k == roll_mcp_bridge::TOKEN_VAR).map(|(_, v)| v.clone());
+    let first = bridge(&spec).expect("its bridge's token");
+    assert!(first.len() == 64 && first != UPSTREAM_KEY, "{}", first.len());
+    {
+        let seen = fake.mcp_bearers.lock();
+        assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried the bearer: {seen:?}");
+    }
+
+    // A new version is deployed again; its credential stays.
+    let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN", "hosts": [] } });
+    let (s, patched, _) = d.person("usr_ada", Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(newer)).await;
+    assert_eq!((s, &patched["stdio"]["package"]), (StatusCode::OK, &json!("npm:@acme/tracker-mcp@1.5.0")), "{patched}");
+    d.deployed(&service, 2).await;
+    assert!(fake.built.lock()[1].1.contains("@acme/tracker-mcp@1.5.0"));
+    // Deployed again with a new bearer; calls go on, whichever instance answers meanwhile.
+    let mut rotated = false;
+    for _ in 0..200 {
+        let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "again" } }))).await;
+        assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("again")), "{out}");
+        if fake.instances(&service).into_iter().filter_map(|(n, _, _)| fake.spec(&n)).any(|s| bridge(&s).is_some_and(|t| t != first)) {
+            rotated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(rotated, "a redeploy makes a new bearer");
+    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp")).await;
+    assert_eq!(env["egress"], json!({ "mode": "roll", "hosts": [] }), "{env}");
+
+    // Removed, its service goes with it.
+    assert_eq!(d.person("usr_ada", Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
+    assert!(!list.to_string().contains(&service), "{list}");
+    assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(UPSTREAM_KEY) || s.contains(&first)), "the credential and the bridge's token are never answered");
+}
+
+/// What a stdio server can't be: the deployment's, a person's own sign-in, unpinned, a URL, or
+/// given a key on its command line. None of them leaves anything registered or made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
+    let d = Daemon::with_apps();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let pinned = json!({ "image": "ghcr.io/acme/tracker-mcp@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "args": ["/server", "stdio"] });
+    let refused = [
+        (json!({ "name": "t", "stdio": pinned }), "in a project"),
+        (json!({ "name": "t", "stdio": pinned, "project": project, "auth": "oauth" }), "never each person's own sign-in"),
+        (json!({ "name": "t", "stdio": pinned, "project": project, "url": "https://x.example/mcp" }), "no url"),
+        (json!({ "name": "t", "stdio": { "package": "npm:@acme/tracker-mcp@latest" }, "project": project }), "exact version"),
+        (json!({ "name": "t", "stdio": { "image": "ghcr.io/acme/tracker-mcp:1" , "args": ["/server"] }, "project": project }), "pinned by digest"),
+        (json!({ "name": "t", "stdio": { "package": "npm:@acme/tracker-mcp@1.4.2", "args": ["--token=ghp_Zx9Q3m7Lk2Vb8Nw4Rt6Yp1Hs5Dg0Fj3Ka7Lm"] }, "project": project }), "holds a credential"),
+        (json!({ "name": "t", "stdio": pinned, "project": project, "credential": { "value": UPSTREAM_KEY } }), "stdio.env"),
+        (json!({ "name": "t", "stdio": { "env": "TOKEN" }, "project": project }), "names what runs"),
+    ];
+    for (body, why) in refused {
+        let (s, out, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(body.clone())).await;
+        let (s, out) = if body.get("project").is_none() { d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(body)).await } else { (s, out) };
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {out}");
+        assert!(out["error"].as_str().unwrap_or_default().contains(why), "{why}: {out}");
+    }
+    // A token that may manage upstreams but not deploy on apps there never runs code through one.
+    let mcp_only = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }])).await;
+    let (s, out) = d.http(&mcp_only, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "stdio": pinned, "project": project }))).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap_or_default().contains("deploy on apps"), "{s}: {out}");
+    let with_ref = json!({ "name": "t", "stdio": { "env": "TOKEN", "image": pinned["image"], "args": pinned["args"] }, "project": project, "credential": { "value": "roll://production/TOKEN" } });
+    let (s, out, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(with_ref)).await;
+    assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("roll:// reference"), "{out}");
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1, json!([]));
+    assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await.1.as_array().map_or(0, Vec::len), 0);
 }
