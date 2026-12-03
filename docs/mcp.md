@@ -1094,7 +1094,10 @@ the operator's token, which is nobody's session (403 `no_person`).
 
 **Where a person's tokens live.** In roll-access, beside the upstream registry
 (`mcp_upstream_connections`), sealed with `ROLL_SECRET_KEY`. Not in roll secrets, though the
-secrets thread asked for that, because nothing there fits yet:
+secrets thread asked for that. Decided 2026-12-03, for good rather than until roll secrets has a
+home for them: a person's token is the gateway's own working state (refreshed, revoked and
+dropped by the gateway's own events), and moving it would add a hop and a second place it can
+leak without protecting it better. What fits nowhere in roll secrets:
 
 - A roll secret belongs to a workspace project: its key, its audit log and its access rules are
   the project's. A person's authorization at their GitHub belongs to them and to no project, and
@@ -2582,7 +2585,7 @@ agent connects to, and the others get none of roll's tokens, approvals, lockdown
 
 From a 2026-12-01 comparison of access control (AWS IAM and Access Analyzer, GCP IAM, Policy
 Troubleshooter and PAM, OpenFGA, Teleport, Entra PIM, Snyk's toxic-flow analysis, small
-open-source MCP gateways); decided 2026-12-02 where a choice was open (items 2 to 3, each with its reason; tenants on the hosted fleet never holding a project's superuser has landed: docs/permissions.md, "Postgres SQL"; so has the catalogue of known upstreams: [Known servers](#known-servers)). Which rule allowed or asked a request is done (its audit
+open-source MCP gateways); decided 2026-12-02 and 03 where a choice was open (items 1 to 3, each with its reason; tenants on the hosted fleet never holding a project's superuser has landed: docs/permissions.md, "Postgres SQL"; so has the catalogue of known upstreams: [Known servers](#known-servers)). Which rule allowed or asked a request is done (its audit
 row and `/check` name it: docs/permissions.md, "Which rule decided").
 
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
@@ -2593,23 +2596,26 @@ production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/c
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
 
-1. **The MCP gateway, after phase 2.** Phase 1 (#1411) fronts upstreams with one shared
-   credential; phase 2 gives an `oauth` upstream each signed-in person's
-   [own authorization](#a-persons-own-sign-in); the dashboard has both
-   ([In the dashboard](#in-the-dashboard): a person's "MCP servers" with Connect and
-   Disconnect, an admin's registering and reviewing). `roll mcp upstream …` is the same from a
-   terminal ([From the CLI](#from-the-cli)), a rule names some of an upstream's tools
-   ([What a rule can name](#what-a-rule-can-name)), the operator curates a pinned tool: another
-   name, their own description, hidden, or a stricter action than its annotations gave it
-   ([Curating](#curating)), marks an argument as a tool's resource so a rule names the values
-   it's called for ([A tool's resource](#a-tools-resource)), and limits an upstream's calls
-   and reads how they went ([Limits and health](#limits-and-health)). What's left, in order:
-   a person's tokens in roll secrets once it has a home
-   for a credential that is a person's and no project's (they're sealed in roll-access until
-   then, and why is written there). A project upstream's shared credential can be a roll
-   secret ([The credential](#the-credential)). Also: upstreams per group (a group's role on a
-   project already reaches them).
-2. **stdio upstreams in containers** (Docker's MCP Gateway). Decided 2026-12-02: yes, only
+1. **The MCP gateway's upstreams through a person's enterprise sign-in** (Enterprise-Managed
+   Authorization, the MCP extension that was Cross App Access; stable since 2026-06-18, in
+   Claude, VS Code, Cursor and Docker, Okta as the identity provider; Uber's gateway and
+   TrueFoundry do the same). In progress. The gateway's phases 1 and 2 are done, and their last
+   two items are decided (2026-12-03): a person's tokens stay in roll-access ([Where a person's
+   tokens live](#a-persons-own-sign-in)), and there are no upstreams per group, since a group's role
+   on a project already reaches that project's upstreams. Today an `oauth` upstream needs each person to click
+   Connect and consent at the vendor. With this, a person signed in to roll through their
+   organisation's provider gets an upstream's token without a browser: roll asks the provider for an
+   ID-JAG for that upstream (RFC 8693 token exchange of the person's sign-in), and exchanges it at
+   the upstream's authorization server (RFC 7523 JWT bearer). roll already accepts ID-JAGs as a
+   server (docs/permissions.md, machine clients); this is the client side. Decided 2026-12-03
+   (safest): off per upstream until an admin turns it on and names the enterprise connection; only
+   for a person whose current session came from that connection; the provider's refusal falls back
+   to Connect, never to a shared credential; the token is held as a Connect's is (sealed, per
+   person, revoked on sign-out and when the person leaves). A live check needs an Okta account,
+   which is the user's; tests use a fake provider and authorization server, as the server side's
+   do.
+2. **stdio upstreams in containers** (Docker's MCP Gateway), in progress (#1670). Decided
+   2026-12-02: yes, only
    through roll apps' runtime (customer code never runs on a fleet node), each server in its own
    container whose only network is the gateway, its tools pinned and held as a remote upstream's
    are. Larger than the items above.
