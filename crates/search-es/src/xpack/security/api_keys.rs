@@ -37,7 +37,7 @@ fn presented_id<'a>(cluster: &Cluster, id: &'a str) -> Option<&'a str> {
 pub fn authenticate(cluster: &Cluster, value: &str) -> EsResult<Principal> {
     let st = cluster.state();
     let (id, k) = check(&cluster.name, st.metadata.xpack.family(KEYS), value)?;
-    Ok(principal_of(id, k))
+    Ok(principal_of(&id, k))
 }
 
 /// The cluster `name`'s API keys as stored (`keys`: their records, with each secret's hash and
