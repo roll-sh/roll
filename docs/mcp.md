@@ -1296,6 +1296,84 @@ person, and who did it.
 
 People's connections need accounts (someone to sign in) and `ROLL_SECRET_KEY`.
 
+### Through a person's enterprise sign-in
+
+MCP's Enterprise-Managed Authorization extension (formerly Cross App Access, SEP-990; the IETF's
+Identity Assertion JWT Authorization Grant, "ID-JAG", draft-ietf-oauth-identity-assertion-authz-grant):
+a person signed in to roll through their organisation's identity provider gets their token at an
+`oauth` upstream with no Connect and no consent screen, because the provider vouches for them
+there. roll already takes ID-JAGs as a server (docs/permissions.md, machine clients); this is the
+client side (`crates/roll-mcp/src/gateway/ema.rs`, and roll accounts' half in
+`crates/roll-accounts/src/ema.rs`; docs/accounts.md, "Enterprise-managed authorization").
+
+1. The person signed in to roll through an enterprise SSO connection whose admin turned
+   enterprise-managed authorization on (`PATCH /v1/accounts/sso/{id} {ema: true}`): that sign-in
+   asked for `offline_access` and kept the provider's refresh token and ID token, sealed on the
+   session.
+2. A call needs their token at an upstream the operator pointed at that connection, and they have
+   none (or it's due). roll accounts makes an RFC 8693 token exchange at the connection's provider,
+   as roll's client there: `subject_token` a fresh ID token of theirs (`subject_token_type`
+   `…:token-type:id_token`), `requested_token_type` `urn:ietf:params:oauth:token-type:id-jag`,
+   `audience` the upstream's authorization server, `resource` the upstream.
+3. The gateway sends the ID-JAG to that server's token endpoint: `grant_type`
+   `urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion` the ID-JAG, authenticated as roll's
+   client there (the operator's `oauth.client_id`, or the one roll registered).
+4. The access token it answers is kept and used exactly as a Connect's is (sealed to the person,
+   the upstream and the issuer, in `mcp_upstream_connections`, `via: "ema"`). There's no refresh
+   token from this grant: when it lapses, or the upstream refuses it, 2 and 3 run again.
+
+Turning it on, for an `oauth` upstream:
+
+```sh
+curl -X PATCH $ROLL_API_URL/v1/mcp/upstreams/linear \
+  -H "Authorization: Bearer $ROLL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ema": {"connection": "sso_…"}}'      # {"ema": null} turns it off
+```
+
+Decided 2026-12-03, each the safest that works:
+
+- **Off by default, per upstream, and the operator's alone.** The operator (their own token, or an
+  admin in their session; never a token they made, never a project's admin) turns it on and names
+  the connection. Why: it hands the organisation's sign-ins to another app, so it's the same call as
+  setting a credential. The connection must have its own toggle on (accounts' SSO settings), which
+  is what asks for `offline_access`: a connection nobody pointed anything at keeps nothing.
+- **The authorization server is pinned when it's turned on.** roll reads the upstream's protected
+  resource metadata then, pins the issuer (an upstream that names another one later gets nobody's
+  token until it's registered again, as for Connect), checks that the server says it takes the JWT
+  bearer grant (`grant_types_supported`; else 409 `no_jwt_bearer`), and makes roll's client there if
+  it has none. An ID-JAG is only ever asked for that audience.
+- **Only `oauth` upstreams.** A [stdio server](#stdio-servers) runs on its project's credential
+  (`shared`), so `ema` on one is a 400, as on any `shared` upstream.
+- **Only for a person whose current sign-in came through that connection.** A request in a
+  session uses it only when that session came from the connection; a token of the person's (it has
+  no session of its own) only while a session of theirs from it lasts, and the ID-JAG is asked in
+  their newest one. A token made in a session is used only while that session lasts (checked on
+  every use, nothing cached). Anyone else gets the Connect prompt as before (409 `not_connected`);
+  a person who connected keeps their own connection, which this never replaces.
+- **A refusal falls back to Connect, never to a shared credential.** The provider's or the
+  authorization server's refusal is logged (roll's words and an error code; never the assertion or
+  a token), counted in the upstream's health (`stats.ema_refusals`, `stats.last_ema_refusal`:
+  [Limits and health](#limits-and-health)), and the person is told to connect. roll doesn't ask the
+  provider again for that person and upstream for a minute, so a refusing provider gets no flood.
+- **Every URL here is someone else's**: the provider's token endpoint (through roll accounts' guarded
+  SSO client) and the upstream's metadata and token endpoint (through the gateway's): public
+  addresses only, no redirects, bounded reads.
+- **Audited as the person**: each exchange that got a token is `mcp.connection.ema` (`source`
+  `gateway`, the person, the connection and the session; never a token or the assertion).
+- **What ends it.** The person disconnecting, the operator dropping them, the person being
+  offboarded, the operator turning it off (`{"ema": null}`: every token it made goes, a Connect
+  stays), the connection's toggle turned off or the connection removed, and the session it came
+  through ending (sign-out, a back-channel logout, an admin ending it, SCIM deactivation): roll
+  accounts tells the gateway, which drops the tokens made from it, and every use checks again
+  anyway. What the provider gave roll lives on the session's own row, so it goes with the session.
+
+**Checking it live with Okta** (Cross App Access): the roll SSO connection's app in Okta is the
+requesting app; register the upstream's authorization server as a resource app it may get ID-JAGs
+for, and enable the token exchange grant and refresh tokens for roll's app. Turn `ema` on for the
+connection in roll, sign in to roll through Okta, `PATCH` the upstream as above, and call one of
+its tools: no Connect, and the audit log has `mcp.connection.ema`. Signing out at Okta (with
+back-channel logout registered) drops the token.
+
 ### Outbound
 
 A [stdio server](#stdio-servers) has no URL: it's reached through roll apps, never this client.
@@ -1471,6 +1549,7 @@ curl -X PATCH $ROLL_API_URL/v1/mcp/upstreams/tracker \
   | `limited` | refused with a 429: a limit of the operator's, a hold, or the upstream's own 429 |
   | `p50_ms`, `p95_ms` | how long the calls it answered took (results and its own errors); `null` when it answered none |
   | `last_error_at`, `last_error` | when a call last failed, and why, cut to 300 characters: `{kind, text}` in roll's words (`unreachable`, `limited`), or `{kind: "tool_error", upstream_text, outside: true}` in the upstream's own, marked as its answers are |
+  | `ema_refusals`, `last_ema_refusal` | how many times a person's enterprise sign-in got no token there since this node started (the provider or the authorization server refused, or couldn't be asked), and the last one `{at, text}` in roll's words: they got the Connect prompt ([Through a person's enterprise sign-in](#through-a-persons-enterprise-sign-in)) |
 
   A call refused before the limits (a tool that isn't pinned, is hidden or held, a person who
   isn't connected) isn't counted: it says nothing about the upstream. Another node answers its
@@ -1520,8 +1599,12 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   is sent before Add) and reviews it: every tool it lists now against what was pinned (offered; held:
   changed, gone or unreachable; new; or why it can't be pinned), ticked or not, and pinned with
   the hashes that `GET` answered. A changed tool shows what moved, line by line. A 409 `moved`
-  pins nothing and reads the upstream again. Below it: who is connected, with Drop, and removing
-  the upstream (its name typed to confirm).
+  pins nothing and reads the upstream again. Below it, on an `oauth` upstream: "Enterprise sign-in"
+  (turn it on through a single sign-on connection whose own toggle is on, switch connection, or turn
+  it off; how many sign-ins it refused lately: [Through a person's enterprise
+  sign-in](#through-a-persons-enterprise-sign-in)); who is connected (through enterprise sign-in or
+  not), with Drop; and removing the upstream (its name typed to confirm). Single sign-on's own
+  setting is "Sign its people in to MCP servers too" on the account page.
 - **Prompts and resources are reviewed beside the tools** ([Prompts and resources](#prompts-and-resources)):
   an upstream that lists them shows "Tools", "Prompts" and "Resources", each ticked and pinned
   with the hashes `GET` answered, a template marked as one; a pinned one takes an alias and
@@ -1571,6 +1654,7 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream show <id\|name>` | the upstream read again now (its prompts and resources too, each line starting `prompt` or `resource`): its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action (what a call is decided as) and hash, how it was curated (`listed as`, `hidden`, the action you hold it at beside what its annotations say, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
 | `roll mcp upstream review <id\|name> --tool NAME… --prompt NAME… --resource NAME… \| --all` | pin exactly the named tools, prompts and resources (a kind not named pins none), or everything it lists now; whatever else was pinned stops being offered |
 | `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`, `--action write\|delete` (decide its calls as a stricter action than it was pinned; a looser one is refused) or `--no-action`, `--resource-arg NAME` (the string argument a call is about, so a rule can name its values: [A tool's resource](#a-tools-resource)) or `--no-resource-arg`. `<tool>` is the upstream's own name; what isn't named stays as it is |
+| `roll mcp upstream ema <id\|name>` | whether people signed in to roll through an enterprise SSO connection get their token at an `oauth` upstream through it ([Through a person's enterprise sign-in](#through-a-persons-enterprise-sign-in)): `--ema-connection SSO_ID` turns it on, `--off` turns it off (every token it made goes); without a flag it prints what it is. `add … --auth oauth --ema-connection SSO_ID` registers and turns it on (it's the operator's) |
 | `roll mcp upstream limits <id\|name>` | its limits ([Limits and health](#limits-and-health)): `--per-minute N` (calls a minute across every caller), `--per-caller N` (for each caller), either as `0` for none, or `--none` for no limits. What isn't named stays as it is; without a flag it prints the limits it has |
 | `roll mcp upstream remove <id\|name>` | remove it, its pins and every person's connection; its name is typed back to confirm, or `--yes` |
 | `roll mcp upstream connections <id\|name>` | who is connected to an `oauth` upstream |
@@ -2738,7 +2822,9 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
 1. **The MCP gateway's upstreams through a person's enterprise sign-in** (Enterprise-Managed
    Authorization, the MCP extension that was Cross App Access; stable since 2026-06-18, in
    Claude, VS Code, Cursor and Docker, Okta as the identity provider; Uber's gateway and
-   TrueFoundry do the same). In progress. The gateway's phases 1 and 2 are done, and their last
+   TrueFoundry do the same). Built, in review (`feat/mcp-upstreams-ema`; [Through a person's
+   enterprise sign-in](#through-a-persons-enterprise-sign-in) has how and each decision); left: a
+   live check against Okta's Cross App Access, which needs the user's Okta account. The gateway's phases 1 and 2 are done, and their last
    two items are decided (2026-12-03): a person's tokens stay in roll-access ([Where a person's
    tokens live](#a-persons-own-sign-in)), and there are no upstreams per group, since a group's role
    on a project already reaches that project's upstreams. Today an `oauth` upstream needs each person to click
