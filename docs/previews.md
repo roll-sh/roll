@@ -4499,7 +4499,11 @@ takes `access.bypass_issuers` once their side lands, and previews sends it only 
 `roll preview notes --post` and `--reply` (#1665); a masked key's rule carried to the columns whose
 foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
 network on a /26 of `10.253.0.0/16` through `roll_net::subnets`, shared with Postgres' and apps'
-ranges, instead of one of Docker's shared pools (#1676).
+ranges, instead of one of Docker's shared pools (#1676); and a subset that copies on the hosted fleet,
+as two short-lived roles of its own (one that only reads the parent, one that only writes the
+branch) pinned at connect, roll's superuser SQL in process, at most 10 million rows, a rule's
+error naming its table and code only, keys followed by their own equality, materialized views
+refreshed once masked (#1691: the twentieth review's first and its four smaller ones).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4519,17 +4523,15 @@ Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; rea
   it's what a share link gives, the running app;
 - item 5: CI's default subject for GitHub is the mirror's `owner/name`, which a rename frees.
 
-1. **A subset that copies on the hosted fleet**, in progress (the twentieth review's first, and its
-   four smaller ones above).
-2. **Open notes holding a change**, in review in its own pull request: a `notes: check | required`
+1. **Open notes holding a change** (#1694), landing: a `notes: check | required`
    rule shaped like `visual_review` (Vercel's check for unresolved comments).
-3. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
+2. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
    (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
    loopback rule (with roll apps' one line in `apps.rs`).
-4. **CI's default subject pinned to the repository's id** (twentieth review): `repository_id`
+3. **CI's default subject pinned to the repository's id** (#1710, twentieth review): `repository_id`
    and `repository_owner_id` claims stored on the mirror's link, and only a connected link
    counts.
-5. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+4. **@mentions on notes and mail to the whole thread** (Vercel's comments), in progress.
 
 Blocked on other threads or unowned:
 
