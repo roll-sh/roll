@@ -64,7 +64,7 @@ fn as_path(p: &JP) -> Path {
 /// add_partial_path: keep `new` unless a path with pathkeys at least as good dominates it
 /// (fewer disabled nodes, else fuzzily cheaper in total), dropping those it dominates;
 /// the list stays in total-cost order.
-fn add_partial_jpath(list: &mut Vec<(JP, usize)>, new: (JP, usize)) {
+fn add_partial_jpath(list: &mut Vec<(Rc<JP>, usize)>, new: (JP, usize)) {
     let np = as_path(&new.0);
     let mut insert_at = 0;
     let mut i = 0;
@@ -106,7 +106,7 @@ fn add_partial_jpath(list: &mut Vec<(JP, usize)>, new: (JP, usize)) {
             i += 1;
         }
     }
-    list.insert(insert_at, new);
+    list.insert(insert_at, (Rc::new(new.0), new.1));
 }
 
 impl Search<'_, '_, '_> {
@@ -157,7 +157,7 @@ impl Search<'_, '_, '_> {
 
     /// create_plain_partial_paths and the partial index and bitmap paths of scan leaf `l`.
     /// (`serial`: the leaf's serial paths of `rel`, its relation with its restrictions.)
-    pub(super) fn base_partial(&self, l: usize, width: u32, rel: &Rc<Rel>, serial: &[Path]) -> Vec<(JP, usize)> {
+    pub(super) fn base_partial(&self, l: usize, width: u32, rel: &Rc<Rel>, serial: &[Path]) -> Vec<(Rc<JP>, usize)> {
         let set = 1u32 << l;
         let Some(par) = &self.par else {
             return Vec::new();
@@ -223,8 +223,8 @@ impl Search<'_, '_, '_> {
             });
             let matpath = matpath.map(|it| {
                 let m = joins::material(&it.input(), &self.g);
-                JP {
-                    node: JNode::Material(Rc::new(it.clone())),
+                Rc::new(JP {
+                    node: JNode::Material(it.clone()),
                     rows: m.rows,
                     startup: m.startup,
                     total: m.total,
@@ -233,9 +233,9 @@ impl Search<'_, '_, '_> {
                     keys: it.keys.clone(),
                     req: it.req,
                     set: it.set,
-                }
+                })
             });
-            let inner_params: Vec<JP> = inner_total
+            let inner_params: Vec<Rc<JP>> = inner_total
                 .iter()
                 .cloned()
                 .chain(self.rels[inner].param.iter().filter(|_| ex.uniq != Uniq::Inner).cloned())
@@ -246,7 +246,7 @@ impl Search<'_, '_, '_> {
                 for ip in &inner_params {
                     self.try_nestloop_w(ri, op, ip, pk.clone(), ex, Some(*w));
                     if let Some(m) = self.memoize_path(outer, op, ip, ex) {
-                        self.try_nestloop_w(ri, op, &m, pk.clone(), ex, Some(*w));
+                        self.try_nestloop_w(ri, op, &Rc::new(m), pk.clone(), ex, Some(*w));
                     }
                 }
                 if let Some(m) = &matpath {
@@ -275,7 +275,7 @@ impl Search<'_, '_, '_> {
                 .paths
                 .iter()
                 .filter(|p| p.req == 0 && self.path_parallel(p))
-                .fold(None::<&JP>, |b, p| match b {
+                .fold(None::<&Rc<JP>>, |b, p| match b {
                     Some(b) if !cheaper(p, b, false) => Some(b),
                     _ => Some(p),
                 })
