@@ -711,6 +711,13 @@ impl Caller {
     /// a token could plant one and learn the mark by elimination. A member's session sees them only
     /// where their role manages the project (docs/members.md): a developer or a viewer gets the
     /// answers a normal key's would, as a token does.
+    /// When the approval that let this request through ends (a time-boxed elevation's `until`, a
+    /// rule an approval remembered for a while): what it issues lives no longer (docs/members-v1-1.md,
+    /// "Ending"). `None`: no approval, or one for this request alone.
+    pub fn approved_until(&self) -> Option<i64> {
+        self.approval.as_ref().and_then(|a| a.until)
+    }
+
     pub fn sees_decoys(&self) -> bool {
         self.session
     }

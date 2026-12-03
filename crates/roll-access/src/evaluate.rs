@@ -258,7 +258,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 }
                 EnvFrom::None => {}
             }
-            r.index = row.index.and_then(param);
+            r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
             r.filters_itself = row.filters_itself;
             r.filters_index = row.filters_index;
             // Only a path under `…/secrets/{key}`: another route's `{key}` (an encryption key, a
@@ -592,12 +592,15 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
-    // With their live elevations (docs/members-v1-1.md): a token reaches them too, inside its rules.
+    // With their live elevations (docs/members-v1-1.md) only for `roll login`'s connection (D19):
+    // any other token of theirs acts within their standing rules.
+    let reach = crate::elevation::reaches(&ctx.grant);
     let elevated = match person.as_ref().filter(|_| as_user) {
         Some(p) => {
             let (a, u) = (access.clone(), p.user.clone());
             match blocking(move || a.session(&u, None)).await {
-                Ok(s) => Some(s),
+                Ok(s) if reach => Some(s),
+                Ok(s) => Some(s.without_elevations()),
                 Err(e) => return e.into_response(),
             }
         }

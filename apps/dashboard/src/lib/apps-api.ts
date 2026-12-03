@@ -1741,6 +1741,26 @@ export interface AppEvent {
   data: Record<string, unknown>;
 }
 
+/** One setting an audit entry says changed (`data.changes`): its value before and after when
+ *  it's plain, only its key when it can hold a secret or is long. */
+export interface AuditChange {
+  key: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+/** What a project's audit log is narrowed to (`GET …/projects/{project}/activity`). */
+export type ProjectActivityQuery = {
+  service?: string;
+  actor?: string;
+  /** A kind without `audit.`; `drain` takes `drain.added` too. */
+  action?: string;
+  /** Older than this entry's `seq`: the next page back. */
+  before?: number;
+  /** 1–200, default 50. */
+  limit?: number;
+};
+
 /** A project's log drain: where its services' runtime output is POSTed (NDJSON). */
 export type DrainSource = "runtime" | "http" | "build" | "audit" | "traces" | "metrics";
 
@@ -2014,6 +2034,8 @@ export const appsApi = {
   links: (id: string) => call<Link[]>("GET", `${svc(id)}/links`),
   /** `all`: every kind of event (its timeline), not only what people changed. */
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
+  /** A project's audit log: its own changes and every service's, newest first. */
+  projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),

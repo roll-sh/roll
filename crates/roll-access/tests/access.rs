@@ -169,6 +169,8 @@ fn postgres() -> Router {
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(|| async { axum::Json(json!({ "status": "active" })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/search", post(|| async { axum::Json(json!({ "hits": [] })) }))
         .route("/v1/search/clusters/{id}/esql", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
+        .route("/v1/search/clusters/{id}/judgments", get(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
+        .route("/v1/search/clusters/{id}/judgments/{name}", get(|| async { "{}" }).put(|| async { "{}" }))
         // Search's evaluate reads a judgment list's index beside the one it evaluates.
         .route("/v1/search/clusters/{id}/indices/{index}/evaluate", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "list": roll_auth::OtherIndex::reaches(&ext, "roll-judgments-q", roll_auth::scope::Action::Read) })) }))
         .route(
@@ -1310,6 +1312,14 @@ async fn a_rule_can_grant_part_of_a_resource() {
         assert_eq!(search(&logs, "*").await, StatusCode::FORBIDDEN);
         assert_eq!(d.call(&logs, Method::GET, "/v1/search/clusters/cl_1/indices", None).await.0, StatusCode::FORBIDDEN);
         assert_eq!(d.call(&logs, Method::POST, "/v1/search/clusters/cl_1/request", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+        // A judgment list's routes are about its index, `roll-judgments-<name>`; the list of lists
+        // answers the lists the grant reaches.
+        let (shop, _) = d.token(json!([{ "product": "search", "resources": [{ "id": "cl_1", "index": "roll-judgments-shop-*" }], "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+        assert_eq!(d.call(&shop, Method::PUT, "/v1/search/clusters/cl_1/judgments/shop-a", Some(json!({}))).await.0, StatusCode::OK);
+        assert_eq!(d.call(&shop, Method::GET, "/v1/search/clusters/cl_1/judgments/blog", None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(d.call(&logs, Method::GET, "/v1/search/clusters/cl_1/judgments/shop-a", None).await.0, StatusCode::FORBIDDEN);
+        let (s, v) = d.call(&shop, Method::GET, "/v1/search/clusters/cl_1/judgments", None).await;
+        assert_eq!((s, &v["index_scope"]), (StatusCode::OK, &json!(["roll-judgments-shop-*"])), "{v}");
         // Tightened to what it used: the two expressions it searched, nothing else.
         // Who touched cl_1: the cluster and what's under it; an index alone; a pattern is literal.
         let who = |q: &str| {
@@ -4449,7 +4459,8 @@ async fn join(d: &Daemon, by: &str, project: &str, user: &str, handle: &str, rol
 
 /// docs/members-v1-1.md, "Time-boxed elevation": an elevation is a grant's rules, not a second
 /// permission system. A developer reveals production only while elevated, through their session
-/// and their own token, and each such request names the approval and its end; the session's
+/// and `roll login`'s connection, never another token of theirs (D19), and each such request names
+/// the approval and its end; approvers are mailed when it's asked for; the session's
 /// standing rules never have it, so a `.standing()` route (a review) refuses it; a guardrail still
 /// refuses it; at `until` the grant hasn't it (a test clock), and ending it early stops it on the
 /// next request. The audit log has the ask, each approval, the start and the end; the decided rule
@@ -4481,20 +4492,41 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert_eq!((s, e["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(ask)).await.1["id"], apr.as_str(), "asked again: the one waiting");
+    // Its approvers are mailed, once, never its requester.
+    let mailed = || d.people.1.lock().unwrap().iter().filter(|m| m.contains("asks for admin")).cloned().collect::<Vec<_>>();
+    for _ in 0..50 {
+        if mailed().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut to: Vec<String> = mailed().iter().map(|m| m.split(':').next().unwrap().to_string()).collect();
+    to.sort();
+    assert_eq!(to, ["usr_ada", "usr_cy"], "{:?}", mailed());
     assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::OK);
     let (_, e) = d.as_user("usr_bob", Method::GET, &format!("/v1/access/elevations/{apr}"), None).await;
     assert_eq!(e["state"], "active", "{e}");
     let until = e["until"].as_i64().unwrap();
 
-    // His session, and his own token within it, reveal production now, naming the approval.
+    // His session, and `roll login`'s connection, reveal production now, naming the approval.
     let (s, seen) = d.as_user("usr_bob", Method::GET, &reveal, None).await;
     assert_eq!(s, StatusCode::OK, "{seen}");
     assert_eq!(seen["approved"], json!({ "id": apr, "by": ["usr_cy"], "until": until }), "{seen}");
-    let (s, t) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cli", "rules": [{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }] }))).await;
+    let rules = json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]);
+    let (_, dev) = d.form("/v1/access/oauth/device_authorization", &[("client_id", roll_access::store::CLI_CLIENT_ID)]).await;
+    let code = dev["user_code"].as_str().unwrap_or_else(|| panic!("{dev}")).to_string();
+    let (s, ok) = d.as_user("usr_bob", Method::POST, &format!("/v1/access/oauth/devices/{code}"), Some(json!({ "rules": rules }))).await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    let (s, login) = d.form("/v1/access/oauth/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", dev["device_code"].as_str().unwrap()), ("client_id", roll_access::store::CLI_CLIENT_ID)]).await;
+    assert_eq!(s, StatusCode::OK, "{login}");
+    let (cli, cli_grant) = (login["access_token"].as_str().unwrap().to_string(), login["grant_id"].as_str().unwrap().to_string());
+    let (s, seen) = d.call(&cli, Method::GET, &reveal, None).await;
+    assert_eq!((s, &seen["approved"]["id"]), (StatusCode::OK, &json!(apr)), "{seen}");
+    // D19: any other token of his acts within his standing rules, whatever its own say.
+    let (s, t) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let token = t["token"].as_str().unwrap().to_string();
-    let (s, seen) = d.call(&token, Method::GET, &reveal, None).await;
-    assert_eq!((s, &seen["approved"]["id"]), (StatusCode::OK, &json!(apr)), "{seen}");
+    assert_eq!(d.call(&token, Method::GET, &reveal, None).await.0, StatusCode::FORBIDDEN, "a plain token never gains an elevation");
     // A change under it is audited naming the elevation's rule.
     assert_eq!(d.as_user("usr_bob", Method::PUT, &format!("/v1/secrets/projects/{id}/environments/production/secrets/STRIPE"), Some(json!({ "value": "x" }))).await.0, StatusCode::OK);
     // A review decides for others: standing rules only (D16), for his session and his token.
@@ -4527,7 +4559,7 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let log = d.audit_until("/v1/access/audit?user=usr_bob&product=secrets", |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["rule"]["kind"] == "elevation"))).await;
     let row = log.as_array().unwrap().iter().find(|e| e["rule"]["kind"] == "elevation").unwrap_or_else(|| panic!("{log}"));
     assert_eq!((row["approval"].as_str(), row["rule"]["approval"].as_str()), (Some(apr.as_str()), Some(apr.as_str())), "{row}");
-    assert!(log.as_array().unwrap().iter().any(|e| e["grant_name"] == "cli" && e["approval"] == apr.as_str()), "his token's reveal names it: {log}");
+    assert!(log.as_array().unwrap().iter().any(|e| e["grant_id"] == cli_grant.as_str() && e["approval"] == apr.as_str()), "roll login's reveal names it: {log}");
 }
 
 /// docs/members-v1-1.md, "Deciding": the requester never counts; two approvals need two people,
