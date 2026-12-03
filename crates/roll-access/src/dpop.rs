@@ -104,9 +104,10 @@ pub fn check(proof: &str, htm: &str, htu: &str, token: Option<&str>, now: i64) -
     if (now - iat).abs() > WINDOW_S {
         return Err("the DPoP proof's iat is more than a minute from roll's clock: make a fresh one (and check the clock)");
     }
-    match token {
-        Some(t) if !claims["ath"].as_str().is_some_and(|a| roll_auth::constant_eq(a.as_bytes(), ath(t).as_bytes())) => return Err("the DPoP proof's ath isn't this token's hash"),
-        _ => {}
+    if let Some(t) = token
+        && !claims["ath"].as_str().is_some_and(|a| roll_auth::constant_eq(a.as_bytes(), ath(t).as_bytes()))
+    {
+        return Err("the DPoP proof's ath isn't this token's hash");
     }
     let jkt = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256).map_err(|_| "the DPoP proof's jwk has no thumbprint")?;
     Ok(Proof { jkt, jti: jti.to_string(), iat })

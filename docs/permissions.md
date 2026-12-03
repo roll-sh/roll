@@ -173,7 +173,8 @@ private key. roll's own CLI always does (`roll login`, above).
   `typ: dpop+jwt`, an `ES256`, `EdDSA` or `RS256` signature (RSA of 2048 bits at least), the public
   key as `jwk` in its header (a private member is refused), `htm: POST`, `htu` the token endpoint,
   an `iat` within a minute of roll's clock and a `jti`. Tokens it makes, of every grant (a code, a
-  refresh, a device code, a machine client's, an ID-JAG's, an exchange), are bound to the key's
+  refresh, a device code, a machine client's, an ID-JAG's, an exchange; not Claude's express
+  setup's five-minute token, "Enterprise identity providers"), are bound to the key's
   SHA-256 JWK thumbprint (RFC 7638; RFC 9449's `cnf.jkt`, kept with each token as `jkt`), and the
   answer says `token_type: DPoP`. A refresh token is bound with its access token. A proof that
   doesn't check out is `400 invalid_dpop_proof`; two `DPoP` headers are too.
@@ -186,7 +187,9 @@ private key. roll's own CLI always does (`roll login`, above).
   algs="ES256 EdDSA RS256"`; a bound token sent as `Bearer` (or git's `Basic`) is `401` with
   `DPoP error="invalid_token"`, and an unbound one sent as `DPoP` is `401 invalid_token` saying to
   send it as Bearer. The calls roll's MCP server makes for a tool, and a hop another node already
-  decided, were checked where the request came in and aren't checked again.
+  decided, were checked where the request came in and aren't checked again. roll code's own
+  `/v1/code/mcp` takes bearer tokens only (docs/code/mcp.md): a bound connection reaches roll
+  code's tools through `/v1/mcp?toolsets=code`.
 - **A refresh** with a bound refresh token needs a proof by its key (`invalid_dpop_proof`
   otherwise), checked before anything is spent, so a copy without the key can't burn the
   connection (a spent token used again revokes it, "Principals"). The new pair is bound to the
