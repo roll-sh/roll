@@ -3781,8 +3781,7 @@ mod tests {
             )
             .with_state(calls.clone());
         let dir = tempfile::tempdir().unwrap();
-        let mut api = super::Api::default();
-        api.2 = Some(std::time::Duration::from_millis(300));
+        let api = super::Api { 2: Some(std::time::Duration::from_millis(300)), ..Default::default() };
         api.set(router);
         let (secrets, _ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Redis, "cache", None);
         let call = |method: &'static str, path: &str, body: Option<Json>| {
