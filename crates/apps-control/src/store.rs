@@ -1622,6 +1622,32 @@ impl Store {
         db.add_column("chat_cards", "share", "INTEGER")?;
         db.add_column("chat_cards", "claim", "TEXT")?;
         db.add_column("chat_cards", "claimed_at", "INTEGER")?;
+        // Whose an event is (its service's project when it was written, or the project's own
+        // change) and who made it (an audit entry's actor): a project's audit log
+        // (`GET …/projects/{project}/activity`) pages by them, and outlives a service that moved
+        // or was deleted for good.
+        db.add_column("events", "project", "TEXT")?;
+        db.add_column("events", "actor", "TEXT")?;
+        db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
+        db.migrate("apps:events_project", |c| {
+            c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
+            // Project-level entries written before named their project in their data only.
+            let rows: Vec<(i64, String)> = c.query("SELECT seq, data FROM events WHERE project IS NULL AND service = '' AND kind LIKE 'audit.%'", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (seq, data) in rows {
+                let v: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                if let Some(p) = v["project"].as_str() {
+                    c.execute("UPDATE events SET project = ? WHERE seq = ?", params![p, seq])?;
+                }
+            }
+            let rows: Vec<(i64, String)> = c.query("SELECT seq, data FROM events WHERE actor IS NULL AND kind LIKE 'audit.%'", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (seq, data) in rows {
+                let v: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                if let Some(a) = v["actor"].as_str() {
+                    c.execute("UPDATE events SET actor = ? WHERE seq = ?", params![a, seq])?;
+                }
+            }
+            Ok(())
+        })?;
         // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
         // to a target that also got it first-hand).
         db.migrate("apps:notify_once_escalated", |c| {
@@ -3059,6 +3085,39 @@ impl Store {
                 Ok(Event { seq: r.get(0)?, at: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, environment: r.get(4)?, deployment: r.get(5)?, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
             },
         )?)
+    }
+
+    /// A project's audit log: its own changes and every service's it had when each was made
+    /// (`audit.*`), newest first, older than `before` (an event's `seq`: the next page back).
+    /// `action` is a kind without `audit.` (`drain` also takes `drain.added`).
+    pub fn project_activity(&self, project: &str, q: &ActivityFilter, limit: usize) -> Result<Vec<Event>> {
+        let mut sql = String::from("SELECT seq, at, kind, service, env, deployment, data FROM events WHERE project = ? AND kind LIKE 'audit.%' AND seq < ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(project.into()), code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
+        if let Some(s) = &q.service {
+            sql.push_str(" AND service = ?");
+            args.push(code_sql::Value::Text(s.clone()));
+        }
+        if let Some(a) = &q.actor {
+            sql.push_str(" AND actor = ?");
+            args.push(code_sql::Value::Text(a.clone()));
+        }
+        if let Some(a) = &q.action {
+            let like = format!("audit.{}.%", a.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            sql.push_str(" AND (kind = ? OR kind LIKE ? ESCAPE '\\')");
+            args.extend([code_sql::Value::Text(format!("audit.{a}")), code_sql::Value::Text(like)]);
+        }
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        args.push(code_sql::Value::Int(limit.clamp(1, 200) as i64));
+        Ok(self.db.query(&sql, args, |r| {
+            let data: String = r.get(6)?;
+            Ok(Event { seq: r.get(0)?, at: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, environment: r.get(4)?, deployment: r.get(5)?, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
+        })?)
+    }
+
+    /// An audit entry for a project's own change (no service: signing, drains, limits, targets).
+    pub fn add_project_event(&self, kind: &str, project: &str, data: &serde_json::Value) -> Result<()> {
+        let now = self.now()?;
+        Ok(self.db.write(|c| insert_event_of(c, now, kind, Some(project), "", "", None, data))?)
     }
 
     /// An event no state change carries (a crash loop the reaper noticed).
@@ -7065,7 +7124,30 @@ fn retire_drain_key(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str,
 /// `state` updated in the same transaction, not an identity: an identity is taken before commit,
 /// so on Postgres a slow transaction could commit an older number after a reader moved past it.
 /// The counter row serializes the transactions that write events, so numbers commit in order.
+/// What a project's audit log is narrowed to (`GET …/projects/{project}/activity`).
+#[derive(Debug, Default)]
+pub struct ActivityFilter {
+    pub service: Option<String>,
+    pub actor: Option<String>,
+    /// A kind without `audit.`: exactly, or as the start of one (`drain`: `drain.added`).
+    pub action: Option<String>,
+    pub before: Option<i64>,
+}
+
 fn insert_event(c: &code_sql::Conn<'_>, now: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, data: &serde_json::Value) -> code_sql::Result<()> {
+    insert_event_of(c, now, kind, None, service, env, deployment, data)
+}
+
+/// [`insert_event`] with its project: `None` is its service's (a deleted one's too), `Some` a
+/// project's own change (no service).
+#[allow(clippy::too_many_arguments)]
+fn insert_event_of(c: &code_sql::Conn<'_>, now: i64, kind: &str, project: Option<&str>, service: &str, env: &str, deployment: Option<&str>, data: &serde_json::Value) -> code_sql::Result<()> {
+    let project = match project {
+        Some(p) => Some(p.to_string()),
+        None if service.is_empty() => None,
+        None => c.query_row("SELECT project FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0)).optional()?,
+    };
+    let actor = data.get("actor").and_then(serde_json::Value::as_str);
     let at: Option<String> = c.query_row("SELECT value FROM state WHERE key = 'events_seq'", (), |r| r.get(0)).optional()?;
     let seq = match at.and_then(|v| v.parse::<i64>().ok()) {
         Some(n) => n + 1,
@@ -7073,7 +7155,7 @@ fn insert_event(c: &code_sql::Conn<'_>, now: i64, kind: &str, service: &str, env
     };
     c.execute("DELETE FROM state WHERE key = 'events_seq'", ())?;
     c.execute("INSERT INTO state (key, value) VALUES ('events_seq', ?)", [seq.to_string()])?;
-    c.execute("INSERT INTO events (seq, at, kind, service, env, deployment, data) VALUES (?, ?, ?, ?, ?, ?, ?)", params![seq, now, kind, service, env, deployment, data.to_string()])?;
+    c.execute("INSERT INTO events (seq, at, kind, service, env, deployment, data, project, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params![seq, now, kind, service, env, deployment, data.to_string(), project, actor])?;
     Ok(())
 }
 

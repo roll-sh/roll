@@ -51,6 +51,11 @@ pub struct AppsArgs {
     /// BuildKit asks for, which `docker build` can't limit per build).
     #[arg(id = "apps_builds", long = "apps-builds", env = "ROLL_APPS_BUILDS", default_value_t = 2)]
     pub builds: usize,
+    /// The IPv4 range every Docker network of roll apps takes its subnet from (an environment's a
+    /// /24: 256 environments in a /16). Not Postgres' nor previews' range, nor one the host routes
+    /// (docs/apps/README.md, "Networks' addresses").
+    #[arg(id = "apps_networks", long = "apps-networks", env = "ROLL_APPS_NETWORKS", default_value = "10.252.0.0/16", value_parser = apps_control::runtime::subnets::parse)]
+    pub networks: apps_control::runtime::subnets::NetworkPool,
     /// The longest a build may take on this node, in minutes: a service's own `build.timeout_s`
     /// is held to it.
     #[arg(id = "apps_build_timeout", long = "apps-build-timeout", env = "ROLL_APPS_BUILD_TIMEOUT", default_value_t = 30)]
@@ -1193,7 +1198,7 @@ pub async fn start(
         // Links to this host's loopback are served only on ports rolld's own listeners answer
         // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners)).with_networks(a.networks)),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
