@@ -12,6 +12,8 @@ pub const ELEVATE: &str = "ELEVATE";
 pub const ELEVATIONS_ROUTE: &str = "/v1/access/elevations";
 /// How long an ask waits for its approvers (other approvals keep the policy's minutes).
 pub const ELEVATION_WAIT_MS: i64 = 24 * 3_600_000;
+/// The states an elevation reads as (`Access::elevation_view`).
+pub const ELEVATION_STATES: &[&str] = &["pending", "active", "ended", "denied", "expired"];
 /// Pending and active elevations one person may have at once.
 pub const ELEVATIONS_PER_PERSON: i64 = 5;
 

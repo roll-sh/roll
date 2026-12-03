@@ -535,6 +535,9 @@ pub(crate) async fn list(State(a): S, ext: Extensions, Query(q): Query<ListQuery
     let asker = asker(&a, &ext)?;
     let mine = q.mine.as_deref().is_some_and(|m| matches!(m, "1" | "true"));
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    if let Some(s) = q.state.as_deref().filter(|s| !crate::store::ELEVATION_STATES.contains(s)) {
+        return Err(Error::BadRequest(format!("state is one of {}, not {s}", crate::store::ELEVATION_STATES.join(", "))));
+    }
     let list = blocking(a, move |a| {
         let mut found = match &asker {
             Asker::Operator(_) if !mine => a.store.elevation_approvals(None, limit)?,

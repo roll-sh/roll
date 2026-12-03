@@ -56,8 +56,11 @@ fn approvers() -> Vec<String> {
 fn max_for() -> String {
     LENGTHS.iter().find(|(_, ms)| *ms == decisions::ELEVATION_DEFAULT_MAX_MS).map_or("8h", |(n, _)| n).to_string()
 }
+/// The roles an elevation may be to: never `owner`.
+pub const ROLES: &[Role] = &[Role::Developer, Role::Admin];
+
 fn elevation_roles() -> Vec<Role> {
-    vec![Role::Developer, Role::Admin]
+    ROLES.to_vec()
 }
 
 impl Default for ElevationPolicy {
@@ -81,7 +84,7 @@ impl ElevationPolicy {
         if length_ms(&self.max_for).is_none_or(|ms| ms > decisions::ELEVATION_MAX_MS) {
             return Some(format!("max_for is one of {}", LENGTHS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
         }
-        if self.roles.is_empty() || self.roles.iter().any(|r| !matches!(r, Role::Developer | Role::Admin)) {
+        if self.roles.is_empty() || self.roles.iter().any(|r| !ROLES.contains(r)) {
             return Some("roles are developer and admin: an elevation is never to owner".into());
         }
         None

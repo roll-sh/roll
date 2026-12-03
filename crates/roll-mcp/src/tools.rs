@@ -2198,6 +2198,9 @@ mod tests {
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
+                ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),
+                ("access_request", "for", roll_workspace::elevation::LENGTHS.iter().map(|(n, _)| n.to_string()).collect()),
+                ("access_elevations", "state", roll_access::store::ELEVATION_STATES.iter().map(|s| s.to_string()).collect()),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };
