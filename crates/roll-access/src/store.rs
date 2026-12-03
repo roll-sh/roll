@@ -624,6 +624,9 @@ pub struct Approval {
     pub fresh_factor_required: bool,
 }
 
+/// What deciding reads of an approval: state, expiry, approvers so far, grant, factors proved.
+type Pending = (String, i64, Option<String>, String, Option<String>);
+
 /// One rule an approval must pass: how many approvals from whom, and how many it has.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Gate {
@@ -2098,7 +2101,7 @@ impl Store {
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
-            let row: Option<(String, i64, Option<String>, String, Option<String>)> = c
+            let row: Option<Pending> = c
                 .query_row("SELECT state, expires_at, approved_by, grant_id, fresh_factors FROM approvals WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .optional()?;
             let Some((state, expires_at, so_far, grant_id, factors)) = row else { return Err(Error::NotFound(format!("no approval {id}"))) };
