@@ -27625,6 +27625,12 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-6`** (plain dist, **r27** on `81ea4461b1`; origin's own work moved several rows since):
+the 22 -10.4% with format 5. **Still worse with format 5: q22 +3.2% (format 4 got faster), q05
++1.0%, q03 +0.7%, q04 +0.3%, q20 +0.1%; DELETE +10.7% (the encoder took 2.6% off format 5, format 4
+got faster too), ANALYZE +7.7%, VACUUM +4.3%, the count steps +0.9%, INSERT ... SELECT +0.3%;** the
+load, OLTP and TPC-B-like to be measured again on the shipped build. The default stays off.
+
 **`cand/a356-5`** (plain dist, **r24** on `994a7bb2b5`): q14 **-3.7%** with format 5 (1.338 -> 1.289
 G; it was +7.5%), the 22 -10.5%. **Still worse with format 5: q20 +2.0%, q05 +1.0%, q03 +0.7%, q04
 +0.4%;** the bulk rows, the load, OLTP and TPC-B-like as below. The default stays off.
@@ -27641,6 +27647,60 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: the column block encoder, a column's tags at once and fixed-width values moved whole (`cand/a356-6`, agent 356)
+
+Measured on origin's `81ea4461b1`; handed in rebased onto `1208de4439` (agent 352's range-read round
+3 in `storage/mod.rs` and `sst.rs`, no file in common; after it the all-targets check and the storage
+unit tests both ways). Builds, plain dist: **h10** that head, **r27** this candidate on it (`r25`,
+`r26` its earlier forms, on `994a7bb2b5`). BENCH "Storage format 5, cand/a356-6" has every cell.
+Format 5 only: the encoder (`colblock::encode_in`) runs where a store writes column blocks.
+
+**Where DELETE and the load lost.** A profile of the bulk DELETE with column blocks (`r23`, the
+steps under `perf record` at a sample every 20,011 instructions) put about 85% of its gap over format
+4 in the background writer's encoder, writing the rows the rewrite keeps: `encode_in` +21,956
+samples, its round-trip check (`ColDir::rows_into`) +6,421. The TPC-H SF1 load's gap is the same
+thread's (the connections' instructions equal): `encode_in` 77k samples, the check 48k, and two
+per-column `collect`s 34.5k (a numeric column's parts, a string column's bodies). In `encode_in`:
+each value's tag read through its span with bounds checks (spans stored row by row), every
+fixed-width value copied by a `memcpy` call, and numerics stepped over by the general `skip_value`.
+
+**What changed** (`storage/colblock.rs` alone):
+- `split` notes each value's tag in an array column by column (`Split::tags`), its spans column by
+  column too; a column's passes (any NULL, the one tag, booleans) read its tags at once, and a
+  boolean column's payload is its tags.
+- Fixed-width values are moved `W` bytes at a time (`fixed_into::<W>`, 2, 4 or 8), not by a copy
+  call a value; a value not of `W` bytes ends the encode as the check would have (not a column
+  block).
+- A numeric column's parts and a string column's bodies are gathered by plain loops into buffers
+  kept from column to column, not a `collect` a column; a numeric's bytes are written 8 at a time.
+- `split` steps numerics and short strings in place (`cols::skip`).
+The round-trip check stays: every row made back from the section must be the row it was.
+
+**Measured** (r27 against h10, two alternating pairs):
+- Format 5: DELETE -2.63 / -2.63% (6.267 -> 6.103 G), every other bulk step and the 22 within the
+  spread. The TPC-H SF1 load: 721.2 / 725.4 -> 710.1 / 710.4 G (-1.8%; the load's runs spread by
+  about 20 G); in a profile of the load (a sample every 200,003), the encoder's samples 208,263 ->
+  156,089 (-25%), the background writer's 755,756 -> 681,894.
+- Switch off: the 22, the bulk steps and the reads within their spread but q11 +0.79 / +0.87%.
+  Not code: an Intel PT trace of one q11 each (exact user instructions) has r27 at 637,301,196
+  against h10's 637,309,715 (-0.001%).
+
+**Checks** on `4d1981c053` and `65850a8898` (the same code but `fixed_into`'s loop written as
+`as_chunks_mut`, clippy's): quick-check (`QC_CHECKED=1`) switch off: 418 tests in 20 binaries, verify-checked, regress,
+isolation, pg_dump, crash seeds 1-3 x 2; switch on (`ROLL_COLBLOCKS=1 ROLL_MEMTABLE_BYTES=1048576`, the
+diagnostic commit: 2,671 of 7,172 blocks written as column blocks in regress): the same. `disk_full`,
+the full-disk power cut with column blocks and the L0 merge's with column blocks, switch on: pass.
+`tools/crash-binary.py` seeds 1-5 and `--power drop` seeds 1-5 on r27 with `ROLL_COLBLOCKS=1`: pass.
+The storage unit tests (the encoder's: `numeric_parts_take_the_shortest_form`, the column block
+round trips) and `parallel_scan` with the switch off and on: pass. Clippy: nothing new.
+
+**Left** (format 4 against format 5 on r27; origin's own work moved several rows): **q22 +3.2%**
+(format 4 0.585 -> 0.475 G since cand/a356-4's table), q05 +1.0%, q03 +0.7%, q04 +0.3%, q20 +0.1%;
+DELETE +10.7%, ANALYZE +7.7%, VACUUM +4.3%, the count steps +0.9%, INSERT ... SELECT +0.3%; the load,
+OLTP and TPC-B-like to be measured again on the shipped build. Next: the round-trip check (a third
+of the encoder now: `rows_into` over every row), and q20 / q05's lookups into column blocks
+(`get_sorted_cols` makes a fetched row whole for the scan to decode again).
 
 ## Storage format 5: a scan without batch kernels decodes its rows from the blocks' columns (`cand/a356-5`, agent 356)
 
