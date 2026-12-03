@@ -57,6 +57,19 @@ pub fn project_network(project_id: &str) -> String {
     format!("roll-p-{project_id}")
 }
 
+/// The size of a project's network: 62 addresses, a compute and its front for each endpoint.
+pub const PROJECT_PREFIX: u8 = roll_net::subnets::PREFIX;
+
+/// Where projects' networks take their addresses (`ROLL_PG_COMPUTE_NETWORKS`): a /26 each from a
+/// range of roll's own ([`roll_net::subnets`]). The range must be one the host doesn't route: the
+/// default, [`NETWORKS`], holds 1,024 projects and is clear of Docker's pools and roll's AWS VPC
+/// (`10.42.0.0/16`).
+pub type NetworkPool = roll_net::subnets::Pool;
+
+/// Postgres' range by default: `10.251.0.0/16` (apps take `10.252.0.0/16`, previews
+/// `10.253.0.0/16`).
+pub const NETWORKS: NetworkPool = NetworkPool::of([10, 251, 0, 0], 16);
+
 /// Whether Postgres answers on `port` (a front's): it accepts a connection whether or not its
 /// compute runs, so ask for SSL and wait for Postgres' one-byte answer.
 pub async fn answers(port: u16) -> bool {
@@ -176,6 +189,7 @@ pub struct DockerDriver {
     /// `roll.home=<dir>` on every container and project network, so one daemon's can be found
     /// (and cleaned up).
     home_label: String,
+    networks: NetworkPool,
     home: String,
     pub wal: WalRoute,
     /// `uid:gid` that owns the home directory. Computes and helpers run as this user so data
@@ -198,12 +212,56 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// What daemons stopped mid-way left (a test's, killed before it removed its computes): each
+/// Docker network a pg-control made (`roll-p-*`) with nothing on it, of this home or of a home
+/// that's gone from this host; and before that, the stopped containers of a gone home (a compute,
+/// a front, a decoy learner), which would otherwise hold their networks. A gone home's daemon
+/// can't come back for them, and Docker refuses to remove a network something is on, so a live
+/// daemon's never goes: a running front is always on its project's network, and a stopped
+/// compute is made again over its data directory when it wakes. Without this they held Docker's
+/// shared address pools until nothing else could make a network (2026-12-02: 305 containers and
+/// 33 networks of gone test homes).
+async fn sweep_orphans(home_label: &str) {
+    let gone = |home: &str| !home.is_empty() && !Path::new(home).is_dir();
+    let stopped = docker(&["ps", "-aq", "--filter", "label=roll.home", "--filter", "status=exited", "--filter", "status=dead"]).await.unwrap_or_default();
+    for id in stopped.split_whitespace() {
+        if docker(&["inspect", "-f", "{{index .Config.Labels \"roll.home\"}}", id]).await.is_ok_and(|home| gone(&home)) {
+            let _ = docker(&["rm", id]).await;
+        }
+    }
+    let mine = home_label.strip_prefix("roll.home=").unwrap_or_default();
+    let networks = docker(&["network", "ls", "--filter", "label=roll.home", "--format", "{{.Name}} {{.Label \"roll.home\"}}"]).await.unwrap_or_default();
+    for (name, home) in networks.lines().filter_map(|l| l.split_once(' ')) {
+        let on = format!("network={name}");
+        if name.starts_with("roll-p-") && (home == mine || gone(home)) && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
+            let _ = docker(&["network", "rm", name]).await;
+        }
+    }
+}
+
+/// Every IPv4 subnet a Docker network on this host holds.
+async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A network removed since the listing (another daemon's, a test's) is "not found" and holds
+    // no subnet: the others' answers still count.
+    let out = Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).output().await.context("running docker")?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
 fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.split_once(label).map(|(_, v)| v.trim()))
 }
 
 impl DockerDriver {
-    pub async fn new(home: &Path, wal: WalRoute) -> anyhow::Result<Self> {
+    pub async fn new(home: &Path, wal: WalRoute, networks: NetworkPool) -> anyhow::Result<Self> {
         let init_dir = home.join("initdb.d");
         std::fs::create_dir_all(&init_dir)?;
         let script = init_dir.join("10-roll-replication.sh");
@@ -223,21 +281,23 @@ impl DockerDriver {
         if let WalRoute::Socket(dir) = &wal {
             std::fs::create_dir_all(dir)?;
         }
+        let home_label = format!("roll.home={}", home.display());
+        sweep_orphans(&home_label).await;
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(home)?;
             format!("{}:{}", meta.uid(), meta.gid())
         };
-        Ok(Self { init_dir, home_label: format!("roll.home={}", home.display()), home: home.display().to_string(), user, host_cpus, wal })
+        Ok(Self { init_dir, home_label, networks, home: home.display().to_string(), user, host_cpus, wal })
     }
 
     fn cpus(&self, cu: f64) -> String {
         format!("{:.2}", cu.clamp(0.1, self.host_cpus))
     }
 
-    /// The project's network, made if it isn't there: internal, and on Docker 28 or later with no
-    /// address of the host's on it (an isolated gateway).
+    /// The project's network, made if it isn't there: internal, a /26 of [`NetworkPool`], and on
+    /// Docker 28 or later with no address of the host's on it (an isolated gateway).
     async fn ensure_network(&self, project_id: &str) -> anyhow::Result<String> {
         let name = project_network(project_id);
         if let Ok(internal) = docker(&["network", "inspect", "-f", "{{.Internal}}", &name]).await {
@@ -246,19 +306,28 @@ impl DockerDriver {
             }
             return Ok(name);
         }
+        // Another network (another daemon's) can take the subnet between the look and the create.
+        for _ in 0..3 {
+            let subnet = self.networks.free_for(project_id, &used_subnets().await?).with_context(|| format!("no /{PROJECT_PREFIX} left in the Postgres computes' range {} (ROLL_PG_COMPUTE_NETWORKS)", self.networks))?;
+            match self.create_network(&name, project_id, &subnet).await {
+                Err(e) if e.to_string().contains("overlaps") => debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
+                Err(e) if !e.to_string().contains("already exists") => return Err(e),
+                _ => return Ok(name),
+            }
+        }
+        bail!("couldn't find a free subnet for {name} in {}", self.networks)
+    }
+
+    async fn create_network(&self, name: &str, project_id: &str, subnet: &str) -> anyhow::Result<String> {
         let project = format!("roll.project={project_id}");
-        let base = ["network", "create", "--internal", "--label", &self.home_label, "--label", &project];
+        let base = ["network", "create", "--internal", "--subnet", subnet, "--label", &self.home_label, "--label", &project];
         let isolated = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
-        let made = match docker(&[&base[..], &isolated[..], &[&name]].concat()).await {
+        match docker(&[&base[..], &isolated[..], &[name]].concat()).await {
             Err(e) if e.to_string().contains("gateway mode") || e.to_string().contains("gateway_mode") => {
                 warn!(network = %name, error = %e, "Docker can't leave the host off a network (needs 28 or later): the host's gateway address stays on it");
-                docker(&[&base[..], &[&name]].concat()).await
+                docker(&[&base[..], &[name]].concat()).await
             }
             r => r,
-        };
-        match made {
-            Err(e) if !e.to_string().contains("already exists") => Err(e),
-            _ => Ok(name),
         }
     }
 
@@ -878,5 +947,13 @@ mod tests {
         assert_eq!(host_pgdata(&dir, 16), dir);
         assert!(has_cluster(&dir, 16));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod network_pool {
+    #[test]
+    fn postgres_takes_its_own_range() {
+        assert_eq!("10.251.0.0/16".parse::<super::NetworkPool>().unwrap(), super::NETWORKS);
     }
 }

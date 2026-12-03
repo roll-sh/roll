@@ -81,11 +81,16 @@ machine client made them.
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
 Infisical's and 1Password's CLIs do, rather than a token pasted into a shell profile:
 
-- It registers itself as a public client (RFC 7591, named "roll CLI on <host>") with a loopback
-  redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC 8252), and opens the consent
-  screen with PKCE (S256), a fresh `state`, and `--scope` (default `development`) as the preset the
-  screen starts from. The person chooses what it may do there, as for any MCP client; a person's
-  login waits for an admin the same way (`approve_people`).
+- It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
+  `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
+  can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
+  8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
+  (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
+  from. The person chooses what it may do there, as for any MCP client; a person's login waits for
+  an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
+  Against a roll that names no such client it registers itself as before (RFC 7591).
+- The consent screen loads the person's session itself (`GET /v1/accounts/session`, for the CSRF
+  token Allow sends): it opens outside the app's shell, from the CLI's or a client's link.
 - **The server is the API it was pointed at** (RFC 8414 3.3): its metadata's `issuer` must be the
   CLI's API URL, and the token, registration, revocation and device endpoints must be on that
   origin; otherwise it refuses, saying the address the server gives. So a link that sets
@@ -413,9 +418,9 @@ the usual combinations, so this stays explicit without being tedious.
 | `read` | see metadata and data | list projects, read a file, `SELECT` in a read-only transaction, peek messages, search, read logs and metrics |
 | `write` | create and change | create a branch, run SQL that writes, set a Redis key, upload an object, publish, open a change |
 | `delete` | destroy or make irreversible | drop a database or branch, delete a bucket or object, purge a queue, delete a topic, restore over a branch, delete a secret or a service |
-| `reveal` | see a credential or a secret value | connection strings with passwords, reset a password, API keys, storage access keys, secret values |
+| `reveal` | see a credential or a secret value | connection strings with passwords, API keys, storage access keys, secret values |
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
-| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
+| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password for a database or cluster that its clients share (Postgres' app role, Redis, NoSQL, search's admin password: the answer is the new one, so the product asks `reveal` too) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
 
 A call of an upstream MCP server's tool through roll's gateway
@@ -804,6 +809,14 @@ them all, and sees only that one's credentials (the others' are replaced). A pre
 (`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they
 are credentials too, as its QR code is.
 
+The workspace's project list is judged by reach: a project is listed to a grant that reaches any
+part of it (a rule limited to its `development` environment, or to one folder), because its name
+is how a person names it (`roll run -p shop`). Environments, `unprotected` and folders aren't
+asked of the list item; its project is. The same goes for a `deny`, or a guardrail
+(`policy.never`), that is limited to an environment: it matches the item as well, so a token
+that may read `development` but is denied `production` doesn't see the project in the list.
+It can still use the project by name.
+
 ### Storage accounts
 
 Storage acts in the account a request names (`X-Roll-Account` or `?account=`), and bucket names
@@ -843,6 +856,11 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   cluster). The query runs as a principal scoped to them, and every
   index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
   there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
+- Judgment lists are indices (`roll-judgments-<name>`): `…/judgments/{name}` and its
+  `_from_clicks` are about that index (the catalogue's `index_named`), so
+  `{id: "cl_1", index: "roll-judgments-shop-*"}` manages the shop's lists; `…/judgments` filters by
+  index and answers the lists the decision reaches. `_from_clicks` also needs an allowed read of
+  its body's `index` (`roll_auth::OtherIndex`), as `evaluate` does of a stored list's.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
@@ -1090,8 +1108,26 @@ them; `project` means the workspace project the user picks).
 | Agent, asks before destructive (the consent screen's default) | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
 | This project only | every product, the project: `read` `write`; `delete` `reveal` `deploy` ask |
 | Dev environment only | every product, the project, environments `development`: `read` `write` `delete`; `reveal` ask |
+| Developer's CLI (`roll login`'s only) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
+
+Presets ask before they reveal (#354), with one exception: `developer`, roll's CLI's only. It's
+offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supported`, and a
+consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
+for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
+CLI" with any redirect, or a device code started under any other client, never gets it. A device
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4), and approved
+with `developer` it reveals their unprotected environments without asking, as `gh auth login`'s
+device codes give whatever they ask. Its page says when it was asked from another network than the
+browser's, which signing in over SSH also does, so the page, not the network, is what to read
+before approving. A person's own
+CLI acts within their session, so it reveals without asking only where their role already does
+(docs/members.md, D3). Protected environments, production included, still ask, as do delete and
+deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
+screen says above **Allow** that the rules reveal without asking. Asking per reveal would make
+`roll run` ask again for every environment and key, as Doppler's and Infisical's CLIs don't.
+Decided 2026-12-02 with roll MCP (#1637).
 
 ## Evaluation
 
@@ -1333,7 +1369,14 @@ type Approval = {
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
-  cover it). Once approved, it runs within 10 minutes, once.
+  cover it). Once approved, it runs within 10 minutes, once. The product sees that one request
+  allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
+  a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
+  remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
+  rules go already). On a route whose path names no environment (roll secrets' `POST …/shares`,
+  `…/leases/{id}/renew`), that rule names none either, so for that one request it reaches the
+  resource in every environment. A share's `from` is then only a label on a ciphertext the client
+  already holds. The gate doesn't yet read an environment from a request's body.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
@@ -1444,6 +1487,45 @@ database asks once, rather than being refused or asking at every call.
   make it ask again. A read-only token's rules for a while that a gate covers just don't apply.
 - Nothing runs when it's approved: the agent waits with `access_wait_approval`, then goes on.
 
+### Time-boxed elevation for people
+
+A person asks for a role on one of their projects, or one environment of it, for a while, with a
+reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)). It's an approval,
+not a second system:
+
+- `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
+  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
+  the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
+  403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
+  past 5 pending or active; the same ask again is the one waiting. Its approval has method
+  `ELEVATE`, grant `session:<usr_…>` (the person, not one session), and waits 24 hours.
+- Its gates: the project's policy (`approvals`, or `protected_approvals` when the environment is
+  protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
+  `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
+  plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
+  nor a token (403). Each approval is counted again when the next one lands: an approver demoted
+  meanwhile stops counting. It can't be remembered (400).
+- Approved, an `elevations` row is written in the same write, and every request after builds the
+  session grant with its rules (the role's product rules in that environment or all of them, never
+  a workspace rule) until `until` (`for` from the approval): read on every request, never cached,
+  lapsing on every node with nothing to revoke. A request only it allowed carries
+  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`). The person's
+  tokens and MCP clients reach it too, within their own rules. A guardrail refuses it as any rule.
+- **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
+  (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
+  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
+  which an elevation never has.
+- `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
+  operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
+  with their session or a token: ending only narrows; anyone who may decide it; a standing admin of
+  the project; the operator). Pending, `DELETE` withdraws it. 409 `ended` once it's over.
+- roll's audit log has `elevation.ask`, `.approve` (each approver), `.deny`, `.start`, `.end` (with
+  why) and `.expire` (a sweep every minute; one whose person left the project is ended there too,
+  though the grant dropped it at once).
+
 ### What a product is told about an approval
 
 A request that runs because of an approval carries `roll_auth::Approved {id, by, until}` beside its
@@ -1506,6 +1588,8 @@ type AuditEvent = {
   user?: string;                       // the person who did it (usr_…), when a person did
   connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
   rule?: Decided;                      // the rule that allowed or asked a request ("Which rule decided")
+  seq?: number; hash?: string;         // its place in the chain and its hash ("Tamper evidence")
+  digest?: string;                     // a digest row's signed digest (JWS)
 };
 ```
 
@@ -1650,7 +1734,8 @@ type AuditEvent = {
   primary key, and roll queues' AMQP `routing_key`); a `routing_key` anywhere else is a credential
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
-  so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
+  so a large prune never holds the database's write lock; a chained log is cut only at a signed
+  digest, "Tamper evidence" below) and read through `/v1/access/audit`,
   filtered by grant, person, connection, product, decision, source and time. A person reading it sees their
   own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
@@ -1669,6 +1754,91 @@ callers), every row kept.
 - At shutdown, rolld waits (up to 5 seconds) for the queue to be written. As before, these writes
   aren't synced: a crash can lose the last moment's rows.
 
+### Tamper evidence
+
+The audit log sits in the same database as the grants it records, so someone who can write that
+database could edit or delete its rows. As CloudTrail's log file validation does, and as roll
+secrets' audit log does (docs/secrets.md, "Tamper evidence"), the log is a hash chain with signed
+digests, so such a change shows. It reuses `crates/roll-secrets-chain` (the hash construction, the
+digests, the keys and the walk that checks them); roll-access's rows have a canonical form of
+their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key nothing is chained
+(a chain without a key proves nothing to a database writer) and rows go by age as before.
+
+- **The chain.** Every row gets a `seq` (1, 2, 3… for the whole deployment) and `hash =
+  sha256(previous hash, row)`, written in the row's own transaction. The row's bytes are every field
+  above, length-prefixed, under the label `roll-access:audit:v1` (so a row of roll secrets' chain
+  never passes as one of these, or the other way round); `args` and `rule` are hashed as JSON with
+  their keys sorted, so they hash the same from the writer, the database and an export. A NUL is
+  dropped before hashing, as before storing.
+- **One chain, many nodes**, ordered as roll secrets orders a project's chain: a sequence taken in
+  the transaction. The writer's batch (up to 512 rows) first claims the chain (`Conn::claim`, an
+  advisory lock on Postgres), then takes the head (`audit_head`: `UPDATE … SET seq = seq + n
+  RETURNING`) and numbers and hashes its rows in order from it, reading committed, so batches from
+  several nodes queue on the claim instead of forking the chain or re-running; SQLite has one
+  writer. The chain is computed inside the write from the head as the database has it then, so a
+  write that re-runs computes it again. A unique index on `seq` refuses a second row at one place
+  anyway. The cost: the writer's batches go one at a time across the fleet.
+- **The head's MAC.** The head carries an HMAC-SHA256 of `{seq, hash, start}` under a key derived
+  from `ROLL_SECRET_KEY` (its own label), checked before it moves and remade after. A database
+  writer can recompute every hash but can't move the head to match: not back over rows they cut
+  from the end, not forward over rows they rewrote, not where the log starts. A head that fails is
+  never MACed or signed again: it stays broken (`head`) until someone looks.
+- **Digests.** Every hour (every node looks every five minutes; the digest's write is the claim, so
+  one signs) a digest row joins the chain: `source: "audit"`, `decision: "digest"`, `args:
+  {through}`, and `digest`, a JWS (EdDSA, `typ` `roll-audit-digest`) of `{project: "access", seq,
+  hash, last_at, at, start}`: the row before it and where the log starts. Gaps are recorded as roll
+  secrets records them (a digest after more than two hours unsigned carries `gap`). Sinks get
+  digests like any other row, with every row's `seq` and `hash`, so a SIEM holds roll's signatures
+  outside the database.
+- **The digest key** is roll-access's own Ed25519 key, never roll secrets' (docs/secrets.md says
+  each signer has a key of its own: a leak of one forges nothing the other signs). Its private half
+  is sealed (AES-256-GCM) under a key derived from `ROLL_SECRET_KEY`, bound to its kid and public
+  half; a key row is roll's only when that opens and matches, so a key a database writer adds
+  neither signs nor checks. It rotates on roll secrets' schedule, every 90 days
+  (`ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS`): the new key signs at once and the old one retires but
+  stays published, since its digests stay in the log.
+- **`GET /v1/access/audit/digests`** (access read; a signed-in person who isn't an admin gets a 404)
+  answers `{chain, chained, head: {seq, hash, at, start, signed_at, intact}, jwks: {keys, pulled},
+  digests: [{seq, at, hash, digest}]}`: the head, the digest keys, the newest digests. Save it
+  (`roll --json mcp audit digests > keys.json`) somewhere roll can't write, and again after a key
+  rotates.
+- **Retention** cuts the chain only at a digest older than the log's days, which is then where the
+  log starts: the digest written in the cut's transaction signs the new start, and the rows before
+  it go afterwards, 5,000 at a time (an export never includes them). Rows removed from the start
+  any other way are a `cut`. Rows from before the chain began have no `seq` and go by age.
+- **Verifying.** `roll mcp audit verify` reads the head and keys, then the chain from where the log
+  starts (`GET /v1/access/audit?format=jsonl&after=<seq>&limit=10000`, page after page: `after`
+  answers the chain in its order, with `seq`, `hash` and `digest` on each row), and walks it on the
+  machine it runs on with roll secrets' walk: every row's hash, every digest's signature and what
+  it signed, gaps, and the head (`truncated`, `rewritten`, `head` when the server says its MAC
+  fails). `--since TIME` walks from the digest before then; `--save FILE` keeps what it read;
+  `--file FILE --jwks keys.json` checks a saved export offline against keys saved earlier, with no
+  server. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
+  from the server being checked vouch for themselves. A break is `{seq, reason, detail}` with
+  roll secrets' reasons (`edited`, `missing`, `rewritten`, `signature`, `truncated`, `cut`, `gap`,
+  `head`, `stale`) and the command exits non-zero. An admin's export is the one that verifies: a
+  person's own rows have gaps, and the address on another person's change is left out.
+- **What it proves:** a row edited, deleted, added or reordered after it was written, from either
+  end or the middle, shows, because the chain no longer matches the head's MAC or a digest roll
+  signed. A database admin who rewrites every row and recomputes every hash still needs the head's
+  MAC key and the digest key to sign again, and both are sealed under `ROLL_SECRET_KEY`, which the
+  database doesn't hold.
+- **What it doesn't prove:** someone holding both the database and `ROLL_SECRET_KEY` can rewrite
+  anything and sign it again. Someone who can write only the database can put back a copy of the
+  rows and head from earlier: once that copy's newest digest is over two hours old, the next digest
+  records the gap, but rows from the last two hours can go unseen; only a copy outside the
+  database catches that (a sink that already received the digests the copy lacks, or a saved
+  `keys.json`). The log never held what was never written: a crash can still lose the last
+  moment's unsynced rows. It says the log is the one roll wrote, not that every request was logged.
+- **Its cost** is on the writer's one thread: each row's canonical bytes and SHA-256, and one head
+  update a batch. Measured 2026-12-02 on a shared 36-core host at load 45-70 (noisy): a loop of
+  50,000 rows through `queue_audit` on SQLite, debug build, three alternating rounds, wrote 29-35k
+  rows a second unchained and 13-15k chained (debug leaves `sha2` unoptimised, which overstates
+  it); in release, chaining alone costs 4.8-7.8 µs a row on one core (130-200k rows a second).
+  Release end to end and Postgres weren't measured. A request doesn't wait for its row while the
+  queue has room, so the cost shows as a longer queue, and past 4,096 queued rows as requests
+  writing their own.
+
 ### Audit sinks
 
 The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda): the audit page's "Stream to
@@ -1684,6 +1854,9 @@ a SIEM", `roll mcp sinks add https://…`, or `POST /v1/access/audit/sinks {url,
 - The signing secret (`whsec_…`) is shown once and kept sealed with `ROLL_SECRET_KEY`, bound to
   its sink; without the key, streaming is off. `ROLL_ACCESS_SINK_ALLOW_PRIVATE` allows plain http
   on a private address (local development only).
+- Rows carry their place in the audit chain (`seq`, `hash`), and the hourly digests arrive as rows
+  too (`source: "audit"`, `digest`): a receiver keeps roll's signatures outside its database
+  ("Tamper evidence").
 - Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
   sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
   batch to one node, and only rows 30 seconds old go (a row is written
@@ -2289,8 +2462,9 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time (unix ms); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
+| `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll mcp audit verify` checks with ("Tamper evidence") |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |
 | `POST /v1/access/audit/sinks/{id}/retry` | operator | a failed sink's batch at the next sweep → 204 |
@@ -2377,6 +2551,7 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
+| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

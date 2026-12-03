@@ -43,6 +43,11 @@ pub const REST_FORWARDED: &str = "/internal/search/rest";
 /// listener decides can be it.
 pub const INTERNAL_CLIENT: &str = "roll-search-control";
 
+/// Where a leader's owner tells a follower cluster's owner that it shipped operations a
+/// follower index of that cluster reads (cross-cluster replication; `?cluster=&leader_index=`):
+/// internal, signed like every forward.
+pub const FOLLOW_NOTIFY: &str = "/internal/search/ccr-notify";
+
 pub fn key(name: &str) -> String {
     format!("{KEY_PREFIX}{name}")
 }
@@ -239,7 +244,17 @@ pub fn rest_router(control: Arc<crate::Control>) -> axum::Router {
 /// signed by a node of the cluster or refused (401): the client address a forward carries is
 /// believed only because a node signed it.
 pub fn internal_router(control: Arc<crate::Control>, cluster: Arc<Cluster>) -> axum::Router {
+    let notified = control.clone();
     axum::Router::new()
+        .route(
+            FOLLOW_NOTIFY,
+            axum::routing::post(move |q: axum::extract::Query<HashMap<String, String>>| async move {
+                if let (Some(c), Some(i)) = (q.get("cluster"), q.get("leader_index")) {
+                    notified.node.follow_notified(c, i);
+                }
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
         .nest_service(REST_FORWARDED, rest_router(control))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
 }
@@ -353,6 +368,20 @@ pub const REPLAY_BUDGET: usize = 16 << 20;
 
 /// The most of an owner's answer [`to_owner`] reads (Elasticsearch's `http.max_content_length`).
 const ANSWER_BYTES: usize = 100 << 20;
+
+/// Sends [`FOLLOW_NOTIFY`] for cluster `name` and leader index `index_uuid` to `name`'s owner
+/// (nothing when this node is its owner, or nobody is: the caller tells a loaded cluster
+/// itself, and a cluster asleep follows nothing).
+pub(crate) async fn notify_owner(c: &crate::Control, name: &str, index_uuid: &str) {
+    let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return };
+    let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return };
+    let Ok(mut uri) = url::Url::parse(&format!("http://notify{FOLLOW_NOTIFY}")) else { return };
+    uri.query_pairs_mut().append_pair("cluster", name).append_pair("leader_index", index_uuid);
+    let uri = format!("{}?{}", uri.path(), uri.query().unwrap_or_default());
+    let Ok(mut r) = axum::http::Request::builder().method("POST").uri(uri).body(axum::body::Body::empty()) else { return };
+    r.extensions_mut().insert(roll_cluster::ClientAddr(INTERNAL_CLIENT.into()));
+    let _ = cluster.forward(&owner, r, 0).await;
+}
 
 /// Sends one of the control plane's own REST requests about cluster `name` to the cluster's owner
 /// when that's another node of the fleet, as that node's REST front would take it (`None`: serve

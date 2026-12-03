@@ -15,6 +15,7 @@ pub mod access;
 pub mod acme;
 mod alerts;
 pub mod decoys;
+pub mod dismissals;
 pub mod deleted;
 pub mod api;
 pub mod health;
@@ -49,6 +50,7 @@ mod found;
 pub mod identities;
 pub mod insights;
 pub mod leaks;
+pub mod leak_alerts;
 pub mod links;
 pub mod names;
 pub mod transit;
@@ -378,6 +380,9 @@ pub enum KeySource {
     Env,
     /// `ROLL_SECRET_KEY_KMS`: decrypted by AWS KMS at startup.
     Kms,
+    /// `ROLL_SECRET_KEY_GCP_KMS`: decrypted by Google Cloud KMS at startup.
+    #[serde(rename = "gcp-kms")]
+    GcpKms,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,
@@ -663,6 +668,8 @@ impl Secrets {
         // What a leaked managed key does (leaks.rs): `managed` rotates it, `off` (NULL) reports it.
         db.add_column("projects", "leak_rotate", "TEXT")?;
         db.ensure_schema(leaks::SCHEMA)?;
+        db.ensure_schema(leak_alerts::SCHEMA)?;
+        db.ensure_schema(dismissals::SCHEMA)?;
         db.ensure_schema(leaks::SCAN_COUNTS_SCHEMA)?;
         // Once the name of the scan-only token (a hook's) that last named the pusher; no longer
         // read or written (break glass asks the token's grant as it is now), kept so a node still
@@ -675,11 +682,20 @@ impl Secrets {
         // request's leaked credential and what applying it did instead of rotating.
         db.add_column("leak_rotations", "path", "TEXT")?;
         db.add_column("leak_rotations", "key", "TEXT")?;
+        // Who reported a leak whose rotation waits in the queue (`Caller::made_by`; NULL: roll
+        // code's own find, or a row from before it), asked again when the sweeper takes it; how
+        // many times it was claimed; and why it rotated nothing, when it didn't.
+        db.add_column("leak_rotations", "by", "TEXT")?;
+        db.add_column("leak_rotations", "attempts", "INTEGER")?;
+        db.add_column("leak_rotations", "outcome", "TEXT")?;
         // Where a live rotation was asked (project, environment slug, folder, key): what a claim
         // its node never finished is recorded on. NULL on claims from before it.
         for column in ["project_id", "env", "path", "key"] {
             db.add_column("live_rotations", column, "TEXT")?;
         }
+        // When the node running a live rotation last said it still is (`sweep.rs`, its heartbeat):
+        // a claim lapses only that long after it went quiet, however slow its product.
+        db.add_column("live_rotations", "seen_at", "INTEGER")?;
         db.add_column("requests", "credential", "TEXT")?;
         db.add_column("requests", "outcome", "TEXT")?;
         // The person behind a request's author (`Secrets::approver_of`): approvals are kept from them

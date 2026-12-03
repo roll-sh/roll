@@ -124,7 +124,7 @@ export function Policies() {
         {policies.length === 0 ? (
           <Empty>No policies. Policies change queues without redeclaring them, so clients don&apos;t need to know.</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>

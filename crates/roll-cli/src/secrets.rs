@@ -459,8 +459,9 @@ pub enum Secrets {
         #[arg(long, requires = "watch", value_name = "COMMAND")]
         exec: Option<String>,
     },
-    /// Every finding in every environment, worst first: expired, missing, exposed, weak,
-    /// expiring, stale, unread. Fails when there's an expired, missing, exposed or in-the-browser one.
+    /// Every finding in every environment, worst first: leaked, expired, missing, exposed, weak,
+    /// expiring, stale, unread. Fails on an open one at `--fail-on`'s level or worse (serious:
+    /// leaked, decoy used, expired, missing, exposed, in the browser); dismissed ones never fail.
     Health {
         /// Every project you can read, not only this one.
         #[arg(long, conflicts_with = "code")]
@@ -468,6 +469,30 @@ pub enum Secrets {
         /// Also the keys no repository on the project's canvas mentions (roll code's search).
         #[arg(long)]
         code: bool,
+        /// Fail on an open finding at this level or worse: critical (leaked, decoy used), serious
+        /// (the default; also expired, missing, exposed, in the browser), warning (any), or never.
+        /// With --json it fails only when this is given.
+        #[arg(long, value_name = "LEVEL", value_parser = ["critical", "serious", "warning", "never"])]
+        fail_on: Option<String>,
+    },
+    /// Say a finding on Health isn't to fix, with a reason (audited): it stays listed, marked
+    /// dismissed, and stops counting. A leak's holds for the value that leaked. `--reopen` takes it
+    /// back. `--env` and `--path` name the finding's environment and folder (no `--env`: one of
+    /// the project's own, such as a public repository's).
+    Dismiss {
+        /// The finding's issue, as `roll secrets health` lists it (leaked, exposed, stale…).
+        issue: String,
+        /// Its key (what health lists in the key column).
+        key: String,
+        /// revoked (revoked where it was issued), false_positive, used_in_tests or wont_fix.
+        #[arg(long, value_parser = ["revoked", "false_positive", "used_in_tests", "wont_fix"], required_unless_present = "reopen")]
+        reason: Option<String>,
+        /// Why, in a line, for the audit log.
+        #[arg(long, default_value = "")]
+        comment: String,
+        /// Take a dismissal back: the finding counts again.
+        #[arg(long, conflicts_with_all = ["reason", "comment"])]
+        reopen: bool,
     },
     /// Every managed credential roll issues and rotates: its environment, keys, resource,
     /// schedule, next due date, and why its last scheduled rotation failed. Fails when one is
@@ -793,8 +818,8 @@ pub enum Secrets {
         dry_run: bool,
     },
     /// Split the deployment key (`ROLL_SECRET_KEY`) or a backup's secret key into shares, any
-    /// threshold of which give it back, and combine them again. On this machine only: nothing
-    /// goes to roll.
+    /// threshold of which give it back, and combine them again; or wrap the deployment key with a
+    /// cloud KMS key. On this machine only: nothing goes to roll.
     #[command(subcommand)]
     Key(KeyCmd),
     /// Give a sealed node (`ROLL_SECRET_KEY_SEALED`) your share of the deployment key: read
@@ -993,7 +1018,7 @@ pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Operations",
         &[
-            "health", "insights", "events", "audit", "sinks", "backup", "backup-schedule", "restore", "keygen", "recover", "purge", "retention", "leaks", "breakglass", "validity-checks", "decoy", "kms", "key", "unseal",
+            "health", "dismiss", "insights", "events", "audit", "sinks", "backup", "backup-schedule", "restore", "keygen", "recover", "purge", "retention", "leaks", "breakglass", "validity-checks", "decoy", "kms", "key", "unseal",
             "issuer", "policy",
         ],
     ),
@@ -2014,7 +2039,8 @@ pub enum TransitCmd {
     },
     /// Bring a key from outside: 32 bytes, base64, on stdin (from Vault: `vault read
     /// transit/export/encryption-key/NAME/<n>`, with --vault-version <n>, so Vault's own
-    /// ciphertexts decrypt and rewrap). Makes the key, or adds it as its newest version.
+    /// ciphertexts decrypt and rewrap). Makes the key, or adds it as its newest version (only to a
+    /// key every version of which was brought).
     Import {
         name: String,
         #[arg(long)]
@@ -2101,6 +2127,19 @@ pub enum KeyCmd {
         /// Write the key here (0600, never overwritten) instead of stdout.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+    },
+    /// Wrap the deployment key with a Google Cloud KMS key, bound to `roll=secrets`, and print
+    /// the value of `ROLL_SECRET_KEY_GCP_KMS` (no gcloud needed). Google's credentials as rolld
+    /// takes them: `GOOGLE_APPLICATION_CREDENTIALS` (a service account's key file), else the
+    /// metadata server on GCE/GKE. The key is read from `--file`, else stdin (asked for without
+    /// echo on a terminal).
+    Wrap {
+        /// The key: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>.
+        #[arg(long, value_name = "KEY_NAME")]
+        gcp: String,
+        /// A file holding the deployment key (`<home>/secrets.key`).
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
 }
 
@@ -2626,17 +2665,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         }
         return Ok(());
     }
-    if let Secrets::Health { all: true, .. } = &cmd {
+    if let Secrets::Health { all: true, fail_on, .. } = &cmd {
         let v = api.get("/v1/secrets/findings").await?;
-        if json_out {
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
-        }
         let all: Vec<Value> = v.as_array().into_iter().flatten().flat_map(|p| p["findings"].as_array().cloned().unwrap_or_default().into_iter().map(move |mut f| {
             f["project_name"] = p["project_name"].clone();
             f
         })).collect();
-        return report_health(&all, true);
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return fail_health(&all, fail_on.as_deref());
+        }
+        return report_health(&all, true, fail_on.as_deref());
     }
     // Finding a key spans projects.
     if let Secrets::Find { key } = &cmd {
@@ -2727,7 +2766,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
     }
     // So is a key's split.
     if let Secrets::Key(cmd) = cmd {
-        return key_shares(cmd);
+        return key_shares(cmd).await;
     }
     // A sealed node has no projects yet.
     if let Secrets::Unseal { status, nodes } = cmd {
@@ -2865,6 +2904,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 ops.push(op);
             }
             write(&c, &env, ops, message, request, json_out).await?;
+            if personal && !json_out {
+                let keys: Vec<&str> = pairs.iter().map(|p| p.split_once('=').map_or(p.as_str(), |(k, _)| k)).collect();
+                println!("Your override of {}: you read it instead of the shared value; everyone else still reads theirs.", keys.join(", "));
+            }
         }
         Secrets::Expire { keys, on, request } => {
             let at = expiry(&on)?;
@@ -2987,12 +3030,31 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 render_watch(&c, &env, &file, &tpl, &out, text, leases, follow, interval, exec.as_deref()).await?;
             }
         }
-        Secrets::Health { all: false, code } => {
+        Secrets::Health { all: false, code, fail_on } => {
             let v = c.call(Method::GET, &format!("{}/health{}", c.base(), if code { "?code=1" } else { "" }), None).await?;
+            let found = v.as_array().cloned().unwrap_or_default();
             if json_out {
-                return print(&v);
+                print(&v)?;
+                return fail_health(&found, fail_on.as_deref());
             }
-            report_health(&v.as_array().cloned().unwrap_or_default(), false)?;
+            report_health(&found, false, fail_on.as_deref())?;
+        }
+        Secrets::Dismiss { issue, key, reason, comment, reopen } => {
+            // The finding as health lists it: one with no environment is the project's.
+            let finding = json!({ "issue": issue, "environment": args.env.clone().unwrap_or_default(), "path": c.at.path, "key": key });
+            if reopen {
+                c.call(Method::POST, &format!("{}/health/reopen", c.base()), Some(finding)).await?;
+                eprintln!("{issue} on {key} counts again");
+            } else {
+                let mut body = finding;
+                body["reason"] = json!(reason);
+                body["comment"] = json!(comment);
+                let v = c.call(Method::POST, &format!("{}/health/dismiss", c.base()), Some(body)).await?;
+                if json_out {
+                    return print(&v);
+                }
+                eprintln!("{issue} on {key} dismissed ({}): it stays on Health, and doesn't count", s(&v["reason"]));
+            }
         }
         Secrets::Rotations { rotate_due } => {
             let v = c.call(Method::GET, &format!("{}/rotations", c.base()), None).await?;
@@ -5039,7 +5101,7 @@ fn kube_reach(k: &Value) -> String {
 }
 
 /// Unix ms of a time given as RFC 3339 or a date (UTC midnight).
-fn parse_time(t: &str) -> anyhow::Result<i64> {
+pub(crate) fn parse_time(t: &str) -> anyhow::Result<i64> {
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(t) {
         return Ok(at.timestamp_millis());
     }
@@ -5105,7 +5167,7 @@ fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::P
 }
 
 /// A verification's answer, as a line; an error (a failed exit) when the log is broken.
-fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
+pub(crate) fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
     if !json_out {
         let (from, head) = (v["from"].as_i64(), v["head"].as_i64());
         match (from, head) {
@@ -5841,28 +5903,45 @@ fn random_value(n: usize) -> anyhow::Result<String> {
 }
 
 /// Write `text` to a new file only its owner can read (never over an existing one).
-/// `roll secrets key split` and `combine` (docs/secrets.md, "Splitting the deployment key"). A
-/// share or the key goes only to stdout or a 0600 file, never to stderr or roll.
-fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
+/// A key from `file`, else stdin (asked for without echo on a terminal).
+fn read_key(file: Option<&std::path::Path>, terminal: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let key = zeroize::Zeroizing::new(match file {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        None if terminal => read_hidden("Key: ")?,
+        None => {
+            let mut k = String::new();
+            std::io::stdin().read_to_string(&mut k)?;
+            k
+        }
+    });
+    // As rolld reads it: surrounding whitespace isn't part of the key.
+    let key = zeroize::Zeroizing::new(key.trim().to_string());
+    if key.len() < 32 {
+        bail!("the key is shorter than 32 characters: not a deployment key (ROLL_SECRET_KEY) or a backup's secret key");
+    }
+    Ok(key)
+}
+
+/// `roll secrets key split` and `combine` (docs/secrets.md, "Splitting the deployment key"), and
+/// `wrap` ("The deployment key from Google Cloud KMS"). A share or the key goes only to stdout or a
+/// 0600 file, never to stderr or roll.
+async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
     use roll_keyshares as keyshares;
     use std::io::IsTerminal as _;
     let terminal = std::io::stdin().is_terminal();
     match cmd {
+        KeyCmd::Wrap { gcp, file } => {
+            use roll_secrets_wrap::Wrapper as _;
+            roll_secrets_wrap::gcp::check_key_name(gcp.trim()).map_err(anyhow::Error::msg)?;
+            let key = read_key(file.as_deref(), terminal)?;
+            let wrapper = roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?;
+            let setting = wrapper.wrap(gcp.trim(), &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
+            println!("{setting}");
+            eprintln!("Set it as ROLL_SECRET_KEY_GCP_KMS (ROLL_SECRET_KEY_GCP_KMS_PREVIOUS for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"The deployment key from Google Cloud KMS\").");
+        }
         KeyCmd::Split { shares, threshold, file, out_dir } => {
-            let key = zeroize::Zeroizing::new(match &file {
-                Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-                None if terminal => read_hidden("Key: ")?,
-                None => {
-                    let mut k = String::new();
-                    std::io::stdin().read_to_string(&mut k)?;
-                    k
-                }
-            });
-            // As rolld reads it: surrounding whitespace isn't part of the key.
-            let key = key.trim();
-            if key.len() < 32 {
-                bail!("the key is shorter than 32 characters: not a deployment key (ROLL_SECRET_KEY) or a backup's secret key");
-            }
+            let key = read_key(file.as_deref(), terminal)?;
+            let key = key.as_str();
             let parts = keyshares::split(key.as_bytes(), shares, threshold)?;
             match out_dir {
                 Some(dir) => {
@@ -6848,7 +6927,7 @@ async fn doctor(api: &Api, args: &AtArgs) -> anyhow::Result<()> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|f| f["environment"] == at.env.as_str() && ["expired", "missing", "exposed", "public"].contains(&f["issue"].as_str().unwrap_or_default()))
+                    .filter(|f| f["environment"] == at.env.as_str() && !f["dismissed"].is_object() && f["level"].as_str().is_some_and(|l| l != "warning"))
                     .map(|f| format!("{} {} ({})", s(&f["issue"]), s(&f["key"]), s(&f["detail"])))
                     .collect();
                 checks.push(if serious.is_empty() { (true, format!("nothing in {} needs fixing now", at.env)) } else { (false, format!("{} needs fixing: {}", at.env, serious.join("; "))) });
@@ -6883,18 +6962,28 @@ async fn doctor(api: &Api, args: &AtArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Print findings, and fail when one needs fixing now; `projects`: say which project each is in.
-fn report_health(found: &[Value], projects: bool) -> anyhow::Result<()> {
+/// Print findings, and fail on open ones at `fail_on`'s level or worse (default serious);
+/// `projects`: say which project each is in. A dismissed one says why.
+fn report_health(found: &[Value], projects: bool, fail_on: Option<&str>) -> anyhow::Result<()> {
     for f in found {
         let project = if projects { format!("{:<16} ", s(&f["project_name"])) } else { String::new() };
-        println!("{:<9} {project}{:<14} {:<28} {}{}", s(&f["issue"]).to_uppercase(), s(&f["environment"]), s(&f["key"]), s(&f["detail"]), if f["path"] == "/" { String::new() } else { format!("  ({})", s(&f["path"])) });
+        let dismissed = if f["dismissed"].is_object() { format!("  [dismissed: {}]", s(&f["dismissed"]["reason"])) } else { String::new() };
+        println!("{:<9} {project}{:<14} {:<28} {}{}{dismissed}", s(&f["issue"]).to_uppercase(), s(&f["environment"]), s(&f["key"]), s(&f["detail"]), if f["path"] == "/" { String::new() } else { format!("  ({})", s(&f["path"])) });
     }
-    let serious = found.iter().filter(|f| ["expired", "missing", "exposed", "public"].contains(&f["issue"].as_str().unwrap_or_default())).count();
-    if found.is_empty() {
+    if found.iter().all(|f| f["dismissed"].is_object()) {
         eprintln!("Nothing to fix");
     }
-    if serious > 0 {
-        bail!("{serious} to fix now (expired, missing, exposed or in the browser)");
+    fail_health(found, Some(fail_on.unwrap_or("serious")))
+}
+
+/// Fail when an open (undismissed) finding is at `fail_on`'s level or worse; nothing to check
+/// without one (`--json` without `--fail-on`).
+fn fail_health(found: &[Value], fail_on: Option<&str>) -> anyhow::Result<()> {
+    let rank = |l: &str| ["critical", "serious", "warning"].iter().position(|x| *x == l);
+    let Some(worst) = fail_on.and_then(rank) else { return Ok(()) };
+    let open = found.iter().filter(|f| !f["dismissed"].is_object() && rank(f["level"].as_str().unwrap_or("warning")).is_some_and(|r| r <= worst)).count();
+    if open > 0 {
+        bail!("{open} open finding(s) at {} or worse to fix (roll secrets dismiss ISSUE KEY --reason … if one isn't)", fail_on.unwrap_or_default());
     }
     Ok(())
 }

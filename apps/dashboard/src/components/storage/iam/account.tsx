@@ -352,7 +352,7 @@ function CredentialReportPanel() {
       ) : report.parsed.rows.length === 0 ? (
         <p className="px-5 py-4 text-[13px] text-muted">The report is empty.</p>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-left text-[12px]">
             <thead>
               <tr className="border-b border-line text-[11px] text-subtle">

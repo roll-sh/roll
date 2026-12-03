@@ -101,6 +101,10 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-operator`: the operator's own token (what rolld's gate marks it with).
+    if req.headers().contains_key("x-test-operator") {
+        req.extensions_mut().insert(roll_auth::Operator);
+    }
     // `x-test-roll`: a call rolld makes in process for roll's own work (`rolld::secrets::Api`).
     if req.headers().contains_key("x-test-roll") {
         req.extensions_mut().insert(roll_auth::Operator);
@@ -111,6 +115,7 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
         req.extensions_mut().insert(roll_auth::ClientIp(ip));
     }
+
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -943,6 +948,42 @@ async fn a_cluster_restores_to_a_moment_in_place() {
     assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
 }
 
+/// What a crashed reset to a moment left is swept once its mark is an hour old: its point-in-time
+/// copy (#1559's `reset_<id>` too) and an undo copy made before its row, and the mark is cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_crashed_reset_left_is_swept() {
+    use reqwest::Method;
+    let e = env_with(|c| c.purge_interval = Some(Duration::from_millis(200))).await;
+    let mut left = Vec::new();
+    for (name, legacy) in [("lg", true), ("lh", false)] {
+        let c = e.post("/v1/search/clusters", json!({"name": name})).await;
+        let id = c["id"].as_str().unwrap().to_string();
+        let (u, pw) = creds(&c);
+        assert!(e.es(&u, &pw, Method::PUT, "/a/_doc/1?refresh=true", Some(json!({"v": 1}))).await.0 < 300);
+        e.control.unload(name).await.unwrap();
+        // #1559 marked in seconds and named the copy `reset_<id>`; now ms, `reset_<id>_<ms>`.
+        let started = (search_control::control::now() - 7200) * if legacy { 1 } else { 1000 };
+        let copy = if legacy { format!("reset_{id}") } else { format!("reset_{id}_{started}") };
+        let undo = format!("{name}-undo-zzzzz");
+        for made in [&copy, &undo] {
+            e.control.data.branch(name, made, None).await.unwrap();
+        }
+        e.control.store.set_reset_marker(&id, started, &undo).await.unwrap();
+        left.push((id, copy, undo));
+    }
+    for _ in 0..100 {
+        let mut gone = true;
+        for (id, copy, undo) in &left {
+            gone &= e.control.store.reset_marker(id).await.unwrap().is_none() && !e.control.data.cluster_exists(copy).await.unwrap() && !e.control.data.cluster_exists(undo).await.unwrap();
+        }
+        if gone {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not all of a crashed reset's leftovers were swept");
+}
+
 /// A reset puts a copy's data in the cluster, so the copy's IP allowlist decides the request too,
 /// and a copy with a list of its own needs admin on it (#1539's rule for branches).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -976,6 +1017,13 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     // The operator, from inside: done.
     let (s, v) = reset(OFFICE, None).await;
     assert_eq!(s, 200, "{v}");
+    // rolld's own call in process is roll's, which no list filters; so, for now, is the operator's
+    // token over loopback (roll previews' restore points), but nobody else's from there.
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-roll", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", "127.0.0.1").header("x-test-operator", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(reset("127.0.0.1", None).await.0, 403);
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:
@@ -8881,6 +8929,13 @@ async fn evaluate_scores_configurations_on_judged_queries() {
         assert_eq!(s, 409, "{v}");
         let (s, v) = e.call(Method::GET, &format!("/v1/search/clusters/{id}/judgments"), None).await;
         assert_eq!((s, v["lists"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // A grant limited to some lists sees only those.
+        for (reach, lists) in [("roll-judgments-couch*", 1), ("roll-judgments-sofa*,goods", 0)] {
+            let grant = json!([{"product": "search", "resources": [{"id": id, "index": reach}], "actions": {"read": "allow"}}]).to_string();
+            let r = e.http.get(format!("{}/v1/search/clusters/{id}/judgments", e.api)).header("x-test-grant", &grant).header("x-test-index-scope", reach).send().await.unwrap();
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["lists"].as_array().map(Vec::len), Some(lists), "{reach}: {v}");
+        }
         assert_eq!(e.call(Method::DELETE, &list, None).await.0, 200);
         assert_eq!(e.call(Method::POST, &path, Some(json!({"judgments_list": "couches", "configurations": configs}))).await.0, 404);
     }
@@ -8978,6 +9033,10 @@ async fn judgments_are_built_from_clicks() {
     let build = |body: Value| e.call(Method::POST, &from_clicks, Some(body));
     let (s, v) = build(json!({"index": "products"})).await;
     assert!(s == 400 && v.to_string().contains("index.roll.analytics.enabled"), "{s} {v}");
+    // The gate decided the list's index; the clicks are another's, which the grant must read too.
+    let lists_only = json!([{"product": "search", "resources": [{"id": id, "index": "roll-judgments-*"}], "actions": {"write": "allow"}}]).to_string();
+    let r = e.http.post(format!("{}{from_clicks}", e.api)).header("x-test-grant", &lists_only).json(&json!({"index": "products"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "{}", r.text().await.unwrap_or_default());
     es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": true}))).await;
     es(Method::PUT, "/_application/analytics/web", None).await;
     // Each search shows its documents in a fixed order: "red shoe" 1 to 4, "model 3" 3 then 1.

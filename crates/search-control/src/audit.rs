@@ -21,13 +21,17 @@
 //!   polling from outside the list costs an entry a minute in each log, not one a request.
 //!   Managing the cluster (its settings, the allowlist itself, keys, deleting it) isn't
 //!   filtered: somebody the list locks out can still change the list.
-//! - **roll's own work** (jobs, sampling, migrations' copies, in-process calls with nobody's
-//!   address, and rolld's own calls in process, which carry [`InProcess`]: secrets' link
-//!   providers and syncs, `rolld::secrets::Api`) is exempt from the allowlist and named
-//!   [`SYSTEM`]. roll previews' search calls carry it once they go in process (#1668), and roll
-//!   apps' preview branches once apps sends them with `.in_process(…)`; until then they arrive
-//!   over loopback HTTP with the operator's token, as `operator` from a loopback address. A
-//!   call rolld makes in process for somebody (an inference endpoint keyed by a roll secret)
+//! - **roll's own work** is exempt from the allowlist, two ways ([`Via::of`]):
+//!   - in process: jobs, sampling, migrations' copies, calls with nobody's address, and
+//!     rolld's own calls, which carry [`InProcess`] (secrets' link providers and syncs,
+//!     `rolld::secrets::Api`; a forward carries it as [`crate::cluster::INTERNAL_CLIENT`]).
+//!     These are named [`SYSTEM`];
+//!   - for now, the operator's token from a loopback peer with no grant or person: rolld calling
+//!     itself over HTTP, as roll previews do until their search calls go in process (#1668) and
+//!     roll apps' preview branches until apps sends them with `.in_process(…)`. These are named
+//!     [`OPERATOR`], with no address; the rule goes once both carry [`InProcess`].
+//!
+//!   A call rolld makes in process for somebody (an inference endpoint keyed by a roll secret)
 //!   goes through rolld's gate as them, with their address, so it's theirs and the allowlist
 //!   decides it.
 //! - **A deleted cluster's entry** goes with its kept storage (back with a restore, gone with its
@@ -125,6 +129,13 @@ impl Via {
         let grant = roll_auth::Grant::on(ext);
         // rolld's own call in process, here or on the node that forwarded it.
         let own = ext.get::<InProcess>().is_some() || ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.client.as_deref() == Some(crate::cluster::INTERNAL_CLIENT));
+        // A second way in, for now: the operator's own token from this machine (no grant, no
+        // person, a loopback peer) is rolld calling itself over HTTP, as roll previews do, and no
+        // list filters it either. It goes once previews call in process with `InProcess`: a
+        // same-host proxy would make every caller look local (the residual risk; the operator's
+        // token can rewrite the list anyway).
+        let loopback_own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
+        let address = address.filter(|_| !loopback_own);
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),
@@ -565,7 +576,8 @@ mod tests {
             assert!(!relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         // `/keysmith` isn't under `/keys`; a route nobody listed is the caller's request.
-        for p in ["/request", "/branches", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
+        // A reset puts a copy's data in the cluster: decided as a branch is.
+        for p in ["/request", "/branches", "/reset", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
             assert!(relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         assert_eq!(params("/v1/search/clusters/{id}/indices/{index}/docs/{doc}", "/v1/search/clusters/srch_1/indices/logs%2Da/docs/7"), Some(json!({"index": "logs-a", "doc": "7"})));

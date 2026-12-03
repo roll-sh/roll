@@ -4,23 +4,16 @@
 
 use crate::store::AuditEvent;
 use crate::{Access, Error, Result, new_id};
-use std::sync::Arc;
 
 impl Access {
     /// `user`'s session grant now: the rules of every project they're a member of, directly or
     /// through their groups (docs/members-v1-1.md: roles add up). `session`: the session's id
     /// (`ses_…`), else it's named for the person.
     ///
-    /// Every rule here is a standing rule. Time-boxed elevation (members v1.1's D13–D17, not built)
-    /// adds its live rows here, and `Grant` then carries the standing rules apart, for the checks
-    /// an elevation never counts for (granting, decoys, `role:` approvers).
+    /// With their live time-boxed elevations' rules too ([`Access::session`]); the checks an
+    /// elevation never counts for (D16) read [`Access::standing_grant`].
     pub fn session_grant(&self, user: &str, session: Option<&str>) -> Result<roll_auth::Grant> {
-        let memberships = match self.workspace.get() {
-            Some(ws) => ws.memberships_of(user).map_err(|e| Error::Internal(format!("reading memberships: {e}")))?,
-            None => Vec::new(),
-        };
-        let id = session.map_or_else(|| format!("session:{user}"), str::to_string);
-        Ok(roll_auth::Grant { id: id.into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::roles::session_scope(&memberships)), user: Some(user.into()), ask_otherwise: false, consented: false })
+        Ok(self.session(user, session)?.grant)
     }
 
     /// A membership change, after its write (rolld runs this for every `MemberEvent`): it goes in

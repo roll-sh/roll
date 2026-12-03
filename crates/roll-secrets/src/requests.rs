@@ -441,17 +441,19 @@ impl Secrets {
             Ok::<_, Error>((env, r))
         })?;
         let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))?;
-        let wanted = |o: &StoredOp| only.is_none_or(|(path, key)| o.path == path && o.key == key);
-        if !ops.iter().any(wanted) {
+        // A personal value's op (a request opened before they stopped taking one) is its
+        // person's alone: left out for anyone else, as `shown_items` leaves its item out, and
+        // before `only` is asked, so a 404 and an empty answer tell nobody else's op apart.
+        let mine = |o: &StoredOp| o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner();
+        let wanted = |o: &StoredOp| mine(o) && only.is_none_or(|(path, key)| o.path == path && o.key == key);
+        if ops.is_empty() || (only.is_some() && !ops.iter().any(wanted)) {
             return Err(Error::NotFound(format!("{id} doesn't change {}", only.map(|(_, k)| k).unwrap_or("anything"))));
         }
         for o in ops.iter().filter(|o| wanted(o)) {
             caller.need(Action::Reveal, &Scope::at(project, slug, &o.path))?;
         }
         let mut out = Vec::with_capacity(ops.len());
-        // A personal value's op (a request opened before they stopped taking one) is its
-        // person's alone: left out for anyone else, as `shown_items` leaves its item out.
-        for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o) && (o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner())) {
+        for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o)) {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key).
@@ -625,15 +627,18 @@ impl Secrets {
         self.project(project)?;
         let now = self.db.now_ms()?;
         let me = self.approver_of(caller);
+        // A review decides for others: its admin is the reviewer's standing role, never a
+        // time-boxed elevation (D16).
+        let standing = self.standing_caller(caller)?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
             let changed: Vec<ItemDiff> = from_json(&r.items);
             if changed.is_empty() {
-                caller.need(Action::Admin, &Scope::env(project, slug))?;
+                standing.need(Action::Admin, &Scope::env(project, slug))?;
             }
             for i in &changed {
-                caller.need(Action::Admin, &Scope::at(project, slug, &i.path))?;
+                standing.need(Action::Admin, &Scope::at(project, slug, &i.path))?;
             }
             if !["open", "approved"].contains(&r.state.as_str()) {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
@@ -656,7 +661,7 @@ impl Secrets {
                         Some(p) => Scope::at(project, slug, p),
                         None => Scope::env(project, slug),
                     };
-                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
+                    standing.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
                 })
                 .map(|g| g.path.clone())
                 .collect();
@@ -677,7 +682,7 @@ impl Secrets {
                 "open"
             };
             c.execute("UPDATE requests SET reviews = ?, state = ? WHERE id = ?", params![json(&reviews), state, id])?;
-            let (action, summary) = (format!("request.{}", v.verdict), format!("{}d {id}", v.verdict));
+            let (action, summary) = (format!("request.{}", v.verdict), format!("{} {id}", if v.verdict == "approve" { "approved" } else { "rejected" }));
             // Decided once its state moves: an approval that leaves it waiting on more isn't.
             match state {
                 "open" => audit::record(c, self.keys()?, project, caller, &action, Some(slug), Some(&r.path), &[], &summary, now)?,
@@ -697,6 +702,10 @@ impl Secrets {
         let reason = match bypass {
             Some(why) => {
                 caller.need(Action::Admin, &Scope::env(project, slug))?;
+                // A bypass decides for the approvers: an elevation never does (D16).
+                if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
+                    return Err(Error::Forbidden("applying without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
+                }
                 Some(names::bypass_reason(Some(why))?)
             }
             None => None,
@@ -989,12 +998,13 @@ impl Secrets {
         if let Some(id) = by.strip_prefix("token:") {
             // Without roll-access no token reaches here but the operator's (as `Secrets::maker`).
             let Some(grants) = &self.grants else { return true };
-            return grants.grant(id).is_some_and(|g| self.grant_grants(&g).is_ok_and(|g| g.allows(Action::Admin, at)));
+            return grants.grant(id).is_some_and(|g| self.grant_grants_as(&g, true).is_ok_and(|g| g.allows(Action::Admin, at)));
         }
         if crate::access::is_person(by) {
             return match self.person(by).ok().flatten() {
                 None => false,
-                Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
+                // Their standing role: an elevation never makes them an approver (D16).
+                Some(p) => p.admin || self.standing_grants_now(by).is_ok_and(|g| crate::access::Grants::allows(&g, Action::Admin, at)),
             };
         }
         if let Some(id) = by.strip_prefix("identity:")

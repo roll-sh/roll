@@ -12,7 +12,41 @@ use serde_json::{Value, json};
 
 // ── Postgres: a branch of the project's main ──
 
-pub struct Postgres(pub Api);
+pub struct Postgres(pub Api, pub Su);
+
+/// Where previews runs roll's own SQL as a project's superuser (masking, the catalog's reads, a
+/// subset's roles): pg-control's `SqlAs::Internal`, in process, as rolld's apps run a data copy's.
+/// Its session runs as the superuser, checked, with only the catalog's names and no event trigger
+/// from connect on. Never the query route: its SQL is the operator's, which on roll's hosted
+/// fleet (`tenant_superuser` off) runs as the branch's own role, where [`NO_TRIGGERS`] refuses to
+/// go on.
+#[derive(Clone)]
+pub enum Su {
+    Internal(Arc<pg_control::Control>),
+    /// A fake pg-control's query route, whose SQL runs as the superuser.
+    #[cfg(test)]
+    Route,
+}
+
+impl Su {
+    /// `sql` on endpoint `ep` as the superuser: every statement's result, as the query route
+    /// answers it (`{"results": [{"columns", "rows"}]}`).
+    pub async fn run(&self, #[cfg_attr(not(test), allow(unused_variables))] api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+        match self {
+            Su::Internal(c) => {
+                let results = c.query(ep, sql, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(json!({ "results": results }))
+            }
+            #[cfg(test)]
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": sql })).await,
+        }
+    }
+}
+
+/// The last result's rows of an answer of [`Su::run`] or the query route.
+fn last_rows(v: &Value) -> Vec<Value> {
+    v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
+}
 
 impl Postgres {
     /// A branch of `parent` named `name` (`at`: as the parent was then), with its own role; one
@@ -86,10 +120,46 @@ impl Brancher for Postgres {
         // The rows come from the branch its structure came from, and nowhere else.
         let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no parent", made.r#ref))?;
         let from_ep = s(&from["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s branch {} has no endpoint", s(&from["name"]).unwrap_or_default()))?;
+        let to_ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no endpoint", made.r#ref))?;
         let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
-        let copied = super::subset::copy(&self.0, (&from_ep, &from_uri), &to_uri, rules).await?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        let copied = super::subset::copy(&self.0, &self.1, version, (&from_ep, &from_uri), (&to_ep, &to_uri), rules).await?;
         tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, chose_ms = copied.chose_ms, copied_ms = copied.copied_ms, "previews: copied a Postgres subset");
         Ok(made)
+    }
+
+    /// The materialized views the subset's parent has populated, refreshed on the branch where
+    /// they aren't (its structure came with every view emptied), as the superuser ([`Su`]): each
+    /// refreshes as its owner, over the rows as masking left them.
+    async fn settle(&self, parent: &str, branch: &str) -> anyhow::Result<()> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let b = branches.iter().find(|b| b["id"] == branch).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
+        let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no parent"))?;
+        let (Some(from_ep), Some(ep)) = (s(&from["endpoint"]["id"]), s(&b["endpoint"]["id"])) else { anyhow::bail!("Postgres branch {branch} or its parent has no endpoint") };
+        let populated: Vec<String> = last_rows(&self.1.run(&self.0, &from_ep, &format!("{NO_TRIGGERS}{POPULATED_SQL}")).await?).iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect();
+        if populated.is_empty() {
+            return Ok(());
+        }
+        let list = populated.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        // Rounds until none refreshes, as one view may read another; then once more, unguarded,
+        // so one that still can't is an error.
+        let left = format!(
+            "SELECT pg_catalog.format('%I.%I', schemaname, matviewname) AS name FROM pg_catalog.pg_matviews \
+             WHERE NOT ispopulated AND pg_catalog.format('%I.%I', schemaname, matviewname) = ANY (ARRAY[{list}]::text[]) ORDER BY 1"
+        );
+        let refresh = format!(
+            "{NO_TRIGGERS}DO $roll$ DECLARE v record; done int; BEGIN \
+               LOOP done := 0; \
+                 FOR v IN {left} LOOP \
+                   BEGIN EXECUTE 'REFRESH MATERIALIZED VIEW ' || v.name; done := done + 1; EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; \
+                 END LOOP; \
+                 EXIT WHEN done = 0; \
+               END LOOP; \
+               FOR v IN {left} LOOP EXECUTE 'REFRESH MATERIALIZED VIEW ' || v.name; END LOOP; \
+             END $roll$"
+        );
+        self.1.run(&self.0, &ep, &refresh).await.map(|_| ())
     }
 
     /// A branch of the preview's own branch (pg-control's `parent`), with a role of its own: an
@@ -108,8 +178,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("{NO_TRIGGERS}{LOCKS_SQL}") })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{LOCKS_SQL}")).await?);
         Ok(rows.iter().filter_map(|r| Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string()))).take(200).collect())
     }
 
@@ -216,20 +285,24 @@ impl Brancher for Postgres {
     /// tables so the rows as they were leave the branch's files (`roll_previews::mask`). Run again
     /// it's harmless: masked values stay masked.
     async fn mask(&self, parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
-        let plan = roll_previews::mask::postgres(columns, salt).map_err(|e| anyhow::anyhow!(e))?;
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
-        let query = format!("/v1/endpoints/{}/query", seg(&ep));
-        // Each statement as the superuser ([`NO_TRIGGERS`]), but for `VACUUM`, which can't follow
-        // another statement in one query (the plan refuses a database that sets a role, so it too
-        // runs as the superuser). The plan keeps its own guard, and switches
-        // `session_replication_role` for its transaction (`SET LOCAL`, over this session's).
-        self.0.post(&query, json!({ "sql": format!("{NO_TRIGGERS}{}", plan.update) })).await?;
+        // The foreign keys a masked key's rule is carried along, read on the branch itself (the
+        // preview's code has never run in a branch that's masked: it's branched again instead), as
+        // the superuser ([`Su`]) with only the catalog's names in reach.
+        let keys = last_rows(&self.1.run(&self.0, &ep, &foreign_keys_sql()).await?);
+        let keys = keys.iter().map(|r| foreign_key(r[0].as_str().unwrap_or_default())).collect::<anyhow::Result<Vec<_>>>()?;
+        let plan = roll_previews::mask::postgres(columns, &keys, salt).map_err(|e| anyhow::anyhow!(e))?;
+        // Each statement as the superuser ([`Su`], [`NO_TRIGGERS`]), but for `VACUUM`, which can't
+        // follow another statement in one query (its session is pinned at connect). The plan keeps
+        // its own guard, and switches `session_replication_role` for its transaction (`SET LOCAL`,
+        // over this session's).
+        self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
         for v in &plan.after {
             let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
-            self.0.post(&query, json!({ "sql": sql })).await?;
+            self.1.run(&self.0, &ep, &sql).await?;
         }
         Ok(())
     }
@@ -249,7 +322,7 @@ impl Brancher for Postgres {
             from = branches.iter().find(|x| x["id"] == from["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch}'s masked base has no parent"))?;
         }
         let own = b["app_connection_uri"].is_string();
-        Ok(Some((pg_schema_lines(&self.0, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), own).await?)))
+        Ok(Some((pg_schema_lines(self, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(self, s(&b["endpoint"]["id"]), own).await?)))
     }
 
     /// Its tables (as its own role sees them), or one's first rows, read-only, logged in as its own
@@ -284,7 +357,7 @@ impl Brancher for Postgres {
     async fn branch_schema(&self, parent: &str, branch: &str) -> anyhow::Result<Option<Vec<String>>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
-        Ok(Some(pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), b["app_connection_uri"].is_string()).await?))
+        Ok(Some(pg_schema_lines(self, s(&b["endpoint"]["id"]), b["app_connection_uri"].is_string()).await?))
     }
 
     /// The parent's table columns (`main`, the branch previews start from), as the superuser
@@ -298,8 +371,7 @@ impl Brancher for Postgres {
         if main["endpoint"]["state"] != "running" {
             return Err(roll_previews::ports::Asleep.into());
         }
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": columns_sql(max) })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
     }
 
@@ -309,8 +381,7 @@ impl Brancher for Postgres {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{branch} has no endpoint"))?;
-        let v = self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": columns_sql(max) })).await?;
-        let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+        let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
     }
 
@@ -328,6 +399,10 @@ impl Brancher for Postgres {
     }
 }
 
+/// The populated materialized views outside the system's schemas, quoted.
+const POPULATED_SQL: &str = r"SELECT pg_catalog.format('%I.%I', schemaname, matviewname) FROM pg_catalog.pg_matviews
+ WHERE ispopulated AND schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname NOT LIKE 'pg\_%' ORDER BY 1";
+
 /// What a Postgres branch's `kept` says: it has a role of its own (pg-control's `app_role`).
 const APP_ROLE: &str = r#"{"app_role":true}"#;
 
@@ -336,6 +411,34 @@ const APP_ROLE: &str = r#"{"app_role":true}"#;
 fn columns_sql(max: usize) -> String {
     format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
 }
+
+/// [`FOREIGN_KEYS_SQL`] as the superuser ([`NO_TRIGGERS`]) for at most 10 s.
+fn foreign_keys_sql() -> String {
+    format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {FOREIGN_KEYS_SQL}")
+}
+
+/// One row of [`FOREIGN_KEYS_SQL`].
+fn foreign_key(row: &str) -> anyhow::Result<roll_previews::mask::ForeignKey> {
+    serde_json::from_str(row).map_err(|e| anyhow::anyhow!("a foreign key as the branch's catalog has it: {e}"))
+}
+
+/// Every foreign key of the database (as declared: a partition's copies of its table's left
+/// out), one JSON object each, as `roll_previews::mask::ForeignKey` reads it: masking carries a
+/// key's rule to the columns that reference it. `references` is the referenced table, then each
+/// table it's a partition or an inheritance child of, upward (a rule on one of those rewrites it).
+const FOREIGN_KEYS_SQL: &str = r"
+SELECT json_build_object(
+  'name', k.conname,
+  'table', json_build_array(s.nspname, c.relname),
+  'columns', ARRAY(SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY AS u (n, i) JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.n ORDER BY u.i),
+  'references', ARRAY(WITH RECURSIVE up (rel, depth) AS (SELECT k.confrelid, 0 UNION SELECT i.inhparent, up.depth + 1 FROM up JOIN pg_inherits i ON i.inhrelid = up.rel)
+                      SELECT json_build_array(us.nspname, uc.relname) FROM up JOIN pg_class uc ON uc.oid = up.rel JOIN pg_namespace us ON us.oid = uc.relnamespace ORDER BY up.depth, uc.oid),
+  'referenced', ARRAY(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY AS u (n, i) JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.n ORDER BY u.i),
+  'on_update', k.confupdtype,
+  'enforced', coalesce((to_jsonb(k) ->> 'conenforced')::boolean, true))::text
+FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace s ON s.oid = c.relnamespace
+WHERE k.contype = 'f' AND k.conparentid = 0
+ORDER BY s.nspname, c.relname, k.conname";
 
 /// One row of [`COLUMNS_SQL`].
 fn column(row: &str) -> Option<roll_previews::mask::Column> {
@@ -346,7 +449,8 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
         "null" => Takes::Null,
         _ => Takes::Nothing,
     };
-    Some(roll_previews::mask::Column { path: s(&c["path"])?, r#type: s(&c["type"]), not_null: c["not_null"] == true, unique: c["unique"] == true, takes })
+    let carries = c["carries"].as_array().into_iter().flatten().filter_map(s).collect();
+    Some(roll_previews::mask::Column { path: s(&c["path"])?, r#type: s(&c["type"]), not_null: c["not_null"] == true, unique: c["unique"] == true, takes, carries })
 }
 
 /// The user's tables' columns (a partitioned table's, not each partition's), one JSON object
@@ -355,19 +459,23 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
 /// named by a mask (`schema.table.column`), and a generated or `GENERATED ALWAYS` identity column
 /// can't be written, so they're left out. What holds a column is read across its table's
 /// partitions (by name):
-/// - `none` (nothing): a foreign key other rows point at, a CHECK, an exclusion constraint, a
-///   unique index's expression or predicate, a partition key, a domain with constraints;
+/// - `none` (nothing): a CHECK, an exclusion constraint, a unique index's expression or
+///   predicate, a partition key, a domain with constraints; and a key that a foreign key `ON
+///   UPDATE SET NULL` or `SET DEFAULT` points at, or one whose referencing column wouldn't take
+///   the rule it carries there (another type, or held by one of these);
 /// - `null` (only a null): a foreign key's own column, an array, a range, an enum, a composite;
 /// - `unique`: a unique index's column; `nnd`: one `NULLS NOT DISTINCT` (a null fails too).
+///
+/// `carries`: the columns a rule on it is carried to (`roll_previews::mask::ForeignKey`), or that
+/// a cascade rewrites with it: those of the foreign keys that point at it.
 const COLUMNS_SQL: &str = r"
 WITH tbl AS MATERIALIZED (
   SELECT c.oid, s.nspname, c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
    WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
      AND s.nspname NOT IN ('pg_catalog', 'information_schema') AND s.nspname NOT LIKE 'pg\_%'),
 tree AS (SELECT oid AS top, oid AS rel FROM tbl UNION SELECT tbl.oid, t.relid FROM tbl, pg_partition_tree(tbl.oid) t),
-held (rel, k, how) AS (
+own (rel, k, how) AS (
   SELECT conrelid, k, CASE contype WHEN 'f' THEN 'null' ELSE 'none' END FROM pg_constraint, unnest(conkey) k WHERE contype IN ('f', 'c', 'x')
-  UNION ALL SELECT confrelid, k, 'none' FROM pg_constraint, unnest(confkey) k WHERE contype = 'f'
   UNION ALL SELECT i.indrelid, k, CASE WHEN to_jsonb(i) ->> 'indnullsnotdistinct' = 'true' THEN 'nnd' ELSE 'unique' END
     FROM pg_index i, unnest(i.indkey::int2[]) k WHERE i.indisunique AND k > 0
   UNION ALL SELECT i.indrelid, a.attnum, 'none' FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum > 0
@@ -375,13 +483,24 @@ held (rel, k, how) AS (
   UNION ALL SELECT p.partrelid, k, 'none' FROM pg_partitioned_table p, unnest(p.partattrs::int2[]) k WHERE k > 0
   UNION ALL SELECT p.partrelid, a.attnum, 'none' FROM pg_partitioned_table p JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum > 0
     WHERE p.partexprs::text ~ (':varattno ' || a.attnum || ' ')),
+pairs AS (
+  SELECT k.conrelid, k.confrelid, k.confupdtype, u.fk, u.pk FROM pg_constraint k, unnest(k.conkey, k.confkey) AS u (fk, pk) WHERE k.contype = 'f' AND k.conparentid = 0),
+held (rel, k, how) AS (
+  SELECT * FROM own
+  UNION ALL SELECT p.confrelid, p.pk, 'none' FROM pairs p JOIN pg_attribute fa ON fa.attrelid = p.conrelid AND fa.attnum = p.fk JOIN pg_attribute pa ON pa.attrelid = p.confrelid AND pa.attnum = p.pk
+    WHERE p.confupdtype IN ('n', 'd') OR (fa.atttypid, fa.atttypmod) <> (pa.atttypid, pa.atttypmod)
+       OR EXISTS (SELECT 1 FROM own o WHERE o.rel = p.conrelid AND o.k = p.fk AND o.how = 'none')),
 hows AS (
   SELECT tree.top, ca.attname, array_agg(held.how) AS hows FROM tree JOIN held ON held.rel = tree.rel
     JOIN pg_attribute ca ON ca.attrelid = held.rel AND ca.attnum = held.k GROUP BY 1, 2)
 SELECT json_build_object('path', tbl.nspname || '.' || tbl.relname || '.' || a.attname, 'type', format_type(a.atttypid, a.atttypmod),
        'not_null', a.attnotnull OR 'nnd' = ANY (h.hows), 'unique', coalesce(h.hows && ARRAY['unique', 'nnd'], false),
        'takes', CASE WHEN 'none' = ANY (h.hows) OR t.typtype = 'd' AND (t.typnotnull OR EXISTS (SELECT 1 FROM pg_constraint d WHERE d.contypid = t.oid)) THEN 'nothing'
-                     WHEN 'null' = ANY (h.hows) OR t.typcategory = 'A' OR t.typtype <> 'b' THEN 'null' ELSE 'any' END)::text
+                     WHEN 'null' = ANY (h.hows) OR t.typcategory = 'A' OR t.typtype <> 'b' THEN 'null' ELSE 'any' END,
+       'carries', ARRAY(SELECT DISTINCT rs.nspname || '.' || rc.relname || '.' || ra.attname FROM tree tr
+                          JOIN pg_attribute ka ON ka.attrelid = tr.rel AND ka.attname = a.attname JOIN pairs p ON p.confrelid = tr.rel AND p.pk = ka.attnum
+                          JOIN pg_attribute ra ON ra.attrelid = p.conrelid AND ra.attnum = p.fk JOIN pg_class rc ON rc.oid = p.conrelid JOIN pg_namespace rs ON rs.oid = rc.relnamespace
+                         WHERE tr.top = tbl.oid AND p.confupdtype IN ('a', 'r', 'c') ORDER BY 1))::text
   FROM tbl JOIN pg_attribute a ON a.attrelid = tbl.oid JOIN pg_type t ON t.oid = a.atttypid
   LEFT JOIN hows h ON h.top = tbl.oid AND h.attname = a.attname
  WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity <> 'a'
@@ -1141,14 +1260,13 @@ fn branch_read_sql(sql: &str) -> String {
 /// One endpoint's schema lines (`SCHEMA_SQL`, which only deparses the catalog), with only the
 /// catalog's names in reach: logged in as its branch's own role when `own` (pg-control's
 /// `app_role`), else as the superuser ([`NO_TRIGGERS`]).
-async fn pg_schema_lines(api: &Api, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
+async fn pg_schema_lines(pg: &Postgres, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
     let ep = ep.ok_or_else(|| anyhow::anyhow!("a Postgres branch without an endpoint"))?;
-    let sql = match own {
-        true => format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"),
-        false => format!("{NO_TRIGGERS}{SCHEMA_SQL}"),
+    let v = match own {
+        true => pg.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}"), "app_role": true })).await?,
+        false => pg.1.run(&pg.0, &ep, &format!("{NO_TRIGGERS}{SCHEMA_SQL}")).await?,
     };
-    let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql, "app_role": own })).await?;
-    let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
+    let rows = last_rows(&v);
     Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
 }
 
@@ -2036,7 +2154,7 @@ mod tests {
             assert_eq!(rule(&format!("public.{held}")), None, "{held}");
         }
 
-        let plan = roll_previews::mask::postgres(&suggested, &roll_previews::mask::Salt::new("salt")).unwrap();
+        let plan = plan(&pg, &suggested, &roll_previews::mask::Salt::new("salt")).await;
         pg.batch_execute(&plan.update).await.unwrap_or_else(|e| panic!("masking with every suggestion fails: {e:?}\n{suggested:?}"));
         for after in &plan.after {
             pg.batch_execute(after).await.unwrap();
@@ -2122,13 +2240,20 @@ mod tests {
             }
             let branch = self.connect(name).await;
             let rules = rules.iter().map(|(column, rule)| (column.to_string(), rule.to_string())).collect();
-            let plan = roll_previews::mask::postgres(&rules, &roll_previews::mask::Salt::new(salt)).unwrap();
+            let plan = plan(&branch, &rules, &roll_previews::mask::Salt::new(salt)).await;
             branch.batch_execute(&plan.update).await.map_err(|e| e.as_db_error().map_or_else(|| e.to_string(), |db| db.message().to_string()))?;
             for after in &plan.after {
                 branch.batch_execute(after).await.unwrap();
             }
             Ok(branch)
         }
+    }
+
+    /// The masking plan for `rules` on the database `pg` is connected to, its foreign keys read
+    /// there as `Postgres::mask` reads a branch's.
+    async fn plan(pg: &tokio_postgres::Client, rules: &std::collections::BTreeMap<String, String>, salt: &roll_previews::mask::Salt) -> roll_previews::mask::Plan {
+        let keys: Vec<_> = rows(pg, &super::foreign_keys_sql()).await.iter().map(|r| super::foreign_key(&r[0]).unwrap()).collect();
+        roll_previews::mask::postgres(rules, &keys, salt).unwrap()
     }
 
     /// A query's rows, each column as text.
@@ -2140,6 +2265,127 @@ mod tests {
     /// A value with every digit, lowercase and uppercase letter replaced by its class.
     fn shape(value: &str) -> String {
         value.chars().map(|c| if c.is_ascii_digit() { '9' } else if c.is_ascii_lowercase() { 'a' } else if c.is_ascii_uppercase() { 'A' } else { c }).collect()
+    }
+
+    /// A masked key keeps its foreign keys (Neon's anonymized branches), on a real Postgres 18:
+    /// `users.email`'s rule is carried to every column that references it (an `orders` column
+    /// with a rule of its own, a partitioned table's, a key `ON UPDATE RESTRICT` and on down to the
+    /// columns that reference that one), a composite key's rules column by column, and a dense
+    /// key `ON UPDATE RESTRICT` (every 2-digit code taken, so each new value is another row's old
+    /// one). Every foreign key holds, each row joins the rows it joined before, the foreign keys
+    /// are as they were (deferrable or not), and the parent keeps its real values. A table the
+    /// rule is only carried to is still refused, named, where it calls a function no superuser
+    /// owns.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_carry_a_key_to_its_foreign_keys() {
+        let server = Postgres18::start_named(format!("rpv-fk-masks-{}", std::process::id())).await;
+        server
+            .parent(
+                "CREATE SCHEMA fk;
+                 CREATE TABLE fk.users (id int PRIMARY KEY, email text NOT NULL UNIQUE, name text);
+                 INSERT INTO fk.users SELECT i, 'person' || i || '@corp.example', 'Person ' || i FROM generate_series(1, 200) i;
+                 CREATE TABLE fk.orders (id int PRIMARY KEY, customer_email text REFERENCES fk.users (email), total int);
+                 INSERT INTO fk.orders SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE 'person' || (1 + i % 200) || '@corp.example' END, i FROM generate_series(1, 1000) i;
+                 CREATE TABLE fk.visits (id int, email text REFERENCES fk.users (email), at date NOT NULL) PARTITION BY RANGE (at);
+                 CREATE TABLE fk.visits_2024 PARTITION OF fk.visits FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+                 INSERT INTO fk.visits SELECT i, 'person' || (1 + i % 200) || '@corp.example', '2024-03-01' FROM generate_series(1, 300) i;
+                 CREATE TABLE fk.profiles (email text PRIMARY KEY REFERENCES fk.users (email) ON UPDATE RESTRICT, bio text);
+                 INSERT INTO fk.profiles SELECT email, 'bio' FROM fk.users WHERE id <= 150;
+                 CREATE TABLE fk.follows (id int PRIMARY KEY, follower text NOT NULL REFERENCES fk.profiles (email),
+                   followee text NOT NULL REFERENCES fk.profiles (email) DEFERRABLE INITIALLY IMMEDIATE);
+                 INSERT INTO fk.follows SELECT i, 'person' || i || '@corp.example', 'person' || (151 - i) || '@corp.example' FROM generate_series(1, 150) i;
+                 CREATE TABLE fk.accounts (n int NOT NULL UNIQUE, region char(2), code text, PRIMARY KEY (region, code));
+                 INSERT INTO fk.accounts SELECT i, lpad((i % 100)::text, 2, '0'), 'ACC-' || i FROM generate_series(0, 199) i;
+                 CREATE TABLE fk.invoices (id int PRIMARY KEY, region char(2), code text, FOREIGN KEY (region, code) REFERENCES fk.accounts);
+                 INSERT INTO fk.invoices SELECT i, lpad((i % 100)::text, 2, '0'), 'ACC-' || (i % 200) FROM generate_series(1, 600) i;
+                 CREATE TABLE fk.payments (id int PRIMARY KEY, region char(2), code text,
+                   FOREIGN KEY (region, code) REFERENCES fk.accounts DEFERRABLE INITIALLY DEFERRED);
+                 INSERT INTO fk.payments SELECT i, lpad((i % 100)::text, 2, '0'), 'ACC-' || (i % 200) FROM generate_series(1, 300) i;
+                 CREATE TABLE fk.badges (n int NOT NULL UNIQUE, code char(2) PRIMARY KEY);
+                 INSERT INTO fk.badges SELECT i, lpad(i::text, 2, '0') FROM generate_series(0, 99) i;
+                 CREATE TABLE fk.lockers (id int PRIMARY KEY, badge char(2) NOT NULL REFERENCES fk.badges ON UPDATE RESTRICT);
+                 INSERT INTO fk.lockers SELECT i, lpad((i % 100)::text, 2, '0') FROM generate_series(1, 300) i;",
+            )
+            .await;
+        let rules = [
+            ("fk.users.email", "email"),
+            ("fk.orders.customer_email", "redact"),
+            ("fk.profiles.email", "hash"),
+            ("fk.accounts.region", "format"),
+            ("fk.accounts.code", "name"),
+            ("fk.badges.code", "format"),
+        ];
+        // Each row with the row it joins, by id; the foreign keys and their triggers as declared.
+        const JOINS: [&str; 7] = [
+            "SELECT string_agg(o.id || ':' || u.id, ',' ORDER BY o.id) FROM fk.orders o JOIN fk.users u ON u.email = o.customer_email",
+            "SELECT string_agg(v.id || ':' || u.id, ',' ORDER BY v.id) FROM fk.visits v JOIN fk.users u ON u.email = v.email",
+            "SELECT string_agg(u.id::text, ',' ORDER BY u.id) FROM fk.profiles p JOIN fk.users u ON u.email = p.email",
+            "SELECT string_agg(f.id || ':' || a.id || '>' || b.id, ',' ORDER BY f.id) FROM fk.follows f JOIN fk.users a ON a.email = f.follower JOIN fk.users b ON b.email = f.followee",
+            "SELECT string_agg(i.id || ':' || a.n, ',' ORDER BY i.id) FROM fk.invoices i JOIN fk.accounts a USING (region, code)",
+            "SELECT string_agg(p.id || ':' || a.n, ',' ORDER BY p.id) FROM fk.payments p JOIN fk.accounts a USING (region, code)",
+            "SELECT string_agg(l.id || ':' || b.n, ',' ORDER BY l.id) FROM fk.lockers l JOIN fk.badges b ON b.code = l.badge",
+        ];
+        const DECLARED: &str = "SELECT k.conrelid::regclass::text, k.conname, pg_get_constraintdef(k.oid), k.condeferrable::text, k.condeferred::text, k.convalidated::text FROM pg_constraint k WHERE k.contype = 'f' ORDER BY 1, 2";
+        const TRIGGERS: &str = "SELECT tgrelid::regclass::text, tgname, tgdeferrable::text, tginitdeferred::text, tgenabled::text FROM pg_trigger WHERE tgisinternal ORDER BY 1, 2";
+        let parent = server.connect("parent").await;
+        let (mut joins, declared, triggers) = (Vec::new(), rows(&parent, DECLARED).await, rows(&parent, TRIGGERS).await);
+        for j in JOINS {
+            joins.push(rows(&parent, j).await);
+        }
+        drop(parent);
+
+        // `email` is carried over `orders`' own `redact`, into a partition, through a key `ON
+        // UPDATE RESTRICT` (over its own `hash`) and on to the columns that reference it: a
+        // person's email address reads the same in every table, and each table's row joins the
+        // rows it joined before.
+        let branch = server.branch("pv_fk", &rules, "rpv-fk-salt").await;
+        for (j, before) in JOINS.iter().zip(&joins) {
+            assert_eq!(&rows(&branch, j).await, before, "{j}");
+        }
+        assert_eq!(rows(&branch, DECLARED).await, declared, "the foreign keys are as they were");
+        assert_eq!(rows(&branch, TRIGGERS).await, triggers, "their triggers are as they were");
+        for (table, column) in [("users", "email"), ("orders", "customer_email"), ("visits", "email"), ("profiles", "email"), ("follows", "follower"), ("follows", "followee")] {
+            assert_eq!(rows(&branch, &format!("SELECT count(*) FROM fk.{table} WHERE {column} NOT LIKE 'user-%@example.invalid'")).await, [["0"]], "{table}.{column}");
+        }
+        assert_eq!(rows(&branch, "SELECT count(*) FROM fk.orders WHERE customer_email IS NULL").await, [["100"]]);
+        // The composite key column by column: `code`'s word-list rule is written one-to-one on
+        // both sides, `region`'s codes moved onto each other's.
+        let parent = server.connect("parent").await;
+        let was = rows(&parent, "SELECT id::text, region, code FROM fk.invoices ORDER BY id").await;
+        let is = rows(&branch, "SELECT id::text, region, code FROM fk.invoices ORDER BY id").await;
+        assert!(was.iter().zip(&is).all(|(w, i)| shape(&w[2]) == shape(&i[2])) && was.iter().zip(&is).filter(|(w, i)| w[2] != i[2]).count() > 590, "{:?}", &is[..3]);
+        assert!(was.iter().zip(&is).filter(|(w, i)| w[1] != i[1]).count() > 500, "{:?}", &is[..3]);
+        assert_eq!(rows(&branch, "SELECT count(DISTINCT region), count(*) FROM fk.accounts").await, [["100", "200"]]);
+        let lockers = rows(&branch, "SELECT count(*) FILTER (WHERE badge <> lpad((id % 100)::text, 2, '0')) FROM fk.lockers").await;
+        assert!(lockers[0][0].parse::<u32>().unwrap() > 250, "the dense codes moved: {lockers:?}");
+        // Every foreign key holds, checked by Postgres again from scratch.
+        branch
+            .batch_execute(
+                "DO $$ DECLARE k record; BEGIN FOR k IN SELECT conrelid::regclass AS rel, conname FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 LOOP
+                   EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I, ADD CONSTRAINT %I %s', k.rel, k.conname, k.conname,
+                     (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = k.rel AND conname = k.conname)); END LOOP; END $$",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("a foreign key no longer holds: {e:?}"));
+        // The parent keeps its real values.
+        assert_eq!(rows(&parent, "SELECT count(*) FROM fk.orders WHERE customer_email LIKE 'person%@corp.example'").await, [["900"]]);
+        assert_eq!(rows(&parent, "SELECT count(*) FROM fk.follows WHERE follower LIKE 'person%@corp.example'").await, [["150"]]);
+        assert_eq!(rows(&parent, "SELECT count(*) FROM fk.invoices WHERE code LIKE 'ACC-%'").await, [["600"]]);
+        drop(branch);
+
+        // A table the rule is only carried to is still held to the rule against owner code.
+        parent
+            .batch_execute(
+                "CREATE ROLE fk_owner; GRANT CREATE, USAGE ON SCHEMA fk TO fk_owner;
+                 SET ROLE fk_owner; CREATE FUNCTION fk.ok(text) RETURNS boolean LANGUAGE sql AS 'SELECT true'; RESET ROLE;
+                 ALTER TABLE fk.orders ADD CONSTRAINT checked CHECK (fk.ok(customer_email));",
+            )
+            .await
+            .unwrap();
+        drop(parent);
+        let refused = server.try_branch("pv_fk_owner", &[("fk.users.email", "email")], "rpv-fk-salt").await.expect_err("a carried table's CHECK calling owner code is refused");
+        assert!(refused.contains("constraint checked on table fk.orders calls fk.ok(text)"), "{refused}");
     }
 
     /// The rules that read like the data, on a real Postgres 18: the same value masks to the same
@@ -2374,7 +2620,7 @@ mod tests {
         .unwrap();
         drop(app);
         let ran = async |file: &str| rows(&su, &format!("SELECT ((pg_catalog.pg_stat_file('/tmp/{file}', true)).size IS NOT NULL)::text")).await == [["true"]];
-        let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await));
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await), super::Su::Route);
 
         let Some(roll_previews::Browse::Tables { tables }) = pg.browse("proj", "br_planted", None).await.unwrap() else { panic!("no table list") };
         assert!(tables.iter().any(|t| t.name == "s.v"), "{:?}", tables.iter().map(|t| &t.name).collect::<Vec<_>>());
@@ -2528,15 +2774,17 @@ mod tests {
 
     /// pg-control's routes a subset calls, in front of a [`Postgres18`] holding the database
     /// `parent` (the project's `main`, endpoint `ep-main`): making a branch makes the database
-    /// `pv_subset` from it with every table emptied (`schema_only`'s stand-in), endpoint `ep-sub`.
-    /// `/query` runs as `postgres` on the endpoint's database, as the admin token's SQL does.
+    /// `pv_subset` from it (again) with every table and materialized view emptied
+    /// (`schema_only`'s stand-in), endpoint `ep-sub`. Connection strings name no login, as on
+    /// roll's hosted fleet (`tenant_superuser` off). `/query` runs as `postgres` on the
+    /// endpoint's database, as roll's own SQL does.
     async fn fake_pg_control_for_subset(port: String) -> std::net::SocketAddr {
         use axum::Json;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
         use serde_json::{Value, json};
         let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let uri = { let port = port.clone(); move |db: &str| format!("postgres://postgres:pw@127.0.0.1:{port}/{db}?sslmode=disable") };
+        let uri = { let port = port.clone(); move |db: &str| format!("postgres://127.0.0.1:{port}/{db}?sslmode=disable") };
         let project = {
             let (made, uri) = (made.clone(), uri.clone());
             move || {
@@ -2545,7 +2793,7 @@ mod tests {
                     branches.push(json!({ "id": "br-sub", "name": "pv-subset", "parent_id": "br-main", "endpoint": { "id": "ep-sub", "state": "running" },
                         "connection_uri": uri("pv_subset"), "app_connection_uri": uri("pv_subset") }));
                 }
-                std::future::ready(Json(json!({ "branches": branches })))
+                std::future::ready(Json(json!({ "pg_version": 18, "tenant_superuser": false, "branches": branches })))
             }
         };
         let session = move |port: String, db: &'static str| async move {
@@ -2560,6 +2808,7 @@ mod tests {
                 let (made, port) = (made.clone(), port.clone());
                 async move {
                     let admin = session(port.clone(), "postgres").await;
+                    admin.batch_execute("DROP DATABASE IF EXISTS pv_subset WITH (FORCE)").await.unwrap();
                     // The setup's sessions may still be closing.
                     for _ in 0..50 {
                         if admin.batch_execute("CREATE DATABASE pv_subset TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
@@ -2572,7 +2821,8 @@ mod tests {
                         .batch_execute(
                             r"DO $$ DECLARE r record; BEGIN FOR r IN SELECT format('%I.%I', n.nspname, c.relname) AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                                 WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
-                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP; END $$",
+                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP;
+                              FOR r IN SELECT format('%I.%I', schemaname, matviewname) AS t FROM pg_matviews LOOP EXECUTE 'REFRESH MATERIALIZED VIEW ' || r.t || ' WITH NO DATA'; END LOOP; END $$",
                         )
                         .await
                         .unwrap();
@@ -2586,7 +2836,18 @@ mod tests {
             async move {
                 let client = session(port, if ep == "ep-main" { "parent" } else { "pv_subset" }).await;
                 match client.simple_query(body["sql"].as_str().unwrap_or_default()).await {
-                    Ok(_) => (StatusCode::OK, Json(json!({ "results": [] }))),
+                    Ok(messages) => {
+                        let mut results = vec![json!({ "rows": [] })];
+                        for m in messages {
+                            match m {
+                                tokio_postgres::SimpleQueryMessage::Row(r) => results.last_mut().unwrap()["rows"].as_array_mut().unwrap().push(json!((0..r.len()).map(|i| r.get(i)).collect::<Vec<_>>())),
+                                tokio_postgres::SimpleQueryMessage::CommandComplete(_) => results.push(json!({ "rows": [] })),
+                                _ => {}
+                            }
+                        }
+                        results.pop();
+                        (StatusCode::OK, Json(json!({ "results": results })))
+                    }
                     Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()) }))),
                 }
             }
@@ -2608,8 +2869,11 @@ mod tests {
     /// partitioned table; the `WHERE`'s orders are all there with all their items; sequences go
     /// on past the copied ids; masking applies to the subset; and the `WHERE` ran as a role that
     /// only reads: the app role's function it calls, which tries to make the role a superuser
-    /// (after `RESET ROLE` too), couldn't. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints
-    /// what the subset and a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
+    /// (after `RESET ROLE` too), couldn't. The connection strings name no login (roll's hosted
+    /// fleet, where the proxy refuses the superuser's), so both sides sign in as roles of the
+    /// subset's own, and those roles are gone after. A materialized view is refreshed once the
+    /// rows are masked. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints what the subset and
+    /// a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
     /// `cargo test -p rolld --bin rolld subset_on_real_postgres -- --ignored`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs Docker"]
@@ -2651,11 +2915,12 @@ mod tests {
                    BEGIN RESET ROLE; EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
                    RETURN id % 10 = 0; END $f$;
                  ALTER FUNCTION public.pick(bigint) OWNER TO app;
+                 CREATE MATERIALIZED VIEW customer_emails AS SELECT email FROM customers;
                  ANALYZE;"
             ))
             .await
             .unwrap();
-        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await));
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await), super::Su::Route);
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
             "percent": 10,
             "tables": { "public.orders": "where public.pick(id)", "public.notes": "none" },
@@ -2670,6 +2935,7 @@ mod tests {
         let masks: std::collections::BTreeMap<String, String> = [("public.customers.email", "email"), ("public.orders.note", "redact")].into_iter().map(|(c, r)| (c.to_string(), r.to_string())).collect();
         let masking = std::time::Instant::now();
         pg.mask("proj", "br-sub", None, &masks, &salt).await.unwrap();
+        pg.settle("proj", "br-sub").await.unwrap();
         let masked_in = masking.elapsed();
 
         let branch = server.connect("pv_subset").await;
@@ -2701,7 +2967,10 @@ mod tests {
         assert!(next > orders, "orders' identity starts again at {next}");
         // Masked as a full copy is.
         assert_eq!(rows(&branch, "SELECT count(*) FROM customers WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
-        // The `WHERE` ran as a role that only reads, and its role went.
+        // The view the parent has populated, refreshed from the masked rows.
+        assert_eq!(count(&branch, "customer_emails").await, kept_customers);
+        assert_eq!(rows(&branch, "SELECT count(*) FROM customer_emails WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
+        // The `WHERE` ran as a role that only reads, and the subset's roles went.
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, "SELECT rolsuper::text FROM pg_roles WHERE rolname = 'app'").await, [["false"]], "the WHERE's function ran as a superuser");
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
@@ -2722,7 +2991,7 @@ mod tests {
         let size = rows(&admin, "SELECT pg_size_pretty(pg_database_size('parent')), pg_size_pretty(pg_database_size('pv_subset')), pg_size_pretty(pg_database_size('pv_full'))").await;
         // The same masks on the full copy, as a branch's.
         let full = server.connect("pv_full").await;
-        let plan = roll_previews::mask::postgres(&masks, &salt).unwrap();
+        let plan = plan(&full, &masks, &salt).await;
         let masking = std::time::Instant::now();
         full.batch_execute(&plan.update).await.unwrap();
         for after in &plan.after {
@@ -2735,5 +3004,63 @@ mod tests {
             masking.elapsed(),
             size[0][0]
         );
+        drop((full, admin));
+    }
+
+    /// A [`Postgres18`] (container `rpv-subset-<test>-<pid>`) whose database `parent` holds what
+    /// `setup` makes, and previews' Postgres adapter in front of it ([`fake_pg_control_for_subset`]).
+    async fn subset_parent(test: &str, setup: &str) -> (Postgres18, super::Postgres) {
+        let server = Postgres18::start_named(format!("rpv-subset-{test}-{}", std::process::id())).await;
+        server.parent(setup).await;
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await), super::Su::Route);
+        (server, pg)
+    }
+
+    /// A `citext` key is followed by its own equality (case-insensitive, as the key is), never
+    /// pg_catalog's `=`, which compares it as text: posts that spell their author in capitals
+    /// keep the handles they name, so the foreign key holds. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_follows_a_citext_key_by_its_own_equality() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "citext",
+            "CREATE EXTENSION citext;
+             CREATE TABLE handles (handle citext PRIMARY KEY);
+             CREATE TABLE posts (id serial PRIMARY KEY, author citext NOT NULL REFERENCES handles);
+             INSERT INTO handles SELECT 'Person' || i FROM generate_series(1, 100) i;
+             INSERT INTO posts (author) SELECT 'PERSON' || (1 + i % 100) FROM generate_series(1, 1000) i;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "percent": 10, "tables": { "public.handles": "none" } })).unwrap();
+        pg.subset("proj", "pv-citext", &rules).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let posts = rows(&branch, "SELECT count(*), count(DISTINCT lower(author::text)) FROM posts").await;
+        assert_ne!(posts[0][0], "0", "a share of the posts");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM handles").await, [[posts[0][1].clone()]], "every handle a kept post names, and no other");
+        branch
+            .batch_execute("BEGIN; ALTER TABLE posts DROP CONSTRAINT posts_author_fkey; ALTER TABLE posts ADD CONSTRAINT posts_author_fkey FOREIGN KEY (author) REFERENCES handles; ROLLBACK")
+            .await
+            .unwrap_or_else(|e| panic!("posts' key to handles doesn't hold in the subset: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+    }
+
+    /// A rule that fails says its table and SQLSTATE, never Postgres's message, which names the
+    /// row's value (`invalid input syntax for type integer: "…"`); the roles the failed subset
+    /// made are gone. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_rule_error_names_no_value() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "error",
+            "CREATE TABLE customers (id serial PRIMARY KEY, email text NOT NULL);
+             INSERT INTO customers (email) SELECT 'person' || i || '@corp.example' FROM generate_series(1, 10) i;",
+        )
+        .await;
+        let bad: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.customers": "where email::int > 0" } })).unwrap();
+        let failed = format!("{:#}", pg.subset("proj", "pv-bad", &bad).await.expect_err("a rule casting emails to numbers fails"));
+        assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 22P02") && !failed.contains("corp.example"), "{failed}");
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
     }
 }

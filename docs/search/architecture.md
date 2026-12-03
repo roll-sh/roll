@@ -235,14 +235,18 @@ the catalog before every pass. A node that writes a cluster it hasn't been told 
 default; the window only ever decides how much history is kept, never what a commit point holds.
 A window that grows keeps more only from then on: the catalog's `history_from` and the store's
 oldest retained state (`Store::history_floor_ms`) bound `at`, so a moment the shorter window
-pruned (its state, its WAL, a deleted index's history) is refused rather than read as empty.
+pruned is refused rather than read as empty. The store's floor sees cluster states only; a shard's
+history (an older commit point's WAL, a deleted index's tombstoned history) is kept by every node
+pruning by the fleet's largest window (`Store::set_node_windows`, from `search_node_history`), so
+`history_from` holds for it too.
 
 **Resetting in place to a moment** (`Control::reset_at`, README "Backups and history") is a
 point-in-time branch and a reset from a copy, run as one operation on the cluster's owner under
 its lease: the cluster is locked out and unloaded; its undo copy is branched from it as it is
 (a catalog row, `expires_at` set); a point-in-time copy of it at `at` is branched under a name no
-cluster can have (`reset_<id>`: `_` isn't allowed in names; the reset is marked on the cluster's
-row first, so what a crash leaves is found and removed); `Store::begin_reset` reads
+cluster can have (`reset_<id>_<ms>`: `_` isn't allowed in names; the reset is marked on the
+cluster's row first, with that time, so what a crash leaves is found and removed, by the purge
+sweep under the cluster's lease and operation); `Store::begin_reset` reads
 that copy and records the reset (its own copies of the commit points, cut where the copy's WAL
 ranges were cut, at `at`, so nothing written later replays); the point-in-time copy is deleted;
 the cluster's next load carries the reset out through the manifests' compare-and-swap. Security
@@ -309,7 +313,8 @@ of them; a body past either budget gets Elasticsearch's indexing-pressure 429.
 One memory account per request: what a request holds is charged as it is built to the
 cluster's `request` breaker, and through it (a parent budget, `search_aggs::memory`) to the
 node's budget, `Node::request_memory`, which only the operator sets. It is one budget with what
-the loaded clusters hold resident: `--search-memory-mb` (else half of the host's memory) covers
+the loaded clusters hold resident: `--search-memory-mb` (else half of the host's memory, or of its cgroup's `memory.max` when
+lower) covers
 both, the reaper telling the budget what residents hold, so requests get what residents leave.
 The node shares that room fairly (a cluster over its share grows only while an eighth stays
 free) and refuses as Elasticsearch's `[parent]` breaker, in the cluster's own numbers; the

@@ -812,6 +812,28 @@ async fn ilm_rolls_an_index_over_on_its_own() {
     .expect("the first document rolls the index over");
 }
 
+/// A node still on a shorter history configuration keeps what another node's promises: every
+/// node keeps the largest window of the nodes recently seen, in its checks and in its store, from
+/// its next refresh on (every node refreshes, whatever singletons it holds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_keeps_the_longest_window_the_fleet_promises() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("windows");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let (tick, two_days) = (Duration::from_millis(200), Duration::from_secs(2 * 86_400));
+    // b first, on the defaults: what it saw at its start is only its own.
+    let b = node_with("b", &leases, &objects, &catalog, |c| c.purge_interval = Some(tick)).await;
+    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
+    assert_eq!((s, &c["history_window_s"]), (200, &json!(86_400)), "{c}");
+    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max, c.purge_interval) = (two_days, two_days, Some(tick))).await;
+    let seen = eventually(10, async || {
+        let w = (b.control.history_max_s(), b.control.data.history_window("win"));
+        (w == (172_800, 172_800_000), w)
+    })
+    .await;
+    assert!(seen.is_ok(), "b never kept a's window: {seen:?}");
+}
+
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
 /// out under its claim (the commit points are fenced writes): either front reads the copy's data.
 /// So does a reset to a moment, whose undo copy and point-in-time copy are made there too.
@@ -857,12 +879,14 @@ async fn a_branch_resets_on_its_owner() {
 /// whose cluster lives on another node than its leader is authorized on the leader's owner
 /// through the signed forward, reads its leader from object storage where it runs, and when its
 /// node drains the next owner continues from the follower's commit point, with every document
-/// its leader has and none twice.
+/// its leader has and none twice. Its poll is an hour away throughout: what moves it is the
+/// leader's owner telling it, through the signed internal call to another node and in process
+/// once the follower's cluster has moved to the leader's node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster() {
     let (a, b) = two_nodes("fleet-ccr", |c| {
-        c.follow.poll = Duration::from_millis(100);
-        c.follow.idle_poll = Duration::from_millis(100);
+        c.follow.poll = Duration::from_secs(3600);
+        c.follow.idle_poll = Duration::from_secs(3600);
     })
     .await;
     let http = reqwest::Client::new();
@@ -904,7 +928,7 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     let (lead_node, copy_node) = if owner_of("lead") == "a" { (&a, &b) } else { (&b, &a) };
     assert!(!copy_node.control.node.loaded().iter().any(|n| &**n == "lead"), "the follower reads objects: its leader isn't loaded on its node");
 
-    // The leader goes on; the follower's own task reads it.
+    // The leader goes on; its owner tells the follower's, on the other node.
     let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/3?refresh=true", a.rest), Some(("lead", &lead_pw)), Some(json!({"n": 3}))).await;
     assert_eq!(s, 201, "{v}");
     eventually(30, async || {
@@ -912,7 +936,7 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
         (n == Some(4), n)
     })
     .await
-    .expect("the follower catches up on its own");
+    .expect("the leader's owner told the follower's owner");
 
     // The follower's node drains: the leader's node takes the follower's cluster at its next
     // request and continues from its commit point.
@@ -928,6 +952,15 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
     let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
     assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
+    // Told where it runs now.
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/5?refresh=true", copy_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": 5}))).await;
+    assert_eq!(s, 201, "{v}");
+    eventually(30, async || {
+        let n = count(copy_node).await;
+        (n == Some(6), n)
+    })
+    .await
+    .expect("the notification follows the follower's cluster to its new owner");
 }
 
 /// A fleet node's front holds an HTTP/2 client to the node listener's limits

@@ -1208,16 +1208,25 @@ the earliest one, never a reset to nothing. What it decides:
   cluster (`Store::begin_reset`), as a restore does, so a follower of a reset index moves to the
   new history whole (#1475's rebase) and never serves operations of both; nothing needs following
   again. A cluster that has follower indices itself isn't reset to a moment (400: unfollow first):
-  its shards would come back without their follow cursors.
+  its shards would come back without their follow cursors. Nor is one to a moment when an index
+  followed a leader then (unfollowed since): checked on the point-in-time copy.
 - *IP allowlists*: the cluster's list decides the request (a reset isn't management: it moves
   data), and a reset `from` a copy also needs the copy's list to admit the caller (403, a refused
   read in the copy's log) and, when the copy's list differs from the cluster's, admin on the copy,
-  as giving a branch its own list does (#1539).
-- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, and the undo
-  copy's name). What a crash midway leaves (the point-in-time copy, stored as `reset_<id>`, which
-  no cluster can be named; an undo copy's storage made before its row) is removed by the
-  cluster's next reset, or by the purge sweep once the mark is an hour old. An undo copy is
-  removed when the reset failed, unless the reset may still apply (its record is in the store).
+  as giving a branch its own list does (#1539). rolld's own calls are roll's, which no list
+  filters: in process (`search_control::audit::InProcess`, carried across a forward as
+  `INTERNAL_CLIENT`), and for now the operator's token from a loopback peer, which is how roll
+  previews call (over HTTP: their restore points). The operator's token from anywhere else is
+  filtered like any caller.
+- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, in ms, and
+  the undo copy's name). What a crash midway leaves (the point-in-time copy, stored as
+  `reset_<id>_<ms>`, which no cluster can be named; an undo copy's storage made before its row) is
+  removed by the cluster's next reset, by its owner as the cluster loads (a cluster that stays
+  loaded never lets the sweep take its lease), or by the purge sweep once the mark is an hour old.
+  Each takes the cluster's operation (the sweep its lease too) as a reset does, reads the mark
+  again, removes only the copy that mark names (and #1559's `reset_<id>`) and clears the mark only
+  if it's still that one, so it never touches a reset that began since. An undo copy is removed when the reset failed, unless
+  the reset may still apply (its record is in the store).
 - *Alerts* keep running: health alerts read request metrics, which a reset doesn't change. Watches
   and monitors are configuration and stay.
 - *Billing*: the undo copy is a branch, billed as one: its `stored_bytes` in full, segments it
@@ -1235,7 +1244,20 @@ inside it; 0 keeps none. Its owner keeps its history by it (`ClusterSpec::histor
 `set_history_window`, capped at the maximum), and garbage collection reads every cluster's from the
 catalog before each pass. Lowering the node's maximum caps every cluster's window at once. A
 window that grows (a `PATCH`, or the node's default or maximum raised, noticed as a node starts)
-records `history_from`: moments before it less the old window were pruned and stay refused.
+records `history_from` (it only ever moves later): moments before it less the old window were
+pruned and stay refused. Each node records its own settings and says they're still its own every
+purge interval, whatever singletons it holds (`search_node_history`), and every node keeps by the
+largest of the nodes seen in the last half hour, in its checks and in what its store prunes, so in
+a rolling deploy that raises the window a node still on the old flags keeps what the new ones
+promise from its next refresh (the floor allows for that refresh, and a minute of clock skew, on a
+fleet); a node that left drops out. A node starting after an outage compares against the newest
+records, not a node long gone. On this code's first start against a catalog nothing was
+recorded, so every cluster's history starts then. A branch to a moment the store no longer has is
+refused the same way (400), never made empty.
+
+**Raising the window is its own deploy.** Nodes from before this (#1559's) neither record nor
+read the fleet's settings: raise `--search-history` or `--search-history-max` only once every node
+runs this code, or they go on pruning by the old window until they restart.
 
 The maximum is the node's default unless the operator raises it, because a window keeps more than
 the cluster's own objects: an older commit point's WAL ranges point into the node's WAL files,
@@ -1340,11 +1362,13 @@ through roll.
     `audit::InProcess`: secrets' link providers and syncs (`rolld::secrets::Api`); a forward
     carries the mark signed). roll previews' search calls carry it once they go in process
     (#1668), and roll apps' preview branches once apps sends them with `.in_process(…)`; until
-    then they come over loopback HTTP with the operator's token, as `operator` from a loopback
-    address. A call rolld makes in process for somebody (an inference endpoint keyed by a roll
-    secret, `POST …/inference/secrets`) goes through rolld's gate as them (a person as their
-    session is now, a token as its grant, across a fleet hop too) with their address: it's
-    theirs, with its token, and the cluster's IP allowlist decides it. The realm is `roll`. Every such entry also has `actor` beside `event`, which `?actor=` filters by.
+    then they come over loopback HTTP with the operator's token, which from a loopback peer
+    (no grant, no person) also counts as rolld's own call: `operator`, with no address, and no
+    list filters it. A call rolld makes in process for somebody (an inference endpoint keyed by
+    a roll secret, `POST …/inference/secrets`) goes through rolld's gate as them (a person as
+    their session is now, a token as its grant, across a fleet hop too) with their address:
+    it's theirs, with its token, and the cluster's IP allowlist decides it. The realm is
+    `roll`. Every such entry also has `actor` beside `event`, which `?actor=` filters by.
   - *From where:* `origin.address` (`audit_request_remote_address`) is the address rolld's gate
     decided (`roll_auth::ClientIp`: the peer, or a trusted proxy's header), carried signed to the
     cluster's owner on a fleet.
@@ -1797,20 +1821,26 @@ Then:
     at 4 GiB);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
-  - `search-dev`'s node budget from the cgroup's `memory.max`;
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
-- item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
 - the review's other gaps, in its order: app search without a designed mapping (8); a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
   logs and audit to the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
-  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
-  LOW-5 (a drop recorded in the index's metadata).
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
+  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
+  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
+  over loopback HTTP; the rule goes once previews call in process with
+  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
+  local, though the operator's token can rewrite the list anyway).
+
+In review (#1664): the node's memory is its cgroup's `memory.max`
+when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
+judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
+word joiners as `·` (item 11).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
@@ -2191,9 +2221,10 @@ deterministic (#396).
    tokens in and out and concurrency per key and per derived key's user; #358's keys still can't
    call `_inference`), `roll search chat`, `search_chat`, and the Playground's "Save as profile".
    Left: chat tokens in the cluster's usage totals (rag.md, "Metering"), the `openai` client in Docker, the
-   retrieval fixture, phase 3 (memory, query rewriting, OpenSearch's processor), and `roll search
-   chat` on a TTY: a visible break instead of the joiner, if a terminal deletes it (iTerm2
-   appears to: rag.md, "Left to the renderer").
+   retrieval fixture, and phase 3 (memory, query rewriting, OpenSearch's processor). `roll search
+   chat` on a TTY shows each word joiner between two non-space characters as `·`
+   (`https:·/·/evil.·com`), so a terminal that deletes U+2060 (iTerm2 appears to: rag.md, "Left
+   to the renderer") can't join a broken URL back into a link; piped, it prints the joiners.
 12. **The first query in a minute** (the guides landed in #604; sample data and a guided first
    query landed (#658): one click loads 1,000 generated products or 2,000 ECS log lines on the
    Overview of a cluster with no indices or from the Indices tab, then three queries run in place
@@ -2251,11 +2282,12 @@ deterministic (#396).
    search application's template and its experiment's variants scored the same way landed in
    #1163. Phase 1 of judgments is in review: lists kept as indices and evaluated by name
    (#1189), lists built from clicks with COEC (#1194), and OpenSearch's Search Relevance
-   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). Then: classify
-   the judgment-list routes by the list's index (`roll-judgments-<name>`) instead of the whole
-   cluster, so a grant limited to some indices can manage its lists; `_from_clicks` then needs read
-   on its body's `index` too, through `OtherIndex`. Left: the `roll_` rule types and
-   dynamic re-ranking.
+   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). The
+   judgment-list routes are classified by the list's index (`roll-judgments-<name>`, the
+   catalogue's `index_named`), not the whole cluster, so a grant limited to some indices manages
+   its lists; the list of lists answers those the grant reaches (`filters_index`), and
+   `_from_clicks` needs read on its body's `index` too, through `OtherIndex`. Left: the `roll_`
+   rule types and dynamic re-ranking.
 16. **Cold start at size**: the 19.8 ms cold start is a 50k-document index from local cache.
    Measured at 1M documents (docs/benchmarks/search.md, "Cold start at size"): a wake from the
    local cache answers its first query in 18-24 ms; a node with an empty disk, reading everything
@@ -2777,9 +2809,11 @@ deterministic (#396).
    (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
    follower keeps what it applied in segments of its own; garbage collection lets go of a
    follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
-   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
-   settings and alias sync, the leader's notification instead of polling, the retention view,
-   `forget_follower`).
+   as built" says what was settled and what waits. Slice 1b (#1607) adds `_ccr/resume_follow`,
+   `_ccr/stats`, the leader's mapping, aliases and parse-time settings reaching the follower, and
+   the leader's owner telling followers when it ships what they read (polling stays the
+   fallback); its "Slice 1b as built" defers `forget_follower` and the retention view to the
+   followers routes. Next: OpenSearch's flavor (slice 3).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the

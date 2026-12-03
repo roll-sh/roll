@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { expect, it } from "vitest";
@@ -47,9 +47,40 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
   expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
 });
 
+it("a solid red button's label is on the fill that reads (AA)", () => {
+  const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
+  expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
+});
+
+/** Scrollers that stay plain: a sticky first column (the fade would dim it) and code, whose lines run off on purpose. */
+const UNFADED = new Set(["secrets/grid.tsx", "code/diff.tsx", "code/markdown.tsx", "repo/code-lines.tsx"]);
+
+it("a strip or table that scrolls sideways fades where it runs off", () => {
+  const found = files.flatMap((f) =>
+    UNFADED.has(f.rel) ? [] : f.src.split("\n").flatMap((l, i) => (/<div\b[^>]*\boverflow-x-auto\b/.test(l) && !l.includes("scroll-fade-x") ? [`${f.rel}:${i + 1}`] : [])),
+  );
+  expect(found, "Add `scroll-fade-x` beside `overflow-x-auto` (globals.css). A bordered scroller keeps its border on a wrapper: `<div className=\"overflow-hidden rounded-lg border\"><div className=\"scroll-fade-x overflow-x-auto\">`.").toEqual([]);
+});
+
+// Dialogs every page can open, whose code only the opening needs: the shell holds a small host
+// that loads them on first open or when the page is idle (components/on-demand.ts).
+const ON_DEMAND = [{ module: "workspace/new-project", host: "workspace/new-project-open.tsx" }];
+
+it("a dialog every page can open loads when it opens, not with the page", () => {
+  // Each static import, resolved to a path under components/ (`@/components/x`, `./x`, `../x`).
+  const imports = (f: { rel: string; src: string }) =>
+    [...f.src.matchAll(/^import[^;]*?from "([^"]+)";/gm)].map(([, spec]) =>
+      spec.startsWith("@/components/") ? spec.slice("@/components/".length) : spec.startsWith(".") ? join(dirname(f.rel), spec) : spec,
+    );
+  const found = files.flatMap((f) =>
+    ON_DEMAND.filter(({ module, host }) => f.rel !== host && imports(f).includes(module)).map(({ module, host }) => `${f.rel} imports ${module} (open it through ${host})`),
+  );
+  expect(found, "Importing the dialog's module puts its code (a repository picker, roll code's names) in every page's first load.").toEqual([]);
 });
 
 // The first test to parse every component (about 2 s alone) passed 5 s when the whole suite ran.

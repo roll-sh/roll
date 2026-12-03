@@ -39,7 +39,10 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/{id}", get(approval))
         .route("/v1/access/approvals/{id}/approve", post(approve))
         .route("/v1/access/approvals/{id}/deny", post(deny))
+        .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
+        .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
         .route("/v1/access/audit", get(audit))
+        .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))
         .route("/v1/access/alerts", get(alerts))
         .route("/v1/access/feedback", post(feedback))
@@ -290,6 +293,17 @@ pub fn presets() -> Value {
             "id": "development", "name": "Dev environment only",
             "description": "Everything in development environments; revealing secrets asks. Production is out of reach.",
             "rules": [{ "product": "*", "resources": "project", "environments": ["development"], "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "ask" } }],
+        },
+        // `roll login`'s (its `--scope` default): a developer's role (docs/members.md, D3) on their
+        // own machine. It reveals without asking, so it's roll's CLI's only (`cli_only`; the
+        // consent refuses its rules for any other client, `oauth::consented`; #354).
+        {
+            "id": "developer", "name": "Developer's CLI", "cli_only": true,
+            "description": "What roll run needs: read everything; write and reveal in environments that aren't protected (never production). Protected environments, deleting and deploying ask.",
+            "rules": [
+                { "product": "*", "resources": "project", "actions": { "read": "allow", "write": "ask", "delete": "ask", "reveal": "ask", "deploy": "ask" } },
+                { "product": "*", "resources": "project", "unprotected": true, "actions": { "read": "allow", "write": "allow", "delete": "ask", "reveal": "allow" } },
+            ],
         },
         {
             "id": "previews", "name": "Previews only",
@@ -1151,7 +1165,9 @@ async fn approvals(State(a): S, ext: Extensions, Query(q): Query<ApprovalsQuery>
     let grants: Option<Vec<String>> = match (who.mine(), q.grant) {
         (None, g) => g.map(|g| vec![g]),
         (Some(user), g) => {
-            let mine = grants_of(&a, user).await?;
+            let mut mine = grants_of(&a, user).await?;
+            // Their own elevations' asks are filed under them (docs/members-v1-1.md).
+            mine.insert(crate::store::session_of(user));
             Some(match g {
                 Some(g) => mine.contains(&g).then_some(g).into_iter().collect(),
                 None => mine.into_iter().collect(),
@@ -1231,8 +1247,10 @@ async fn may_decide(a: &Arc<Access>, ext: &Extensions, id: &str) -> crate::Resul
         Who::User(u) => {
             let id2 = id.to_string();
             let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
-            // Their own tokens', and those roll's policy names them to approve.
-            if grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user) { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
+            // Their own tokens', those roll's policy names them to approve, and their own
+            // elevation (which someone else approves: decided, it says so).
+            let own_elevation = found.grant_id == crate::store::session_of(&u.user);
+            if own_elevation || grants_of(a, &u.user).await?.contains(&found.grant_id) || a.names_approver(&found, &u.user) { Ok(u.user) } else { Err(Error::NotFound(format!("no approval {id}"))) }
         }
     }
 }
@@ -1253,7 +1271,7 @@ async fn approval(State(a): S, ext: Extensions, Path(id): Path<String>, Query(q)
         Who::User(_) => false,
     };
     let not_mine = match who.mine() {
-        Some(user) => !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user),
+        Some(user) => found.grant_id != crate::store::session_of(user) && !grants_of(&a, user).await?.contains(&found.grant_id) && !a.names_approver(&found, user),
         None => false,
     };
     if hidden || not_mine {
@@ -1313,6 +1331,9 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     let Some(until) = until else { return Ok(None) };
     let id2 = id.to_string();
     let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
+    if found.method == crate::store::ELEVATE {
+        return Err(Error::BadRequest("an elevation lasts the time it asked for: approve it as it is".into()));
+    }
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }
@@ -1616,6 +1637,21 @@ async fn set_notify(State(a): S, ext: Extensions, Json(v): Json<Value>) -> crate
     Ok(Json(json!({ "chat": chat })))
 }
 
+#[derive(Deserialize)]
+struct DigestsQuery {
+    limit: Option<i64>,
+}
+
+/// `GET /v1/access/audit/digests?limit=`: the audit chain's head, the digest JWKS and the newest
+/// digests (docs/permissions.md, "Tamper evidence"): what `roll mcp audit verify` checks an export
+/// with. The whole log's, so not a person's who isn't an admin.
+async fn audit_digests(State(a): S, ext: Extensions, Query(q): Query<DigestsQuery>) -> crate::Result<Json<Value>> {
+    if let Who::User(_) = who(&a, &ext)? {
+        return Err(Error::NotFound("the audit log's digests are the whole log's, an admin's: there's none of a person's own".into()));
+    }
+    Ok(Json(blocking(a, move |a| a.store.audit_digests(q.limit.unwrap_or(100))).await?))
+}
+
 /// Where the audit log streams to (docs/permissions.md, "Audit sinks").
 async fn sinks(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     operator_only(&a, &ext, "see where the audit log goes")?;
@@ -1790,19 +1826,22 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
         // And what they did themselves, signed in.
         q.mine = Some(user.clone());
     }
-    let mut events = blocking(a.clone(), move |a| a.store.audit_log(&q)).await?;
+    let mut chained = blocking(a.clone(), move |a| a.store.audit_log_chained(&q)).await?;
     if let Some(user) = &me {
-        for e in events.iter_mut().filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
+        for e in chained.iter_mut().map(|r| &mut r.event).filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
             e.ip = None;
         }
     }
+    let events: Vec<crate::store::AuditEvent> = chained.iter().map(|r| r.event.clone()).collect();
     let names = people_named(&a, &events).await;
     if format.as_deref() == Some("csv") {
         let headers = [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"roll-audit.csv\"")];
         return Ok((headers, audit_csv(&events, &names)).into_response());
     }
-    let rows = events.iter().map(|e| {
-        let mut v = json!(e);
+    // An export's rows with their place in the chain (docs/permissions.md, "Tamper evidence"); a
+    // page's without it (an agent reading the log has no use for hashes).
+    let rows = chained.iter().map(|r| {
+        let (e, mut v) = (&r.event, if jsonl { r.to_json() } else { json!(r.event) });
         for (field, id) in [("actor_handle", actor_of(e)), ("resource_handle", e.resource.as_deref())] {
             if let Some(h) = id.and_then(|id| names.get(id)) {
                 v[field] = json!(h);
@@ -1942,6 +1981,8 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
     };
     let c = c.ok_or_else(|| Error::NotFound("no such client".into()))?;
     let mut out = json!(c);
+    // roll's own CLI: the consent screen offers it the `developer` preset, and nobody else.
+    out["first_party"] = json!(crate::store::first_party(&c));
     // The consent screen says so before a person fills it in.
     if !a.policy_now().allows_client(&c) {
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);
