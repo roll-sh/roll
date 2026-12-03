@@ -1639,7 +1639,7 @@ Checked against Elasticsearch 9.5.5 (captures in
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only
     the operator sets: `--search-memory-mb`, shared with what the loaded clusters hold resident
-    (else half of the host's memory). The node divides what residents leave fairly: a cluster
+    (else half of the host's memory, or of its cgroup's `memory.max` when lower). The node divides what residents leave fairly: a cluster
     holding more than its share (that room over the clusters holding request memory, at least
     two) may grow only while an eighth of it stays free, so one busy tenant never takes the last
     of it from the others. A refusal is Elasticsearch's `[parent]` breaker
@@ -2682,7 +2682,8 @@ the rest are skipped by the tests' own prerequisites.
     (each with `is_write_index: false`) and its parse-time settings (every `index.mapping.*`
     setting, `index.max_ngram_diff`, `index.max_shingle_diff`, as 9.5.5 does), at the look that
     sees them rather than with the next operation read. A resume asks the leader as a follow
-    does, so it needs the same remote privileges. `forget_follower`, the leader's retention leases
+    does, so it needs the same remote privileges, and is refused, as on 9.5.5, when the leader
+    changed one of those settings while the follower was paused. `forget_follower`, the leader's retention leases
     in `_stats` and auto-follow answer as not implemented.
   - `_ccr/stats` counts reads of the leader's WAL objects, not read requests to a primary:
     `outstanding_read_requests` is 1, the write buffer fields 0, and the leader's checkpoint is

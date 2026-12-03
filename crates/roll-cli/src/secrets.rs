@@ -1779,6 +1779,10 @@ pub enum SshCasCmd {
         /// The longest a host certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_host_days: Option<u32>,
+        /// An environment it links in, linked by whoever may reveal and write there (repeatable).
+        /// None: any, linked by whoever may reveal and write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
     },
     /// Print an SSH CA's public key, for servers' TrustedUserCAKeys.
     Key { id: String },
@@ -1823,6 +1827,10 @@ pub enum CasCmd {
         /// The longest a certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_days: Option<u32>,
+        /// An environment it links in, linked by whoever may write there (repeatable). None: any,
+        /// linked by whoever may write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
         /// An intermediate under your own root: prints its CSR (or writes it to --csr) for the root
         /// to sign; it signs nothing until `roll secrets cas chain` installs the certificate.
         #[arg(long)]
@@ -2128,15 +2136,33 @@ pub enum KeyCmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Wrap the deployment key with a Google Cloud KMS key, bound to `roll=secrets`, and print
-    /// the value of `ROLL_SECRET_KEY_GCP_KMS` (no gcloud needed). Google's credentials as rolld
-    /// takes them: `GOOGLE_APPLICATION_CREDENTIALS` (a service account's key file), else the
-    /// metadata server on GCE/GKE. The key is read from `--file`, else stdin (asked for without
-    /// echo on a terminal).
+    /// Wrap the deployment key with a Google Cloud KMS key (`--gcp`), an Azure Key Vault or
+    /// Managed HSM key (`--azure`), a Vault or OpenBao Transit key (`--vault`) or a PKCS#11 HSM's
+    /// key (`--pkcs11`), bound to `roll=secrets`, and print the value of `ROLL_SECRET_KEY_GCP_KMS`,
+    /// `ROLL_SECRET_KEY_AZURE_KV`, `ROLL_SECRET_KEY_VAULT_TRANSIT` or `ROLL_SECRET_KEY_PKCS11` (no
+    /// gcloud, az or vault CLI needed). Credentials as rolld takes them:
+    /// `GOOGLE_APPLICATION_CREDENTIALS` or the metadata server; `AZURE_TENANT_ID`,
+    /// `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (or `AZURE_CLIENT_CERTIFICATE_PATH`), or the
+    /// managed identity; `VAULT_TOKEN`, AppRole or Kubernetes auth; `ROLL_PKCS11_MODULE` and
+    /// `ROLL_PKCS11_PIN`. The key is read from `--file`, else stdin (asked for without echo on a
+    /// terminal).
+    #[command(group(clap::ArgGroup::new("kms").required(true).args(["gcp", "azure", "vault", "pkcs11"])))]
     Wrap {
         /// The key: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>.
         #[arg(long, value_name = "KEY_NAME")]
-        gcp: String,
+        gcp: Option<String>,
+        /// The key: https://<vault>.vault.azure.net/keys/<name>, or a Managed HSM's
+        /// https://<hsm>.managedhsm.azure.net/keys/<name>.
+        #[arg(long, value_name = "KEY_ID")]
+        azure: Option<String>,
+        /// The key's URL: <address>/v1/<mount>/keys/<name>, such as
+        /// https://vault.internal:8200/v1/transit/keys/roll-deployment.
+        #[arg(long, value_name = "KEY_URL")]
+        vault: Option<String>,
+        /// The key's RFC 7512 URI: pkcs11:token=<token label>;object=<key label> (an AES key, or
+        /// an RSA key pair).
+        #[arg(long, value_name = "URI")]
+        pkcs11: Option<String>,
         /// A file holding the deployment key (`<home>/secrets.key`).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
@@ -4131,8 +4157,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}  up to {} h", s(&a["id"]), s(&a["name"]), p.join(","), a["max_hours"]);
                 }
             }
-            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days } => {
-                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains });
+            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days, environments } => {
+                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains, "environments": environments });
                 if let Some(h) = max_hours {
                     body["max_hours"] = json!(h);
                 }
@@ -4198,8 +4224,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}{}  up to {} days", s(&a["id"]), s(&a["name"]), domains.join(","), if a["allow_ip"] == true { " +IPs" } else { "" }, a["max_days"]);
                 }
             }
-            CasCmd::Add { name, domains, allow_ip, max_days, intermediate, csr } => {
-                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "intermediate": intermediate });
+            CasCmd::Add { name, domains, allow_ip, max_days, environments, intermediate, csr } => {
+                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "environments": environments, "intermediate": intermediate });
                 if let Some(d) = max_days {
                     body["max_days"] = json!(d);
                 }
@@ -5903,6 +5929,27 @@ fn random_value(n: usize) -> anyhow::Result<String> {
 }
 
 /// Write `text` to a new file only its owner can read (never over an existing one).
+/// `--pkcs11`'s URI, where roll speaks PKCS#11 (not Windows on Arm: roll-secrets-wrap's Cargo.toml).
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn pkcs11_check(uri: &str) -> Result<(), String> {
+    roll_secrets_wrap::pkcs11::check_uri(uri)
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn pkcs11_check(_: &str) -> Result<(), String> {
+    Err("roll on Windows on Arm doesn't speak PKCS#11: wrap the key with roll on another machine".into())
+}
+
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn pkcs11_wrapper() -> anyhow::Result<Box<dyn roll_secrets_wrap::Wrapper>> {
+    Ok(Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env().map_err(anyhow::Error::msg)?))
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn pkcs11_wrapper() -> anyhow::Result<Box<dyn roll_secrets_wrap::Wrapper>> {
+    Err(anyhow::anyhow!(pkcs11_check("").unwrap_err()))
+}
+
 /// A key from `file`, else stdin (asked for without echo on a terminal).
 fn read_key(file: Option<&std::path::Path>, terminal: bool) -> anyhow::Result<zeroize::Zeroizing<String>> {
     let key = zeroize::Zeroizing::new(match file {
@@ -5930,14 +5977,34 @@ async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
     use std::io::IsTerminal as _;
     let terminal = std::io::stdin().is_terminal();
     match cmd {
-        KeyCmd::Wrap { gcp, file } => {
-            use roll_secrets_wrap::Wrapper as _;
-            roll_secrets_wrap::gcp::check_key_name(gcp.trim()).map_err(anyhow::Error::msg)?;
+        KeyCmd::Wrap { gcp, azure, vault, pkcs11, file } => {
+            use roll_secrets_wrap::{Kind, azure as az, gcp as g, vault as v};
+            let (kind, target) = match (gcp, azure, vault, pkcs11) {
+                (Some(t), ..) => (Kind::GcpKms, t),
+                (None, Some(t), ..) => (Kind::AzureKeyVault, t),
+                (None, None, Some(t), _) => (Kind::VaultTransit, t),
+                (None, None, None, Some(t)) => (Kind::Pkcs11, t),
+                (None, None, None, None) => bail!("--gcp <key name>, --azure <key id>, --vault <key URL> or --pkcs11 <URI>"),
+            };
+            let target = target.trim().to_string();
+            let (checked, section) = match kind {
+                Kind::GcpKms => (g::check_key_name(&target), "The deployment key from Google Cloud KMS"),
+                Kind::AzureKeyVault => (az::check_key_id(&target), "The deployment key from Azure Key Vault"),
+                Kind::VaultTransit => (v::check_key_url(&target), "The deployment key from Vault Transit"),
+                Kind::Pkcs11 => (pkcs11_check(&target), "The deployment key from a PKCS#11 HSM"),
+                Kind::AwsKms => bail!("AWS KMS keys are wrapped with aws kms encrypt (docs/secrets.md, \"The deployment key from AWS KMS\")"),
+            };
+            checked.map_err(anyhow::Error::msg)?;
             let key = read_key(file.as_deref(), terminal)?;
-            let wrapper = roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?;
-            let setting = wrapper.wrap(gcp.trim(), &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
+            let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match kind {
+                Kind::AzureKeyVault => Box::new(az::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?),
+                Kind::VaultTransit => Box::new(v::VaultTransit::from_env().map_err(anyhow::Error::msg)?),
+                Kind::Pkcs11 => pkcs11_wrapper()?,
+                _ => Box::new(g::GcpKms::from_env().map_err(anyhow::Error::msg)?),
+            };
+            let setting = wrapper.wrap(&target, &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
             println!("{setting}");
-            eprintln!("Set it as ROLL_SECRET_KEY_GCP_KMS (ROLL_SECRET_KEY_GCP_KMS_PREVIOUS for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"The deployment key from Google Cloud KMS\").");
+            eprintln!("Set it as {} ({} for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"{section}\").", kind.setting(), kind.previous_setting());
         }
         KeyCmd::Split { shares, threshold, file, out_dir } => {
             let key = read_key(file.as_deref(), terminal)?;

@@ -4,13 +4,14 @@ import { RefPicker } from "@/components/repo/ref-picker";
 import { Directory } from "@/components/repo/sections";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { repoHead } from "@/lib/code-meta";
-import { loadDirectory } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";
 
 /** A directory at any ref or changeset (`/tree/<rev>` is its root). */
 export const Route = createFileRoute("/$owner/$repo/tree/$rev/$")({
-  loader: async ({ context: { repo }, params: { rev, _splat: path = "" } }) =>
-    or404(await loadDirectory({ data: { repo: repo.full_name, rev, path } })),
+  loader: async ({ context: { repo }, params: { rev, _splat: path = "" } }) => {
+    const { loadDirectory } = await import("@/lib/code-server");
+    return or404(await loadDirectory({ data: { repo: repo.full_name, rev, path } }));
+  },
   head: ({ match, params: { repo, rev, _splat: path } }) => repoHead(match.context.repo, `${path || repo} at ${rev}`),
   component: TreePage,
   pendingComponent: () => <TableSkeleton />,

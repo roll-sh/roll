@@ -584,6 +584,8 @@ export interface PreviewSettings {
   /** `check` posts `roll/regressions`, failing while a change has routes slower than main's preview or errors main's doesn't have. */
   regressions?: "off" | "check" | "required";
   browser_checks?: "report" | "check" | "required";
+  /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
+  notes?: "off" | "check" | "required";
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
@@ -940,8 +942,8 @@ export type ErrorGroup = { service: string; fingerprint: string; kind: string; t
 /** A running service's use right now: cores of CPU, resident bytes (an instance's, on roll apps), and the MB it runs with. */
 /** Something that happened to a preview (`GET /v1/previews/events`). */
 export type PreviewEvent = { seq: number; at: number; kind: "created" | "ready" | "failed" | "visual_change" | "browser_checks_passed" | "browser_checks_failed" | "note" | "deleted"; project: string; preview: string; change: string | null; data: { head?: string } & Partial<PreviewNoteEventData> };
-/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters). */
-export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string };
+/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters; `mentions`: the handles it mentions of people who can open the project's previews). */
+export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string; mentions: string[] };
 export type ServiceMetrics = { service: string; cpu: number; memory_bytes: number; memory_mb: number };
 
 /** One of a preview's recent traces: its root span's name and service, when (ms), how long, how many spans, whether any failed. */

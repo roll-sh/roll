@@ -105,6 +105,7 @@ export function KubernetesClusters() {
       {adding && (
         <form
           className="rise mb-3 grid gap-2 rounded-xl border border-line-2 bg-panel p-3 sm:grid-cols-[11rem_1fr]"
+          onKeyDown={(e) => e.key === "Escape" && !busy && setAdding(false)}
           onSubmit={(e) => {
             e.preventDefault();
             if (ok && !busy) void add();
@@ -190,6 +191,7 @@ export function KubernetesClusters() {
                 {editing?.id === k.id && (
                   <form
                     className="rise flex w-full flex-wrap items-center gap-2 pt-1"
+                    onKeyDown={(e) => e.key === "Escape" && !busy && setEditing(null)}
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (namespacesOk(parseNamespaces(editing.namespaces)) && !busy) void save();

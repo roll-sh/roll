@@ -51,6 +51,11 @@ pub struct AppsArgs {
     /// BuildKit asks for, which `docker build` can't limit per build).
     #[arg(id = "apps_builds", long = "apps-builds", env = "ROLL_APPS_BUILDS", default_value_t = 2)]
     pub builds: usize,
+    /// The IPv4 range every Docker network of roll apps takes its subnet from (an environment's a
+    /// /24: 256 environments in a /16). Not Postgres' nor previews' range, nor one the host routes
+    /// (docs/apps/README.md, "Networks' addresses").
+    #[arg(id = "apps_networks", long = "apps-networks", env = "ROLL_APPS_NETWORKS", default_value = "10.252.0.0/16", value_parser = apps_control::runtime::subnets::parse)]
+    pub networks: apps_control::runtime::subnets::NetworkPool,
     /// The longest a build may take on this node, in minutes: a service's own `build.timeout_s`
     /// is held to it.
     #[arg(id = "apps_build_timeout", long = "apps-build-timeout", env = "ROLL_APPS_BUILD_TIMEOUT", default_value_t = 30)]
@@ -58,6 +63,21 @@ pub struct AppsArgs {
     /// Custom domains' certificates (docs/apps/README.md, "Networking").
     #[arg(id = "apps_tls", long = "apps-tls", env = "ROLL_APPS_TLS", value_enum, default_value_t = AppsTls::None)]
     pub tls: AppsTls,
+    /// Plain SSH to instances: people's own `ssh`, `scp`, `sftp` and `rsync -e ssh`, signed in
+    /// with an SSH key on their roll account (docs/apps/README.md, "Plain SSH, scp and rsync").
+    /// Off unless set (`0.0.0.0:2222`).
+    #[arg(id = "apps_ssh_listen", long = "apps-ssh-listen", env = "ROLL_APPS_SSH_LISTEN")]
+    pub ssh_listen: Option<SocketAddr>,
+    /// Where people reach it, `host[:port]`, when that isn't `ROLL_PUBLIC_HOST` and the
+    /// listener's own port (a load balancer in front).
+    #[arg(id = "apps_ssh_public", long = "apps-ssh-public", env = "ROLL_APPS_SSH_PUBLIC")]
+    pub ssh_public: Option<String>,
+    /// Load balancers in front of the SSH listener, as CIDRs or addresses, comma separated: their
+    /// connections must start with a PROXY protocol v2 header, whose client address every limit,
+    /// the sign-in throttle and the gate's network rules use. Without it a balancer must keep
+    /// clients' addresses (AWS NLB's client IP preservation), or every client is the balancer.
+    #[arg(id = "apps_ssh_proxy_from", long = "apps-ssh-proxy-from", env = "ROLL_APPS_SSH_PROXY_FROM", value_delimiter = ',')]
+    pub ssh_proxy_from: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -1026,6 +1046,8 @@ impl Resources for RollResources {
 pub struct AppsNode {
     pub apps: Arc<Apps>,
     listen: SocketAddr,
+    ssh_listen: Option<SocketAddr>,
+    ssh_proxy_from: Vec<ipnet::IpNet>,
     ports_host: std::net::IpAddr,
 }
 
@@ -1087,6 +1109,8 @@ pub async fn start(
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too).
+    cfg.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
     // Traces' address: `ROLL_APPS_OTLP_URL` (a fleet's public apps address), else the apps
     // listener on loopback, which the runtime makes reachable from instances. Never the API:
     // what an instance reaches through a relay is the node's, and the API's loopback is open.
@@ -1143,6 +1167,23 @@ pub async fn start(
         cfg.udp_ports = Some((lo, hi));
         cfg.tcp_host = args.public_host.clone();
     }
+    let mut ssh_proxy_from = Vec::new();
+    for entry in a.ssh_proxy_from.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        let net = entry.parse::<ipnet::IpNet>().or_else(|_| entry.parse::<std::net::IpAddr>().map(ipnet::IpNet::from)).map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PROXY_FROM: {entry:?} isn't an address or a CIDR"))?;
+        ssh_proxy_from.push(net);
+    }
+    if let Some(l) = a.ssh_listen {
+        if a.ssh_public.as_deref().is_some_and(|p| !p.trim().is_empty()) && ssh_proxy_from.is_empty() {
+            warn!("apps: ROLL_APPS_SSH_PUBLIC names a load balancer but ROLL_APPS_SSH_PROXY_FROM is unset: unless the balancer keeps clients' addresses, every SSH client counts as the balancer (one address's limits and sign-in throttle for everyone); send PROXY protocol v2 and set ROLL_APPS_SSH_PROXY_FROM");
+        }
+        cfg.ssh = Some(match a.ssh_public.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => match p.rsplit_once(':').filter(|(h, _)| !h.contains(':') || h.ends_with(']')) {
+                Some((h, port)) => (h.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PUBLIC: {p:?} is host or host:port"))?),
+                None => (p.trim_matches(['[', ']']).to_string(), l.port()),
+            },
+            None => (args.public_host.clone(), l.port()),
+        });
+    }
     let objects = match storage {
         // A local directory is this node's alone: logs stay with it.
         pg_storage::StorageConfig::Local(_) if !single => None,
@@ -1159,7 +1200,7 @@ pub async fn start(
         // Links to this host's loopback are served only on ports rolld's own listeners answer
         // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners)).with_networks(a.networks)),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
@@ -1210,7 +1251,7 @@ pub async fn start(
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
+    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
 }
 
 impl AppsNode {
@@ -1236,9 +1277,19 @@ impl AppsNode {
         let ports = self.serve_ports();
         tokio::spawn(self.apps.clone().serve_tcp_ports(self.listen.ip()));
         tokio::spawn(self.apps.clone().serve_udp_ports(self.listen.ip()));
+        let ssh = async {
+            match self.ssh_listen {
+                Some(addr) => {
+                    info!(listen = %addr, "apps: plain SSH to instances on {addr}");
+                    self.apps.clone().serve_ssh(crate::listen::bind(addr)?, self.ssh_proxy_from.clone()).await
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             r = main => Ok(r?),
             r = ports => r,
+            r = ssh => r,
         }
     }
 
@@ -1278,6 +1329,29 @@ impl AppsNode {
     pub async fn shutdown(&self) {
         self.apps.shutdown().await;
         self.apps.flush_meters(true).await;
+    }
+}
+
+/// People's SSH keys, for roll apps' SSH listener: roll-accounts' keys (a person who can't sign
+/// in has none) and its durable sign-in throttle.
+pub struct AccountsSsh(pub Arc<roll_accounts::Accounts>);
+
+#[async_trait]
+impl apps_control::integrations::SshKeys for AccountsSsh {
+    async fn person(&self, fingerprint: &str, used: bool) -> anyhow::Result<Option<String>> {
+        let (a, f) = (self.0.clone(), fingerprint.to_string());
+        Ok(tokio::task::spawn_blocking(move || a.ssh_key_person(&f, used)).await??)
+    }
+
+    async fn failed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_failed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
+    }
+
+    // Not known (the database didn't answer): refused.
+    async fn allowed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_allowed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
     }
 }
 
@@ -1325,8 +1399,14 @@ impl apps_control::integrations::Mailbox for AccountsMail {
         self.0.mail_available()
     }
 
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
-        self.0.mail_user(user, subject, text).await
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()> {
+        match unsubscribe {
+            Some(url) => {
+                let list = format!("<{url}>");
+                self.0.mail_user_with(user, subject, text, &[("List-Unsubscribe", &list), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")]).await
+            }
+            None => self.0.mail_user(user, subject, text).await,
+        }
     }
 
     async fn github_account(&self, github_id: u64) -> Option<String> {

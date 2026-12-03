@@ -15,6 +15,8 @@ pub mod access;
 pub mod acme;
 mod alerts;
 pub mod decoys;
+pub mod elevations;
+pub use elevations::{ElevationChange, Ended};
 pub mod dismissals;
 pub mod deleted;
 pub mod api;
@@ -383,6 +385,14 @@ pub enum KeySource {
     /// `ROLL_SECRET_KEY_GCP_KMS`: decrypted by Google Cloud KMS at startup.
     #[serde(rename = "gcp-kms")]
     GcpKms,
+    /// `ROLL_SECRET_KEY_AZURE_KV`: unwrapped by Azure Key Vault (or a Managed HSM) at startup.
+    #[serde(rename = "azure-kv")]
+    AzureKv,
+    /// `ROLL_SECRET_KEY_VAULT_TRANSIT`: decrypted by Vault's (or OpenBao's) Transit at startup.
+    #[serde(rename = "vault-transit")]
+    VaultTransit,
+    /// `ROLL_SECRET_KEY_PKCS11`: unwrapped by a PKCS#11 HSM at startup.
+    Pkcs11,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,

@@ -81,6 +81,12 @@ pub const RULES: &[Rule] = &[
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).
     Rule { route: "/v1/apps/hooks", access: Access::Product("roll apps' deploy hooks: the secret in the URL") },
+    // A mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
+    // Its token is signed for one person and project (HMAC, 90 days); a bad one says only that.
+    // A person's own email from a project they're a member of (roll apps is otherwise the
+    // operator's for now): their session's grant decides it, read on the project, as members.md says.
+    Rule { route: "/v1/apps/projects/{project}/notifications/me", access: Access::User("roll apps: a person's own notification settings in the projects they're a member of") },
+    Rule { route: "/v1/apps/unsubscribe", access: Access::Public("roll apps' one-click unsubscribe links: the signed token in the URL is the credential") },
     // Accounts: sign-in is public; the rest checks the session, an admin's, or the operator's
     // token (docs/accounts.md).
     Rule { route: "/v1/accounts", access: Access::Product("accounts: sign-in, then the session decides") },
@@ -301,6 +307,9 @@ fn listeners(a: &Args) -> Vec<SocketAddr> {
     l.extend([n.nosql_cql, n.nosql_cql_shard_aware, n.nosql_alternator, n.nosql_rest]);
     l.extend([n.nosql_alternator_https, n.nosql_cql_tls, n.nosql_cql_shard_aware_tls, n.nosql_metrics].into_iter().flatten());
     l.push(a.search.search_http);
+    // roll apps' SSH listener signs people in as the gate would: an open gate would make every
+    // key on an account the operator's shell.
+    l.extend(a.apps.ssh_listen);
     l
 }
 

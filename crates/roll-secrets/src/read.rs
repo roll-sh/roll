@@ -2275,6 +2275,10 @@ pub(crate) struct Resolver<'a> {
     members: Option<std::collections::BTreeSet<(String, String)>>,
     /// Dynamic credentials issued during this resolve, by (environment, kind, ref, credential).
     issued: BTreeMap<(String, String, String, String), std::result::Result<IssuedDynamic, String>>,
+    /// Each lease issued under an approval with an end (`Secrets::approval_for`, per check): that
+    /// approval, the environment, and whether the request's own approval said it (else its audit
+    /// row names it, `finish`).
+    capped: BTreeMap<String, (crate::access::Approval, String, bool)>,
     /// Refuse dynamic links instead of issuing (syncs: a short-lived credential would expire at
     /// the target; readers that ask for `dynamic=false`).
     pub no_dynamic: bool,
@@ -2315,7 +2319,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2439,15 +2443,33 @@ impl<'a> Resolver<'a> {
             }
             Some(l) if l.mode == Mode::Dynamic && self.no_dynamic => Err(format!("{} {} is dynamic: short-lived credentials aren't issued to a sync or a read with dynamic=false", l.kind, l.r#ref)),
             Some(l) if l.mode == Mode::Dynamic => {
+                // A link that asks more than writing the key (a CA's) issues only while whoever
+                // wrote it still reaches that, as they are now.
+                let needs = self.s.link_needs(&e.row.project_id, &e.env, l).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))?;
+                if !needs.is_empty() && !self.s.maker_reaches(&e.row.updated_by, &needs).map_err(|err| err.to_string())? {
+                    return Err(format!("{} {}: {} wrote this link and may no longer link it: someone who may links it again", l.kind, l.r#ref, e.row.updated_by));
+                }
                 let cred = self.s.links.credential(l).unwrap_or("default").to_string();
                 let group = (e.row.env_id.clone(), l.kind.clone(), l.r#ref.clone(), format!("{cred}:{}", json(&l.options)));
                 if !self.issued.contains_key(&group) {
                     let label = format!("roll secrets {} {} for {}", e.env, e.row.key, self.consumer);
                     let lease = names::new_id("lse", 16);
+                    // Issued under an approval that ends (an elevation's `until`, decided for this
+                    // key's own environment): no longer than it, down to the shortest a provider
+                    // issues; roll revokes it at `until` (`finish`).
+                    let cap = self.s.approval_for(self.caller, Action::Reveal, &Scope::at(&e.row.project_id, &e.env, &e.row.path)).map_err(|err| err.to_string())?;
+                    let ttl = match cap.as_ref().and_then(|a| a.until) {
+                        Some(u) => l.ttl_minutes().min(((u - code_sql::now_ms()).max(0) as u64).div_ceil(60_000)).max(crate::links::TTL_MIN),
+                        None => l.ttl_minutes(),
+                    };
+                    if let Some(a) = cap {
+                        let own = self.caller.approval.as_ref().is_some_and(|c| c.id == a.id);
+                        self.capped.insert(lease.clone(), (a, e.env.clone(), own));
+                    }
                     let r = self
                         .s
                         .provider_for(&l.kind, &l.r#ref)
-                        .and_then(|p| p.issue_lease(&l.r#ref, &cred, l, &label, l.ttl_minutes(), &lease))
+                        .and_then(|p| p.issue_lease(&l.r#ref, &cred, l, &label, ttl, &lease))
                         .map(|i| (i.parts, i.handle, l.clone(), (e.row.key.clone(), e.row.path.clone()), lease))
                         .map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref));
                     self.issued.insert(group.clone(), r);
@@ -2531,6 +2553,8 @@ impl<'a> Resolver<'a> {
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
         let by = self.caller.did().to_string();
+        // Under an approval that ends: the lease ends then too (the sweeper revokes it).
+        let cap = |id: &str| self.capped.get(id).and_then(|(a, ..)| a.until).unwrap_or(i64::MAX);
         let project = self.project.to_string();
         let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
         crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);
@@ -2538,7 +2562,7 @@ impl<'a> Resolver<'a> {
             for (env_id, handle, link, (key, path), id) in &issued {
                 c.execute(
                     "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?)",
-                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, now + link.ttl_minutes() as i64 * 60_000, by],
+                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, (now + link.ttl_minutes() as i64 * 60_000).min(cap(id)), by],
                 )?;
             }
             Ok::<_, Error>(())
@@ -2550,6 +2574,15 @@ impl<'a> Resolver<'a> {
                 }
             }
             return Err(e);
+        }
+        // A credential an elevation let this read issue, which the request's own approval didn't
+        // name (a reference into another environment): a row that names the elevation and its end.
+        for (_, _, _, (key, path), id) in &issued {
+            if let Some((a, env, false)) = self.capped.get(id) {
+                let named = self.caller.clone().with_approval(a.clone());
+                let until = a.until.map(crate::deleted::utc).unwrap_or_default();
+                self.s.audit_now(&project, &named, "lease.issue", Some(env), Some(path), std::slice::from_ref(key), &format!("issued {key}'s dynamic credential ({id}) under elevation {}, ending by {until}", a.id));
+            }
         }
         Ok(ids)
     }
