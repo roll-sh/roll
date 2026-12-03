@@ -397,6 +397,48 @@ resource "roll_mcp_upstream" "docs" {
   # project             = "prj_…"   # at home in a workspace project: its members reach it by role
 }
 
+# Which of its tools are offered, each by the definition hash a person reviewed
+# (`roll mcp upstream show docs` prints it), and how one is offered (docs/mcp.md, "As code").
+resource "roll_mcp_upstream_pins" "docs" {
+  upstream = roll_mcp_upstream.docs.id
+  tools = {
+    search = { hash = "9f2c…" }
+    lookup = { hash = "c07e…", acknowledge = "5d1a…" }   # its findings, read
+  }
+}
+
+resource "roll_mcp_tool_curation" "search" {
+  upstream    = roll_mcp_upstream.docs.id
+  name        = "search"
+  alias       = "find_docs"
+  constraints = jsonencode({ small = { limit = { max = 50 } } })
+  depends_on  = [roll_mcp_upstream_pins.docs]
+}
+
+resource "roll_mcp_upstream_hook" "docs" {
+  upstream    = roll_mcp_upstream.docs.id
+  url         = "https://hooks.example.com/roll"
+  secret_file = "${path.module}/.docs-hook-secret"   # 0600; never in the state
+}
+
+resource "roll_mcp_upstream_recording" "docs" {
+  upstream       = roll_mcp_upstream.docs.id
+  retention_days = 30
+}
+
+# A stdio server roll runs on roll apps in a project.
+resource "roll_mcp_upstream" "files" {
+  name                  = "files"
+  project               = "prj_…"
+  credential_wo         = var.files_token
+  credential_wo_version = 1
+  stdio = {
+    package = "npm:@acme/files-mcp@1.2.0"
+    env     = "FILES_TOKEN"
+    hosts   = ["api.acme.dev"]
+  }
+}
+
 # roll search (docs/search/README.md, "Terraform"): a cluster, a key for a client, a snapshot
 # repository. The operator's token, an admin's, or a person's own (their clusters, within their caps).
 resource "roll_search_cluster" "shop" {
@@ -506,7 +548,7 @@ provider "elasticstack" {
   takes them. Removing or changing a guardrail, or setting `exempt_admins`, takes the operator's
   own token (`ROLL_ADMIN_TOKEN`), not an admin's.
 - `roll_mcp_upstream` registers an MCP server behind roll's gateway. roll changes only its
-  limits in place (`calls_per_minute`, `per_caller_per_minute`); a new `name`, `url`, `auth`,
+  limits (`calls_per_minute`, `per_caller_per_minute`) and what a stdio server runs in place; a new `name`, `url`, `auth`,
   `project`, header or `credential_wo_version` registers it again, and the old one's pinned tools
   go with it. `project` (optional, `prj_…`) registers it at home in a workspace project
   (docs/mcp.md, "In a project"): the project's members reach it as their roles there allow, and a
@@ -517,11 +559,31 @@ provider "elasticstack" {
   the plan or the state, and the operator's token alone may set one. `url` is in the state though
   roll answers only its origin: a hosted server's URL with a key in its path makes the state as
   private as that key. Import it by its id (`mcpu_…`): the URL in the file is taken as roll's
-  when it's at the origin roll shows. Not in Terraform yet: reviewing and pinning its tools,
-  each tool's curation (another name, a description, hidden, a stricter action), and an `oauth`
-  upstream's client registered by hand (`auth = "oauth"` has roll find the authorization server
-  and register itself). An upstream offers nothing until a person has reviewed it, in the
-  dashboard or with `roll mcp upstream review`.
+  when it's at the origin roll shows. `stdio` instead of `url` registers a stdio server roll runs
+  on roll apps in `project` (docs/mcp.md, "stdio servers"): what runs (an image pinned by digest,
+  or a package at an exact version), its `args` and `hosts` change in place (roll deploys it
+  again); its `env`, the variable `credential_wo` goes in, registers it again. Not in Terraform
+  yet: an `oauth` upstream's client registered by hand (`auth = "oauth"` has roll find the
+  authorization server and register itself), and its enterprise sign-in (`roll mcp upstream ema`).
+- `roll_mcp_upstream_pins` is an upstream's review as code (docs/mcp.md, "As code"): its tools,
+  prompts and resources pinned by the definition hash a person reviewed (`roll mcp upstream show`
+  prints it), exactly those (a kind left out keeps what's offered). roll pins a hash only while
+  the upstream still lists that definition, and a tool with findings only with `acknowledge` set
+  to the findings digest read. When the upstream changes a definition, roll holds the tool: after
+  a refresh it's out of `tools` and `unpinned` has the hash it lists now, so the plan pins it
+  again and applying the reviewed hash is refused until a person reads the new one and puts it in
+  the configuration. Destroying it pins nothing. Import it by the upstream's id.
+- `roll_mcp_tool_curation` is how one pinned tool is offered (`kind = "prompt"` or `"resource"`:
+  its alias and hidden alone): `alias`, `description`, `hidden`, a stricter `action`,
+  `resource_arg` and argument `constraints` (JSON). A field left out is none, and destroying it
+  clears them all. It needs the tool pinned: `depends_on` its pins. Import it as
+  `<upstream>/<tool>` (or `<upstream>/prompt/<name>`).
+- `roll_mcp_upstream_hook` and `roll_mcp_upstream_recording` set an upstream's hook and record its
+  calls; both take the operator's token (or a project admin's session). roll makes the hook's
+  signing secret and answers it once: it's written to `secret_file` (0600), or dropped with a
+  warning, and never in the plan or the state. roll answers the hook's origin alone, so a new
+  path at the same origin is no change, and another origin sets it again with a new secret.
+  Import either by the upstream's id.
 
 - A search cluster's `name` replaces it; everything else changes in place (`PATCH`), `flavor`
   too: roll switches the cluster between Elasticsearch and OpenSearch keeping its id and its data

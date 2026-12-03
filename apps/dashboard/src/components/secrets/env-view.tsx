@@ -1,4 +1,4 @@
-import { Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
+import { ArrowLeft, Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
@@ -7,7 +7,7 @@ import { generateValue } from "@/lib/secrets-generate";
 import { childPath, folderName } from "@/lib/secrets-grid";
 import { rollRef } from "@/lib/secrets-ref";
 import { misfit } from "@/lib/secrets-required";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "../agents/ui/menu";
 import { Segmented } from "../agents/ui/toggle-group";
 import { FolderCrumbs } from "./folders";
 import { FolderPolicyChip } from "./folder-policy";
@@ -29,8 +29,13 @@ import { ApprovalOffer, RequestsPanel, type Pending } from "./requests";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ago, button, Chip, CommentMark, dangerButton, ErrorNote, errorText, ExpiryMark, field, ghost, iconButton, label, LinkChip, PersonalMark, primary, RefMark, Reveal, saveText, TotpCode, sized, SourceMark, Teach, textareaField, until, useLoad, Warnings } from "./ui";
 
-/** One environment: its folder's secrets (inline edit, reveal, add, delete, overrides), requests and history. */
-export function EnvView({ env }: { env: Environment }) {
+/**
+ * One environment: its folder's secrets (inline edit, reveal, add, delete, overrides), requests and history.
+ * `compact` is the canvas's panel: the environment is already named by the panel's tabs, so the
+ * page's heading and its two bars become one (filter, paste, link, new), with the rest under More
+ * and the folders' line shown only where there are folders.
+ */
+export function EnvView({ env, compact = false }: { env: Environment; compact?: boolean }) {
   const { api, search, go, project, reloadEnvs, standard } = useSecrets();
   const path = search.path || "/";
   const tab = search.tab === "requests" ? "requests" : search.tab === "activity" ? "activity" : "secrets";
@@ -45,6 +50,8 @@ export function EnvView({ env }: { env: Environment }) {
   /** The imports panel, open with one import picked out (an imported key's source was clicked). */
   const [importsOpen, setImportsOpen] = useState<{ highlight: Import | null } | null>(null);
   const [query, setQuery] = useState("");
+  /** The compact bar's folders line, asked for from More (it shows by itself once there are folders). */
+  const [foldersOpen, setFoldersOpen] = useState(false);
   // `?add=secret` / `?add=paste`: an empty project's buttons open the form or the paste dialog here.
   const [adding, setAdding] = useState(search.add === "secret");
   const [importing, setImporting] = useState(search.add === "paste");
@@ -159,9 +166,145 @@ export function EnvView({ env }: { env: Environment }) {
     }
   };
 
+  const exports = (
+    <>
+      {(["dotenv", "json", "shell", "yaml", "docker", "kubernetes"] as const).map((f) => (
+        <MenuItem key={f} onClick={() => exportAs(f)}>
+          {{ dotenv: ".env", json: "json", shell: "shell", yaml: "yaml", docker: "Docker env file", kubernetes: "Kubernetes Secret" }[f]} <span className="ml-auto text-[10.5px] text-subtle">audited</span>
+        </MenuItem>
+      ))}
+      <MenuItem onClick={() => setPulling(true)}>External Secrets Operator…</MenuItem>
+    </>
+  );
+  const folderBits = (
+    <>
+      <FolderCrumbs path={path} onPath={(np) => go({ env: env.slug, path: np === "/" ? undefined : np })} />
+      <FolderPolicyChip env={env} path={path} />
+      {childFolders.map((f) => (
+        <button key={f.path} onClick={() => go({ env: env.slug, path: f.path })} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg" title={`${f.secrets} secrets, ${f.folders} folders`}>
+          <Folder className="size-3.5" /> {f.name || folderName(f.path)}
+          <span className="font-mono text-[10px] text-subtle">{f.secrets}</span>
+        </button>
+      ))}
+      <button
+        onClick={() => setImportsOpen((o) => (o ? null : { highlight: null }))}
+        aria-expanded={!!importsOpen}
+        className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors hover:bg-fg/[0.05] hover:text-fg ${importsOpen ? "bg-fg/[0.05] text-fg" : "text-muted"}`}
+        title="Folders whose keys show up here"
+      >
+        <ImportIcon className="size-3.5" /> Imports
+        {!!imports.data?.length && <span className="font-mono text-[10px] text-subtle">{imports.data.length}</span>}
+      </button>
+    </>
+  );
+  const newFolder = <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />;
+  const unreadChip = insights.data && (unreadCount > 0 || unread) && (
+    <Chip on={unread} onClick={() => setUnread((u) => !u)} title="Keys nobody revealed, exported, resolved or synced in 90 days: candidates to clean up">
+      Not read in 90 days <span className="font-mono text-[10px] text-subtle">{unreadCount}</span>
+    </Chip>
+  );
+  const filterBox = (cls: string) => (
+    <label className={`flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2 text-subtle focus-within:border-accent/60 ${cls}`}>
+      <Search className="size-3.5" />
+      <input ref={filter} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter" aria-label="Filter secrets" className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-fg outline-none placeholder:font-sans placeholder:text-subtle" />
+      <kbd className="font-mono text-[10px]">/</kbd>
+    </label>
+  );
+  const askValue = () => setAsking({ env: env.slug, path, needsApproval: env.protected });
+  const about =
+    env.kind === "ephemeral" ? (
+      <span>
+        Preview of <b className="font-medium text-soft">{env.base}</b>: keys it doesn't set come from there
+        {env.expires_at ? ` · expires ${until(env.expires_at)}` : ""}
+      </span>
+    ) : env.protected ? (
+      <span className="flex items-center gap-1">
+        <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals > 1 ? "approvals" : "approval"})
+      </span>
+    ) : null;
+  // The folders' line, in the compact bar: only where there's something on it.
+  const folderLine = foldersOpen || path !== "/" || childFolders.length > 0 || !!imports.data?.length || !!importsOpen || unreadCount > 0 || unread;
+
   return (
     <div className="flex min-h-full">
       <div className="min-w-0 flex-1">
+        {compact ? (
+          <div className="sticky top-0 z-10 border-b border-line bg-sheet">
+            <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
+              {tab === "secrets" ? (
+                filterBox("min-w-40 flex-1 bg-canvas")
+              ) : (
+                <button className={`${ghost} mr-auto -ml-1 font-medium text-fg`} onClick={() => go({ env: env.slug, path: p }, true)} title="Back to the secrets">
+                  <ArrowLeft className="size-3.5 text-muted" /> {tab === "requests" ? "Change requests" : "Activity"}
+                </button>
+              )}
+              {tab === "secrets" && !!open.data?.length && (
+                <button className={button} onClick={() => go({ env: env.slug, path: p, tab: "requests" }, true)} title="Change requests waiting here">
+                  <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent/15 px-1 font-mono text-[10px] text-accent">{open.data.length}</span> to review
+                </button>
+              )}
+              <button className={button} onClick={() => setImporting(true)}>
+                <Upload className="size-3.5" /> Paste .env
+              </button>
+              <button className={button} onClick={() => setLinking(true)}>
+                <Link2 className="size-3.5" /> Link a resource
+              </button>
+              <Menu>
+                <MenuTrigger className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-muted inset-shadow-highlight transition-colors duration-150 hover:border-line-3 hover:text-fg" aria-label="More for this environment">
+                  <MoreHorizontal className="size-3.5" />
+                </MenuTrigger>
+                <MenuPopup align="end" className="w-56">
+                  <MenuItem onClick={() => setDrawer({ kind: "changes" })}>
+                    <History className="size-3.5" /> History <MenuShortcut>h</MenuShortcut>
+                  </MenuItem>
+                  <MenuItem onClick={() => go({ env: env.slug, path: p, tab: "activity" }, true)}>
+                    <Clock className="size-3.5" /> Activity
+                  </MenuItem>
+                  <MenuItem onClick={() => go({ env: env.slug, path: p, tab: "requests" }, true)}>
+                    <Send className="size-3.5" /> Change requests
+                    {!!open.data?.length && <span className="ml-auto font-mono text-[10.5px] text-accent">{open.data.length}</span>}
+                  </MenuItem>
+                  <MenuSeparator />
+                  <MenuSub>
+                    <MenuSubTrigger>
+                      <Download className="size-3.5" /> Export
+                    </MenuSubTrigger>
+                    <MenuSubPopup className="w-56">{exports}</MenuSubPopup>
+                  </MenuSub>
+                  <MenuItem onClick={() => setFoldersOpen((o) => !o)}>
+                    <Folder className="size-3.5" /> Folders and imports
+                  </MenuItem>
+                  <MenuItem onClick={askValue}>
+                    <Inbox className="size-3.5" /> Request a value…
+                  </MenuItem>
+                  <MenuItem onClick={() => setDecoying(true)}>
+                    <ShieldAlert className="size-3.5" /> Add a decoy…
+                  </MenuItem>
+                </MenuPopup>
+              </Menu>
+              <button
+                className={primary}
+                onClick={() => {
+                  if (tab !== "secrets") go({ env: env.slug, path: p }, true);
+                  setAdding(true);
+                }}
+                title="Add a secret (n)"
+              >
+                <Plus className="size-3.5" /> New secret
+              </button>
+            </div>
+            {tab === "secrets" && folderLine && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-1.5">
+                {folderBits}
+                {newFolder}
+                <span className="ml-auto" />
+                {unreadChip}
+              </div>
+            )}
+            {about && <p className="flex flex-wrap items-center gap-x-2 border-t border-line px-3 py-1.5 text-[11.5px] text-muted">{about}</p>}
+          </div>
+        ) : (
+          <>
         <header className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 pt-4 pb-3">
           <div className="min-w-0">
             <h1 className="flex items-center gap-2 text-[17px] font-semibold tracking-[-0.03em]">
@@ -169,16 +312,7 @@ export function EnvView({ env }: { env: Environment }) {
               <span className="font-mono text-[11.5px] font-normal tracking-normal text-subtle">{env.slug}</span>
             </h1>
             <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11.5px] text-muted">
-              {env.kind === "ephemeral" ? (
-                <span>
-                  Preview of <b className="font-medium text-soft">{env.base}</b>: keys it doesn't set come from there
-                  {env.expires_at ? ` · expires ${until(env.expires_at)}` : ""}
-                </span>
-              ) : env.protected ? (
-                <span className="flex items-center gap-1">
-                  <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals > 1 ? "approvals" : "approval"})
-                </span>
-              ) : null}
+              {about}
             </p>
           </div>
           <span className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -196,12 +330,7 @@ export function EnvView({ env }: { env: Environment }) {
                 <Download className="size-3.5" /> Export
               </MenuTrigger>
               <MenuPopup align="end" className="w-56">
-                {(["dotenv", "json", "shell", "yaml", "docker", "kubernetes"] as const).map((f) => (
-                  <MenuItem key={f} onClick={() => exportAs(f)}>
-                    {{ dotenv: ".env", json: "json", shell: "shell", yaml: "yaml", docker: "Docker env file", kubernetes: "Kubernetes Secret" }[f]} <span className="ml-auto text-[10.5px] text-subtle">audited</span>
-                  </MenuItem>
-                ))}
-                <MenuItem onClick={() => setPulling(true)}>External Secrets Operator…</MenuItem>
+                {exports}
               </MenuPopup>
             </Menu>
             <button className={button} onClick={() => setDrawer({ kind: "changes" })} title="History (h)">
@@ -241,45 +370,19 @@ export function EnvView({ env }: { env: Environment }) {
           />
           {tab === "secrets" && (
             <>
-              <FolderCrumbs path={path} onPath={(np) => go({ env: env.slug, path: np === "/" ? undefined : np })} />
-              <FolderPolicyChip env={env} path={path} />
-              {childFolders.map((f) => (
-                <button key={f.path} onClick={() => go({ env: env.slug, path: f.path })} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg" title={`${f.secrets} secrets, ${f.folders} folders`}>
-                  <Folder className="size-3.5" /> {f.name || folderName(f.path)}
-                  <span className="font-mono text-[10px] text-subtle">{f.secrets}</span>
-                </button>
-              ))}
-              <button
-                onClick={() => setImportsOpen((o) => (o ? null : { highlight: null }))}
-                aria-expanded={!!importsOpen}
-                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors hover:bg-fg/[0.05] hover:text-fg ${importsOpen ? "bg-fg/[0.05] text-fg" : "text-muted"}`}
-                title="Folders whose keys show up here"
-              >
-                <ImportIcon className="size-3.5" /> Imports
-                {!!imports.data?.length && <span className="font-mono text-[10px] text-subtle">{imports.data.length}</span>}
-              </button>
-              <button
-                onClick={() => setAsking({ env: env.slug, path, needsApproval: env.protected })}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
-                title="Ask someone outside roll to send this folder's values in"
-              >
+              {folderBits}
+              <button onClick={askValue} className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg" title="Ask someone outside roll to send this folder's values in">
                 <Inbox className="size-3.5" /> Request a value…
               </button>
-              <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />
+              {newFolder}
               <span className="ml-auto" />
-              {insights.data && (unreadCount > 0 || unread) && (
-                <Chip on={unread} onClick={() => setUnread((u) => !u)} title="Keys nobody revealed, exported, resolved or synced in 90 days: candidates to clean up">
-                  Not read in 90 days <span className="font-mono text-[10px] text-subtle">{unreadCount}</span>
-                </Chip>
-              )}
-              <label className="flex h-7 w-52 items-center gap-1.5 rounded-md border border-line-2 bg-panel-2 px-2 text-subtle focus-within:border-accent/60 max-sm:w-full">
-                <Search className="size-3.5" />
-                <input ref={filter} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter" aria-label="Filter secrets" className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-fg outline-none placeholder:font-sans placeholder:text-subtle" />
-                <kbd className="font-mono text-[10px]">/</kbd>
-              </label>
+              {unreadChip}
+              {filterBox("w-52 bg-panel-2 max-sm:w-full")}
             </>
           )}
         </div>
+          </>
+        )}
 
         <div className="space-y-2 px-3 pt-3 empty:hidden">
           <ErrorNote error={error ?? list.error} onDismiss={error ? () => setError(null) : undefined} />
@@ -357,6 +460,7 @@ export function EnvView({ env }: { env: Environment }) {
           <div className="px-3 pt-2 pb-8">
             {adding && (
               <AddSecret
+                compact={compact}
                 path={path}
                 keys={keys}
                 refs={refSource}
@@ -396,7 +500,7 @@ export function EnvView({ env }: { env: Environment }) {
                     }}
                   />
                 )}
-                {selectable.length > 1 && (
+                {selectable.length > 1 && (!compact || picked.length > 0) && (
                   <label className="flex h-7 items-center gap-2 px-2 text-[11px] text-subtle">
                     <input
                       type="checkbox"
@@ -414,6 +518,7 @@ export function EnvView({ env }: { env: Environment }) {
                 )}
                 {shown.map((s) => (
                   <SecretRow
+                    quiet={compact}
                     key={`${s.key}:${s.type}`}
                     env={env}
                     secret={s}
@@ -499,13 +604,14 @@ const parseTags = (s: string) => s.split(/[\s,]+/).filter(Boolean);
 /** Why a caller with no person of its own (the operator's token, a made token) isn't offered personal values. */
 const NO_PERSONAL = "A personal value belongs to a signed-in person, and this dashboard isn't signed in as one";
 
-function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: Set<string>; refs: RefSource; onAdd: (op: Op) => Promise<boolean>; onCancel: () => void }) {
+function AddSecret({ path, keys, refs, onAdd, onCancel, compact = false }: { path: string; keys: Set<string>; refs: RefSource; onAdd: (op: Op) => Promise<boolean>; onCancel: () => void; /** The canvas's panel: a key and a value; its comment and tags a click away. */ compact?: boolean }) {
   const { required, personal: mayOwn } = useSecrets();
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
   const [comment, setComment] = useState("");
   const [tags, setTags] = useState("");
   const [personal, setPersonal] = useState(false);
+  const [more, setMore] = useState(!compact);
   const [busy, setBusy] = useState(false);
   const valueRef = useRef<HTMLTextAreaElement>(null);
   const keyOk = SECRET_KEY.test(key);
@@ -524,7 +630,7 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
   };
   return (
     <form
-      className="rise mb-3 rounded-xl border border-line-2 bg-panel p-3 shadow-card inset-shadow-highlight"
+      className={compact ? "rise mb-2 rounded-lg border border-line-2 bg-raised p-2.5 inset-shadow-highlight" : "rise mb-3 rounded-xl border border-line-2 bg-panel p-3 shadow-card inset-shadow-highlight"}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -577,24 +683,36 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
           />
           {unfit && value && <span className="mt-1 block text-[11px] text-danger">{unfit}</span>}
         </ValueField>
-        <label>
-          <span className={label}>Comment</span>
-          <input value={comment} onChange={(e) => setComment(e.target.value)} maxLength={1000} placeholder="What it's for" className={field} />
-        </label>
-        <label>
-          <span className={label}>Tags</span>
-          <input value={tags} onChange={(e) => setTags(e.target.value.toLowerCase())} placeholder="billing, rotate-yearly" className={`${field} font-mono`} />
-          {!tagsOk && <span className="mt-1 block text-[11px] text-danger">Tags are a-z, 0-9 and -, up to 32 characters.</span>}
-        </label>
+        {more && (
+          <>
+            <label>
+              <span className={label}>Comment</span>
+              <input value={comment} onChange={(e) => setComment(e.target.value)} maxLength={1000} placeholder="What it's for" className={field} />
+            </label>
+            <label>
+              <span className={label}>Tags</span>
+              <input value={tags} onChange={(e) => setTags(e.target.value.toLowerCase())} placeholder="billing, rotate-yearly" className={`${field} font-mono`} />
+              {!tagsOk && <span className="mt-1 block text-[11px] text-danger">Tags are a-z, 0-9 and -, up to 32 characters.</span>}
+            </label>
+          </>
+        )}
       </div>
       <Warnings items={warn} className="mt-2" />
-      <div className="mt-3 flex items-center gap-2">
-        <label className={`flex items-center gap-1.5 text-[12px] text-muted ${mayOwn ? "" : "opacity-60"}`} title={mayOwn ? "Only you see a personal value; it replaces the shared one when you read this environment" : NO_PERSONAL}>
-          <input type="checkbox" checked={personal && mayOwn} disabled={!mayOwn} onChange={(e) => setPersonal(e.target.checked)} className="accent-[var(--accent)]" />
-          <User className="size-3.5" /> Personal override
-        </label>
-        {!mayOwn && <span className="text-[11px] text-subtle">Needs a signed-in person</span>}
-        <span className="ml-auto text-[11px] text-subtle max-sm:hidden">↵ to add · ⇧↵ new line · Esc to close</span>
+      <div className={`flex items-center gap-2 ${compact ? "mt-2" : "mt-3"}`}>
+        {compact && !more && (
+          <button type="button" onClick={() => setMore(true)} className={`${ghost} -ml-1`}>
+            <Plus className="size-3.5" /> Comment, tags
+          </button>
+        )}
+        {/* Where nobody is signed in there's no personal value to offer: the panel says nothing of it. */}
+        {(!compact || mayOwn) && (
+          <label className={`flex items-center gap-1.5 text-[12px] text-muted ${mayOwn ? "" : "opacity-60"}`} title={mayOwn ? "Only you see a personal value; it replaces the shared one when you read this environment" : NO_PERSONAL}>
+            <input type="checkbox" checked={personal && mayOwn} disabled={!mayOwn} onChange={(e) => setPersonal(e.target.checked)} className="accent-[var(--accent)]" />
+            <User className="size-3.5" /> Personal override
+          </label>
+        )}
+        {!mayOwn && !compact && <span className="text-[11px] text-subtle">Needs a signed-in person</span>}
+        <span className="ml-auto text-[11px] text-subtle max-sm:hidden">{compact ? "↵ adds · Esc closes" : "↵ to add · ⇧↵ new line · Esc to close"}</span>
         <button type="button" onClick={onCancel} className={ghost}>
           Cancel
         </button>
@@ -630,6 +748,7 @@ function SecretRow({
   onCopied,
   sub = false,
   credential,
+  quiet = false,
 }: {
   env: Environment;
   secret: Secret;
@@ -656,6 +775,8 @@ function SecretRow({
   sub?: boolean;
   /** The keys here linked to the same resource as this one: a rotation rewrites them all. */
   credential: string[];
+  /** The canvas's panel: a row's checkbox shows when the row is pointed at, not before. */
+  quiet?: boolean;
 }) {
   const { api, project, resourceName, required, personal: mayOwn } = useSecrets();
   const [editing, setEditing] = useState<null | EditMode>(null);
@@ -694,7 +815,7 @@ function SecretRow({
             onClick={(e) => onSelect?.(!selected, e.shiftKey)}
             aria-label={`Select ${s.key}${personal ? " (your override)" : ""}`}
             title={onSelect ? undefined : "Read-only here: it comes from elsewhere"}
-            className={`shrink-0 accent-[var(--accent)] transition-opacity ${selected ? "" : "opacity-40 group-hover/row:opacity-100 focus-visible:opacity-100"} disabled:opacity-0`}
+            className={`shrink-0 accent-[var(--accent)] transition-opacity ${selected ? "" : `${quiet ? "opacity-0" : "opacity-40"} group-hover/row:opacity-100 focus-visible:opacity-100`} disabled:opacity-0`}
           />
           {sub ? (
             // Your override, under the shared row it replaces (Infisical's personal-override view).

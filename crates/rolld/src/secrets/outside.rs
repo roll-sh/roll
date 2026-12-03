@@ -409,7 +409,7 @@ impl Engine {
     fn my<T>(&self, u: mysql::Url, ca: Option<&str>, work: impl AsyncFnOnce(&mut mysql_async::Conn) -> Result<T, String>) -> Result<T, String> {
         // mysql_async builds its TLS config with the process's provider; rolld has two compiled
         // in, so name one (as roll-edge does).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        roll_tls::install(rustls::crypto::ring::default_provider);
         tokio::runtime::Handle::current().block_on(mysql::run(u, ca.map(str::to_string), self.via.clone(), work))
     }
 
@@ -420,7 +420,7 @@ impl Engine {
 
     fn ms<T>(&self, u: mssql::Url, ca: Option<&str>, work: impl AsyncFnOnce(&mut mssql::Conn) -> Result<T, String>) -> Result<T, String> {
         // tiberius builds its TLS config with the process's provider: name one, as for MySQL.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        roll_tls::install(rustls::crypto::ring::default_provider);
         tokio::runtime::Handle::current().block_on(mssql::run(u, ca.map(str::to_string), self.via.clone(), work))
     }
 
@@ -549,7 +549,7 @@ pub(crate) fn tls_config(ca: Option<&str>) -> Result<rustls::ClientConfig, Strin
             roots.add(c.map_err(|_| "ca isn't PEM certificates".to_string())?).map_err(|e| format!("ca: {e}"))?;
         }
     }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    Ok(rustls::ClientConfig::builder_with_provider(roll_tls::provider(rustls::crypto::ring::default_provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
         .with_root_certificates(roots)

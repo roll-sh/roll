@@ -265,10 +265,11 @@ export function MachineNode({ machine }: { machine: Machine }) {
                   ) : p.auth === "missing" ? (
                     <button
                       data-nodrag
-                      disabled={!machine.online || busy !== null}
+                      // A sandbox that's asleep or stopped takes it too: the command wakes it.
+                      disabled={!reachable(machine) || busy !== null}
                       onClick={() => login(p)}
                       className="inline-flex items-center gap-1 rounded-md border border-dashed border-line-2 px-1.5 py-0.5 text-[11px] text-muted hover:border-subtle hover:text-fg disabled:opacity-40"
-                      title={p.detail ?? `Sign in to ${p.name}`}
+                      title={machine.online ? (p.detail ?? `Sign in to ${p.name}`) : `Sign in to ${p.name} (starts ${machine.name} first)`}
                     >
                       <LogIn className="size-3" /> {p.name}
                     </button>

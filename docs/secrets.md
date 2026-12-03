@@ -876,7 +876,10 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
   itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
   route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`.
+  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
+  refusing another context, a rotated key still opening the old version's ciphertext, and
+  `roll secrets key wrap --vault`.
 - **The deployment key from a PKCS#11 HSM.** The same with a key that never leaves a hardware
   security module: AWS CloudHSM, Thales Luna, YubiHSM 2, or SoftHSM for trying it.
   `ROLL_SECRET_KEY_PKCS11` holds the key's RFC 7512 URI and the wrapped key,
@@ -889,7 +892,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `CKM_RSA_PKCS_OAEP` and SHA-256 (the public key wraps, the private key unwraps); OAEP takes no
   associated data, so `roll=secrets` is sealed in front of the key and checked when it's unwrapped.
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
-  `rsa-oaep-sha1:`. Make the key on the HSM with its own tools, sensitive and not extractable.
+  `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
   every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
   EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
@@ -1050,10 +1053,58 @@ roll secrets unseal                                   # each holder: their share
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
     another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
-    the clients learn that from the answer.
+    the clients learn that from the answer. (Step 1 built: TLS, roll secrets' own keys and the
+    startup check; see "A FIPS build" below for what's left and the open questions.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
+
+### A FIPS build
+
+`--features fips` on rolld and roll (`cargo build --release -p rolld -p roll-cli --features
+rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) and puts this on it:
+
+- **TLS.** Every TLS config rolld and roll make or take gets its provider from
+  `crates/roll-tls`: each caller's own (ring, or aws-lc-rs) in an ordinary build, rustls' FIPS
+  provider in a FIPS build. Cargo turns roll-tls's `fips` on across the whole build, so no product
+  can stay behind, and a test in roll-tls fails on any TLS config that makes its own provider. The
+  FIPS provider is also the process's default, which reqwest, tungstenite and the MySQL and SQL
+  Server links take theirs from.
+- **roll secrets' own keys.** The deployment key's derivations (HKDF-SHA256), the key-encryption
+  key and the data keys (AES-256-GCM, its nonce made inside the module, as FIPS 140-3 requires),
+  values, fingerprints and the audit head's MAC (HMAC-SHA256) go through the module. It's the same
+  algorithms and layout as an ordinary build: either opens the other's data, and a test opens an
+  ordinary build's vectors in both.
+- **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
+  refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
+  process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
+  (`false` in an ordinary build).
+- **PKCS#11 without SHA-1.** A token whose RSA-OAEP knows only SHA-1 (SoftHSM 2.6) gets
+  `rsa-oaep-sha1:` in an ordinary build; a FIPS build refuses to wrap with it (naming the token's
+  limitation) and refuses an `rsa-oaep-sha1:` setting at startup. Wrap the key again with an AES key,
+  or an RSA key on a token whose OAEP does SHA-256.
+- **Building it** needs CMake, Go and a C compiler; an ordinary build needs none of them and never
+  builds the module. CI builds the ordinary build only; the FIPS build is gated locally (Go from
+  the `golang:1.25` image).
+
+**Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
+used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
+`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1. The
+AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
+suites). Moving these is the next steps' work, except where an open question below decides it.
+
+**Open questions** (for the user; nothing changes for them until they're decided):
+- **MD5 and SHA-1, which protocols require.** S3's `Content-MD5` and ETags need MD5 (`md-5` in 7
+  crates: s3-api, s3-proto, s3-server, s3-store, mq-stomp, nosql-engine, search-es). git object ids,
+  Redis scripts and Painless need SHA-1 (`sha1` in 8). FIPS usually allows them for non-security
+  uses. Does a FIPS build keep them there, or refuse those features?
+- **argon2 password hashes** (roll-accounts, S3 IAM users, roll apps): argon2 isn't approved. Does a
+  FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
+- **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
+  to ECDSA P-256?
+- **The X25519 sealed box** (`roll-seal-v1`: roll-secrets, roll-cli, agent-proto, agent-host, and
+  the six runtime clients): the decision above says a P-256 ECDH box in a FIPS build. Do all six
+  clients get it in the same step?
 
 ## Model
 
@@ -1581,8 +1632,8 @@ A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
 
 **Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `decoy_used`),
 `serious` (`expired`, `missing`, `exposed`, `public`) or `warning` (everything else). Open
-`critical` and `serious` findings are the ones to fix now: the Health tab's count, the sidebar's
-badge, Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
+`critical` and `serious` findings are the ones to fix now: the Health tab's count, the
+canvas card's "N to fix", Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
 person dismissed.
 
 **Leak alerts.** A leak ("When a value leaks") is a lasting alert, as GitHub's secret scanning
@@ -1646,7 +1697,7 @@ dashboard each finding fixes where it's listed: a weak key's "New value" (48 ran
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key
 of one environment at once: one change (or one change request) with a random value for each. The
-Health tab and the sidebar's Secrets entry carry
+Health tab and the project canvas's Secrets card carry
 the count of findings to fix now (open `critical` and `serious` ones, "Levels"), and Home lists them
 across every project (`GET /v1/secrets/findings`, `roll secrets health --all`). A leak's row has
 Rotate where roll can rotate it, and every finding has Dismiss (Reopen once dismissed).
@@ -8061,7 +8112,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |

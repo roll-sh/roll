@@ -1904,7 +1904,12 @@ on the watchdog's machine, are folded in). Work in review or fixing first:
   audited, a deleted cluster's usage kept). Left after it: the price and any free tier (the user's
   call), a cap per person across their clusters, background jobs metered as CPU;
 - **email, Slack and PagerDuty actions** (gap 7; #1619, round-1 fixes: the recipient allowlist read
-  from its own key, SMTP credentials sealed and never answered, a total deadline on every send);
+  from its own key, an action's own password refused, every send under a total deadline and
+  scheduled watches off the job loop, SMTP credentials bound to their server, `roll://` refused,
+  the 9.5.5 capture committed with its script; compatibility.md "Watcher's `slack`, `pagerduty`
+  and `email` actions"). Left after it: health alerts' PagerDuty and email targets, `roll://`
+  references for the accounts' secrets through roll's API, `http` and `reporting` email
+  attachments, Jira actions, SNS channels and SES accounts;
 - item 34's slice 1b (#1607, round-1 fixes: a resume re-checks the leader's grant, settings
   checked at parse time);
 - **single sign-on on the data plane** (gap 6; #1632, slice 1 the JWT realm, round-1 fixes: the
@@ -2437,9 +2442,9 @@ deterministic (#396).
      `feature/search-os-alerting`; compatibility.md): query, bucket and document-level monitors
      on the cluster's job scheduler, alerts and their states in the plugin's indices, throttles,
      acknowledgements, and notification channels (`_plugins/_notifications`, webhook, Slack,
-     Chime, Teams) through the egress check. Left: workflows (composite monitors),
-     cluster-metrics and PPL monitors, findings and comments, email/SNS channels, and the legacy
-     destinations API.
+     Chime, Teams, and email through the tenant's own SMTP account) through the egress check.
+     Left: workflows (composite monitors), cluster-metrics and PPL monitors, findings and
+     comments, SNS channels and SES accounts, and the legacy destinations API.
    - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against
    Elasticsearch 9.5.5 and OpenSearch 3.9). Roll leads on indexing (4,735 docs/s against 3,585

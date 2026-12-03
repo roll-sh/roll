@@ -321,7 +321,7 @@ pub fn seen(text: &str) -> String {
 }
 
 /// [`seen`] for something printed on one line: its line breaks and tabs are code points too.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     escaped(text, |c| unseen(c) || c == '\n' || c == '\t')
 }
 
@@ -333,7 +333,7 @@ fn cell(v: &Value) -> String {
 /// `v` as JSON a terminal can be shown: what [`unseen`] names is written as JSON's own `\uXXXX`
 /// (the same value to whatever parses it). serde_json escapes the controls below a space itself,
 /// so the only line breaks left are its own layout.
-fn json_text(v: &Value) -> String {
+pub(crate) fn json_text(v: &Value) -> String {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
