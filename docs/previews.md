@@ -4496,7 +4496,10 @@ with no change waking its preview at the next pass (#1600).
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
 takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
-`roll preview notes --post` and `--reply` (#1665).
+`roll preview notes --post` and `--reply` (#1665); a masked key's rule carried to the columns whose
+foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
+network on a /26 of `10.253.0.0/16` through `roll_net::subnets`, shared with Postgres' and apps'
+ranges, instead of one of Docker's shared pools (#1676).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4520,18 +4523,13 @@ Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; rea
    four smaller ones above).
 2. **Open notes holding a change**, in review in its own pull request: a `notes: check | required`
    rule shaped like `visual_review` (Vercel's check for unresolved comments).
-3. **Previews' own networks from a range of their own** (#1676, after roll MCP's Postgres
-   networks): a /26 of `ROLL_PREVIEWS_NETWORKS`, `10.253.0.0/16`, through `roll_net::subnets`,
-   shared with Postgres (`10.251.0.0/16`) and apps (`10.252.0.0/16`); each preview that limits
-   egress took one of Docker's shared pools, about 30 for the whole host.
-4. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
+3. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
    (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
    loopback rule (with roll apps' one line in `apps.rs`).
-5. **CI's default subject pinned to the repository's id** (twentieth review): `repository_id`
+4. **CI's default subject pinned to the repository's id** (twentieth review): `repository_id`
    and `repository_owner_id` claims stored on the mirror's link, and only a connected link
    counts.
-6. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-7. **A masked key carried to its foreign keys** (#1678), landing.
+5. **@mentions on notes and mail to the whole thread** (Vercel's comments).
 
 Blocked on other threads or unowned:
 
