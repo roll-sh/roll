@@ -1468,8 +1468,10 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   Left-out `actions` or `environments` mean all; a request about no one environment is covered
   (the stricter reading). The names match roll secrets' protected environments, whose change
   requests count approvals the same way.
-- Who counts: with `approvers` left out, signed-in people (`usr_…`: admins, and a person for their
-  own tokens' requests, except as below). With no accounts, a rule must name its approvers
+- Who counts: with `approvers` left out, the people the operator chose: roll's admin accounts, and
+  the accounts the operator linked to chat approvers ("Approvals in chat"), while they can sign in;
+  never any other signed-in person, who may be another tenant's. One function decides it for a
+  token's approval and a person's elevation alike (`Access::rule_counts`). With no accounts, a rule must name its approvers
   (`operator`): the policy refuses one that doesn't. The operator's token (`operator`) and chat approvers
   (`slack:U…`) count only where a rule names them: anyone may hold the token, and a chat id isn't
   tied to an account, so one human could otherwise count twice, or approve their own token's
@@ -1583,6 +1585,9 @@ not a second system:
   protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
   `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
   plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  Such an entry that names no approvers counts the accounts the operator linked to chat approvers
+  too ("Who counts" above), in every project it covers: linking one who isn't roll's admin lets them
+  approve those elevations everywhere, which is the operator's choice to make.
   The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
   nor a token (403). Each approval is counted again when the next one lands: an approver demoted
   meanwhile stops counting. It can't be remembered (400).
@@ -1600,9 +1605,20 @@ not a second system:
 - Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
   button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
   under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
-  renewal never goes past it. Each start and end leaves an `elevation.start` / `elevation.end` row
-  in the project's roll secrets chain, from a durable outbox (`Access::on_elevation`); an end also
-  re-checks what the person made.
+  renewal never goes past it. That's decided per check: a credential reached through a reference
+  into another environment (`${production.KEY}` read from development) is clamped by the
+  elevation that environment needed, and a `lease.issue` row names it. Each start and end leaves an
+  `elevation.start` / `elevation.end` row in the project's roll secrets chain, from a durable
+  outbox (`Access::on_elevation`): a node claims a row, and marks it told only after its hooks
+  succeed; a claim older than 5 minutes is retaken, and the chain skips a row it already has. An
+  end also re-checks what the person made.
+- Who sees and decides one: its requester, the people who count for one of its gates while it's
+  pending (a roll rule naming no approvers: admin accounts, above), those who approved it, and the
+  project's standing admins. Anyone else, another tenant included, gets 404 on its list, read,
+  approve, deny and end. A live one is ended by its requester, a standing admin or the operator.
+  Approvals are counted and the elevation started in one write over the approvals as they were
+  read: one landing in between has the count taken again. A `group:grp_…` approver is accepted only
+  for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
   policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`

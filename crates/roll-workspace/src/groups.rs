@@ -165,7 +165,7 @@ fn group_row(r: &code_sql::Row<'_>) -> code_sql::Result<Group> {
     Ok(Group { id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, source: r.get(3)?, external_id: r.get(4)?, created_by: r.get(5)?, created_at: r.get(6)?, members: r.get(7)?, yours: false })
 }
 
-fn load(c: &Conn<'_>, id: &str) -> Result<Option<Group>> {
+pub(crate) fn load(c: &Conn<'_>, id: &str) -> Result<Option<Group>> {
     Ok(c.query_row(&format!("SELECT {GROUP_COLUMNS} FROM groups g WHERE g.id = ?"), [id], group_row).optional()?)
 }
 
@@ -861,7 +861,7 @@ fn managed(g: &Group, keeper: Keeper, removing: bool) -> Result<()> {
 }
 
 /// D11: who may give `group` a role.
-fn may_assign(c: &Conn<'_>, actor: &Actor, group: &str) -> Result<()> {
+pub(crate) fn may_assign(c: &Conn<'_>, actor: &Actor, group: &str) -> Result<()> {
     // D11's operator is the operator itself or an admin's session, never a scoped token (an
     // operator's `rlt_` with admin on one project could otherwise hand any tenant's group a role).
     let Some(user) = &actor.user else {
