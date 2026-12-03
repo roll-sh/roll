@@ -947,7 +947,14 @@ impl Runtime for Docker {
         if !spec.sidecars.is_empty() && !shares_netns(self.oci_runtime.as_deref()) {
             bail!("sidecars share their instance's network namespace, which containers under this node's runtime ({}, ROLL_APPS_DOCKER_RUNTIME) can't", self.oci_runtime.as_deref().unwrap_or_default());
         }
-        self.create_container(spec).await?;
+        if let Err(e) = self.create_container(spec).await {
+            // Its network went meanwhile (removed with nothing on it between that check and this
+            // wake, or pruned while the environment had no container): made again, once.
+            let said = format!("{e:#}");
+            let Some(network) = spec.network.as_deref().filter(|n| said.contains("not found") && said.contains(*n)) else { return Err(e) };
+            self.ensure_network(network, &spec.service, spec.closed).await?;
+            self.create_container(spec).await?;
+        }
         if let Err(e) = self.create_sidecars(spec).await {
             self.remove(&spec.name).await;
             return Err(e);
