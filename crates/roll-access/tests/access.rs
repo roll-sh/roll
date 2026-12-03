@@ -4592,9 +4592,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    let may = |who: &str, path: &str| tokio::task::block_in_place(|| d.access.acting_may(who, "DELETE", path, None));
-    assert!(!may(&grant, "/v1/projects/prod-db") && !may("usr_root", "/v1/projects/prod-db"));
-    assert!(may(&grant, "/v1/projects/pa"), "outside production");
+    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
