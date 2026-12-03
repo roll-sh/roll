@@ -10635,6 +10635,68 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 33, second part: an index build's entries appended as index entries (`cand/a362-4`, on `cand/a362-2`; agent 362)
+
+`cand/a362-4`: one code commit on `cand/a362-2` (it depends on it: the pair below is against
+that candidate's build) and this section; BENCH "Bulk writes, round 33, second part" has the
+tables. Item (1) of round 33's "Left".
+
+**What the write of an entry did.** `Txn::put_index_run` gave each entry to `FreshRun::push` as its
+key and the two halves of its value (the table's 8-byte prefix and the key's tail, the row's data
+key). `push` copied the halves into a value buffer and the key with the run's version into a key
+buffer; `SstWriter::add_from` -> `put2` then found the version at the key's end again (a compare
+with the block's), found the value in the key again (`derived_tail`: three compares, one of them
+memcmp over the tail), counted the format 1 size, and stored neither the version nor the value: an
+index entry of a run is its user key's bytes past those shared with the one before, and its tail's
+length. After that `add_from` copied the key once more into `prev_key`, hashed nothing (an index
+run has no bloom filter) but went through the branches that decide so. 430 instructions an entry
+of the build's 1,870.
+
+**`SstWriter::add_index_entry(ukey, version, table, tail)`** writes what `put2` writes for that key
+and value, from the parts: the shared bytes found between the two user keys (they are the whole
+keys' shared bytes whenever neither user key is the other's beginning; the versions are then never
+reached), the three varints (shared, `(ulen - shared) << 2 | F_TS | F_DERIVED`, the tail's
+length), the key's bytes, a restart's whole key and offsets, `raw1` as format 1 counts the entry,
+`prev_key`, the entry and timestamp counters, `dirty` (an index run's blocks are never clean), and
+the block's end at `INDEX_BLOCK` / the run's `BLOCK_TARGET` through `finish_block`. It takes the
+entry only when `put2` would have written exactly that: a format 2 writer that is an index run and
+not tagged, the block's version the entry's, an index entry's key (`index_entry`), the table prefix
+the key's first four bytes and four zeros, a tail within the key. Everything else goes through
+`add` with the key and value put together (`add_index_entry_whole`, cold): an entry of another
+version in the block, a user key that holds the one before as its beginning or the reverse, another
+table prefix, another kind of writer. `FreshRun::push_index` is `put_index_run`'s push: the run's
+key ranges (`segs`) from the writer's last key (`SstWriter::last_key`), no buffer of its own.
+
+**Why the files are the same.** `sst::tests::index_entries_append_as_added` writes 30,000 entries
+through `add` and through `add_index_entry` (tails of every length from none to the whole key, ids
+a block apart and inside one restart group, a key that begins with the one before, entries of a
+second version late in the file, then the same with a table prefix the keys don't start with and
+with a writer that isn't an index run) and compares the two files byte for byte and their
+`SstMeta`. The bulk script's index files are the same megabytes (10.1, 7.0), its sums and ctid
+hashes equal.
+
+**Measured** (plain dist, lane C, the bulk script, user instructions; n2r = `cand/a362-2`'s code on
+`994a7bb2b5`, n4 this): CREATE UNIQUE INDEX 1.870 -> 1.652 G (-11.7%), CREATE INDEX 2.443 -> 2.245
+G (-8.1%), every other step 0.00 to +0.02%, the script -0.60%. With `cand/a362-2`, against origin's
+`994a7bb2b5`: CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%), CREATE INDEX 2.868 -> 2.245 G
+(-21.7%). COPY into indexed tables does not come this way (its entries go through the sink's
+runs, `Runs::write_fresh`: level).
+
+**Checks.** The duplicate cases (`bench/sql/dups.sql`): the base's output byte for byte.
+`tools/crash-binary.py` 14 rounds (seed 3624: two CREATE INDEX kills, two COPY kills among them)
+ok; `bench/crashix.sh`: kills at 0.15 s and 0.45 s into the 1M-row unique build leave no index and
+the table whole, later kills a valid index equal to the table; the build then succeeds and rejects
+a duplicate.
+
+**Where the unique build goes now** (1.65 G; 8 builds profiled): zstd 0.47 (29%), the entry's
+append 0.31 (`put_index_run`'s closure with `add_index_entry` inlined 0.25, its copies 0.05), the
+scan 0.42 (`Plan::run` with `int_entry` 0.20, `Block::run_rows_to` 0.14), the btree measure 0.16,
+the merge 0.08, the duplicate check 0.08.
+
+**Left.** The run's zstd (round 33's item 2: the index file's bytes on disk); `EstBuilder::push` a
+tuple (0.07 G); `Runs::write_fresh`'s index entries (a load's sink: COPY into an indexed table, 1M
+entries an index) could take the same append: its entries come as (key, [table, tail]) too.
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by the entries' sort words; the unowned rows behind, ranked (agent 362)
 
 `cand/a362-2`: one code commit on origin's `994a7bb2b5` and this section, measured on `02ea0b529c`

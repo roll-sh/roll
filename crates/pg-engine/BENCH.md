@@ -2062,6 +2062,37 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 33, second part: an index build's entries appended as index entries (2026-12-03, agent 362)
+
+HANDOFF "Bulk writes, round 33, second part" has what changed and why. Lane C,
+`~/.cache/a362/bench/pairbulk.sh` (two arms in one hold). G user instructions of the server's
+cgroup, plain dist: **b1** origin's `994a7bb2b5` (sha256 `76958fde...`), **n2r** `cand/a362-2`'s
+code on it (sha256 `db4787a3...`), **n4** `cand/a362-4`'s (sha256 `5679623a...`). The shipped (PGO)
+pair follows the hand-in.
+
+| step | b1 | n2r | % | n2r | n4 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| CREATE INDEX (a), sizing the heap | 2.868 | 2.469 | -13.91 | 2.443 | 2.245 | -8.10 |
+| CREATE UNIQUE INDEX (id) | 2.527 | 1.870 | -26.00 | 1.870 | 1.652 | -11.66 |
+| COPY in | 6.323 | 6.323 | 0.00 | 6.323 | 6.323 | 0.00 |
+| COPY out | 2.262 | 2.262 | 0.00 | 2.262 | 2.262 | 0.00 |
+| INSERT ... SELECT | 4.411 | 4.411 | 0.00 | 4.411 | 4.411 | 0.00 |
+| UPDATE half | 12.174 | 12.171 | -0.02 | 12.174 | 12.174 | 0.00 |
+| DELETE a quarter, with its compaction | 5.931 | 5.931 | 0.00 | 5.931 | 5.931 | 0.00 |
+| VACUUM | 1.657 | 1.657 | 0.00 | 1.657 | 1.657 | 0.00 |
+| ANALYZE | 0.419 | 0.419 | 0.00 | 0.419 | 0.419 | 0.00 |
+| count after | 0.348 | 0.348 | 0.00 | 0.348 | 0.348 | 0.00 |
+| COPY with a primary key and an index | 17.936 | 17.940 | +0.02 | 17.935 | 17.939 | +0.02 |
+| COPY with an index | 12.696 | 12.692 | -0.03 | 12.697 | 12.697 | 0.00 |
+| the whole script | 69.562 | 68.500 | -1.53 | 68.480 | 68.066 | -0.60 |
+
+One run an arm, two holds (2026-12-03 14:45 and 15:17 UTC). The first pair is `cand/a362-2`'s on
+the head it was handed in on (round 33's table was on `02ea0b529c`). MB written by the two builds
+10.1 and 7.0 in every arm; row sums and ctid hashes equal on every check. Foreign load 6.5 and 6.0
+cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts only. Against b1
+`cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
+G (-21.7%).
+
 ## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by sort words (2026-12-02, agent 362)
 
 HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
