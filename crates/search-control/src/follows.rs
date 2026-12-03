@@ -98,6 +98,12 @@ impl FollowGrants for ControlGrants {
         self.held.lock().get(leader).cloned().unwrap_or_default()
     }
 
+    async fn notify(&self, follower: &str, _leader: &str, index_uuid: &str) {
+        if let Ok(c) = self.control() {
+            c.notify_follower(follower, index_uuid).await;
+        }
+    }
+
     async fn revoke(&self, leader: &str, grants: &[Grant]) -> EsResult<()> {
         let c = self.control()?;
         let leader_id = self.id_of(&c, leader).await?;
@@ -112,6 +118,19 @@ impl FollowGrants for ControlGrants {
 }
 
 impl Control {
+    /// Tells the owner of follower cluster `follower` (a catalog id) that a leader shipped
+    /// operations of its index `index_uuid` ([`FollowGrants::notify`]): here when this node
+    /// owns it, else a signed message to its owner ([`crate::cluster::FOLLOW_NOTIFY`]). Best
+    /// effort, never waited on by a write: a lost message is a look the fallback poll makes.
+    pub(crate) async fn notify_follower(&self, follower: &str, index_uuid: &str) {
+        let Ok(f) = self.get(follower).await else { return };
+        if self.node.get_loaded(&f.name).is_some() {
+            self.node.follow_notified(&f.name, index_uuid);
+            return;
+        }
+        crate::cluster::notify_owner(self, &f.name, index_uuid).await;
+    }
+
     /// Whether follower cluster `local` may read, now, index `index_uuid` of the cluster with
     /// catalog id `leader` through its remote `alias` (see the module docs).
     pub(crate) async fn follow_check(&self, local: &str, alias: &str, leader: &str, index_uuid: &str) -> FollowCheck {

@@ -441,6 +441,35 @@ pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, secrets: Opti
     }
 }
 
+/// roll accounts' enterprise sign-ins, for the MCP gateway's upstreams that take them
+/// (docs/mcp.md, "Through a person's enterprise sign-in"): the ID-JAG exchange at a connection's
+/// provider, and whether a person's session came through it. Never a token in a log.
+pub struct GatewayEnterprise(pub Arc<roll_accounts::Accounts>);
+
+impl roll_mcp::gateway::Enterprise for GatewayEnterprise {
+    fn id_jag<'a>(&'a self, ask: roll_mcp::gateway::IdJagAsk<'a>) -> roll_auth::BoxFuture<'a, Result<roll_mcp::gateway::IdJag, roll_mcp::gateway::EnterpriseRefusal>> {
+        Box::pin(async move {
+            use roll_accounts::ema::IdJagError as E;
+            use roll_mcp::gateway::EnterpriseRefusal as R;
+            let asked = roll_accounts::ema::IdJagAsk { user: ask.user, session: ask.session, connection: ask.connection, audience: ask.audience, resource: ask.resource, scope: ask.scope };
+            match self.0.id_jag(asked).await {
+                Ok(j) => Ok(roll_mcp::gateway::IdJag { assertion: roll_mcp::gateway::Secret::new(j.assertion.as_str()), session: j.session }),
+                Err(E::NotSignedIn(why)) => Err(R::NotSignedIn(why)),
+                Err(E::Refused(why)) => Err(R::Refused(why)),
+                Err(E::Unreachable(why)) => Err(R::Unreachable(why)),
+            }
+        })
+    }
+
+    fn signed_in(&self, user: &str, session: Option<&str>, connection: &str) -> bool {
+        self.0.sso_signed_in(user, session, connection).unwrap_or(false)
+    }
+
+    fn connection(&self, id: &str) -> Option<(String, bool)> {
+        self.0.sso_connections().ok()?.into_iter().find(|c| c.id == id).map(|c| (c.name, c.ema))
+    }
+}
+
 struct UpstreamSeal(code_review::secret::Sealer);
 
 impl roll_mcp::gateway::Seal for UpstreamSeal {

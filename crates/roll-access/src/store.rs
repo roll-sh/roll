@@ -230,12 +230,13 @@ const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (par
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// roll's own CLI (`roll login`): the one first-party client, built into every deployment and
 /// never registered, so no registration (`rlc_…`) or metadata document (a URL) can be it. Its
-/// redirects are loopback only, on any port (RFC 8252 7.3), and it signs devices in too (RFC 8628).
+/// redirects are loopback IP literals only, on any port (RFC 8252 7.3; never `localhost`, 8.3), and
+/// it signs devices in too (RFC 8628).
 pub const CLI_CLIENT_ID: &str = "roll-cli";
 
 /// [`CLI_CLIENT_ID`]'s client.
 pub fn cli_client() -> Client {
-    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback", "http://localhost/callback"].map(String::from).to_vec();
+    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback"].map(String::from).to_vec();
     Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None }
 }
 

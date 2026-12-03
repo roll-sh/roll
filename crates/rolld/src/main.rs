@@ -581,7 +581,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let preview_hosts = match &code {
         Some(c) => {
             let on_products = previews::Products {
-                postgres: postgres.is_some(),
+                postgres: postgres.as_ref().map(|p| p.control.clone()),
                 redis: redis.is_some(),
                 nosql: nosql.is_some(),
                 storage: storage_svc.is_some(),
@@ -894,6 +894,20 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);
+        // Upstreams that take people's enterprise sign-ins (docs/mcp.md, "Through a person's
+        // enterprise sign-in"): roll accounts trades the ID-JAG, and a sign-in that ends drops the
+        // tokens it gave (each use checks again too).
+        g.set_enterprise(std::sync::Arc::new(access::GatewayEnterprise(offboarding.clone())));
+        let gw = g.clone();
+        offboarding.on_sso_ended(Box::new(move |ended| {
+            let (Ok(rt), g) = (tokio::runtime::Handle::try_current(), gw.clone()) else { return };
+            rt.spawn(async move {
+                match ended {
+                    roll_accounts::ema::SsoEnded::Person(u) => g.enterprise_ended(Some(&u), None).await,
+                    roll_accounts::ema::SsoEnded::Connection(c) => g.enterprise_ended(None, Some(&c)).await,
+                }
+            });
+        }));
         // Someone who can't sign in any more (disabled or deleted): their own sign-ins to upstream
         // MCP servers end, and the authorization servers are told (docs/mcp.md, "A person's own
         // sign-in"). A demoted admin keeps theirs: it never rested on being an admin.

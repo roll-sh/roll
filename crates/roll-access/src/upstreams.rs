@@ -162,7 +162,15 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // Its bridge's bearer (docs/mcp.md, "stdio servers"), sealed: the current one, and the one
     // before it while a new deployment takes over. Never in COLUMNS: never answered.
     db.add_column("mcp_upstreams", "bridge_sealed", "TEXT")?;
-    db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")
+    db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")?;
+    // Enterprise-Managed Authorization ([`Ema`]): the enterprise sign-in connection people's
+    // tokens come through, and the authorization server it was turned on for.
+    db.add_column("mcp_upstreams", "ema_connection", "TEXT")?;
+    db.add_column("mcp_upstreams", "ema_issuer", "TEXT")?;
+    // How a person's tokens were got (`ema`: through their enterprise sign-in; NULL: Connect),
+    // and for `ema` the roll session whose sign-in they came through.
+    db.add_column("mcp_upstream_connections", "via", "TEXT")?;
+    db.add_column("mcp_upstream_connections", "session_id", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -205,6 +213,21 @@ pub struct OauthView {
     pub client: Option<String>,
     /// The scopes asked for, when the operator chose them.
     pub scopes: Option<String>,
+    /// People signed in to roll through this enterprise connection get their tokens through it,
+    /// with no Connect (Enterprise-Managed Authorization): off unless the operator turned it on.
+    pub ema: Option<Ema>,
+}
+
+/// An `oauth` upstream's Enterprise-Managed Authorization (docs/mcp.md, "Through a person's
+/// enterprise sign-in"): roll asks the connection's identity provider for an ID-JAG for the
+/// upstream's authorization server, pinned when it was turned on, and trades it there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Ema {
+    /// The enterprise sign-in connection (roll accounts' `sso_…`).
+    pub connection: String,
+    /// The upstream's authorization server, as it was when the operator turned this on: an
+    /// ID-JAG is only ever asked for this audience.
+    pub issuer: String,
 }
 
 /// roll's client at an upstream's authorization server, as stored.
@@ -269,15 +292,27 @@ pub struct Connection {
     pub sealed: Option<String>,
     #[serde(skip)]
     pub version: i64,
+    /// `ema`: its token came through the person's enterprise sign-in (no refresh token: the
+    /// exchange runs again when it lapses). `None`: they connected.
+    pub via: Option<String>,
+    /// For `ema`, the roll session whose sign-in it came through: it's used only while that
+    /// session lasts.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Connection {
     pub fn connected(&self) -> bool {
         self.state == "connected" && self.sealed.is_some()
     }
+
+    /// Its token came through the person's enterprise sign-in.
+    pub fn enterprise(&self) -> bool {
+        self.via.as_deref() == Some("ema")
+    }
 }
 
-const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version";
+const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id";
 
 fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
     Ok(Connection {
@@ -294,6 +329,8 @@ fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
         resource: r.get(10)?,
         sealed: r.get(11)?,
         version: r.get(12)?,
+        via: r.get(13)?,
+        session: r.get(14)?,
     })
 }
 
@@ -738,7 +775,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -748,7 +785,13 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     // A row whose mode doesn't read is the one that sends nobody's credential anywhere.
     let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
     let oauth = match auth {
-        Auth::Oauth => Some(OauthView { issuer: r.get(11)?, client_id: r.get(12)?, client: r.get(13)?, scopes: r.get(14)? }),
+        Auth::Oauth => {
+            let ema = match (r.get::<_, Option<String>>(20)?, r.get::<_, Option<String>>(21)?) {
+                (Some(connection), Some(issuer)) => Some(Ema { connection, issuer }),
+                _ => None,
+            };
+            Some(OauthView { issuer: r.get(11)?, client_id: r.get(12)?, client: r.get(13)?, scopes: r.get(14)?, ema })
+        }
         Auth::Shared => None,
     };
     Ok(Upstream {
@@ -1162,11 +1205,77 @@ impl Access {
             }
             c.execute(
                 "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL)
-                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL",
+                 ON CONFLICT (upstream_id, user_id) DO UPDATE SET handle = excluded.handle, issuer = excluded.issuer, resource = excluded.resource, sealed = excluded.sealed, scopes = excluded.scopes, state = 'connected', why = NULL, expires_at = excluded.expires_at, connected_at = excluded.connected_at, refreshed_at = NULL, version = mcp_upstream_connections.version + 1, refreshing_until = NULL, via = NULL, session_id = NULL",
                 params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now],
             )?;
             Ok(())
         })
+    }
+
+    /// A person's token through their enterprise sign-in (session `session`), stored as a
+    /// connection is, over `version` (what was read before the exchange; `None`: there was no
+    /// row). The upstream must still take it from `issuer` through `connection`. False when
+    /// something moved in between (the person connected, or another node stored one first).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_ema(&self, upstream: &str, user: &str, handle: &str, ema: &Ema, resource: &str, sealed: &str, scopes: Option<&str>, expires_at: Option<i64>, session: &str, version: Option<i64>) -> Result<bool> {
+        let now = code_sql::now_ms();
+        self.store.db.write(|c| {
+            let at: Option<(Option<String>, Option<String>, Option<String>)> =
+                c.query_row("SELECT oauth_issuer, ema_connection, ema_issuer FROM mcp_upstreams WHERE id = ? AND auth = 'oauth'", [upstream], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let Some((Some(issuer), Some(connection), Some(ema_issuer))) = at else { return Ok(false) };
+            if issuer != ema.issuer || ema_issuer != ema.issuer || connection != ema.connection {
+                return Ok(false);
+            }
+            let n = match version {
+                None => c.execute(
+                    "INSERT INTO mcp_upstream_connections (upstream_id, user_id, handle, issuer, resource, sealed, scopes, state, why, expires_at, connected_at, refreshed_at, version, refreshing_until, via, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL, 1, NULL, 'ema', ?) ON CONFLICT (upstream_id, user_id) DO NOTHING",
+                    params![upstream, user, handle, issuer, resource, sealed, scopes, expires_at, now, session],
+                )?,
+                Some(v) => c.execute(
+                    "UPDATE mcp_upstream_connections SET handle = ?, issuer = ?, resource = ?, sealed = ?, scopes = ?, state = 'connected', why = NULL, expires_at = ?, connected_at = ?, refreshed_at = NULL, version = version + 1, refreshing_until = NULL, via = 'ema', session_id = ? WHERE upstream_id = ? AND user_id = ? AND version = ?",
+                    params![handle, issuer, resource, sealed, scopes, expires_at, now, session, upstream, user, v],
+                )?,
+            };
+            Ok::<_, Error>(n == 1)
+        })
+    }
+
+    /// Turn an `oauth` upstream's Enterprise-Managed Authorization on (`Some`) or off (`None`):
+    /// the people whose tokens came through it before, which go (whatever it's set to now, the
+    /// tokens it made are of the setting that's gone). On, the upstream's authorization server is
+    /// pinned to `ema.issuer` (it must be that one if it had one).
+    pub fn set_ema(&self, id: &str, ema: Option<&Ema>) -> Result<Vec<String>> {
+        self.store.db.write(|c| {
+            let at: Option<(String, Option<String>)> = c.query_row("SELECT auth, oauth_issuer FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((auth, issuer)) = at else { return Err(Error::NotFound(format!("no upstream {id}"))) };
+            if auth != "oauth" {
+                return Err(Error::BadRequest("an enterprise sign-in gets a person's own token: only an upstream with \"auth\": \"oauth\" takes one".into()));
+            }
+            if let Some(e) = ema {
+                if issuer.as_deref().is_some_and(|i| i != e.issuer) {
+                    return Err(Error::Conflict("the upstream names another authorization server than the one it was registered with: an operator registers it again".into()));
+                }
+                c.execute("UPDATE mcp_upstreams SET oauth_issuer = ?, ema_connection = ?, ema_issuer = ? WHERE id = ?", params![e.issuer, e.connection, e.issuer, id])?;
+            } else {
+                c.execute("UPDATE mcp_upstreams SET ema_connection = NULL, ema_issuer = NULL WHERE id = ?", [id])?;
+            }
+            let dropped: Vec<String> = c.query("SELECT user_id FROM mcp_upstream_connections WHERE upstream_id = ? AND via = 'ema' ORDER BY user_id", [id], |r| r.get(0))?;
+            c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ? AND via = 'ema'", [id])?;
+            Ok(dropped)
+        })
+    }
+
+    /// Every upstream whose Enterprise-Managed Authorization goes through `connection`, by id:
+    /// when the connection is removed, they stop (and their people's tokens through it go).
+    pub fn ema_through(&self, connection: &str) -> Result<Vec<String>> {
+        Ok(self.store.db.read(|c| c.query("SELECT id FROM mcp_upstreams WHERE ema_connection = ? ORDER BY id", [connection], |r| r.get(0)))?)
+    }
+
+    /// Drop a person's token through their enterprise sign-in, if it's still the one read at
+    /// `version`: whether it went.
+    pub fn drop_ema(&self, upstream: &str, user: &str, version: i64) -> Result<bool> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ? AND version = ? AND via = 'ema'", params![upstream, user, version])?))?;
+        Ok(n == 1)
     }
 
     /// Hold a connection for a refresh of the tokens read at `version`: false when they moved

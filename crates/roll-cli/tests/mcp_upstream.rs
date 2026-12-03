@@ -190,6 +190,11 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(out(&roll(&api, &["mcp", "upstream", "connections", "linear"], None)).contains("nobody is connected"));
     assert!(out(&roll(&api, &["mcp", "upstream", "connect", "linear"], None)).contains(&format!("{WEB}/dashboard/access")));
     assert!(refused(&roll(&api, &["mcp", "upstream", "connect", "tracker"], None)).contains("nobody signs in"));
+    // Its enterprise sign-in (Enterprise-Managed Authorization) is the PATCH's `ema`: off until
+    // turned on, a shared upstream never takes one, and this server has no enterprise sign-in.
+    assert!(out(&roll(&api, &["mcp", "upstream", "ema", "linear"], None)).contains("linear: no enterprise sign-in"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "add", "other", &upstream, "--ema-connection", "sso_x"], None)).contains("--ema-connection goes with --auth oauth"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "ema", "linear", "--ema-connection", "sso_x"], None)).contains("enterprise sign-in isn't on this server"));
 
     // Removing asks, and with nobody to ask takes --yes.
     assert!(refused(&roll(&api, &["mcp", "upstream", "remove", "tracker"], None)).contains("--yes"));
