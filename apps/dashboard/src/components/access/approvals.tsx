@@ -1,12 +1,13 @@
 import { Bell, Hand } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
-import { accessApi, accessRequest, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
+import { accessApi, accessRequest, clientChange, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
 import { credentialJSON, passkeyProblem, requestOptions } from "@/lib/webauthn";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
 import { useShownOwner } from "../agents/use-connection";
 import { btn, Connecting, danger, EmptyPanel, ErrorNote, input, Panel, primary } from "../ui";
+import { ClientDiff } from "./client-change";
 import { AccessShell, relative, usePoll } from "./shell";
 import { useResourceNames } from "./use-names";
 
@@ -111,26 +112,39 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
       setBusy(null);
     }
   };
-  const destructive = RISKY.includes(a.action);
+  // A client's change is the connection's consent again: approving keeps it, denying revokes it.
+  const changed = clientChange(a);
+  const destructive = RISKY.includes(a.action) && !changed;
   const { resourceName } = useResourceNames();
   return (
     <article className={`rise rounded-xl border bg-panel p-5 ${focused ? "border-accent/60" : "border-line"}`}>
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
-          <p className="text-[12px] text-subtle">
-            <b className="font-medium text-fg">{a.grant_name}</b> wants to <b className={`font-medium ${destructive ? "text-danger" : "text-fg"}`}>{a.action}</b> in{" "}
-            {productName(a.product)}
-            {a.tool ? (
-              <>
-                {" "}
-                via <code className="font-mono">{a.tool}</code>
-              </>
-            ) : null}
-          </p>
-          <h2 className="mt-1 truncate font-mono text-[14px]">
-            <span title={a.resource ?? undefined}>{a.resource ? resourceName(a.product, a.resource) : productName(a.product)}</span>
-            {(approvalWhere(a) || (accessRequest(a) && "every environment")) && <span className="text-muted"> · {approvalWhere(a) || "every environment"}</span>}
-          </h2>
+          {changed ? (
+            <>
+              <p className="text-[12px] text-subtle">
+                <b className="font-medium text-fg">{a.grant_name}</b> is held: its client changed since you consented
+              </p>
+              <h2 className="mt-1 truncate font-mono text-[14px]">{changed.client}</h2>
+            </>
+          ) : (
+            <>
+              <p className="text-[12px] text-subtle">
+                <b className="font-medium text-fg">{a.grant_name}</b> wants to <b className={`font-medium ${destructive ? "text-danger" : "text-fg"}`}>{a.action}</b> in{" "}
+                {productName(a.product)}
+                {a.tool ? (
+                  <>
+                    {" "}
+                    via <code className="font-mono">{a.tool}</code>
+                  </>
+                ) : null}
+              </p>
+              <h2 className="mt-1 truncate font-mono text-[14px]">
+                <span title={a.resource ?? undefined}>{a.resource ? resourceName(a.product, a.resource) : productName(a.product)}</span>
+                {(approvalWhere(a) || (accessRequest(a) && "every environment")) && <span className="text-muted"> · {approvalWhere(a) || "every environment"}</span>}
+              </h2>
+            </>
+          )}
           {a.also && (
             <p className="mt-1 text-[12px] text-subtle">
               and <b className="font-medium text-fg">{Object.keys(a.also.actions).join(", ")}</b> in {productName(a.also.product)}
@@ -145,7 +159,14 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
             </p>
           )}
-          {elevationRequest(a) ? (
+          {changed ? (
+            <p className="mt-1 text-[13px]">
+              <span className="text-muted">Approve to keep the connection with the client as it is now, or deny to revoke it.</span>
+              <span className="block font-mono text-[11px] text-subtle">
+                asked {relative(a.created_at)} · expires {relative(a.expires_at)}
+              </span>
+            </p>
+          ) : elevationRequest(a) ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">asks to be {elevationRequest(a)!.role} for {forLabel(elevationRequest(a)!.for)}:</span> {elevationRequest(a)!.reason}
               <span className="block text-[12px] text-subtle">{ELEVATION_REACH_APPROVER}</span>
@@ -193,7 +214,8 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
           </button>
         </div>
       </div>
-      {a.args !== null && a.args !== undefined && !accessRequest(a) && !elevationRequest(a) && <Args args={a.args} />}
+      {changed && <ClientDiff change={changed} />}
+      {a.args !== null && a.args !== undefined && !accessRequest(a) && !elevationRequest(a) && !changed && <Args args={a.args} />}
       {askCode && (
         <form
           className="mt-3 flex gap-2"

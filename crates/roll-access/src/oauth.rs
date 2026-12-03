@@ -31,6 +31,9 @@ pub fn public_router(access: Arc<Access>) -> Router {
         .route("/.well-known/oauth-authorization-server/v1/mcp", get(server_metadata))
         .route("/.well-known/openid-configuration", get(server_metadata))
         .route("/v1/access/oauth/register", post(register))
+        // RFC 7592: a registered client reads and updates its registration with its
+        // registration access token (a change holds its connections for their people).
+        .route("/v1/access/oauth/register/{id}", get(read_registration).put(update_registration))
         .route("/v1/access/oauth/token", post(token))
         .route("/v1/access/oauth/revoke", post(revoke))
         .route("/v1/access/oauth/device_authorization", post(device_authorization))
@@ -147,6 +150,91 @@ struct Registration {
     /// `native` or `web` (OpenID Connect's; MCP 2026-07-28 has clients send it, SEP-837).
     #[serde(default)]
     application_type: Option<String>,
+    /// What software it is, and which version (RFC 7591 2): a new version asks its connections'
+    /// people again (docs/permissions.md, "When a client changes").
+    #[serde(default)]
+    software_id: Option<String>,
+    #[serde(default)]
+    software_version: Option<String>,
+    /// An update's (RFC 7592 2.2): its own id, which must be the one updated.
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+/// A registration as roll keeps it, once checked: its name, URI, redirects, software, and whether
+/// it only signs devices in.
+struct Registered {
+    name: String,
+    uri: Option<String>,
+    uris: Vec<String>,
+    software_id: Option<String>,
+    software_version: Option<String>,
+    device_only: bool,
+}
+
+/// A software id or version as kept: shown characters only, at most 200, none if empty.
+fn software(v: Option<&str>) -> Option<String> {
+    let v: String = v?.chars().filter(|c| shown(*c)).take(200).collect();
+    Some(v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Check a registration (a new one, or an update): RFC 7591's rules as roll takes them.
+fn checked(r: &Registration) -> Result<Registered, Box<Response>> {
+    // A client that only signs devices in (RFC 8628) has nowhere to be sent back to.
+    let device_only = r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t == DEVICE_GRANT) && !g.iter().any(|t| t == "authorization_code"));
+    if (r.redirect_uris.is_empty() && !device_only) || r.redirect_uris.len() > 10 || !r.redirect_uris.iter().all(|u| redirect_ok(u)) {
+        return Err(Box::new(reg_error("invalid_redirect_uri", "redirect_uris: 1-10 URIs, each https, http on localhost, or an app scheme")));
+    }
+    // A web client's redirects are https (OpenID Connect's rule); a native one may use loopback or
+    // its own scheme. Left out, roll takes either (clients before 2026-07-28 don't send it).
+    match r.application_type.as_deref() {
+        None | Some("native") => {}
+        Some("web") if r.redirect_uris.iter().all(|u| u.starts_with("https://")) => {}
+        Some("web") => return Err(Box::new(reg_error("invalid_redirect_uri", "a web client's redirect_uris are https (loopback and app schemes are a native client's)"))),
+        Some(_) => return Err(Box::new(reg_error("invalid_client_metadata", "application_type is native or web"))),
+    }
+    if r.token_endpoint_auth_method.as_deref().is_some_and(|m| m != "none") {
+        return Err(Box::new(reg_error("invalid_client_metadata", "only public clients (token_endpoint_auth_method \"none\", with PKCE) can register")));
+    }
+    if r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t != "authorization_code" && t != "refresh_token" && t != DEVICE_GRANT)) {
+        return Err(Box::new(reg_error("invalid_client_metadata", "grant_types: authorization_code, refresh_token and urn:ietf:params:oauth:grant-type:device_code")));
+    }
+    // A name as consent and agents show it: no control or invisible characters, no backticks, at
+    // most 64 (what a token's name may be).
+    let cleaned: String = r.client_name.as_deref().unwrap_or("").chars().filter(|c| shown(*c)).take(64).collect();
+    let name = if cleaned.trim().is_empty() { "MCP client".to_string() } else { cleaned.trim().to_string() };
+    let uri = r.client_uri.clone().filter(|u| u.starts_with("https://") && u.len() <= 500);
+    Ok(Registered { name, uri, uris: r.redirect_uris.clone(), software_id: software(r.software_id.as_deref()), software_version: software(r.software_version.as_deref()), device_only })
+}
+
+/// A registration's answer (RFC 7591 3.2.1, RFC 7592 3): what roll keeps of it, and where and
+/// with what token the client reads and updates it.
+fn registration_answer(a: &Access, client: &crate::store::Client, reg: &Registered, application_type: Option<String>) -> Result<Value, Box<Response>> {
+    let token = a.store.registration_token(&client.id).map_err(|e| Box::new(e.into_response()))?;
+    let mut out = json!({
+        "client_id": client.id,
+        "client_name": client.name,
+        "redirect_uris": client.redirect_uris,
+        "grant_types": if reg.device_only { json!([DEVICE_GRANT, "refresh_token"]) } else { json!(["authorization_code", "refresh_token"]) },
+        "response_types": if reg.device_only { json!([]) } else { json!(["code"]) },
+        "token_endpoint_auth_method": "none",
+        "client_id_issued_at": client.created_at / 1000,
+        "registration_access_token": token,
+        "registration_client_uri": format!("{}/v1/access/oauth/register/{}", api(a), client.id),
+    });
+    // RFC 7591: a field the client didn't set is left out, never null (clients' schemas refuse it).
+    if let Some(uri) = &client.uri {
+        out["client_uri"] = Value::String(uri.clone());
+    }
+    for (k, v) in [("software_id", &reg.software_id), ("software_version", &reg.software_version)] {
+        if let Some(v) = v {
+            out[k] = Value::String(v.clone());
+        }
+    }
+    if let Some(t) = application_type {
+        out["application_type"] = Value::String(t);
+    }
+    Ok(out)
 }
 
 fn too_many(desc: &str) -> Response {
@@ -175,53 +263,105 @@ async fn register(State(a): S, req: axum::extract::Request) -> Response {
         return reg_error("invalid_client_metadata", "the registration is too large");
     }
     let Ok(r) = serde_json::from_slice::<Registration>(&body) else { return reg_error("invalid_client_metadata", "the body must be JSON client metadata") };
-    // A client that only signs devices in (RFC 8628) has nowhere to be sent back to.
-    let device_only = r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t == DEVICE_GRANT) && !g.iter().any(|t| t == "authorization_code"));
-    if (r.redirect_uris.is_empty() && !device_only) || r.redirect_uris.len() > 10 || !r.redirect_uris.iter().all(|u| redirect_ok(u)) {
-        return reg_error("invalid_redirect_uri", "redirect_uris: 1-10 URIs, each https, http on localhost, or an app scheme");
-    }
-    // A web client's redirects are https (OpenID Connect's rule); a native one may use loopback or
-    // its own scheme. Left out, roll takes either (clients before 2026-07-28 don't send it).
-    match r.application_type.as_deref() {
-        None | Some("native") => {}
-        Some("web") if r.redirect_uris.iter().all(|u| u.starts_with("https://")) => {}
-        Some("web") => return reg_error("invalid_redirect_uri", "a web client's redirect_uris are https (loopback and app schemes are a native client's)"),
-        Some(_) => return reg_error("invalid_client_metadata", "application_type is native or web"),
-    }
-    if r.token_endpoint_auth_method.as_deref().is_some_and(|m| m != "none") {
-        return reg_error("invalid_client_metadata", "only public clients (token_endpoint_auth_method \"none\", with PKCE) can register");
-    }
-    if r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t != "authorization_code" && t != "refresh_token" && t != DEVICE_GRANT)) {
-        return reg_error("invalid_client_metadata", "grant_types: authorization_code, refresh_token and urn:ietf:params:oauth:grant-type:device_code");
-    }
-    // A name as consent and agents show it: no control or invisible characters, no backticks, at
-    // most 64 (what a token's name may be).
-    let cleaned: String = r.client_name.as_deref().unwrap_or("").chars().filter(|c| shown(*c)).take(64).collect();
-    let name = if cleaned.trim().is_empty() { "MCP client".to_string() } else { cleaned.trim().to_string() };
-    let uri = r.client_uri.filter(|u| u.starts_with("https://") && u.len() <= 500);
-    let uris = r.redirect_uris.clone();
-    let client = match tokio::task::spawn_blocking(move || a.store.register_client(&name, uri.as_deref(), &uris)).await {
+    let reg = match checked(&r) {
+        Ok(reg) => reg,
+        Err(e) => return *e,
+    };
+    let (a2, n, u, uris, si, sv) = (a.clone(), reg.name.clone(), reg.uri.clone(), reg.uris.clone(), reg.software_id.clone(), reg.software_version.clone());
+    let client = match tokio::task::spawn_blocking(move || a2.store.register_software(&n, u.as_deref(), &uris, Some((si.as_deref(), sv.as_deref())))).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return e.into_response(),
         Err(e) => return Error::Internal(e.to_string()).into_response(),
     };
-    let mut out = json!({
-        "client_id": client.id,
-        "client_name": client.name,
-        "redirect_uris": client.redirect_uris,
-        "grant_types": if device_only { json!([DEVICE_GRANT, "refresh_token"]) } else { json!(["authorization_code", "refresh_token"]) },
-        "response_types": if device_only { json!([]) } else { json!(["code"]) },
-        "token_endpoint_auth_method": "none",
-        "client_id_issued_at": client.created_at / 1000,
-    });
-    // RFC 7591: a field the client didn't set is left out, never null (clients' schemas refuse it).
-    if let Some(uri) = client.uri {
-        out["client_uri"] = Value::String(uri);
+    match registration_answer(&a, &client, &reg, r.application_type) {
+        Ok(out) => (StatusCode::CREATED, Json(out)).into_response(),
+        Err(e) => *e,
     }
-    if let Some(t) = r.application_type {
-        out["application_type"] = Value::String(t);
+}
+
+/// RFC 7592 2's credential: the registration access token roll gave the client, for this client.
+fn registration_caller(a: &Access, id: &str, headers: &axum::http::HeaderMap) -> Result<(), Box<Response>> {
+    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+    match token.map(|t| a.store.registration_token_ok(id, t)) {
+        Some(Ok(true)) if id.starts_with(crate::store::CLIENT_PREFIX) => Ok(()),
+        Some(Err(e)) => Err(Box::new(e.into_response())),
+        // RFC 7592 2: an unknown client or a wrong token is the same 401, so nothing is learned.
+        _ => Err(Box::new((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")], Json(json!({ "error": "invalid_token", "error_description": "the registration access token isn't this client's" }))).into_response())),
     }
-    (StatusCode::CREATED, Json(out)).into_response()
+}
+
+/// `GET /v1/access/oauth/register/{id}` (RFC 7592 2.1): the client as roll has it now.
+async fn read_registration(State(a): S, axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap) -> Response {
+    if let Err(e) = registration_caller(&a, &id, &headers) {
+        return *e;
+    }
+    let (a2, id2) = (a.clone(), id.clone());
+    let client = match tokio::task::spawn_blocking(move || a2.store.client(&id2)).await {
+        Ok(Ok(Some(c))) => c,
+        Ok(Ok(None)) => return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_token", "error_description": "no such client: register again" }))).into_response(),
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return Error::Internal(e.to_string()).into_response(),
+    };
+    let facts: Value = client.facts.as_deref().and_then(|f| serde_json::from_str(f).ok()).unwrap_or_default();
+    let reg = Registered {
+        name: client.name.clone(),
+        uri: client.uri.clone(),
+        uris: client.redirect_uris.clone(),
+        software_id: facts["software_id"].as_str().map(str::to_string),
+        software_version: facts["software_version"].as_str().map(str::to_string),
+        device_only: client.redirect_uris.is_empty(),
+    };
+    match registration_answer(&a, &client, &reg, None) {
+        Ok(out) => ([(header::CACHE_CONTROL, "no-store")], Json(out)).into_response(),
+        Err(e) => *e,
+    }
+}
+
+/// `PUT /v1/access/oauth/register/{id}` (RFC 7592 2.2): the client says what it is now (all of
+/// it, as RFC 7592 has it). Its id stays; a client nobody has consented to yet registers again
+/// instead (registration stores nothing). A change to what it says it is holds each of its
+/// connections for their person (docs/permissions.md, "When a client changes").
+async fn update_registration(State(a): S, axum::extract::Path(id): axum::extract::Path<String>, req: axum::extract::Request) -> Response {
+    if let Err(e) = registration_caller(&a, &id, req.headers()) {
+        return *e;
+    }
+    let ip = crate::evaluate::client_ip(&req, &a.config);
+    let network = ip.and_then(|i| crate::store::network_of(&i.to_string())).unwrap_or_else(|| "unknown".into());
+    if a.registrations.lock().unwrap_or_else(|e| e.into_inner()).admit(&network, code_sql::now_ms(), REGISTER_PER_MINUTE as usize).is_err() {
+        return too_many("too many registrations from this network: try again in a minute");
+    }
+    let Ok(body) = axum::body::to_bytes(req.into_body(), (16 << 10) + 1).await else { return reg_error("invalid_client_metadata", "the registration is too large") };
+    if body.len() > 16 << 10 {
+        return reg_error("invalid_client_metadata", "the registration is too large");
+    }
+    let Ok(r) = serde_json::from_slice::<Registration>(&body) else { return reg_error("invalid_client_metadata", "the body must be JSON client metadata") };
+    if r.client_id.as_deref().is_some_and(|c| c != id) {
+        return reg_error("invalid_client_metadata", "client_id is the client updated, and it doesn't change");
+    }
+    let reg = match checked(&r) {
+        Ok(reg) => reg,
+        Err(e) => return *e,
+    };
+    let (a2, id2) = (a.clone(), id.clone());
+    let current = match tokio::task::spawn_blocking(move || a2.store.client(&id2)).await {
+        Ok(Ok(Some(c))) => c,
+        Ok(Ok(None)) => return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_token", "error_description": "no such client: register again" }))).into_response(),
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return Error::Internal(e.to_string()).into_response(),
+    };
+    let mut client = crate::store::Client { name: reg.name.clone(), uri: reg.uri.clone(), redirect_uris: reg.uris.clone(), facts: None, ..current };
+    client.facts = Some(crate::client_change::of_registration(&client, reg.software_id.as_deref(), reg.software_version.as_deref()));
+    let (a2, c2) = (a.clone(), client.clone());
+    match tokio::task::spawn_blocking(move || a2.store.update_registered_client(&c2)).await {
+        Ok(Ok(Some(held))) => a.hold_all(held),
+        Ok(Ok(None)) => return reg_error("invalid_client_metadata", "nobody has consented to this client yet, so roll keeps nothing of it: register again with what it says now"),
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return Error::Internal(e.to_string()).into_response(),
+    }
+    match registration_answer(&a, &client, &reg, r.application_type) {
+        Ok(out) => ([(header::CACHE_CONTROL, "no-store")], Json(out)).into_response(),
+        Err(e) => *e,
+    }
 }
 
 #[derive(Deserialize)]
@@ -402,6 +542,9 @@ pub(crate) async fn own_step_up(
     if g.pending {
         return Err(Error::Conflict("that connection waits for an admin's approval: its rules can't change until they decide".into()));
     }
+    if g.client_changed.is_some() {
+        return Err(Error::Conflict("that connection is held: its client changed since you consented. Approve or deny that first (your approvals)".into()));
+    }
     Ok((g, rule, asker))
 }
 
@@ -464,8 +607,8 @@ pub async fn step_up_view(State(a): S, ext: Extensions, axum::extract::Path(id):
     Ok(Json(json!({ "id": id, "connection": { "id": g.id, "name": g.name, "client_id": g.client.as_ref().map(|c| c.id.clone()) }, "rule": rule, "waits_for_admin": waits, "ends": capped })))
 }
 
-/// A metadata document is fetched at most this often (it's kept between).
-const METADATA_TTL_MS: i64 = 3600 * 1000;
+/// A metadata document is fetched at most this often (it's kept between; `Config::metadata_ttl`).
+pub(crate) const METADATA_TTL_MS: i64 = 3600 * 1000;
 /// A metadata document's size, at most.
 const METADATA_MAX: usize = 64 << 10;
 
@@ -483,7 +626,7 @@ pub async fn known_client(a: &Arc<Access>, id: &str) -> crate::Result<Option<cra
         return Err(Error::BadRequest("roll's own address isn't a client".into()));
     }
     if let Some(c) = &stored
-        && code_sql::now_ms() - c.created_at < METADATA_TTL_MS
+        && code_sql::now_ms() - c.created_at < a.config.metadata_ttl.as_millis() as i64
     {
         return Ok(stored);
     }
@@ -494,7 +637,10 @@ pub async fn known_client(a: &Arc<Access>, id: &str) -> crate::Result<Option<cra
         Err(Fetch::Transient(e) | Fetch::Terminal(e)) => return Err(Error::BadRequest(e)),
     };
     let (a2, f2) = (a.clone(), fetched.clone());
-    tokio::task::spawn_blocking(move || a2.store.put_metadata_client(&f2)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    let held = tokio::task::spawn_blocking(move || a2.store.put_metadata_client(&f2)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    // What it says it is changed since some of its connections' people consented: each is held
+    // for its person (docs/permissions.md, "When a client changes").
+    a.hold_all(held);
     Ok(Some(fetched))
 }
 
@@ -561,7 +707,9 @@ pub async fn fetch_metadata(id: &str, allow_private: bool) -> Result<crate::stor
     }
     let name: String = doc["client_name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(url.host_str().unwrap_or("MCP client")).chars().filter(|c| shown(*c)).take(80).collect();
     let uri = doc["client_uri"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 500).map(str::to_string);
-    Ok(crate::store::Client { id: id.to_string(), name, uri, redirect_uris, created_at: code_sql::now_ms(), last_used_at: None })
+    let mut c = crate::store::Client { id: id.to_string(), name, uri, redirect_uris, created_at: code_sql::now_ms(), last_used_at: None, facts: None };
+    c.facts = Some(crate::client_change::of_document(&c, &doc));
+    Ok(c)
 }
 
 /// PKCE: BASE64URL(SHA256(verifier)) == challenge.
@@ -714,8 +862,20 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
         }
         Some("refresh_token") => {
             let Some(refresh) = get("refresh_token") else { return Error::OAuth("invalid_request", "refresh_token is required".into()).into_response() };
+            // A metadata document's client is seen again here: read once its hour is up, so a
+            // change holds its connections (docs/permissions.md, "When a client changes"). A
+            // document roll can't read now leaves the copy it has.
+            if let Err(e) = known_client(&a, &client_id).await {
+                tracing::info!(error = %e, "re-reading an OAuth client's metadata document at a refresh");
+            }
             let proof = jkt.map(str::to_string);
-            tokio::task::spawn_blocking(move || a.store.refresh(&refresh, &client_id, a.config.refresh_grace.as_millis() as i64, proof.as_deref())).await
+            let a3 = a.clone();
+            let r = tokio::task::spawn_blocking(move || a3.store.refresh(&refresh, &client_id, a3.config.refresh_grace.as_millis() as i64, proof.as_deref())).await;
+            // Held (checked after a bound token's proof, and before anything is spent).
+            if let Ok(Err(Error::ClientChanged(grant))) = &r {
+                return held_answer(&a, grant.clone()).await;
+            }
+            r
         }
         Some(DEVICE_GRANT) => {
             let Some(device_code) = get("device_code") else { return Error::OAuth("invalid_request", "device_code is required".into()).into_response() };
@@ -730,6 +890,33 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             Ok(bound) => token_answer(&grant, access, refresh, bound),
             Err(e) => e.into_response(),
         },
+        Ok(Err(e)) => e.into_response(),
+        Err(e) => Error::Internal(e.to_string()).into_response(),
+    }
+}
+
+/// A held connection's token request (its refresh token, kept unspent): an `ask`, the approval its
+/// person decides named (docs/permissions.md, "When a client changes").
+async fn held_answer(a: &Arc<Access>, grant: String) -> Response {
+    let a2 = a.clone();
+    let held = tokio::task::spawn_blocking(move || a2.store.get(&grant).and_then(|g| a2.hold(&g).map(|ap| (g, ap)))).await;
+    match held {
+        Ok(Ok((g, approval))) => {
+            let fields = g.client_changed.map(|c| c.fields).unwrap_or_default();
+            let url = a.approval_url(&approval.id);
+            (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "error": "client_changed",
+                    "error_description": format!("this connection is held: its client changed since its person consented ({}). Its refresh token works again once they approve, at {url}", fields.join(", ")),
+                    "approval": approval.id,
+                    "url": url,
+                    "changed": fields,
+                })),
+            )
+                .into_response()
+        }
         Ok(Err(e)) => e.into_response(),
         Err(e) => Error::Internal(e.to_string()).into_response(),
     }
