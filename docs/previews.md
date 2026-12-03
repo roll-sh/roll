@@ -258,9 +258,29 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   its dynamic credentials renewed (its process comes back with them). Docker only: Fargate has
   no pause, so services there stop. Sleep asked for (`roll preview sleep`, the sheet's Sleep)
   stops at once. Otherwise a request to any URL of the preview wakes it. It's held for up to
-  60 s; after that the visitor gets a "starting" page that refreshes. Data products sleep on
-  their own and wake on connect. `scripts/preview-cost.sh` checks a frozen service thaws (the
-  same container, within 1.5 s).
+  60 s; after that the visitor gets the waking page ("What a visitor sees", below). Data
+  products sleep on their own and wake on connect. `scripts/preview-cost.sh` checks a frozen
+  service thaws (the same container, within 1.5 s).
+- **What a visitor sees** (Vercel's, Netlify's and Render's deploy states) when a preview's
+  service doesn't answer: roll's own page (the Horizon mark, dark or light as their system is),
+  only once the preview's gate let them in, so a private preview says nothing of its state to
+  anyone else.
+  - Deleted (still being torn down, or gone): "No preview here", a 404 that's the same, header for
+    header, as a host that never named a preview, before the gate too.
+  - Waiting for approval (a fork's head, `awaiting_approval`): it says a writer of the repo
+    approves it on the change, names nobody, starts nothing, and looks again every 30 s.
+  - Waking: each of the preview's services as it is on the node (the one asked for first, with
+    how long it has been starting), and its usual time to wake once that node has timed one (the
+    middle of the service's last 5 cold starts there; none are kept anywhere else). It looks
+    again every 2 s (`Retry-After: 2`); the busy service's accent dot breathes once a refresh and
+    stands still under reduced motion. About 2 KB.
+  - Didn't start (502): which service and at what step, in roll's words: its own start (its
+    command exited, it didn't answer in time, its container) and, when the preview's latest push
+    failed before it was up, the timeline step it stopped at (its data branches, setup, deploy,
+    the health check). Never its error or output, which can carry its code's secrets. A person
+    let in by a session of team access (signed in to roll, may open the project's previews) gets
+    a link to the preview's sheet, where its logs are; everyone else reads "Its team can read why
+    in roll". With link access roll can't tell who a visitor is, so nobody there gets the link.
 - **Reset**: `reset_every` (`0` off, or hours) re-branches every data resource from its parent's
   current state on a schedule. `POST /v1/previews/{id}/reset` does it now, for all resources or
   the ones named.
@@ -4674,6 +4694,11 @@ Landed from the twenty-first review: CI's OIDC way in set up without hand work (
 preview rules' switch for GitHub Actions in the project's repos with other issuers' rows and the
 workflow to copy, and `@roll/previews`' `bypass(page, baseURL, { oidc: true })` asking for the
 job's token and asking again before it expires.
+
+Landed from the twenty-first review (its gap 6): the visitor's waiting and failure pages say
+what's happening ("What a visitor sees": deleted apart from waiting for approval, the waking
+page's services and usual time, and what didn't start, linked to the sheet for a signed-in
+member).
 
 1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
    shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
