@@ -84,9 +84,7 @@ export function MentionTextarea({
         {...rest}
         ref={ref}
         value={value}
-        role="combobox"
-        aria-expanded={list.length > 0}
-        aria-controls={id}
+        aria-controls={list.length ? id : undefined}
         aria-autocomplete="list"
         aria-activedescendant={list.length ? `${id}-${active}` : undefined}
         onChange={(e) => {
