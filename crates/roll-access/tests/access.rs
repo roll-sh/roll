@@ -4691,7 +4691,8 @@ async fn join(d: &Daemon, by: &str, project: &str, user: &str, handle: &str, rol
 /// docs/members-v1-1.md, "Time-boxed elevation": an elevation is a grant's rules, not a second
 /// permission system. A developer reveals production only while elevated, through their session
 /// and `roll login`'s connection, never another token of theirs (D19), and each such request names
-/// the approval and its end; approvers are mailed when it's asked for; the session's
+/// the approval and its end; a refusal offers the elevation the policy allows, and a token of
+/// theirs may ask for them, named on the ask; approvers are mailed when it's asked for; the session's
 /// standing rules never have it, so a `.standing()` route (a review) refuses it; a guardrail still
 /// refuses it; at `until` the grant hasn't it (a test clock), and ending it early stops it on the
 /// next request. The audit log has the ask, each approval, the start and the end; the decided rule
@@ -4717,6 +4718,11 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert_eq!(d.as_user("usr_bob", Method::PUT, &policy, Some(json!({ "enabled": true }))).await.0, StatusCode::FORBIDDEN);
     let (s, pol) = d.as_user("usr_ada", Method::PUT, &policy, Some(json!({ "enabled": true, "protected_approvals": 1 }))).await;
     assert_eq!((s, pol["max_for"].as_str()), (StatusCode::OK, Some("8h")), "{pol}");
+    // Now a refusal offers what the policy lets him ask for.
+    let (s, refused) = d.as_user("usr_bob", Method::GET, &reveal, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!((refused["request"]["project"].as_str(), refused["request"]["role"].as_str(), &refused["request"]["environments"]), (Some(id.as_str()), Some("developer"), &json!(["production"])), "{refused}");
+    assert!(refused["request"]["url"].as_str().is_some_and(|u| u.contains("/members?elevate=developer&env=production")), "{refused}");
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "owner", "for": "1h", "reason": "x" }))).await.0, StatusCode::BAD_REQUEST, "never owner");
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "for": "1d", "reason": "x" }))).await.0, StatusCode::BAD_REQUEST, "past max_for");
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(ask.clone())).await;
@@ -4757,7 +4763,31 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let (s, t) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let token = t["token"].as_str().unwrap().to_string();
-    assert_eq!(d.call(&token, Method::GET, &reveal, None).await.0, StatusCode::FORBIDDEN, "a plain token never gains an elevation");
+    let (s, refused) = d.call(&token, Method::GET, &reveal, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a plain token never gains an elevation");
+    assert!(refused.get("request").is_none(), "nor is offered one it wouldn't reach: {refused}");
+    // A token of his asks for him (an agent's access_request), named on the ask for its approvers.
+    let (s, asked) = d.call(&token, Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, asked["via"].as_str()), (StatusCode::ACCEPTED, Some("ci")), "{asked}");
+    assert!(asked["summary"].as_str().is_some_and(|m| m.contains("asked through their token ci")), "{asked}");
+    // It waits for him (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): unconfirmed, his alone to see, and
+    // nobody's to approve until he confirms it in his own session.
+    let asked_id = asked["id"].as_str().unwrap().to_string();
+    assert_eq!(asked["state"], "unconfirmed", "{asked}");
+    assert!(asked["confirm_url"].as_str().is_some_and(|u| u.ends_with(&format!("members?confirm={asked_id}"))), "{asked}");
+    let cy_sees = || {
+        let (d, asked_id) = (&d, asked_id.clone());
+        async move { d.as_user("usr_cy", Method::GET, "/v1/access/elevations", None).await.1.to_string().contains(&asked_id) }
+    };
+    assert!(!cy_sees().await, "an approver doesn't see it yet");
+    assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
+    assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
+    let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
+    assert_eq!((s, confirmed["state"].as_str()), (StatusCode::OK, Some("pending")), "{confirmed}");
+    assert!(cy_sees().await, "confirmed, its approvers see it");
+    assert_eq!(d.call(&token, Method::DELETE, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NO_CONTENT);
     // A change under it is audited naming the elevation's rule.
     assert_eq!(d.as_user("usr_bob", Method::PUT, &format!("/v1/secrets/projects/{id}/environments/production/secrets/STRIPE"), Some(json!({ "value": "x" }))).await.0, StatusCode::OK);
     // A review decides for others: standing rules only (D16), for his session and his token.

@@ -19,7 +19,7 @@ mod bootstrap;
 mod reach;
 mod exchange;
 mod elevations;
-pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
+pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_STATES, UNCONFIRMED_MS, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -2087,7 +2087,7 @@ impl Store {
             .db
             .read(|c| c.query_row(&format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?"), [id], approval_row).optional())?
             .ok_or_else(|| Error::NotFound(format!("no approval {id}")))?;
-        if matches!(a.state.as_str(), "pending" | "approved") && a.expires_at <= code_sql::now_ms() {
+        if matches!(a.state.as_str(), "pending" | "approved" | "unconfirmed") && a.expires_at <= code_sql::now_ms() {
             a.state = "expired".into();
         }
         Ok(a)

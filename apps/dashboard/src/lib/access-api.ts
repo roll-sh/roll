@@ -425,7 +425,7 @@ export function gateProgress(a: Pick<Approval, "gates" | "approved_by">): string
 export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "used";
 
 export type ElevationRole = "developer" | "admin";
-export type ElevationState = "pending" | "active" | "ended" | "denied" | "expired";
+export type ElevationState = "unconfirmed" | "pending" | "active" | "ended" | "denied" | "expired";
 
 /** What a member asks for (docs/members-v1-1.md, "What a person asks for"). */
 export interface ElevationAsk {
@@ -447,6 +447,10 @@ export interface Elevation {
   for: ElevationAsk["for"];
   reason: string;
   summary: string;
+  /** The person's token that asked for them, when one did. */
+  via?: string | null;
+  /** An unconfirmed ask (a token's): where its person confirms it, signed in. */
+  confirm_url?: string | null;
   state: ElevationState;
   gates: Gate[];
   approved_by: string[];
@@ -1194,6 +1198,8 @@ export const accessApi = {
   elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
     call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
   /** End an elevation now, or withdraw one still waiting. */
+  /** Confirm an ask your token made, in your own session: approvers see it from now. */
+  confirmElevation: (id: string) => call<Elevation>("POST", `/v1/access/elevations/${encodeURIComponent(id)}/confirm`),
   endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
