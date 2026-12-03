@@ -206,13 +206,7 @@ impl Access {
     pub(crate) fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
         // Counted and started in one write over the approvals as they were read: another one
         // landing in between has the count taken again, never short.
-        for _ in 0..5 {
-            match self.decide_elevation_once(id, approve, by, reason) {
-                Err(Error::Code(_, "moved", _)) => continue,
-                r => return r,
-            }
-        }
-        Err(Error::Conflict("the elevation's approvals kept changing: try again".into()))
+        crate::counted_again(|| self.decide_elevation_once(id, approve, by, reason))
     }
 
     fn decide_elevation_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {

@@ -1553,6 +1553,9 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
 - Approving adds to `approved_by`. The approval stays `pending` until every gate has its approvals
   (`gates: [{approvals, approvers?, approved}]` on a pending approval, from the policy as it is
   then); the request waits on as before, and runs once. Anyone who may decide can deny it.
+  Approvals are counted before the write and the write lands only if `approved_by` hasn't moved
+  since; if it has (two approvers at once), it's counted again. One path does it for a token's
+  approval and a person's elevation alike, so two simultaneous approvals never leave it pending.
 - Such a request is approved once: never remembered, since a rule for a while would let the next
   ones through with fewer people. A rule remembered for a while before a gate covered it asks
   again, and an approval approved before a gate came (one the same request would run with) asks
@@ -1649,7 +1652,8 @@ not a second system:
   and starts `unconfirmed` (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): invisible to approvers,
   unmailed and not approvable (404) until its person confirms it with their own session (`POST
   /v1/access/elevations/{id}/confirm`, the answer's `confirm_url`; a token is refused), and it
-  lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which agents
+  lapses after 15 minutes. A person holds at most 2 unconfirmed asks, which don't count toward the
+  5 below, and a session's ask is never merged into one: it's its own request. Why: D19 lets an elevation reach `roll login`'s connection, which agents
   often run on. The operator's tokens are refused.
   `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
   the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
