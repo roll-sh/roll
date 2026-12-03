@@ -160,7 +160,9 @@ async fn export(ctx: &Ctx<'_>, signal: Signal) -> EsResult<Reply> {
     let body = ctx.body.clone();
     let now = ctx.now_ms;
     // Decoding builds a request's documents: off the reactor.
-    let decoded = tokio::task::spawn_blocking(move || {
+    // Charged to the request, as its indexing is (`search_index::cpu`).
+    let sink = search_index::cpu::current();
+    let decoded = tokio::task::spawn_blocking(move || search_index::cpu::charge(sink, move || {
         let mut held = logs::Budget::new(Reservation::new(budget));
         let batch = if proto {
             match signal {
@@ -180,7 +182,7 @@ async fn export(ctx: &Ctx<'_>, signal: Signal) -> EsResult<Reply> {
             }
         };
         (batch, held)
-    })
+    }))
     .await;
     drop(tree);
     let (batch, mut held) = decoded.map_err(|_| EsError::status(500, "decoding the OTLP request stopped on an internal error"))?;

@@ -1742,7 +1742,9 @@ impl Shard {
                     .iter()
                     .map(|slot| {
                         let schema = schema.clone();
-                        s.spawn(move || self.write_buffer(&slot.buf.read(), &schema))
+                        // Charged to the request that refreshes, if one does.
+                        let sink = crate::cpu::current();
+                        s.spawn(move || crate::cpu::charge(sink, || self.write_buffer(&slot.buf.read(), &schema)))
                     })
                     .collect();
                 hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::illegal_state("refresh panicked")))).collect()
