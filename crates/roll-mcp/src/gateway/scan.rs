@@ -102,7 +102,7 @@ pub fn digest(findings: &[Finding]) -> String {
         h.update(&f.field);
         h.update([0]);
         h.update(&f.span);
-        h.update([b'\n']);
+        h.update(b"\n");
     }
     h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
