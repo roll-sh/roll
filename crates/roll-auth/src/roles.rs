@@ -32,10 +32,7 @@ pub mod decisions {
     /// D9: roll's admin accounts stay the operator in every project, whatever their membership.
     pub const ADMIN_IS_OPERATOR: bool = true;
 
-    // Members v1.1 (docs/members-v1-1.md), D10–D18. Groups (D10–D12, D18) are built; time-boxed
-    // elevation (D13–D17) isn't yet: a session's rules are all standing rules until it is, so
-    // every check that must never count an elevation (`may_grant`, decoys, `role:` approvers)
-    // reads the same grant it reads today.
+    // Members v1.1 (docs/members-v1-1.md), D10–D18, each option (a).
 
     /// D10: a group never holds `owner` (owners stay people, so an identity provider adding
     /// someone to a group can't widen what a project trusts). A group role of `owner` is a 400.
@@ -46,6 +43,21 @@ pub mod decisions {
     pub const PEOPLE_MAKE_GROUPS: bool = false;
     /// D18: SCIM `Groups` is off for each SSO connection until an admin turns it on.
     pub const SCIM_GROUPS_BY_DEFAULT: bool = false;
+    /// D13: time-boxed elevation is off for a project until a project admin enables its policy.
+    pub const ELEVATION_BY_DEFAULT: bool = false;
+    /// D14: approvals an elevation needs, and when it reaches a protected environment (or names
+    /// none, and so reaches every one).
+    pub const ELEVATION_APPROVALS: u8 = 1;
+    pub const ELEVATION_PROTECTED_APPROVALS: u8 = 2;
+    /// D15: roll's admin accounts approve elevations, as the operator everywhere (D9).
+    pub const ELEVATION_ADMINS_APPROVE: bool = true;
+    /// D16: an elevation does the work only. It never decides for others: reviews, accepts,
+    /// `approve-run`, `role:` approvers, members, tokens and decoys read the standing rules.
+    pub const ELEVATION_DECIDES_FOR_OTHERS: bool = false;
+    pub const ELEVATION_SEES_DECOYS: bool = false;
+    /// D17: an elevation's default and longest length, in milliseconds.
+    pub const ELEVATION_DEFAULT_MAX_MS: i64 = 8 * 3_600_000;
+    pub const ELEVATION_MAX_MS: i64 = 24 * 3_600_000;
 }
 
 /// D11's options: who may give a group a role on a project.
@@ -189,6 +201,20 @@ pub fn session_scope(memberships: &[Membership]) -> Scope {
     Scope(memberships.iter().flat_map(rules).collect())
 }
 
+/// What an elevation to `role` on `project` gives (docs/members-v1-1.md, "What an elevation
+/// gives"): the role's product rules in every environment, or in `environment` alone, protected or
+/// not. Never a workspace rule, so an elevation never manages the project; and nothing of the MCP
+/// gateway when it names an environment (an upstream has none).
+pub fn elevation_rules(project: &str, role: Role, environment: Option<&str>) -> Vec<Rule> {
+    // A developer's full rule is limited to the environments a membership names: every one here
+    // (or the one asked for), set below.
+    rules(&Membership { project: project.into(), role, environments: Some(Vec::new()) })
+        .into_iter()
+        .filter(|r| r.product != "workspace" && !(environment.is_some() && r.product == "mcp"))
+        .map(|r| Rule { environments: environment.map(|e| vec![e.to_string()]), unprotected: false, ..r })
+        .collect()
+}
+
 /// Whether `granter` may give (or take away) `role` in `project`: the role's rules are covered by
 /// the granter's (`Scope::covers`), so nobody grants more than they hold. An admin can't make, or
 /// remove, an owner, because the owner's rules (deleting the project) aren't an admin's.
@@ -282,6 +308,18 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
             assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
+        }
+        {
+            // An elevation (docs/members-v1-1.md): the role's product rules, in one environment or
+            // all of them, never the workspace's (it never manages the project).
+            let dev = Scope(elevation_rules("prj_a", Role::Developer, Some("production")));
+            assert_eq!(dev.outcome(&secret("production", true), Action::Reveal), Outcome::Allow);
+            assert_eq!(dev.outcome(&secret("staging", false), Action::Reveal), Outcome::Deny, "only the one asked for");
+            let project = Target::One(Resource { project: Some("prj_a".into()), ..Resource::new("workspace", "prj_a") });
+            let admin = Scope(elevation_rules("prj_a", Role::Admin, None));
+            assert_eq!(admin.outcome(&secret("production", true), Action::Admin), Outcome::Allow, "every environment");
+            assert_eq!(admin.outcome(&project, Action::Read), Outcome::Deny, "no workspace rule");
+            assert!(!may_grant(&admin, "prj_a", Role::Developer, None));
         }
     }
 }

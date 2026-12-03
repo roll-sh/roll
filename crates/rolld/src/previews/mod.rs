@@ -179,6 +179,7 @@ pub fn start(
             warm_max: std::env::var("ROLL_PREVIEWS_WARM_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).min(1000),
             // Each preview's interception socket (keys a fork's preview never holds).
             intercept_dir: Some(home.join("previews").join("intercept")),
+            networks: args.previews_networks,
             // Local development only: a private TLS echo host for the live check.
             intercept_private: intercept_private(),
             ..Default::default()

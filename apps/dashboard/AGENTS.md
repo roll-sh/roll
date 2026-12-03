@@ -38,6 +38,9 @@ tanstack.com/start before relying on what you remember.
   import()`, and give pending skeletons a small module of their own
   (`components/repo/table-skeleton.tsx`). `src/lib/conventions.test.ts` holds the short list of
   what those parts may import.
+- The app shell is on every page too. A dialog it can open from anywhere keeps its open state in a
+  small module and loads its code on first open or when the page is idle (`onDemand`): "New
+  project" is `workspace/new-project-open.tsx`. Import that, never the dialog's module.
 - Every new top-level route or file in `public/` is a reserved owner name
   (`lib/reserved-names.ts` and `crates/code-control/src/names.rs`); tests on both sides read
   `src/routes` and `public/`.

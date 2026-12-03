@@ -1008,7 +1008,12 @@ against `egress_hosts` before it resolves it.
 
 **Decision (2026-11-16): enforce it on the node, with a Docker internal network per preview.**
 A preview whose project chooses `"roll"` gets its own network made with `--internal`, which has
-no route out. Its service containers join that network instead of the default bridge and
+no route out, on a /26 of previews' own range (`ROLL_PREVIEWS_NETWORKS`, by default
+`10.253.0.0/16`: 1,024 previews' networks on a node; `roll_net::subnets`, shared with Postgres'
+`10.251.0.0/16` and apps' `10.252.0.0/16`). Until 2026-12-02 each took one of Docker's default
+pools, which every network on the host shares and which hold about 30, so a node ran out of
+networks at about 30 such previews, for every product on it
+(`runtime::tests::a_previews_network_takes_a_slash_26_of_its_range`). Its service containers join that network instead of the default bridge and
 publish no port. roll's proxy reaches each one at its address on that network, and a container
 reaches roll's products at that network's gateway (`host.docker.internal` points there, not at
 `docker0`). The screenshot run already joins the service's network, so the page's own code
@@ -1461,6 +1466,36 @@ thirty-fourth review found them in the clear.
         collision fails it on `duplicate key`
         (`data.rs::masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only` checks
         100 such rows under five indexes).
+      - **Keys carry their rule** (Neon's anonymized branches carry a masked key to the foreign
+        keys that reference it; Tonic keeps one input mapping to one output across tables). Where
+        a foreign key `ON UPDATE NO ACTION` or `RESTRICT` references a masked column (read from
+        `pg_constraint` on the branch as it's masked; the column's table, or one it's a partition
+        or child of), each column of the foreign key takes the rule of the key column it pairs
+        with (a composite key column by column), over any rule of its own, and so on down to the
+        columns that reference that one. Under the project's salt both sides of every pair get the
+        same output, so every foreign key holds and each row joins the rows it joined on the
+        parent: mask `users.email` and `orders.customer_email` reads the same masked address.
+        Both sides are written one-to-one (a word-list rule writes what `format` does there, as a
+        unique column's does), so two keys never become one. A column that references two keys
+        with different rules fails the mask, naming it. `CASCADE`, `SET NULL` and `SET DEFAULT`
+        are Postgres's own to carry (above), and a rule for a path inside a key's JSON isn't
+        carried.
+        - **Write order.** A key and the columns that reference it are written by separate
+          statements, so in between one side holds values the other doesn't. Each foreign key a
+          rule is carried along is made `DEFERRABLE INITIALLY DEFERRED` for the masking's
+          transaction (`ALTER CONSTRAINT`: its triggers' flags, nothing else), Postgres's own
+          triggers check every rewritten row once all are written (`SET CONSTRAINTS ALL
+          IMMEDIATE`: a pair that doesn't match fails the mask, nothing rewritten), and it's put
+          back as it was. Nothing is dropped and made again, so names, partitions' copies, the
+          index a key uses and comments stay, and a `NOT VALID` key isn't left unchecked over the
+          rows rewritten. Rows are still rewritten in `origin` (no foreign key is off). A key `ON
+          UPDATE RESTRICT` is checked at once whatever its constraint says: the tables that
+          reference it are written first, and a shape-keeping rule's values there are set aside
+          (`roll_park`) and taken back before the key's own, so the key never sees a row that
+          still holds one of its old values, even with every value taken (100 two-digit codes).
+        - A table a rule is only carried to is masked as any other: its triggers and rules off,
+          its rows counted, and a function no superuser owns that its constraints call refusing
+          the mask, named (`data.rs::masks_on_real_postgres_carry_a_key_to_its_foreign_keys`).
       - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
         `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
         element of an array on the way is masked, so `contacts.phone` is every contact's phone
@@ -1484,8 +1519,6 @@ thirty-fourth review found them in the clear.
           fits;
         - a unique index over a JSON column that roll doesn't follow to a path (a cast, another
           function) gives its paths one pass: on values that dense the mask fails, naming it;
-        - a foreign key's two sides only stay equal when both get the same shape-keeping rule
-          (or `hash`); suggestions leave such columns alone;
         - the salt is in the statement's text while it runs. Postgres shows the first 1,024
           bytes of a running statement (`track_activity_query_size`) to roles holding
           `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
@@ -1629,9 +1662,13 @@ thirty-fourth review found them in the clear.
       and `statement_timeout` 10 s (its tables' columns, a partitioned table's once). Generated
       columns and `GENERATED ALWAYS` identities can't be written, so they're left out. For each
       column it reads what holds it, across the table's partitions:
-      - nothing is suggested for a column that a foreign key of another table points at, that a
-        CHECK or an exclusion constraint names, that a unique index's expression or predicate
-        uses (`UNIQUE (lower(email))`), that is a partition key, or whose domain has constraints;
+      - nothing is suggested for a column that a CHECK or an exclusion constraint names, that a
+        unique index's expression or predicate uses (`UNIQUE (lower(email))`), that is a
+        partition key, or whose domain has constraints, nor for a key a foreign key `ON UPDATE
+        SET NULL` or `SET DEFAULT` points at, or whose rule a column that references it couldn't
+        take (another type, or one of those holds it);
+      - a key other columns reference is suggested as any column is, and `carries` names those
+        columns: its rule is carried to them (Keys carry their rule), which the dialog says;
       - only `null` (on a nullable column) for a foreign key's own column, an array, a range, an
         enum or a composite;
       - a unique index's column is unique (`hash`, not one value for every row), and one
@@ -3215,7 +3252,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/visitors` | | `[{who, last_at}]`: the last 8 people signed in to roll who opened it (`access: "team"`), by their handle, latest first; `last_at` is as of their session's last 5-minute recheck. Share links and the CI bypass aren't people and aren't listed |
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
-| `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
@@ -3346,7 +3383,7 @@ type Settings = {
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
-  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
+  masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
 

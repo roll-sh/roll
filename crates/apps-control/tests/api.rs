@@ -1959,6 +1959,84 @@ async fn a_deploy_that_fails_its_health_check_leaves_the_old_one_serving() {
     assert!(t.elapsed() < Duration::from_secs(4), "not the whole health timeout: {:?}", t.elapsed());
 }
 
+/// One push deploys web (with a pre-deploy, a migration) and a worker that goes live after it
+/// (`run.release_after`): the worker builds, waits at ready while web's pre-deploy runs, and goes
+/// live after web; web's failing pre-deploy fails it as `held_by_release`; a deploy of the worker
+/// alone goes straight through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_goes_live_after_its_leaders_release() {
+    let w = world().await;
+    let w = &w;
+    let make = move |name: &'static str, run: Value| async move { call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "repo", "repo": "acme/site"}, "run": run }))).await };
+    let (st, web) = make("web", json!({"pre_deploy": "exit 0"})).await;
+    assert_eq!(st, StatusCode::CREATED, "{web}");
+    // A leader that isn't a service of the project, or a cycle, is refused in settings.
+    assert_eq!(make("jobs", json!({"type": "worker", "release_after": "nope"})).await.0, StatusCode::BAD_REQUEST);
+    let (st, worker) = make("worker", json!({"type": "worker", "release_after": "web"})).await;
+    assert_eq!(st, StatusCode::CREATED, "{worker}");
+    let (web_id, worker_id) = (web["id"].as_str().unwrap(), worker["id"].as_str().unwrap());
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{web_id}"), Some(json!({"run": {"release_after": "worker"}}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && v.to_string().contains("cycle"), "{v}");
+    for (id, s) in [(web_id, &web), (worker_id, &worker)] {
+        assert_eq!(settled(w, id, "production", s["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    }
+    // Web's migration runs until the test ends it.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{web_id}"), Some(json!({"run": {"pre_deploy": "migrate"}}))).await;
+    let deploys = |id: &str| format!("/v1/apps/services/{id}/environments/production/deploys");
+    let of = |all: &Value, rev: &str| all.as_array().unwrap().iter().find(|d| d["revision"] == rev).cloned();
+    let migration = move || w.fake.instances(web_id).into_iter().find(|(n, _, st)| n.contains("-pre-") && *st == FakeState::Running).map(|(n, ..)| n);
+    let push = move |sha: &'static str| async move {
+        w.code.push(sha, sha, &[("server.js", sha)]);
+        // (Landings are read every 2 s. A list reads the deployments, then their waits: its status
+        // is ready once both are read after it began waiting.)
+        let mut wd = Value::Null;
+        for _ in 0..1000 {
+            if let Some(d) = of(&call(&w.api, "GET", &deploys(worker_id), None).await.1, sha).filter(|d| d["status"] == "ready" && d["release"]["state"] == "waiting") {
+                wd = d;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let webd = of(&call(&w.api, "GET", &deploys(web_id), None).await.1, sha).unwrap();
+        // Built and waiting at ready for web's deployment of the same push, whose pre-deploy runs.
+        assert_eq!((wd["status"].as_str(), &wd["release"]["leader"], wd["release"]["leader_name"].as_str()), (Some("ready"), &webd["id"], Some("web")), "{wd}");
+        for _ in 0..500 {
+            if migration().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (wd["id"].as_str().unwrap().to_string(), webd["id"].as_str().unwrap().to_string(), migration().expect("web's pre-deploy runs"))
+    };
+    let (wd, webd, pre) = push("b2b2b2b2b2b2").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let d = call(&w.api, "GET", &format!("{}/{wd}", deploys(worker_id)), None).await.1;
+    assert_eq!((d["status"].as_str(), d["release"]["state"].as_str()), (Some("ready"), Some("waiting")), "still waiting while web migrates: {d}");
+    // Web's migration ends: web goes live, then the worker, with the build it made.
+    let builds = apps_control::runtime::fake::Fake::count(&w.fake.counts.builds);
+    w.fake.exit(&pre, 0);
+    let web_live = settled(w, web_id, "production", &webd).await;
+    assert_eq!(web_live["status"], "active", "{web_live}");
+    let d = get_until(&w.api, &format!("{}/{wd}", deploys(worker_id)), |d| d["status"] == "active").await;
+    assert!(d["finished_at"].as_i64() >= web_live["finished_at"].as_i64(), "the worker after web: {d} {web_live}");
+    assert_eq!((d["release"]["state"].as_str(), apps_control::runtime::fake::Fake::count(&w.fake.counts.builds)), (Some("released"), builds), "{d}");
+    // Web's migration fails: the worker's deploy of that push fails as held_by_release.
+    let (wd, webd, pre) = push("c3c3c3c3c3c3").await;
+    w.fake.exit(&pre, 3);
+    assert_eq!(settled(w, web_id, "production", &webd).await["status"], "failed");
+    let d = get_until(&w.api, &format!("{}/{wd}", deploys(worker_id)), |d| d["status"] == "failed").await;
+    let error = d["error"].as_str().unwrap();
+    assert!(error.starts_with("held_by_release:") && error.contains(&webd) && d["release"]["state"] == "held_by_release", "{d}");
+    let ev = get_until(&w.api, "/v1/apps/events?after=0", |l| l["events"].as_array().is_some_and(|e| e.iter().any(|e| e["kind"] == "deploy.failed" && e["deployment"] == wd.as_str()))).await;
+    assert!(ev["events"].as_array().unwrap().iter().any(|e| e["deployment"] == wd.as_str() && e["data"]["reason"] == "held_by_release" && e["data"]["leader"] == webd.as_str()), "{ev}");
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{worker_id}/environments/production"), None).await;
+    assert_ne!(env["active"]["revision"], "c3c3c3c3c3c3", "{env}");
+    // A deploy of the worker alone has no leader's to wait for.
+    let (_, own) = call(&w.api, "POST", &deploys(worker_id), Some(json!({}))).await;
+    let own = settled(w, worker_id, "production", own["id"].as_str().unwrap()).await;
+    assert!(own["status"] == "active" && own["release"].is_null(), "{own}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     let w = world().await;
