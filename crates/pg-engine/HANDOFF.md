@@ -10635,6 +10635,84 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4; cand/a351-8's shipped pair (agent 351)
+
+`cand/a351-9`: one code commit on origin's `81ea4461b1` and this section, measured on `c46873e1fd`
+(`cand/a351-8` landed; the commits between touch no file of the rewrite's or the DELETE's write
+path: the join search, a modelled heap's displaced rows, column-block scans, SubPlan lookups).
+BENCH "Bulk writes, round 34" has the tables.
+
+**What the rewrite costs.** The bulk DELETE's background rewrite of the rows it kept (`storage::
+rewrite`, round 31) was 2.19 G of the 5.5 G step, zstd with the table's dictionary 1.54 G of it.
+Offline on the rewrite's own 5,230 blocks (round 33): no zstd level or setting is cheaper at equal
+bytes; LZ4 compresses for 0.43 G (by `lz4_flex` 0.11.6, the format's writer) and decompresses a
+block for 29k instructions against zstd's 93k, at 47% more bytes. The coordinator approved LZ4 for
+the rewrite only, the bytes being temporary.
+
+**Built.**
+- `Store::rewrite_writer`: the rewrite's writer compresses with LZ4 (`Codec::Lz4`, block tag 2,
+  no dictionary). Nothing else writes LZ4.
+- No compaction copies the file's blocks: in a compressing store a file without a dictionary is
+  no copy source (`Copies::new`, `SstWriter::can_copy_from`), so the next compaction that takes
+  it writes its rows with zstd again. `storage::rewrite::tests::rewrite_takes_the_place_of_its_base`
+  checks that every block of the installed file is LZ4's and that none is left in the store after
+  the next compaction.
+- Readers need nothing new: format 2 has always read tag 2, decompressed into the cache's
+  buffer as zstd's are, so the block cache holds the same decompressed blocks.
+- `tools/crash-binary.py --kinds rewrite` (not in the default rounds, so existing seeds keep
+  their plans): a round makes a table of 600,000 rows past the size model with two indexes,
+  updates half of it, stops the round's writers (a rewrite starts only when no older snapshot is
+  held), and deletes a quarter of it by a sequential scan, killed a seeded 0-8 s in. The check
+  wants the table's rows as before the DELETE or after it (after it once acknowledged), and both
+  indexes agreeing with a sequential scan, after that restart and every later one.
+
+**Results** (plain dist, lane C; b12 = `c46873e1fd`, n29 = the candidate):
+- The bulk script, both orders:
+  - The DELETE with its compaction: 5.511 → 4.409 G (−20.0%).
+  - The UPDATE and the count after it: level. Rows, sums and ctid hashes: equal.
+  - Bytes written by the step: 51.6 → 62.1 MB.
+- Disk:
+  - After the DELETE: 46,416 → 51,816 KB (+5.4 MB, +11.6%). The table's file is 5,230 LZ4
+    blocks.
+  - After the table's next compaction (three UPDATEs of half its rows): 44,200 KB on both, with
+    the same blocks by codec and no LZ4 block left.
+  - VACUUM doesn't take the file: it is no compaction of the table.
+- Reads of the table while its file is LZ4 (`~/.cache/a351/bench/lzread.sh`: a fresh server on
+  the directory kept after the DELETE, perf stat of its cgroup, each cell warmed first; four or
+  five servers an arm, interleaved):
+  - The count: cold (the first read after the start) 1.0245 → 0.6999 G (−31.7%); warm 0.3474 →
+    0.3473 G.
+  - Point select by id (`-M prepared`, 29 windows an arm): 43,535 → 43,522 instructions.
+  - The 100-row and 1,000-row range sums: 1,009,375 → 1,010,016 (+0.06%) and 4,072,857 →
+    4,074,925 (+0.05%), inside both arms' spread.
+  - The cgroup's anon memory after the reads: 92.9-93.1 → 92.2-92.9 MB.
+- Crash and power cuts:
+  - `crash_bulk::kill_around_a_bulk_delete_and_its_rewrite` and the rest of `crash_bulk kill_`: ok.
+  - `crash-binary.py --kinds rewrite,...` on n29, 15 seeds (`--power drop` 11, `--power keep` 4),
+    3-4 rounds each: all ok.
+  - The rewrite went in before the kill, so the LZ4 file was there through the later rounds' cuts
+    and the final clean shutdown's, in seeds 4 (keep, two tables), 10, and in reruns of 1 and 8.
+  - In the others the kill came first: other agents' builds shared the CPUs, and the background
+    waits for the commit's snapshot to pass before it writes.
+- Verification: `tools/quick-check.sh` (`QC_CHECKED=1`, `QC_TESTS="big_tables crash_bulk
+  storage_linked_gc disk_full"`) on the candidate on `81ea4461b1`: 449 tests in 21 binaries, the checked build too, crash seeds
+  1-3 and both power-cut tests, regress 51,148 / 51,150, isolation 1,647 / 1,648, pg_dump_tap
+  14,609: all ok (and the same on `c46873e1fd` before the rebase).
+
+**cand/a351-8 shipped** (both arms built from the base's and the candidate's trainings merged;
+`tools/pgo-layout.py diff`: 3 of the 300 hottest functions differ, 0.56% of the counts; pb12 =
+`994a7bb2b5`, pn12 = `dece46d6ba`):
+- The DELETE: 5.346 → 5.015 G (−6.2%). The UPDATE (10.431) and the count (0.344): level.
+- TPC-H's 22 once, three runs an arm interleaved: 11.2310 → 11.2236 (−0.07%), hashes equal.
+
+**Left:**
+- The DELETE step, plain, is now about 4.4 G against pgrust's 1.54. That is the statement's
+  thread at 2.0 G, plus in the background the marking of the index files (0.82), the rewrite
+  (about 1.1) and the rest.
+- The index marking reads every index block a deletion falls in. Keeping each deletion run as
+  the index file's dead list, applied by key when a block loads, would read none of them. That
+  needs a format change (round 33's answer, item c).
+
 ## Bulk writes, round 33: a bulk DELETE's deletions kept by keyspace; where the step goes next to PostgreSQL's (agent 351)
 
 `cand/a351-8`: one code commit on origin's `994a7bb2b5` and this section, measured on
@@ -24915,6 +24993,87 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
   build, 1 of 3 on PostgreSQL.
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
+
+## EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them: Hash, Memoize, Incremental Sort, tuplestores (agent 361)
+
+The coordinator's follow-up to "The join search PostgreSQL 18.6 makes": that section's "Found, not fixed" (a Hash's
+`Memory Usage: 73kB` where PostgreSQL shows 79kB), then a sweep of the memory / storage lines roll prints under
+EXPLAIN ANALYZE against a PostgreSQL 18.6 of my own (`a361-pg`, same tables and statistics). cand/a361-2, on
+origin's `81ea4461b1`.
+
+**The sweep.** `~/.cache/a361/mem.sql`: 76 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)`
+over the probe tables (hash joins of one batch and several, sorts in memory / top-N / on disk / incremental, sorts
+under merge joins and grouped aggregates, hashed aggregates in memory and spilled, set operations, Memoize in and
+past its memory, Materialize, CTE scans, a recursive union, window aggregates, bitmap scans), each compared with
+PostgreSQL's output line for line (`memdiff.py`). Before: 20 of 76 differed. Now: 10, listed under "Left".
+
+**What changed.**
+
+- **A Hash's tuples have its target list's columns** (`JoinMeta::hash_carried`, `HashJoinNode::inner_cols`). The
+  executor's table had the inner columns the join and the nodes above read. PostgreSQL's Hash has its input's
+  target list, the inner relation's reltarget, and that carries an equivalence class's member column up to the
+  join of all the class's relations (add_vars_to_targetlist over ec_relids) though no clause there reads it: in
+  `x JOIN (o JOIN f ON f.k = o.k) ON f.k = x.id % 400` the Hash over the nested loop has `o.k, f.id, f.k`
+  (EXPLAIN VERBOSE's Output, which roll already printed so), 44 bytes a tuple where roll counted 40. The planner
+  passes the columns (`needed_above` of the inner relation, what the plan's width already counted) and the table
+  holds them: the tuple lengths, so `Memory Usage`, and with them the batches a table past hash_mem takes.
+- **A Memoize's cached tuples have the inner plan's target list** (`plan::Memo::tlist`). roll counted the inner
+  scan's whole rows (CACHE_TUPLE_BYTES of a three-column tuple where the scan returns one column or none): 4 kB
+  for 3, 25 for 21, 219 for 211 in the sweep.
+- **An Incremental Sort's sorts** (`pgsort::IncrMem`, `workmem::SortMem::begin_batch`). The lines were a formula
+  over the rows kept. Now each sort is counted as tuplesort counts it and reported as tuplesort_get_stats reports
+  it after the group: `maxSpace`, the most any sort of that tuplesort took so far, which tuplesort_reset keeps; a
+  sort after the first has its tuples only (availMem starts at allowedMem again, and a memtuples array still at
+  its first size is not counted again; one a sort grew is freed, allocated anew and counted). Tuples are bump
+  context chunks (MAXALIGN of t_len), aset chunks when the node is bounded (TUPLESORT_ALLOWBOUNDED). Counted only
+  under EXPLAIN ANALYZE.
+- **A tuplestore's file is what is on disk** (`workmem::StoreMem::read_back`, `Tuplestore::read_from_start`).
+  tuplestore_updatemax reads BufFileSize, the physical file: the BufFile's last buffer is not in it until it
+  fills (a block) or the store is read at a place before it (a seek flushes it). A CTE scan read as it is filled
+  showed every byte put (1,053 kB) where PostgreSQL shows whole blocks (1,048 kB); a Materialize rescanned by a
+  nested loop reads from its start, so shows every byte, as before (its figures are now taken at each rescan:
+  `MaterialNode::rescan`).
+- **"Rows Removed by ...: 0"** (`explain::removed`). show_instrumentation_count prints the line whenever the
+  count is above zero, though it rounds to 0 a loop (a recursive union's WorkTable Scan filter removing one row
+  in 2,000 loops). roll left the line out.
+
+**Tests.** `tests/sql/a361_explain_memory.sql` (golden, recorded from PostgreSQL 18.6): the Hash over the nested
+loop with VERBOSE, three Memoize shapes, three Incremental Sorts (one bounded), a CTE scan on disk, a Materialize
+on disk read back, the recursive union's line.
+
+**Gates.** The 22 TPC-H queries' EXPLAIN with costs on the SF1 data: all 582 lines the base's. Plain dist pair b2
+(origin `1208de4439`) against n2 (this change on it), the 22 two passes each, b2 / n2 / n2 / b2: 70.709 -> 70.699 G
+user instructions (-0.02%), result hashes equal in every pass, peak memory level (BENCH has the table). Point
+select (pgbench -S, 8 clients, two alternated pairs, every cell with L0 empty): 36,098 / 36,575 -> 36,167 / 36,394
+user instructions a read, level, the pairs cross. The passes ran at 0.5-1.5 foreign cores on the servers' CPUs, the
+cells at 0.7-1.7 (one pass and one cell within the 1.0 a counted pair may have): instructions only.
+`quick-check.sh` with `QC_CHECKED=1` on this code before its rebase onto `1208de4439` (two storage commits, no
+file of this change): all ok, 461 tests in 15 binaries in both builds, regress 51,148 / 51,150 with none newly
+differing, isolation 1,647 / 1,648, pg_dump 14,609, clippy with no new warning; run again on cand/a361-3's head,
+which contains it (that section). `crash-binary.py` on n2 (seed 1, 7 rounds): ok.
+
+`exec/nodes.rs` (agent 360's) has four small edits for this: `HashJoinNode::carried`, the Memoize's `tlist`,
+`IncrSortNode::tup` with the tuples' lengths passed to the sorter, `MaterialNode::key` and its rescan's figures.
+
+**Left** (the sweep's ten that still differ; none is a regression of this change):
+
+- **A grouped aggregate's Sort** (3 cases: `GROUP BY` with hashing off, `count(DISTINCT)`, a hashed aggregate
+  that falls back to sorting past work_mem). The executor's grouping sorts for itself, so no tuplesort is counted
+  for the Sort node EXPLAIN shows, and its line is the old formula (`rows * (width + 40) / 1024 + 1`: 860 kB
+  where PostgreSQL's datum sort of one int4 column shows 769 kB; 235 for 310; on disk 831 for 792). The fix is to
+  count the aggregate's sort with `SortMem` over its tuples (a single by-value column is a datum sort: no tuple
+  memory) and record it for the Sort node, as `window.rs` does for a window's sort.
+- **A hashed aggregate with by-reference transition values** (`max(text)`, `min(text)`: 1,425 kB for 1,681, a
+  difference of exactly one 256 kB block of the transition-value context), and **a spilled one** (137 kB for
+  129, one 8 kB block). `workmem::HashAggMem` models the contexts' blocks; these two are a block off.
+- **A merge join's inner side** (3 cases, rows and storage rather than memory): its Sort's `actual rows` (the
+  rows the merge join fetched, fewer than the input when the join ends early: 165 for roll's 20,000; more with
+  mark and restore re-reading: 10,984 for 3,000), and a Materialize under it, which PostgreSQL keeps trimmed
+  to the mark (`Storage: Memory  Maximum Storage: 17kB`, `actual rows=9248`) where roll shows the whole input
+  stored (`Disk 36kB`, `rows=3000`).
+- **"Rows Removed by Join Filter" of a hash join** (1 case): counted for nested loops only.
+- One plan difference unrelated to memory: a LATERAL `count(*)` subquery whose output nothing reads, under Memoize:
+  PostgreSQL plans a Result under a Subquery Scan (the unused aggregate gone), roll still aggregates over the scan.
 
 ## The join search PostgreSQL 18.6 makes: hash sides, joinlists, more than eight items, the genetic optimizer (agent 361)
 

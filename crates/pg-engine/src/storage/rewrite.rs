@@ -12,7 +12,8 @@
 //! transaction holds the rewrite (`Prepared`) and gives it to the store with its commit
 //! (`Store::commit_rewriting`), which returns as any other. The store's background thread
 //! then, where it would have compacted, writes the rows as the files a compaction would
-//! (`Store::settle`, `Store::sst_writer`: L1's blocks, dictionary and filter; every row at
+//! (`Store::settle`, `Store::rewrite_writer`: L1's blocks and filter, compressed with LZ4;
+//! the next compaction that takes the file writes them with zstd again; every row at
 //! one version, the statement's snapshot) and puts them in the place of the files the scan
 //! read and of the commit's deletions of those rows (`Store::install_rewrites`, where a
 //! compaction would merge them: under `bg`, once every snapshot sees the commit). Until then
@@ -456,7 +457,7 @@ impl Out<'_> {
         if self.w.is_none() {
             // (Its id is taken as a compaction's output takes one; the file is no part of the
             // store until the manifest names it, and goes at the next open if it never does.)
-            self.w = Some(self.store.sst_writer(self.store.next_id.fetch_add(1, Ordering::Relaxed), true)?);
+            self.w = Some(self.store.rewrite_writer(self.store.next_id.fetch_add(1, Ordering::Relaxed))?);
         }
         let f = self.w.as_mut().expect("a writer");
         f.add(&self.stored, Some(value))?;
@@ -1433,6 +1434,9 @@ mod tests {
                 assert_eq!(table.len(), 1, "{what}");
                 assert_eq!((table[0].meta.entries, table[0].meta.deletes, table[0].meta.max_ts), (n as u64 * 3 / 4, 0, snap), "{what}");
                 assert_eq!(v.l1.iter().filter(|f| before.contains(&f.meta.id)).count(), 2, "{what}");
+                // (Its blocks LZ4's, every one: `Store::rewrite_writer`.)
+                let (lz4, blocks) = (table[0].lz4_blocks().unwrap(), table[0].block_count());
+                assert!(blocks > 1 && lz4 == blocks, "{what}: {lz4} of {blocks} blocks LZ4's");
                 assert_eq!(v.l0.iter().filter(|f| f.has_user_key_in(&start, &end).unwrap()).count(), flushed as usize, "{what}");
                 // (What the UPDATE's commit wrote beside the rows: a file of its own; or,
                 // where the rows were the file's last entries, the file itself read without
@@ -1474,6 +1478,11 @@ mod tests {
             s.flush_memtables().unwrap();
             s.compact().unwrap();
             assert_eq!(read(&s, later), at_later, "{what}");
+            // The compaction that took the rewritten file (the later commit's rows are in its
+            // range) wrote its rows with zstd again: no LZ4 block is left in the store.
+            let v = s.view();
+            assert!(v.l0.is_empty(), "{what}");
+            assert_eq!(v.l1.iter().map(|f| f.lz4_blocks().unwrap()).sum::<usize>(), 0, "{what}");
         }
     }
 

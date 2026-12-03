@@ -2062,6 +2062,51 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4 (2026-12-03, agent 351)
+
+HANDOFF "Bulk writes, round 34" has what changed and why. Lane C, `~/.cache/a351/bench` (`dpair.sh`,
+`tpch01.sh`, `lzread.sh`: reads of the table after the DELETE on a fresh server, the files' block
+codecs counted by `sstcodecs.py`). The builds:
+- Plain dist: **b12** `c46873e1fd` (sha256 `bca506a2...`), **n29** the candidate (sha256
+  `8950a637...`).
+- Shipped (`cand/a351-8`'s pair, `tools/dist-pgo.sh` from the two trainings merged): **pb12**
+  `994a7bb2b5` (`37ddc524...`), **pn12** `dece46d6ba` (`177829ef...`).
+
+### The bulk script (two runs an arm, both orders)
+
+| | b12 | n29 | % | pb12 | pn12 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.174 | 12.174 | 0.00 | 10.431 | 10.431 | 0.00 |
+| **DELETE a quarter, with its compaction** | **5.511** | **4.409** | **-20.0** | **5.346** | **5.015** | **-6.2** |
+| count after | 0.348 | 0.347 | | 0.344 | 0.344 | |
+| MB written by the DELETE | 51.6 | 62.1 | | | | |
+| data directory after the DELETE, KB | 46,416 | 51,816 | +11.6 | | | |
+
+TPC-H's 22 once, shipped: pb12 11.2249 / 11.2400 / 11.2281, pn12 11.2242 / 11.2237 / 11.2228
+(-0.07%), hashes equal.
+
+### Reads of the table whose file is the rewrite (`lzread.sh`, interleaved; per operation)
+
+| | b12 | n29 | % |
+|---|---:|---:|---:|
+| the count, cold (first read), G | 1.0245-1.0247 | 0.6998-0.7000 | -31.7 |
+| the count, warm, G | 0.3474 | 0.3473-0.3474 | 0.0 |
+| point select by id (29 windows) | 43,535 | 43,522 | -0.03 |
+| 100-row range sum (5 servers) | 1,009,375 | 1,010,016 | +0.06 |
+| 1,000-row range sum (5 servers) | 4,072,857 | 4,074,925 | +0.05 |
+| the cgroup's anon memory after them, MB | 90.9-93.1 | 92.2-92.9 | |
+
+The point windows ranged 42,596-45,875 (b12) and 42,115-47,069 (n29); the ranges 1,003,914-1,013,969
+/ 1,003,009-1,015,341 and 4,054,419-4,096,540 / 4,054,337-4,086,682.
+
+### The files by block codec
+
+| | b12 | n29 |
+|---|---|---|
+| after the DELETE (on restart) | 25,495 zstd + dictionary, 7 zstd; 43,692 KB | 20,265 zstd + dictionary, 5,230 LZ4, 7 zstd; 49,092 KB |
+| after VACUUM | the same; 45,736 KB | the same; 51,136 KB |
+| after the next compaction (three UPDATEs of half the rows) | 25,465 zstd + dictionary, 9 zstd, 1 raw; 44,200 KB | the same: no LZ4 block; 44,200 KB |
+
 ## Bulk writes, round 33: a bulk DELETE's deletions kept by keyspace; the step by phase next to PostgreSQL 18.6 and pgrust (2026-12-02, agent 351)
 
 HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain
@@ -2993,6 +3038,55 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## EXPLAIN ANALYZE's memory and storage lines: the plain dist pair (2026-12-04, agent 361)
+
+HANDOFF "EXPLAIN ANALYZE's memory and storage lines as PostgreSQL 18.6 counts them" has what changed (a hash
+table holds its target list's columns; Memoize, Incremental Sort and tuplestore figures): compatibility, so these
+are the gates only. Plain dist builds (`tools/dist.sh`): **b2** = origin's `1208de4439`, **n2** = cand/a361-2's
+code on it (`bce3ff60fc`). Harness `~/.cache/a361/bench` (`tpch.sh run`, `oltp.sh`). G user instructions of the
+server's cgroup.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b2 / n2 / n2 / b2; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b2 against n2 on one copy of the data: all 582 lines the same.
+
+| | b2 -> n2, G user instructions | passes |
+|---|---|---|
+| q01 | 7.4062 -> 7.4064 (+0.00%) | 2 / 2 |
+| q02 | 1.6527 -> 1.6527 (+0.00%) | 2 / 2 |
+| q03 | 3.5126 -> 3.5126 (+0.00%) | 2 / 2 |
+| q04 | 0.9615 -> 0.9620 (+0.05%) | 2 / 2 |
+| q05 | 1.8660 -> 1.8690 (+0.16%) | 2 / 2 |
+| q06 | 2.7878 -> 2.7877 (-0.00%) | 2 / 2 |
+| q07 | 2.3168 -> 2.3172 (+0.02%) | 2 / 2 |
+| q08 | 1.1133 -> 1.1132 (-0.00%) | 2 / 2 |
+| q09 | 7.2742 -> 7.2744 (+0.00%) | 2 / 2 |
+| q10 | 4.5146 -> 4.5114 (-0.07%) | 2 / 2 |
+| q11 | 0.6405 -> 0.6384 (-0.33%) | 2 / 2 |
+| q12 | 5.9403 -> 5.9398 (-0.01%) | 2 / 2 |
+| q13 | 3.8593 -> 3.8522 (-0.18%) | 2 / 2 |
+| q14 | 1.3316 -> 1.3291 (-0.19%) | 2 / 2 |
+| q15 | 1.0932 -> 1.0932 (-0.00%) | 2 / 2 |
+| q16 | 2.1187 -> 2.1195 (+0.04%) | 2 / 2 |
+| q17 | 1.3685 -> 1.3691 (+0.05%) | 2 / 2 |
+| q18 | 14.5910 -> 14.5901 (-0.01%) | 2 / 2 |
+| q19 | 0.3813 -> 0.3813 (-0.02%) | 2 / 2 |
+| q20 | 0.5998 -> 0.5997 (-0.02%) | 2 / 2 |
+| q21 | 4.9038 -> 4.9043 (+0.01%) | 2 / 2 |
+| q22 | 0.4756 -> 0.4755 (-0.04%) | 2 / 2 |
+| sum | 70.709 -> 70.699 (-0.02%) | |
+
+Foreign cores on the servers' CPUs per pass: b2 0.46, n2 1.29, n2 1.53, b2 1.12. Peak anon + shmem (MB): b2 1616.4, n2 1619.3, n2 1618.3, b2 1610.4.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b2: 36,098 (61,416 tps, 1.33 foreign) | n2: 36,167 (75,468 tps, 0.73 foreign) |
+| 2 | n2: 36,394 (52,765 tps, 1.7 foreign) | b2: 36,575 (70,261 tps, 1.08 foreign) |
+
+Every cell with the load's L0 empty. Level: b2 36,337 and n2 36,281 on the means of two, the pairs cross.
 
 ## The join search PostgreSQL 18.6 makes: the plain dist pair (2026-12-03, agent 361)
 
