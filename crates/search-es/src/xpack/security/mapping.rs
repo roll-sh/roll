@@ -200,37 +200,39 @@ pub struct Valid(parking_lot::Mutex<Option<(String, std::sync::Arc<Compiled>)>>)
 /// in debug builds, so it never runs on the stack of the request or job that asked.
 const COMPILE_STACK: usize = 64 << 20;
 
+/// [`Compiled`] for state `st`: each mapping's rules checked, every pattern compiled once.
+fn build(st: &crate::meta::ClusterState) -> Compiled {
+    let mut patterns = std::collections::HashMap::new();
+    let mut valid = std::collections::HashSet::new();
+    for (name, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
+        let Some(rules) = m.get("rules") else { continue };
+        let mut keep = |p: &str| -> Result<(), String> {
+            if patterns.contains_key(p) {
+                return Ok(());
+            }
+            match compile(p) {
+                None => Ok(()),
+                Some(Ok(q)) => {
+                    patterns.insert(p.to_string(), std::sync::Arc::new(q));
+                    Ok(())
+                }
+                Some(Err(e)) => Err(e),
+            }
+        };
+        if check(rules, None, 0, &mut keep).is_ok() {
+            valid.insert(name.clone());
+        }
+    }
+    Compiled { valid, patterns }
+}
+
 fn compiled(cluster: &Cluster, st: &crate::meta::ClusterState) -> std::sync::Arc<Compiled> {
     if let Some((_, c)) = cluster.xpack.role_mappings.0.lock().as_ref().filter(|(uuid, _)| *uuid == st.state_uuid) {
         return c.clone();
     }
-    let build = || {
-        let mut patterns = std::collections::HashMap::new();
-        let mut valid = std::collections::HashSet::new();
-        for (name, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
-            let Some(rules) = m.get("rules") else { continue };
-            let mut keep = |p: &str| -> Result<(), String> {
-                if patterns.contains_key(p) {
-                    return Ok(());
-                }
-                match compile(p) {
-                    None => Ok(()),
-                    Some(Ok(q)) => {
-                        patterns.insert(p.to_string(), std::sync::Arc::new(q));
-                        Ok(())
-                    }
-                    Some(Err(e)) => Err(e),
-                }
-            };
-            if check(rules, None, 0, &mut keep).is_ok() {
-                valid.insert(name.clone());
-            }
-        }
-        Compiled { valid, patterns }
-    };
-    let built = std::thread::scope(|s| match std::thread::Builder::new().name("role-mappings".into()).stack_size(COMPILE_STACK).spawn_scoped(s, &build) {
+    let built = std::thread::scope(|s| match std::thread::Builder::new().name("role-mappings".into()).stack_size(COMPILE_STACK).spawn_scoped(s, || build(st)) {
         Ok(h) => h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(_) => build(),
+        Err(_) => build(st),
     });
     let built = std::sync::Arc::new(built);
     *cluster.xpack.role_mappings.0.lock() = Some((st.state_uuid.clone(), built.clone()));
