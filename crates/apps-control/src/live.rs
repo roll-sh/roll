@@ -2153,11 +2153,13 @@ impl EnvLive {
 
     /// The instance `run.restart_every_h` replaces next at `now` (unix ms): the live
     /// deployment's running one most overdue, once its age passes the cadence plus its jitter.
-    /// None while a gradual rollout goes or nothing runs (scaled to zero).
+    /// None while a gradual rollout goes, an instance drains (the last one replaced, or a
+    /// deploy's) or nothing runs (scaled to zero).
     pub fn due_restart(&self, now: i64) -> Option<String> {
         let tpl = self.template()?;
         let every = i64::from(tpl.run.restart_every_h?) * 3_600_000;
-        if self.closed.load(Ordering::SeqCst) || self.canary.lock().is_some() {
+        // One at a time: the last one replaced drains first.
+        if self.closed.load(Ordering::SeqCst) || self.canary.lock().is_some() || !self.draining.lock().is_empty() {
             return None;
         }
         self.instances()

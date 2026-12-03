@@ -125,6 +125,8 @@ interface Form {
   public: boolean;
   restart: "always" | "on_failure" | "never";
   restartTries: string;
+  /** Hours between each instance's replacement (6–168); empty: never. */
+  restartEvery: string;
   affinity: boolean;
   tcp: boolean;
   udp: boolean;
@@ -256,6 +258,7 @@ export function formOf(s: Service): Form {
     public: s.run.public !== false,
     restart: s.run.restart ?? "always",
     restartTries: str(s.run.restart_tries),
+    restartEvery: str(s.run.restart_every_h),
     affinity: !!s.run.affinity,
     tcp: !!s.run.tcp,
     udp: !!s.run.udp,
@@ -412,6 +415,7 @@ export function patchOf(s: Service, f: Form): ServicePatch {
     run.restart = f.restart === "always" ? null : f.restart;
     run.restart_tries = f.restart === "on_failure" ? num(f.restartTries) : null;
   }
+  if (f.restartEvery !== before.restartEvery) run.restart_every_h = num(f.restartEvery);
   const scaleKeys = ["scaleStream", "scaleGroup", "scaleVhost", "scaleQueue", "scaleRedis", "scaleRedisKind", "scaleRedisName", "scaleDue", "scalePer", "scaleMetric"] as const;
   if (scaleKeys.some((k) => f[k] !== before[k])) {
     const per = f.scalePer.trim() ? { per_instance: Number(f.scalePer) } : {};
@@ -538,7 +542,7 @@ export function logMetrics(text: string): { name: string; pattern: string }[] {
     });
 }
 
-const NUMERIC: (keyof Form)[] = ["scalePer", "port", "timeout", "retries", "min", "max", "concurrency", "queue", "healthTimeout", "healthEvery", "healthFailures", "drain", "cpuTarget", "busyCpu", "latencyTarget", "memoryTarget", "suspendAfter", "sleepAfter", "volumeSize", "backupEvery", "backupKeep", "alertMemory", "alertErrors", "alertP95", "sloObjective", "sloLatency", "sloWindow", "metricsPort", "alertCapacity", "alertLogCount", "alertCpu", "rolloutStep", "rolloutErrors", "restartTries"];
+const NUMERIC: (keyof Form)[] = ["scalePer", "port", "timeout", "retries", "min", "max", "concurrency", "queue", "healthTimeout", "healthEvery", "healthFailures", "drain", "cpuTarget", "busyCpu", "latencyTarget", "memoryTarget", "suspendAfter", "sleepAfter", "volumeSize", "backupEvery", "backupKeep", "alertMemory", "alertErrors", "alertP95", "sloObjective", "sloLatency", "sloWindow", "metricsPort", "alertCapacity", "alertLogCount", "alertCpu", "rolloutStep", "rolloutErrors", "restartTries", "restartEvery"];
 
 /** A rollout's steps as typed (`10, 50`): increasing percents 1–99, at most five; null when they aren't. */
 export function rolloutSteps(v: string): number[] | null {
@@ -844,6 +848,11 @@ export function SettingsTab({
                   </Field>
                 )}
               </>
+            )}
+            {form.type !== "cron" && (
+              <Field label="Restart every (h)" hint="6–168: each instance replaced at that age, one at a time, so a slow leak never builds to a crash; empty: never">
+                {t("restartEvery", "off")}
+              </Field>
             )}
             <Field label="Volume mount" hint={form.volumeShared ? "optional; every instance mounts it" : "optional; one instance at most, unless shared"}>
               {t("volumeMount", "/data")}

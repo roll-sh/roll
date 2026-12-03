@@ -1709,6 +1709,75 @@ async fn one_instance_is_restarted_without_the_rest() {
     assert_eq!(watch.0.load(Ordering::SeqCst), 1, "never two instances on the volume");
 }
 
+/// Restarts on a schedule (`run.restart_every_h`, Heroku's dyno cycling): once past the cadence
+/// and its jitter, each instance is replaced once, one at a time with a fresh one answering first,
+/// so the service never runs short; nothing goes while deploys are frozen; 5 and 169 are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instances_are_replaced_on_a_schedule_one_at_a_time() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 3, "max_instances": 8, "restart_every_h": 6})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    for h in [5, 169] {
+        let (st, e) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"restart_every_h": h}}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{h}: {e}");
+    }
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let running = |v: &Value| v["instances"].as_array().unwrap().iter().filter(|i| i["state"] == "running").map(|i| i["id"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let first = running(&get_until(&w.api, &base, |v| running(v).len() == 3).await);
+    let restarted = |a: &Value| a.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.instance.restarted" && e["data"]["scheduled"] == true).map(|e| e["data"]["instance"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let activity = format!("/v1/apps/services/{id}/activity");
+    let live = w.apps.load_live(&id, "production").await.unwrap();
+    // Younger than 6 h: nothing is due.
+    live.age(Duration::from_secs(5 * 3600));
+    w.apps.cron_pass(code_sql::now_ms()).await;
+    // Past 6 h plus the most jitter (a tenth), but frozen: still nothing.
+    live.age(Duration::from_secs(3600 + 36 * 60 + 60));
+    call(&w.api, "PUT", &base, Some(json!({"freeze": {"reason": "the launch"}}))).await;
+    w.apps.cron_pass(code_sql::now_ms()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(restarted(&call(&w.api, "GET", &activity, None).await.1).is_empty());
+    assert_eq!(running(&call(&w.api, "GET", &base, None).await.1), first);
+    call(&w.api, "PUT", &base, Some(json!({"freeze": null}))).await;
+    // Passes as fast as they come: one replacement at a time, never fewer than three serving.
+    let (fake, sid, stop) = (w.fake.clone(), id.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let seen = Arc::new(Mutex::new((usize::MAX, 0usize)));
+    let watch = {
+        let (seen, stop) = (seen.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let n = fake.instances(&sid).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+                {
+                    let mut s = seen.lock();
+                    *s = (s.0.min(n), s.1.max(n));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        w.apps.cron_pass(code_sql::now_ms()).await;
+        if restarted(&call(&w.api, "GET", &activity, None).await.1).len() >= 3 || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The fresh ones are young: more passes replace nothing.
+    for _ in 0..5 {
+        w.apps.cron_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let env = get_until(&w.api, &base, |v| running(v).len() == 3).await;
+    stop.store(true, Ordering::SeqCst);
+    watch.await.unwrap();
+    let mut each = restarted(&call(&w.api, "GET", &activity, None).await.1);
+    each.sort();
+    assert_eq!(each, first.iter().cloned().collect::<Vec<_>>(), "each replaced once");
+    assert!(running(&env).is_disjoint(&first), "{env}");
+    let (fewest, most) = *seen.lock();
+    assert!(fewest >= 3 && most <= 4, "running: {fewest}–{most}");
+}
+
 /// An environment's own rules on its answers: headers by path (the app's own header of the same
 /// name wins unless the rule replaces it; nothing that frames the answer or is roll's), HSTS by
 /// default over HTTPS (Vercel's, Netlify's), snippets in its pages (Netlify's snippet injection)

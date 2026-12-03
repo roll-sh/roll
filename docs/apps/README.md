@@ -5725,11 +5725,32 @@ One instance is restarted on its own (`POST …/instances/{name}/restart`, `roll
 --instance 1`, Restart on its row in Settings' Instances; Fly's `machine restart`): a web
 service's fresh instance starts and answers first (outside the wake lock, as a deploy's do),
 then the two swap under the lock and this one drains, so no request sees it go. One with a
-volume, a worker's, an old deployment's or a canary's, or one at `max_instances` stops first
-instead (never two on a volume, never past the most), and the reaper or the next request starts
+volume, a worker's, an old deployment's or a canary's, one with `rollout.overlap: false`, or one
+at `max_instances` stops first instead (never two on a volume, never past the most), and the reaper or the next request starts
 what's wanted; a capped project's are refused. If the fresh one doesn't start, the old one keeps
 serving and the answer says why
 (`api.rs::one_instance_is_restarted_without_the_rest`).
+
+### Restarts on a schedule
+
+Each instance can be replaced on a cadence (Heroku's daily dyno cycling), so a slow leak never
+builds to a crash: `run.restart_every_h`, 6–168 hours, off unless set (Settings' "Restart every
+(h)", `roll apps set --restart-every 24` and `0` to turn it off, roll.toml `[app.run]
+restart_every_h`; an environment's own run can set its own). Web services and workers; 400 on a
+cron service, whose runs are fresh each time. An instance is due once it's been running that
+long plus a jitter of up to a tenth of the cadence, the same for its name on every node, so
+instances started together go one after another. Each goes through the restart route's
+replacement above: a fresh one answering first where it can, otherwise (a worker, a one-writer
+volume, `rollout.overlap: false`) stop then start. One instance of an environment at a time: the
+next waits until the last one replaced has drained. Nothing is replaced while a deploy goes live
+or a gradual rollout runs, in maintenance, during a deploy freeze, while paused (by hand or by
+its pause schedule) or scaled to zero; what's due goes once that ends. The owner's 10 s pass
+reads only its own live instances until one is due, and only then the environment's row. Each
+replacement is `audit.instance.restarted` with `scheduled: true` (actor `roll`; the Audit log's
+"restarted … on schedule"); one whose fresh instance didn't start is a line in the environment's
+log and is tried again 15 minutes later. Age counts from each instance's start on its owner, so
+after a takeover it counts from when the new owner took the instances over
+(`api.rs::instances_are_replaced_on_a_schedule_one_at_a_time`).
 
 ## A stream pushed to a web service
 
