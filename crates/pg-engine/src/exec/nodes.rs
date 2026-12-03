@@ -2837,7 +2837,12 @@ fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> R
     }
     let mut out = Vec::with_capacity(exprs.len());
     for (e, &m) in exprs.iter().zip(moves) {
-        out.push(if m == NOT_MOVED || m as usize >= r.len() { eval(e, &r, ctx)? } else { Value::Null });
+        out.push(match e {
+            // (An output nothing reads, `open_node`'s NULL: no call to `eval`.)
+            Expr::Const(Value::Null, _) => Value::Null,
+            _ if m == NOT_MOVED || m as usize >= r.len() => eval(e, &r, ctx)?,
+            _ => Value::Null,
+        });
     }
     for (o, &m) in out.iter_mut().zip(moves) {
         if m != NOT_MOVED && (m as usize) < r.len() {
