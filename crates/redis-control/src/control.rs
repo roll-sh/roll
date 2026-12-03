@@ -605,6 +605,18 @@ impl Control {
         })
     }
 
+    /// Whether database `id` has history to restore through: its manifest is in object storage,
+    /// or it's loaded here with writes its next flush puts there (a restore flushes first). A
+    /// database nothing has written to yet has none, and a point-in-time restore of it fails.
+    pub async fn has_history(&self, id: &str) -> Result<bool> {
+        let d = self.get(id)?;
+        if self.node.get_loaded(&d.id).is_some_and(|db| db.stream_offset() > 0) {
+            return Ok(true);
+        }
+        let Some(shipper) = &self.node.shipper else { return Ok(false) };
+        Ok(persist::read_manifest(&shipper.objects, &d.id).await?.is_some())
+    }
+
     /// Run one command as the default user (dashboard console).
     pub async fn command(&self, id: &str, args: Vec<bytes::Bytes>) -> Result<redis_engine::Reply> {
         let d = self.get(id)?;

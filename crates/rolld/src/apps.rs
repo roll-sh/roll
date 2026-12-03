@@ -816,9 +816,12 @@ impl Resources for RollResources {
             LinkKind::Redis => {
                 let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
                 let db = p.branch.clone().unwrap_or_else(|| p.r#ref.clone());
-                let d = blocking(move || c.get(&db).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+                let (c2, db2) = (c.clone(), db.clone());
+                let d = blocking(move || c2.get(&db2).map_err(|e| anyhow::anyhow!("{e}"))).await?;
                 let oldest = (code_sql::now_ms() / 1000 - d.history_retention_s).max(d.created_at);
                 anyhow::ensure!(p.at >= oldest, "its restore window now starts at {oldest}, after the restore point");
+                // Nothing written to it yet: nothing to go back through (and nothing to undo).
+                anyhow::ensure!(c.has_history(&db).await.map_err(|e| anyhow::anyhow!("{e}"))?, "it has no history yet (nothing has been written to it)");
                 Ok(())
             }
             k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
