@@ -550,7 +550,8 @@ export type DecidedBy =
   | { kind: "ask_otherwise" }
   | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy; unmet?: Unmet }
   | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy }
-  | { kind: "unmet"; unmet: Unmet[]; rule?: DecidedBy };
+  | { kind: "unmet"; unmet: Unmet[]; rule?: DecidedBy }
+  | { kind: "hook"; phase: "before" | "after"; outcome: "denied" | "failed" | "redacted"; replaced?: number };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
 export function decidedByText(d: DecidedBy): string {
@@ -571,6 +572,11 @@ export function decidedByText(d: DecidedBy): string {
       return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${decidedByText(d.rule)}`;
     case "unmet":
       return `Outside the constraints a rule allows within: ${d.unmet.map(unmetText).join("; ")}. ${d.rule ? decidedByText(d.rule) : "No other rule allowed it"}`;
+    case "hook": {
+      const when = d.phase === "before" ? "before it was sent" : "on its answer";
+      if (d.outcome === "redacted") return `The upstream's hook redacted the answer (${d.replaced ?? 0} replaced)`;
+      return d.outcome === "denied" ? `The upstream's hook refused it ${when}` : `The upstream's hook failed ${when}, so it was refused`;
+    }
   }
 }
 
