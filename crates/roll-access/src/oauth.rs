@@ -173,25 +173,25 @@ fn software(v: Option<&str>) -> Option<String> {
 }
 
 /// Check a registration (a new one, or an update): RFC 7591's rules as roll takes them.
-fn checked(r: &Registration) -> Result<Registered, Response> {
+fn checked(r: &Registration) -> Result<Registered, Box<Response>> {
     // A client that only signs devices in (RFC 8628) has nowhere to be sent back to.
     let device_only = r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t == DEVICE_GRANT) && !g.iter().any(|t| t == "authorization_code"));
     if (r.redirect_uris.is_empty() && !device_only) || r.redirect_uris.len() > 10 || !r.redirect_uris.iter().all(|u| redirect_ok(u)) {
-        return Err(reg_error("invalid_redirect_uri", "redirect_uris: 1-10 URIs, each https, http on localhost, or an app scheme"));
+        return Err(Box::new(reg_error("invalid_redirect_uri", "redirect_uris: 1-10 URIs, each https, http on localhost, or an app scheme")));
     }
     // A web client's redirects are https (OpenID Connect's rule); a native one may use loopback or
     // its own scheme. Left out, roll takes either (clients before 2026-07-28 don't send it).
     match r.application_type.as_deref() {
         None | Some("native") => {}
         Some("web") if r.redirect_uris.iter().all(|u| u.starts_with("https://")) => {}
-        Some("web") => return Err(reg_error("invalid_redirect_uri", "a web client's redirect_uris are https (loopback and app schemes are a native client's)")),
-        Some(_) => return Err(reg_error("invalid_client_metadata", "application_type is native or web")),
+        Some("web") => return Err(Box::new(reg_error("invalid_redirect_uri", "a web client's redirect_uris are https (loopback and app schemes are a native client's)"))),
+        Some(_) => return Err(Box::new(reg_error("invalid_client_metadata", "application_type is native or web"))),
     }
     if r.token_endpoint_auth_method.as_deref().is_some_and(|m| m != "none") {
-        return Err(reg_error("invalid_client_metadata", "only public clients (token_endpoint_auth_method \"none\", with PKCE) can register"));
+        return Err(Box::new(reg_error("invalid_client_metadata", "only public clients (token_endpoint_auth_method \"none\", with PKCE) can register")));
     }
     if r.grant_types.as_ref().is_some_and(|g| g.iter().any(|t| t != "authorization_code" && t != "refresh_token" && t != DEVICE_GRANT)) {
-        return Err(reg_error("invalid_client_metadata", "grant_types: authorization_code, refresh_token and urn:ietf:params:oauth:grant-type:device_code"));
+        return Err(Box::new(reg_error("invalid_client_metadata", "grant_types: authorization_code, refresh_token and urn:ietf:params:oauth:grant-type:device_code")));
     }
     // A name as consent and agents show it: no control or invisible characters, no backticks, at
     // most 64 (what a token's name may be).
@@ -203,8 +203,8 @@ fn checked(r: &Registration) -> Result<Registered, Response> {
 
 /// A registration's answer (RFC 7591 3.2.1, RFC 7592 3): what roll keeps of it, and where and
 /// with what token the client reads and updates it.
-fn registration_answer(a: &Access, client: &crate::store::Client, reg: &Registered, application_type: Option<String>) -> Result<Value, Response> {
-    let token = a.store.registration_token(&client.id).map_err(IntoResponse::into_response)?;
+fn registration_answer(a: &Access, client: &crate::store::Client, reg: &Registered, application_type: Option<String>) -> Result<Value, Box<Response>> {
+    let token = a.store.registration_token(&client.id).map_err(|e| Box::new(e.into_response()))?;
     let mut out = json!({
         "client_id": client.id,
         "client_name": client.name,
@@ -259,7 +259,7 @@ async fn register(State(a): S, req: axum::extract::Request) -> Response {
     let Ok(r) = serde_json::from_slice::<Registration>(&body) else { return reg_error("invalid_client_metadata", "the body must be JSON client metadata") };
     let reg = match checked(&r) {
         Ok(reg) => reg,
-        Err(e) => return e,
+        Err(e) => return *e,
     };
     let (a2, n, u, uris, si, sv) = (a.clone(), reg.name.clone(), reg.uri.clone(), reg.uris.clone(), reg.software_id.clone(), reg.software_version.clone());
     let client = match tokio::task::spawn_blocking(move || a2.store.register_software(&n, u.as_deref(), &uris, Some((si.as_deref(), sv.as_deref())))).await {
@@ -269,25 +269,25 @@ async fn register(State(a): S, req: axum::extract::Request) -> Response {
     };
     match registration_answer(&a, &client, &reg, r.application_type) {
         Ok(out) => (StatusCode::CREATED, Json(out)).into_response(),
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
 /// RFC 7592 2's credential: the registration access token roll gave the client, for this client.
-fn registration_caller(a: &Access, id: &str, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+fn registration_caller(a: &Access, id: &str, headers: &axum::http::HeaderMap) -> Result<(), Box<Response>> {
     let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
     match token.map(|t| a.store.registration_token_ok(id, t)) {
         Some(Ok(true)) if id.starts_with(crate::store::CLIENT_PREFIX) => Ok(()),
-        Some(Err(e)) => Err(e.into_response()),
+        Some(Err(e)) => Err(Box::new(e.into_response())),
         // RFC 7592 2: an unknown client or a wrong token is the same 401, so nothing is learned.
-        _ => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")], Json(json!({ "error": "invalid_token", "error_description": "the registration access token isn't this client's" }))).into_response()),
+        _ => Err(Box::new((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")], Json(json!({ "error": "invalid_token", "error_description": "the registration access token isn't this client's" }))).into_response())),
     }
 }
 
 /// `GET /v1/access/oauth/register/{id}` (RFC 7592 2.1): the client as roll has it now.
 async fn read_registration(State(a): S, axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap) -> Response {
     if let Err(e) = registration_caller(&a, &id, &headers) {
-        return e;
+        return *e;
     }
     let (a2, id2) = (a.clone(), id.clone());
     let client = match tokio::task::spawn_blocking(move || a2.store.client(&id2)).await {
@@ -307,7 +307,7 @@ async fn read_registration(State(a): S, axum::extract::Path(id): axum::extract::
     };
     match registration_answer(&a, &client, &reg, None) {
         Ok(out) => ([(header::CACHE_CONTROL, "no-store")], Json(out)).into_response(),
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
@@ -317,7 +317,7 @@ async fn read_registration(State(a): S, axum::extract::Path(id): axum::extract::
 /// connections for their person (docs/permissions.md, "When a client changes").
 async fn update_registration(State(a): S, axum::extract::Path(id): axum::extract::Path<String>, req: axum::extract::Request) -> Response {
     if let Err(e) = registration_caller(&a, &id, req.headers()) {
-        return e;
+        return *e;
     }
     let ip = crate::evaluate::client_ip(&req, &a.config);
     let network = ip.and_then(|i| crate::store::network_of(&i.to_string())).unwrap_or_else(|| "unknown".into());
@@ -334,7 +334,7 @@ async fn update_registration(State(a): S, axum::extract::Path(id): axum::extract
     }
     let reg = match checked(&r) {
         Ok(reg) => reg,
-        Err(e) => return e,
+        Err(e) => return *e,
     };
     let (a2, id2) = (a.clone(), id.clone());
     let current = match tokio::task::spawn_blocking(move || a2.store.client(&id2)).await {
@@ -354,7 +354,7 @@ async fn update_registration(State(a): S, axum::extract::Path(id): axum::extract
     }
     match registration_answer(&a, &client, &reg, r.application_type) {
         Ok(out) => ([(header::CACHE_CONTROL, "no-store")], Json(out)).into_response(),
-        Err(e) => e,
+        Err(e) => *e,
     }
 }
 
