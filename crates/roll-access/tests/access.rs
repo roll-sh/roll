@@ -1046,6 +1046,9 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     // Under a two-person rule a chat press counts only as the account the operator linked it to,
     // and never for that person's own token's request.
     let notify = json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1", "U3"], "people": { "U1": "usr_ana", "U3": "usr_ben" } } });
+    // Linked accounts count while they can sign in (a rule naming nobody: the people the operator chose).
+    d.people.add("usr_ana", "ana");
+    d.people.add("usr_ben", "ben");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U2": "usr_x" } } }))).await.0, StatusCode::BAD_REQUEST, "people are approvers");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(notify)).await.0, StatusCode::OK);
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
@@ -1062,6 +1065,88 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     assert!(d.access.expiry_digest().await.unwrap());
     assert!(chat.0.lock().unwrap().iter().any(|l| l.starts_with("notice chi_a C9 One roll token expires within a week: ci-deploy (")), "{:?}", chat.0.lock().unwrap());
     assert!(!d.access.expiry_digest().await.unwrap(), "once a day");
+}
+
+/// DPoP (RFC 9449): a client that proves a key at the token endpoint gets tokens bound to it. The
+/// access token works only as `DPoP` with a fresh proof by that key for that very request (never
+/// as Bearer, never a replayed proof, never one for another token, URL or key); its refresh token
+/// spends only with the key and keeps the binding; a bound token narrows only with the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_binds_a_connections_tokens_to_its_key() {
+    use roll_auth::dpop::Key;
+    let d = Daemon::new(50);
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["dpop_signing_alg_values_supported"].as_array().is_some_and(|a| a.iter().any(|v| v == "ES256")), "{meta}");
+    let redirect = "http://127.0.0.1:43111/callback";
+    let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "bound", "redirect_uris": [redirect] }))).await;
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] });
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let (key, other) = (Key::generate().unwrap(), Key::generate().unwrap());
+    const API: &str = "http://127.0.0.1:7070";
+    let token_url = format!("{API}/v1/access/oauth/token");
+    let token_req = |form: &[(&str, &str)], proof: Option<String>| {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let mut req = Request::builder().method(Method::POST).uri("/v1/access/oauth/token").header("content-type", "application/x-www-form-urlencoded");
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (s, tokens) = token_req(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client_id), ("code_verifier", verifier)], Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, tokens["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    // A request with the token (`DPoP <token>`, or Bearer) and a proof: its status and challenge.
+    let get = |token: &str, scheme: &str, proof: Option<String>| {
+        let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("{scheme} {token}"));
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            (resp.status(), resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string())
+        }
+    };
+    let projects = format!("{API}/v1/projects");
+    let proof = key.proof("GET", &projects, Some(&access));
+    assert_eq!(get(&access, "DPoP", Some(proof.clone())).await.0, StatusCode::OK, "a bound token with its proof");
+    let (s, challenge) = get(&access, "Bearer", None).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.starts_with("DPoP error=\"invalid_token\""), "as Bearer: {s} {challenge}");
+    let (s, challenge) = get(&access, "DPoP", Some(proof)).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof") && challenge.contains("jti"), "replayed: {s} {challenge}");
+    for (why, proof) in [
+        ("another token's ath", key.proof("GET", &projects, Some("rlo_someone_elses"))),
+        ("another URL", key.proof("GET", &format!("{API}/v1/projects/pa"), Some(&access))),
+        ("another key", other.proof("GET", &projects, Some(&access))),
+        ("no proof", String::new()),
+    ] {
+        let (s, challenge) = get(&access, "DPoP", Some(proof).filter(|p| !p.is_empty())).await;
+        assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof"), "{why}: {s} {challenge}");
+    }
+    // The refresh token: only with the key (nothing spent otherwise), and the new pair is bound.
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client_id.as_str())];
+    assert_eq!(token_req(&form, None).await.1["error"], "invalid_dpop_proof");
+    assert_eq!(token_req(&form, Some(other.proof("POST", &token_url, None))).await.1["error"], "invalid_dpop_proof");
+    let (s, next) = token_req(&form, Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, next["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{next}");
+    let fresh = next["access_token"].as_str().unwrap();
+    assert_eq!(get(fresh, "DPoP", Some(key.proof("GET", &projects, Some(fresh)))).await.0, StatusCode::OK);
+    assert_eq!(get(fresh, "Bearer", None).await.0, StatusCode::UNAUTHORIZED, "a refresh keeps the binding");
+    // Narrowing it (RFC 8693) takes the key too: a copy of the token alone makes no bearer child.
+    let exchange = [("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", fresh), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token")];
+    assert_eq!(token_req(&exchange, None).await.1["error"], "invalid_dpop_proof");
 }
 
 /// An MCP client connects with OAuth: it registers (at most 20 a minute from one network) or is
@@ -1123,6 +1208,7 @@ async fn oauth_connects_an_mcp_client() {
         assert_eq!(exchange(verifier, code).await.1["error"], "invalid_grant", "a code works once");
         let access = tokens["access_token"].as_str().unwrap().to_string();
         assert!(access.starts_with("rlo_"));
+        assert_eq!(tokens["token_type"], "Bearer", "no DPoP proof, a bearer token as before");
         // It asked for the MCP server (RFC 8707), so it works through that server only: the API
         // directly refuses it (lockdown, the credential guard and a read-only URL can't be stepped
         // around), and a token request for another resource is refused.
@@ -4618,7 +4704,17 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     let group = g["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_dee"), None).await.0, StatusCode::NO_CONTENT);
     let policy = json!({ "enabled": true, "approvers": ["role:admin", "role:owner", format!("group:{group}")] });
-    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // Only a group the project gives a role, or one its admin is in, approves (another tenant's
+    // never): ada isn't in oncall, so roll's operator names it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // roll's own rule covers it too, naming no approvers: that's roll's admin accounts, never any
+    // signed-in person (58th review, item 2).
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rule = json!({ "approval_rules": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"], "approvals": 1 }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(rule)).await.0, StatusCode::OK);
+    d.access.policy();
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
@@ -4633,7 +4729,22 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     };
     // Never the requester, a stranger, a token or the operator's token; never remembered.
     assert_eq!(approve("usr_bob").await.1["code"], "own_request");
-    assert_eq!(approve("usr_eve").await.0, StatusCode::NOT_FOUND);
+    // Eve, in no project of theirs (another tenant), never learns it exists: 404 to read, approve,
+    // deny or withdraw it, and it's not in her list.
+    let strange = |m: Method, path: String| {
+        let d = &d;
+        async move { d.as_user("usr_eve", m, &path, None).await.0 }
+    };
+    for (m, path) in [(Method::GET, format!("/v1/access/elevations/{apr}")), (Method::POST, format!("/v1/access/approvals/{apr}/approve")), (Method::POST, format!("/v1/access/approvals/{apr}/deny")), (Method::GET, format!("/v1/access/approvals/{apr}")), (Method::DELETE, format!("/v1/access/elevations/{apr}"))] {
+        assert_eq!(strange(m.clone(), path.clone()).await, StatusCode::NOT_FOUND, "{m} {path}");
+    }
+    let listed = |who: &'static str| {
+        let d = &d;
+        async move { d.as_user(who, Method::GET, "/v1/access/elevations", None).await.1.to_string() }
+    };
+    assert!(!listed("usr_eve").await.contains(&apr), "not in a stranger's list");
+    let (_, theirs) = d.as_user("usr_eve", Method::GET, "/v1/access/approvals", None).await;
+    assert!(!theirs.to_string().contains(&apr), "nor among approvals: {theirs}");
     let (bobs, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
     assert_eq!(d.call(&bobs, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.1["code"], "not_approver");
@@ -4645,11 +4756,32 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     assert_eq!(approve("usr_dee").await.0, StatusCode::OK, "a group: approver");
     let s = state().await;
     assert_eq!((s["state"].as_str(), &s["gates"][0]["approved"]), (Some("pending"), &json!(1)), "{s}");
-    // Bob can't see whom it's waiting for beyond his own; ada, an owner, approves: it starts.
+    // Ada, an owner, approves: the project's gate is met, roll's rule waits for an admin account.
     assert_eq!(approve("usr_ada").await.0, StatusCode::OK);
+    assert_eq!(state().await["state"], "pending");
+    // The outbox tells a start only once its hooks succeed (58th review, item 4): the first try
+    // fails, and a claim a stopped node held is retaken after `CLAIM_MS`.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    d.access.on_elevation(move |_, end| if !end && c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { Err("chain down".into()) } else { Ok(()) });
+    assert_eq!(approve("usr_root").await.0, StatusCode::OK);
     let s = state().await;
     assert_eq!(s["state"], "active", "{s}");
-    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada"]));
+    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada", "usr_root"]));
+    let starts = |at: i64| d.access.store.claim_untold_elevations(at).unwrap().into_iter().filter(|(r, end)| r.id == apr && !end).count();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "told once, and it failed");
+    let now = code_sql::now_ms();
+    assert_eq!(starts(now), 1, "still untold: a node claims it, then stops");
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "held by that node's claim");
+    assert_eq!(starts(now + roll_access::store::CLAIM_MS + 1), 1, "retaken once the claim is stale");
+    d.access.store.untell_elevation(&apr, false).unwrap();
+    d.access.tell_elevations();
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "told, then never again");
+    // Live, a stranger still can't see or end it.
+    assert_eq!(strange(Method::DELETE, format!("/v1/access/elevations/{apr}")).await, StatusCode::NOT_FOUND);
+    assert!(!listed("usr_eve").await.contains(&apr));
     // At most 5 pending or active; a pending one expires after 24 hours.
     for env in ["a", "b", "c", "d"] {
         assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": env, "for": "15m", "reason": "x" }))).await.0, StatusCode::ACCEPTED);

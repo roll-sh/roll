@@ -16,6 +16,15 @@ use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+/// Where a project's computes dial a relay out ([`Control::open_egress`]): its name on the
+/// project's network, and its address there (for a connection that names the far side's own
+/// host for TLS: `host` that, `hostaddr` this).
+#[derive(Clone, Debug)]
+pub struct Egress {
+    pub host: String,
+    pub addr: IpAddr,
+}
+
 #[derive(Debug, Error)]
 pub enum ControlError {
     #[error("{0} not found")]
@@ -688,6 +697,52 @@ impl Control {
         Ok(())
     }
 
+    // ── relays out ──
+
+    /// A relay for `project_id`'s computes to `to` and nothing else, for `id` (a subscription's
+    /// name; one relay each): `to` is an IP literal, checked here as roll checks any address a
+    /// tenant chose (`roll_net`: a private one only with `allow_private`, the operator's local
+    /// development; this host's own loopback or an unspecified address never, the relay being
+    /// elsewhere). The computes have no route out ([`crate::compute`]): this is their only way
+    /// to it. Removed with [`Self::close_egress`], with the project's last compute, or by
+    /// [`Self::sweep_egress`].
+    pub async fn open_egress(&self, project_id: &str, id: &str, to: SocketAddr, allow_private: bool) -> Result<Egress> {
+        self.project_or_404(project_id)?;
+        if !crate::subscriptions::plain_name(id) {
+            return Err(ControlError::Invalid("a relay's id is lowercase letters, digits and _".into()));
+        }
+        // `::ffff:127.0.0.1` is loopback too.
+        let ip = to.ip().to_canonical();
+        let to = SocketAddr::new(ip, to.port());
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || to.port() == 0 {
+            return Err(ControlError::Invalid("a relay out goes to an address and port elsewhere than this host's loopback".into()));
+        }
+        let url = url::Url::parse(&format!("postgres://{to}/")).map_err(|_| ControlError::Invalid("a relay out goes to an IP address".into()))?;
+        if !allow_private && (roll_net::literal_private_host(&url) || roll_net::private_ip(ip)) {
+            return Err(ControlError::Invalid("a relay out goes to a public address, not a private one".into()));
+        }
+        let addr = self.driver.open_egress(project_id, id, to).await?;
+        Ok(Egress { host: crate::compute::egress_name(id), addr })
+    }
+
+    /// The relay [`Self::open_egress`] made for `id`, removed (none is fine).
+    pub async fn close_egress(&self, id: &str) -> Result<()> {
+        Ok(self.driver.close_egress(id).await?)
+    }
+
+    /// Every relay of this daemon's whose id `keep` doesn't say is still in use, removed (at
+    /// start: what a process that ended left). How many.
+    pub async fn sweep_egress(&self, keep: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<usize> {
+        let mut removed = 0;
+        for id in self.driver.egresses().await? {
+            if !keep(&id) {
+                self.driver.close_egress(&id).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     // ── read replicas ──
 
     /// Add a read-only endpoint to a branch: a hot standby that scales (and suspends) on its own,
@@ -736,6 +791,20 @@ impl Control {
     /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
+        self.query_session(endpoint_id, None, sql, as_, app).await
+    }
+
+    /// `sql` as roll's own ([`SqlAs::Internal`]), after `first` as a batch of its own on the same
+    /// session: what `first` sets is in force before `sql` is even parsed. A simple query is
+    /// reported whole as it starts (`pg_stat_activity`, which `pg_read_all_stats` reads), `SET`s
+    /// and all, and logged before a `SET` in it runs; so a statement that names a secret (a
+    /// subscription's connection) goes after `SET track_activities = off` and the logging
+    /// settings, never in their batch. `sql`'s results.
+    pub async fn query_internal_after(self: &Arc<Self>, endpoint_id: &str, first: &str, sql: &str) -> Result<Vec<QueryResult>> {
+        Ok(self.query_session(endpoint_id, Some(first), sql, SqlAs::Internal, "roll-console").await?.results)
+    }
+
+    async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
@@ -756,12 +825,12 @@ impl Control {
             _ => None,
         };
         let ran_as = login.as_ref().map(|(role, _)| role.clone());
-        let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
+        let (sql, first, password, pg_version) = (sql.to_string(), first.map(str::to_string), project.password.clone(), project.pg_version);
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
             let out = match login {
                 Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app, as_ == SqlAs::App).await,
-                None => run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await,
+                None => run_sql(addr, &password, pg_version, first.as_deref(), &sql, as_, &app, &mut notices).await,
             };
             (notices, out)
         })
@@ -1156,10 +1225,14 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
     messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
 }
 
+/// `first`: a batch run on the same session before `sql` ([`Control::query_internal_after`]);
+/// only roll's own SQL has one.
+#[allow(clippy::too_many_arguments)]
 async fn run_sql(
     addr: SocketAddr,
     password: &str,
     pg_version: u32,
+    first: Option<&str>,
     sql: &str,
     as_: SqlAs,
     app: &str,
@@ -1205,6 +1278,12 @@ async fn run_sql(
     {
         close(admin, admin_conn, None).await;
         return Err(ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))));
+    }
+    if let Some(first) = first.filter(|_| as_ == SqlAs::Internal)
+        && let Err(e) = admin.batch_execute(first).await
+    {
+        close(admin, admin_conn, Some(notices)).await;
+        return Err(ControlError::Invalid(pg_error_text(&e)));
     }
     if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
         let messages = admin.simple_query(sql).await;
