@@ -1,17 +1,22 @@
 //! roll secrets' deployment key wrapped by an outside key service (docs/secrets.md, "Encryption":
-//! the deployment key from AWS KMS, Google Cloud KMS or Azure Key Vault): a node holds the key
+//! the deployment key from AWS KMS, Google Cloud KMS, Azure Key Vault, Vault Transit or a PKCS#11
+//! HSM): a node holds the key
 //! encrypted by a key it can't read, and the service decrypts it once at startup. One [`Wrapper`] interface, one setting (and its `_PREVIOUS`, for
 //! a rotation) per service, and exactly one service at a time ([`Chosen::from_env`]).
 //!
 //! AWS KMS's implementation is rolld's (it holds the AWS SDK); Google Cloud KMS's is [`gcp`] and
-//! Azure Key Vault's (and Managed HSM's) [`azure`], raw HTTPS, so `roll secrets key wrap --gcp`
-//! and `--azure` make their settings without gcloud or az. The key shares
+//! Azure Key Vault's (and Managed HSM's) [`azure`] and Vault's (and OpenBao's) Transit [`vault`],
+//! raw HTTPS, so `roll secrets key wrap --gcp`, `--azure` and `--vault` make their settings without
+//! gcloud, az or the vault CLI; a PKCS#11 HSM's is [`pkcs11`], through the vendor's module. The key shares
 //! (`ROLL_SECRET_KEY_SEALED`) stay the recovery path whatever wraps the key.
 
 use zeroize::Zeroizing;
 
 pub mod azure;
 pub mod gcp;
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+pub mod pkcs11;
+pub mod vault;
 
 /// What a wrapped key is bound to: it unwraps only with the same context. AWS KMS takes it as
 /// the encryption context, Google Cloud KMS and Managed HSM as additional authenticated data
@@ -36,10 +41,12 @@ pub enum Kind {
     AwsKms,
     GcpKms,
     AzureKeyVault,
+    VaultTransit,
+    Pkcs11,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::AwsKms, Kind::GcpKms, Kind::AzureKeyVault];
+    pub const ALL: [Kind; 5] = [Kind::AwsKms, Kind::GcpKms, Kind::AzureKeyVault, Kind::VaultTransit, Kind::Pkcs11];
 
     /// The environment variable holding the wrapped key.
     pub fn setting(self) -> &'static str {
@@ -47,6 +54,8 @@ impl Kind {
             Kind::AwsKms => "ROLL_SECRET_KEY_KMS",
             Kind::GcpKms => "ROLL_SECRET_KEY_GCP_KMS",
             Kind::AzureKeyVault => "ROLL_SECRET_KEY_AZURE_KV",
+            Kind::VaultTransit => "ROLL_SECRET_KEY_VAULT_TRANSIT",
+            Kind::Pkcs11 => "ROLL_SECRET_KEY_PKCS11",
         }
     }
 
@@ -56,6 +65,8 @@ impl Kind {
             Kind::AwsKms => "ROLL_SECRET_KEY_KMS_PREVIOUS",
             Kind::GcpKms => "ROLL_SECRET_KEY_GCP_KMS_PREVIOUS",
             Kind::AzureKeyVault => "ROLL_SECRET_KEY_AZURE_KV_PREVIOUS",
+            Kind::VaultTransit => "ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS",
+            Kind::Pkcs11 => "ROLL_SECRET_KEY_PKCS11_PREVIOUS",
         }
     }
 
@@ -64,6 +75,8 @@ impl Kind {
             Kind::AwsKms => "AWS KMS",
             Kind::GcpKms => "Google Cloud KMS",
             Kind::AzureKeyVault => "Azure Key Vault",
+            Kind::VaultTransit => "Vault Transit",
+            Kind::Pkcs11 => "a PKCS#11 HSM",
         }
     }
 
@@ -83,7 +96,9 @@ pub trait Wrapper: Send + Sync {
     async fn unwrap(&self, setting: &str, ctx: Context<'_>) -> Result<Zeroizing<String>, String>;
 
     /// `key` wrapped by the service's key `target` (an AWS key id or ARN, a Google Cloud KMS
-    /// `projects/…/cryptoKeys/…` name, an Azure key id `https://….vault.azure.net/keys/…`), as
+    /// `projects/…/cryptoKeys/…` name, an Azure key id `https://….vault.azure.net/keys/…`, a
+    /// Transit key's URL `https://…/v1/transit/keys/…`, a PKCS#11 URI `pkcs11:token=…;object=…`),
+    /// as
     /// the setting's value.
     async fn wrap(&self, target: &str, key: &str, ctx: Context<'_>) -> Result<String, String>;
 }

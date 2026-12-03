@@ -35,6 +35,9 @@
 //! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
 //!   for each one; an upstream's own 429 is honoured, and calls, failures and latency are counted,
 //!   all in memory on this node ([`health`]).
+//! - **Hooks.** Whoever manages an upstream may set a hook on it: an https endpoint asked about
+//!   every call before it's sent and about its answer before anyone reads it, which may only
+//!   allow, refuse or redact, and fails closed ([`hook`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
@@ -52,12 +55,14 @@
 mod connect;
 mod ema;
 mod health;
+mod hook;
 mod oauth;
 mod scan;
 pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
 pub use health::Counts;
+pub use hook::REDACTED;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
@@ -173,6 +178,8 @@ pub struct Settings {
 pub struct Gateway {
     access: Arc<Access>,
     client: reqwest::Client,
+    /// For upstreams' hooks: the same rules as `client`, and [`hook::TIMEOUT`].
+    hook_client: reqwest::Client,
     settings: Settings,
     /// What each upstream lists now (hashes by tool name), on this node, briefly: by [`Lane`],
     /// since an `oauth` upstream lists to each person what it lists to them.
@@ -510,6 +517,7 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams", get(list).post(create))
         .route("/v1/mcp/upstreams/{id}", get(one).patch(limit).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
+        .route("/v1/mcp/upstreams/{id}/hook", put(set_hook).delete(remove_hook))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
         .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/get", post(get_prompt))
@@ -814,6 +822,41 @@ async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /v1/mcp/upstreams/{id}/hook {url}`: set the upstream's hook ([`hook`]; docs/mcp.md,
+/// "Hooks"), or replace it, with a new signing secret: `{upstream, hook, secret}`, the secret
+/// answered this once and kept sealed. It's off until set. What it's sent leaves roll, so like a
+/// credential it's the operator's to set, or in a project its admin's in their own session: never
+/// a token's (a token aiming every call at a URL of its choosing would be a way out).
+async fn set_hook(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let up = g.must_manage(&id, &ext).await?;
+    g.may_set_hook(&ext, &up)?;
+    let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is {url}: the hook's https URL".into()))?;
+    if let Some(k) = fields.keys().find(|k| k.as_str() != "url") {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a hook is its url (roll makes its secret)")));
+    }
+    let url = fields.get("url").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    g.check_hook_url(&url).map_err(Error::BadRequest)?;
+    let seal = g.settings.seal.clone().ok_or_else(|| Error::BadRequest("hooks aren't on this server (their secrets need ROLL_SECRET_KEY)".into()))?;
+    let secret = hook::new_secret().map_err(Error::Internal)?;
+    let sealed = seal.seal(&upstreams::hook_bound(&up.id), &secret).map_err(Error::Internal)?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    let up = blocking(move || a.set_upstream_hook(&uid, Some((&url, &sealed)), &who)).await?;
+    tracing::info!(upstream = %up.id, name = %up.name, hook = %up.hook.as_ref().map(|h| host(&h.url)).unwrap_or_default(), by = %by(&ext), "an upstream MCP server's hook was set");
+    Ok(Json(json!({ "upstream": up.id, "name": up.name, "hook": up.hook, "secret": secret })).into_response())
+}
+
+/// `DELETE /v1/mcp/upstreams/{id}/hook`: take the upstream's hook off → 204. Its calls go
+/// unhooked from the next one. Taking a safeguard off is as much a person's call as setting one.
+async fn remove_hook(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
+    let up = g.must_manage(&id, &ext).await?;
+    g.may_set_hook(&ext, &up)?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    blocking(move || a.set_upstream_hook(&uid, None, &who)).await?;
+    tracing::info!(upstream = %up.id, name = %up.name, by = %by(&ext), "an upstream MCP server's hook was taken off");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `POST /v1/mcp/upstreams/{id}/review`: read what the upstream lists and pin it: its tools, and
 /// its prompts and resources. With `{"tools": {"<name>": "<hash>"}, "prompts": {…}, "resources":
 /// {…}}`, exactly those (a kind left out: none of it), each only if it still hashes so (what a
@@ -1024,21 +1067,44 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             None => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists {}: it's held until an operator reviews it again", up.name, pin.name))),
         },
     }
+    // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
+    let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext };
+    if let Err(r) = g.hook_before(&hooked).await {
+        return Ok(*r);
+    }
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
     let sent = Instant::now();
     let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
-        Ok(r) => {
+        Ok(mut r) => {
+            // And its answer, before anyone reads it: allowed, redacted, or withheld (the call
+            // was answered all the same, and counts so).
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                return Ok(*refused);
+            }
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
             (r["isError"] == true, blocks, if r["structuredContent"].is_object() { r["structuredContent"].clone() } else { Value::Null })
         }
         // Its own error is its answer (its words, marked as any of its text is).
-        Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
+        Err(Failure::Rpc { code, message }) => {
+            let mut r = json!({ "error": { "code": code, "message": message } });
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                g.health.record(&up.id, Outcome::ToolError(sent.elapsed(), "its answer was withheld by its hook"));
+                return Ok(*refused);
+            }
+            let message = r["error"]["message"].as_str().unwrap_or_default().to_string();
+            (true, vec![json!({ "type": "text", "upstream_text": Failure::Rpc { code, message }.words(), "outside": true })], Value::Null)
+        }
         // A page for the person to open first: answered as that, for `/v1/mcp` to pass on to a
         // client that declared URL elicitation (and to fail the call for any other).
         Err(Failure::Elicit(pages)) => {
             g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-            return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": pages })).into_response());
+            let mut r = json!({ "elicitations": pages });
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                return Ok(*refused);
+            }
+            return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": r["elicitations"] })).into_response());
         }
         // Its 429 is roll's to pass on as one: the caller waits as roll now does.
         Err(Failure::Busy(wait)) => {
@@ -1477,12 +1543,16 @@ fn param_headers(definition: &Value, arguments: &Value) -> Vec<(String, String)>
 
 impl Gateway {
     pub fn new(access: Arc<Access>, settings: Settings) -> Result<Arc<Gateway>, String> {
-        let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(CALL_TIMEOUT).no_proxy();
-        if !settings.allow_private {
-            b = b.dns_resolver(roll_net::PublicOnly);
-        }
-        let client = b.build().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
+        let build = |connect: Duration, timeout: Duration| {
+            let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(connect).timeout(timeout).no_proxy();
+            if !settings.allow_private {
+                b = b.dns_resolver(roll_net::PublicOnly);
+            }
+            b.build().map_err(|e| e.to_string())
+        };
+        let client = build(Duration::from_secs(5), CALL_TIMEOUT)?;
+        let hook_client = build(hook::TIMEOUT, hook::TIMEOUT)?;
+        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
     }
 
     /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
@@ -1570,6 +1640,14 @@ impl Gateway {
             None => self.operator(ext),
             Some(g) => in_project && g.kind == roll_auth::GrantKind::Session,
         }
+    }
+
+    /// Who may set or take off `up`'s hook: whoever may set its credential ([`Gateway::sets_secrets`]).
+    fn may_set_hook(&self, ext: &Extensions, up: &Upstream) -> Result<(), Error> {
+        if self.sets_secrets(ext, up.project.is_some()) {
+            return Ok(());
+        }
+        Err(Error::Forbidden("an upstream's hook is the operator's to set, or a project admin's in their own session: a token never chooses where roll sends its calls".into()))
     }
 
     /// Whose requests to `up` a request's are. A `shared` upstream's credential is the
@@ -1802,16 +1880,25 @@ impl Gateway {
                 None => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists the {what} {}: it's held until an operator reviews it again", up.name, item.name)))),
             },
         }
+        // The upstream's hook, when it has one, sees what's sent first and the answer after
+        // ([`hook`]), as for a tool's call; for a prompt or a resource what's sent is the request's
+        // `params`.
+        let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext };
+        self.hook_before(&hooked).await?;
         let sent = Instant::now();
-        match self.request(up, lane, method, params, Vec::new(), CALL).await {
-            Ok(r) => {
+        match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {
+            Ok(mut r) => {
                 self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                self.hook_after(&hooked, &mut r).await?;
                 Ok(r)
             }
             // Its own error, in its words, marked as its answers are.
-            Err(f @ Failure::Rpc { .. }) => {
-                let said = f.words();
+            Err(Failure::Rpc { code, message }) => {
+                let mut r = json!({ "error": { "code": code, "message": message } });
+                let hooked = self.hook_after(&hooked, &mut r).await;
+                let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
+                hooked?;
                 Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
             }
             Err(Failure::Busy(wait)) => {

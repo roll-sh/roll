@@ -63,6 +63,16 @@ pub enum Decided {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<Box<Decided>>,
     },
+    /// The operator's hook on an upstream's calls (docs/mcp.md, "Hooks"): refused the call
+    /// (`denied`), failed so the call was refused (`failed`), or redacted its answer (`redacted`,
+    /// with how many replacements). `phase` is `before` or `after` the call was sent. The gate
+    /// had allowed the call; this row is the hook's, beside the gate's.
+    Hook {
+        phase: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced: Option<usize>,
+    },
 }
 
 /// The constraint sets the call's arguments didn't meet, of the rules `within` one that would

@@ -1955,7 +1955,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         None => None,
     };
     // Approved by fewer people than roll's policy asks now (a gate came since): it asks again.
-    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| g.met(&approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
+    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| access.rule_met(g, &approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
     let approval = match approval {
         Some(found) => found,
         None => {
