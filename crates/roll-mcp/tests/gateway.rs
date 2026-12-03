@@ -1420,6 +1420,9 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
 
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
+/// One ID-JAG asked for: the person, the request's session, the audience and the resource.
+type Asked = (String, Option<String>, String, String);
+
 /// An organisation's enterprise sign-in, faked as roll accounts answers the gateway: who is signed
 /// in through connection `sso_acme` (their roll session, and their account at the upstream), and
 /// an ID-JAG for any audience asked (the fake authorization server above takes those for itself).
@@ -1428,8 +1431,8 @@ struct Org {
     signed_in: Mutex<HashMap<String, (String, String)>>,
     /// Its provider says no to every exchange.
     refuse: Mutex<bool>,
-    /// Each ID-JAG asked for: the person, the request's session, the audience and the resource.
-    asked: Mutex<Vec<(String, Option<String>, String, String)>>,
+    /// Each ID-JAG asked for.
+    asked: Mutex<Vec<Asked>>,
 }
 
 impl roll_mcp::gateway::Enterprise for Org {

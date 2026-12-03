@@ -197,7 +197,7 @@ impl Gateway {
         if up.oauth.as_ref().and_then(|o| o.issuer.as_deref()) != Some(ema.issuer.as_str()) {
             return Err(refused("its authorization server isn't the one this was turned on for".into()));
         }
-        let protected = self.protected_resource(up).await.map_err(&refused)?;
+        let protected = self.protected_resource(up).await.map_err(refused)?;
         if !protected.issuers.contains(&ema.issuer) {
             return Err(refused("it no longer names the authorization server this was turned on for".into()));
         }
@@ -209,8 +209,8 @@ impl Gateway {
             Err(EnterpriseRefusal::NotSignedIn(why)) => return Err(self.connect_instead(up, &why)),
             Err(EnterpriseRefusal::Refused(why) | EnterpriseRefusal::Unreachable(why)) => return Err(refused(why)),
         };
-        let server = self.authorization_server(&ema.issuer).await.map_err(&refused)?;
-        let client = self.client_of(up).await.map_err(&refused)?;
+        let server = self.authorization_server(&ema.issuer).await.map_err(refused)?;
+        let client = self.client_of(up).await.map_err(refused)?;
         let granted = match self.grant(&server, &client, &[("grant_type", JWT_BEARER), ("assertion", jag.assertion.0.as_str())]).await {
             Ok(g) => g,
             Err(GrantError::Denied(code)) => return Err(refused(format!("its authorization server refused the ID-JAG ({code})"))),
