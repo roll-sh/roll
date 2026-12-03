@@ -212,6 +212,33 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// What daemons stopped mid-way left (a test's, killed before it removed its computes): each
+/// Docker network a pg-control made (`roll-p-*`) with nothing on it, of this home or of a home
+/// that's gone from this host; and before that, the stopped containers of a gone home (a compute,
+/// a front, a decoy learner), which would otherwise hold their networks. A gone home's daemon
+/// can't come back for them, and Docker refuses to remove a network something is on, so a live
+/// daemon's never goes: a running front is always on its project's network, and a stopped
+/// compute is made again over its data directory when it wakes. Without this they held Docker's
+/// shared address pools until nothing else could make a network (2026-12-02: 305 containers and
+/// 33 networks of gone test homes).
+async fn sweep_orphans(home_label: &str) {
+    let gone = |home: &str| !home.is_empty() && !Path::new(home).is_dir();
+    let stopped = docker(&["ps", "-aq", "--filter", "label=roll.home", "--filter", "status=exited", "--filter", "status=dead"]).await.unwrap_or_default();
+    for id in stopped.split_whitespace() {
+        if docker(&["inspect", "-f", "{{index .Config.Labels \"roll.home\"}}", id]).await.is_ok_and(|home| gone(&home)) {
+            let _ = docker(&["rm", id]).await;
+        }
+    }
+    let mine = home_label.strip_prefix("roll.home=").unwrap_or_default();
+    let networks = docker(&["network", "ls", "--filter", "label=roll.home", "--format", "{{.Name}} {{.Label \"roll.home\"}}"]).await.unwrap_or_default();
+    for (name, home) in networks.lines().filter_map(|l| l.split_once(' ')) {
+        let on = format!("network={name}");
+        if name.starts_with("roll-p-") && (home == mine || gone(home)) && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
+            let _ = docker(&["network", "rm", name]).await;
+        }
+    }
+}
+
 /// Every IPv4 subnet a Docker network on this host holds.
 async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
     let ids = docker(&["network", "ls", "-q"]).await?;
@@ -255,15 +282,7 @@ impl DockerDriver {
             std::fs::create_dir_all(dir)?;
         }
         let home_label = format!("roll.home={}", home.display());
-        // Project networks this home left with nothing on them (a daemon stopped mid-way, as a
-        // test's is): made again when a compute needs one.
-        let mine = format!("label={home_label}");
-        for name in docker(&["network", "ls", "--filter", &mine, "--format", "{{.Name}}"]).await.unwrap_or_default().lines() {
-            let on = format!("network={name}");
-            if name.starts_with("roll-p-") && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
-                let _ = docker(&["network", "rm", name]).await;
-            }
-        }
+        sweep_orphans(&home_label).await;
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
             use std::os::unix::fs::MetadataExt;
