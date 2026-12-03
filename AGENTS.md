@@ -362,7 +362,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     is its client (change both together). The guides (getting started, moving from another manager,
     platforms) are `docs/secrets/`: steps only, linking to the reference's sections for the rules. `crates/roll-secrets` is the store, crypto and router
     (`/v1/secrets`); `crates/roll-secrets-chain` is the audit log's hash chain and signed digests (no
-    I/O; `roll secrets audit verify --file` uses it offline); `crates/rolld/src/secrets.rs` mounts it and implements the link providers;
+    I/O; `roll secrets audit verify --file` uses it offline); `crates/roll-secrets-wrap` is the one
+    interface for a KMS wrapping the deployment key, one at a time (Google Cloud KMS in it, AWS KMS in
+    rolld); `crates/rolld/src/secrets.rs` mounts it and implements the link providers;
     `roll secrets …` and `roll run` are `crates/roll-cli/src/secrets.rs`. `roll` builds for Windows
     too (docs/secrets.md, "On Windows"): a `cfg(unix)` path in roll-cli gets a Windows equivalent or
     a clear refusal, and `release-cli.yml`'s `windows-check` must pass. Runtime clients:

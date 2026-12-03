@@ -78,64 +78,17 @@ pub fn project_network(project_id: &str) -> String {
 }
 
 /// The size of a project's network: 62 addresses, a compute and its front for each endpoint.
-pub const PROJECT_PREFIX: u8 = 26;
+pub const PROJECT_PREFIX: u8 = roll_net::subnets::PREFIX;
 
 /// Where projects' networks take their addresses (`ROLL_PG_COMPUTE_NETWORKS`): a /26 each from a
-/// range of roll's own. Docker's default pools are shared by every network on the host and hold
-/// about 30, each a /16 or /20, so 25 projects' networks left nothing for anyone else (seen
-/// 2026-12-02). The range must be one the host doesn't route: the default, `10.251.0.0/16`,
-/// holds 1,024 projects and is clear of Docker's pools and roll's AWS VPC (`10.42.0.0/16`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetworkPool {
-    base: u32,
-    prefix: u8,
-}
+/// range of roll's own ([`roll_net::subnets`]). The range must be one the host doesn't route: the
+/// default, [`NETWORKS`], holds 1,024 projects and is clear of Docker's pools and roll's AWS VPC
+/// (`10.42.0.0/16`).
+pub type NetworkPool = roll_net::subnets::Pool;
 
-impl Default for NetworkPool {
-    fn default() -> Self {
-        Self { base: u32::from_be_bytes([10, 251, 0, 0]), prefix: 16 }
-    }
-}
-
-impl std::fmt::Display for NetworkPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", std::net::Ipv4Addr::from(self.base), self.prefix)
-    }
-}
-
-impl std::str::FromStr for NetworkPool {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> anyhow::Result<Self> {
-        let (start, len) = cidr(s.trim()).with_context(|| format!("{s:?} isn't an IPv4 range such as 10.251.0.0/16"))?;
-        if !(8..=PROJECT_PREFIX).contains(&len) {
-            bail!("{s}: a range from /8 to /{PROJECT_PREFIX} (each project takes a /{PROJECT_PREFIX})");
-        }
-        if start & !mask(len) != 0 {
-            bail!("{s} doesn't start its range ({}/{len} does)", std::net::Ipv4Addr::from(start & mask(len)));
-        }
-        Ok(Self { base: start, prefix: len })
-    }
-}
-
-impl NetworkPool {
-    fn slots(&self) -> u32 {
-        1 << (PROJECT_PREFIX - self.prefix)
-    }
-
-    /// The first free /26 for `project_id`, avoiding `used` (every network's subnet on the host).
-    /// The search starts where the project's id hashes to, so two daemons making one project's
-    /// network try the same subnet, and Docker lets only one of them have it.
-    fn free_for(&self, project_id: &str, used: &[(u32, u8)]) -> Option<String> {
-        let first = project_id.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % self.slots();
-        (0..self.slots()).map(|i| self.base + (((first + i) % self.slots()) << (32 - PROJECT_PREFIX))).find_map(|start| {
-            let free = used.iter().all(|&(u, len)| {
-                let m = mask(len.min(PROJECT_PREFIX));
-                start & m != u & m
-            });
-            free.then(|| format!("{}/{PROJECT_PREFIX}", std::net::Ipv4Addr::from(start)))
-        })
-    }
-}
+/// Postgres' range by default: `10.251.0.0/16` (apps take `10.252.0.0/16`, previews
+/// `10.253.0.0/16`).
+pub const NETWORKS: NetworkPool = NetworkPool::of([10, 251, 0, 0], 16);
 
 fn mask(len: u8) -> u32 {
     if len == 0 { 0 } else { u32::MAX << (32 - len) }
@@ -147,13 +100,6 @@ fn top_free(subnet: (u32, u8), taken: &[u32]) -> impl Iterator<Item = u32> + '_ 
     let (start, len) = (subnet.0 & mask(subnet.1), subnet.1);
     let last = start | !mask(len);
     (start.saturating_add(2)..last).rev().filter(move |a| !taken.contains(a))
-}
-
-/// `a.b.c.d/len` as its first address and length; anything else (IPv6) is `None`.
-fn cidr(s: &str) -> Option<(u32, u8)> {
-    let (ip, len) = s.split_once('/')?;
-    let len: u8 = len.parse().ok().filter(|l| *l <= 32)?;
-    Some((u32::from(ip.parse::<std::net::Ipv4Addr>().ok()?), len))
 }
 
 /// Whether Postgres answers on `port` (a front's): it accepts a connection whether or not its
@@ -298,6 +244,33 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// What daemons stopped mid-way left (a test's, killed before it removed its computes): each
+/// Docker network a pg-control made (`roll-p-*`) with nothing on it, of this home or of a home
+/// that's gone from this host; and before that, the stopped containers of a gone home (a compute,
+/// a front, a decoy learner), which would otherwise hold their networks. A gone home's daemon
+/// can't come back for them, and Docker refuses to remove a network something is on, so a live
+/// daemon's never goes: a running front is always on its project's network, and a stopped
+/// compute is made again over its data directory when it wakes. Without this they held Docker's
+/// shared address pools until nothing else could make a network (2026-12-02: 305 containers and
+/// 33 networks of gone test homes).
+async fn sweep_orphans(home_label: &str) {
+    let gone = |home: &str| !home.is_empty() && !Path::new(home).is_dir();
+    let stopped = docker(&["ps", "-aq", "--filter", "label=roll.home", "--filter", "status=exited", "--filter", "status=dead"]).await.unwrap_or_default();
+    for id in stopped.split_whitespace() {
+        if docker(&["inspect", "-f", "{{index .Config.Labels \"roll.home\"}}", id]).await.is_ok_and(|home| gone(&home)) {
+            let _ = docker(&["rm", id]).await;
+        }
+    }
+    let mine = home_label.strip_prefix("roll.home=").unwrap_or_default();
+    let networks = docker(&["network", "ls", "--filter", "label=roll.home", "--format", "{{.Name}} {{.Label \"roll.home\"}}"]).await.unwrap_or_default();
+    for (name, home) in networks.lines().filter_map(|l| l.split_once(' ')) {
+        let on = format!("network={name}");
+        if name.starts_with("roll-p-") && (home == mine || gone(home)) && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
+            let _ = docker(&["network", "rm", name]).await;
+        }
+    }
+}
+
 /// Every IPv4 subnet a Docker network on this host holds.
 async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
     let ids = docker(&["network", "ls", "-q"]).await?;
@@ -312,7 +285,7 @@ async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
     if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
         bail!("docker network inspect: {}", errors.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(cidr).collect())
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
@@ -341,15 +314,7 @@ impl DockerDriver {
             std::fs::create_dir_all(dir)?;
         }
         let home_label = format!("roll.home={}", home.display());
-        // Project networks this home left with nothing on them (a daemon stopped mid-way, as a
-        // test's is): made again when a compute needs one.
-        let mine = format!("label={home_label}");
-        for name in docker(&["network", "ls", "--filter", &mine, "--format", "{{.Name}}"]).await.unwrap_or_default().lines() {
-            let on = format!("network={name}");
-            if name.starts_with("roll-p-") && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
-                let _ = docker(&["network", "rm", name]).await;
-            }
-        }
+        sweep_orphans(&home_label).await;
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
             use std::os::unix::fs::MetadataExt;
@@ -486,8 +451,8 @@ impl DockerDriver {
     /// container holds or one of the project's relays has fixed, stopped or not. A few.
     async fn relay_addresses(&self, network: &str, project_id: &str) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
         let subnet = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network]).await?;
-        let subnet = subnet.split_whitespace().find_map(cidr).with_context(|| format!("network {network} has no IPv4 subnet"))?;
-        let mut taken: Vec<u32> = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.IPv4Address}} {{end}}", network]).await?.split_whitespace().filter_map(cidr).map(|(a, _)| a).collect();
+        let subnet = subnet.split_whitespace().find_map(roll_net::subnets::cidr).with_context(|| format!("network {network} has no IPv4 subnet"))?;
+        let mut taken: Vec<u32> = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.IPv4Address}} {{end}}", network]).await?.split_whitespace().filter_map(roll_net::subnets::cidr).map(|(a, _)| a).collect();
         let (home, project) = (format!("label={}", self.home_label), format!("label=roll.project={project_id}"));
         let relays = docker(&["ps", "-aq", "--filter", &home, "--filter", &project, "--filter", "label=roll.egress"]).await?;
         let relays: Vec<&str> = relays.split_whitespace().collect();
@@ -1123,29 +1088,8 @@ mod tests {
 
 #[cfg(test)]
 mod network_pool {
-    use super::*;
-
     #[test]
-    fn projects_get_a_free_slash_26_of_roll_s_range() {
-        let pool: NetworkPool = "10.251.0.0/16".parse().unwrap();
-        assert_eq!(pool, NetworkPool::default());
-        assert_eq!(pool.slots(), 1024);
-        let first = pool.free_for("prj_a", &[]).unwrap();
-        assert!(first.starts_with("10.251.") && first.ends_with("/26"), "{first}");
-        assert_eq!(pool.free_for("prj_a", &[]).unwrap(), first, "the same start every time");
-        // Taken, by another /26 or by a wider network over it: the next one.
-        let taken = cidr(&first).unwrap();
-        let next = pool.free_for("prj_a", &[taken]).unwrap();
-        assert_ne!(next, first);
-        let over = (taken.0 & mask(20), 20);
-        let outside = cidr(&pool.free_for("prj_a", &[over]).unwrap()).unwrap();
-        assert_ne!(outside.0 & mask(20), over.0, "a wider network over the first choice is avoided too");
-        let wide = (u32::from_be_bytes([10, 251, 0, 0]), 16);
-        assert_eq!(pool.free_for("prj_a", &[wide]), None, "a network over the whole range leaves none");
-        // Docker's own pools never collide with it.
-        assert!(pool.free_for("prj_a", &[cidr("172.17.0.0/16").unwrap(), cidr("192.168.0.0/20").unwrap()]).is_some());
-        for bad in ["10.251.0.1/16", "10.251.0.0/27", "10.0.0.0/7", "fd00::/64", "10.251.0.0"] {
-            assert!(bad.parse::<NetworkPool>().is_err(), "{bad}");
-        }
+    fn postgres_takes_its_own_range() {
+        assert_eq!("10.251.0.0/16".parse::<super::NetworkPool>().unwrap(), super::NETWORKS);
     }
 }

@@ -553,6 +553,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_EDGE` | `1` | public listeners with TLS, SNI routing and PROXY protocol |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
 | `ROLL_PG_COMPUTE_NETWORKS` | `10.251.0.0/16` | the range Postgres projects' networks take a /26 each from; one the nodes don't route ("Postgres computes' networks") |
+| `ROLL_PREVIEWS_NETWORKS` | `10.253.0.0/16` | the range each preview's own network (a project that limits egress) takes a /26 from; one the nodes don't route, clear of Postgres' and apps' (docs/previews.md, "Egress") |
 | `ROLL_EDGE_DOMAIN`, `ROLL_EDGE_SITE_DOMAIN`, `ROLL_EDGE_REGION` | `roll.sh`, `roll.site`, `us-east-1` | hostnames are built from these |
 | `ROLL_EDGE_PROXY_PROTOCOL` | `1` | expect PROXY protocol v2 from the NLB |
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |
