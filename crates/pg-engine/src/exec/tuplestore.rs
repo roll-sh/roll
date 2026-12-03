@@ -203,6 +203,11 @@ impl Tuplestore {
         }
     }
 
+    /// A reader goes back to the store's first row (tuplestore_rescan and the read after it).
+    pub fn read_from_start(&mut self) {
+        self.mem.read_back(0);
+    }
+
     /// tuplestore_get_stats: (on disk, maximum bytes).
     pub fn stats(&self) -> (bool, u64) {
         let (d, b) = self.mem.stats();

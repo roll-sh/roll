@@ -6141,6 +6141,8 @@ enum Held {
 struct MaterialNode {
     store: super::tuplestore::Tuplestore,
     slot: usize,
+    /// The Materialize's plan node (EXPLAIN ANALYZE's figures).
+    key: usize,
 }
 
 impl MaterialNode {
@@ -6167,7 +6169,7 @@ impl MaterialNode {
             });
         }
         let slot = store.reader();
-        Ok(Held::Material(Box::new(MaterialNode { store, slot })))
+        Ok(Held::Material(Box::new(MaterialNode { store, slot, key })))
     }
 }
 
@@ -6176,9 +6178,19 @@ impl Node for MaterialNode {
         self.store.read(self.slot, ctx)
     }
 
-    fn rescan(&mut self, _ctx: &ExecCtx) -> Result<bool> {
+    fn rescan(&mut self, ctx: &ExecCtx) -> Result<bool> {
         self.store.close_reader(self.slot);
         self.slot = self.store.reader();
+        // (Read from its start again: the file's last block is written out, and the store's
+        // size is every byte from here on.)
+        if let Some(instr) = ctx.instr.borrow().as_ref() {
+            self.store.read_from_start();
+            let (disk, bytes) = self.store.stats();
+            instr.update(self.key, |s| {
+                let (d0, b0) = s.material.unwrap_or_default();
+                s.material = Some((d0 || disk, b0.max(bytes)));
+            });
+        }
         Ok(true)
     }
 
