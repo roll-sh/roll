@@ -365,7 +365,7 @@ export function secretsApi(project: string) {
     sshCas: () => req<SshCa[]>("GET", `${P}/ssh-cas`),
     addSshCa: (c: { name: string; principals: string[]; max_hours?: number; host_domains?: string[]; max_host_days?: number; environments?: string[] }) => req<SshCa>("POST", `${P}/ssh-cas`, c),
     /** Certify a person's own key (its public half) for logins the CA allows (reveal). */
-    signUserKey: (id: string, b: { public_key: string; principals: string[]; ttl_minutes?: number }) => req<UserCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-user`, b),
+    signUserKey: (id: string, b: { public_key: string; principals: string[]; ttl_minutes?: number; source_address?: string[]; force_command?: string }) => req<UserCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-user`, b),
     /** Sign a server's host key for names under the CA's host domains (admin). */
     signHostKey: (id: string, b: { public_key: string; hosts: string[]; days?: number }) => req<HostCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-host`, b),
     deleteSshCa: (id: string) => req<null>("DELETE", `${P}/ssh-cas/${enc(id)}`),

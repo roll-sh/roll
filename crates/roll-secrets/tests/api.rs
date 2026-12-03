@@ -6051,10 +6051,14 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "ops", "principals": ["deploy", "ubuntu"], "max_hours": 8 }))).await;
     let ca_pub = ca["public_key"].as_str().unwrap();
     assert!(ca_pub.starts_with("ssh-ed25519 AAAA"), "{ca_pub}");
-    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30 } });
-    // A login the CA doesn't sign for is refused when it's linked.
+    // Critical options too (as Vault's roles take them): where it logs in from, and the one command.
+    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30, "source_address": "10.0.0.0/8", "force_command": "/usr/local/bin/deploy" } });
+    // A login the CA doesn't sign for is refused when it's linked, and so is an address that isn't one.
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/ROOT_CERT", Some(json!({ "link": link("certificate", "root") }))).await;
     assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("doesn't sign for root"), "{e}");
+    let mut anywhere = link("certificate", "deploy");
+    anywhere["options"]["source_address"] = json!("everywhere");
+    assert_eq!(api.call(Method::PUT, "/environments/production/secrets/ANY_CERT", Some(json!({ "link": anywhere }))).await.0, StatusCode::BAD_REQUEST);
     api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "set", "key": "SSH_CERT", "link": link("certificate", "deploy") }, { "op": "set", "key": "SSH_KEY", "link": link("private_key", "deploy") }] }))).await;
     let r = api.ok(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "job:release" }))).await;
     let (cert, key) = (r["values"]["SSH_CERT"].as_str().unwrap(), r["values"]["SSH_KEY"].as_str().unwrap());
@@ -6078,8 +6082,16 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let (after, before) = (u64::from_be_bytes(blob[p..p + 8].try_into().unwrap()), u64::from_be_bytes(blob[p + 8..p + 16].try_into().unwrap()));
     assert_eq!(before - after, 36 * 60, "the lease's TTL plus five minutes, and a minute of skew");
     p += 16;
-    for _ in 0..3 {
-        take(&blob, &mut p); // critical options, extensions, reserved
+    let mut critical = vec![];
+    for (name, value) in [("force-command", "/usr/local/bin/deploy"), ("source-address", "10.0.0.0/8")] {
+        for part in [name.as_bytes().to_vec(), [&(value.len() as u32).to_be_bytes()[..], value.as_bytes()].concat()] {
+            critical.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            critical.extend_from_slice(&part);
+        }
+    }
+    assert_eq!(take(&blob, &mut p), critical, "the link's critical options");
+    for _ in 0..2 {
+        take(&blob, &mut p); // extensions, reserved
     }
     let signer = take(&blob, &mut p);
     let signed_to = p;
