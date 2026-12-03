@@ -133,7 +133,7 @@ impl Store {
             }
             let id = new_id("apr");
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)"),
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
                 params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, now, now + ELEVATION_WAIT_MS, format!("elevate:{id}"), a.environment],
             )?;
             Ok((id, true))
