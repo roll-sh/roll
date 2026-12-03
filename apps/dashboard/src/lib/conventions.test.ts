@@ -184,3 +184,47 @@ it("a route's loader, head and skeleton import nothing a single page needs", () 
     "Only a route's component is code-split: import a page's client with `prefetchVia(() => import(…), …)` or `await import()`, and give a skeleton a small module (apps/dashboard/AGENTS.md).",
   ).toEqual([]);
 });
+
+/**
+ * The app shell is on every page, and so is everything it imports without `import()`. The motion
+ * library is as big again as React's DOM half: it comes with the agents surface and the first
+ * dialog that opens (components/agents/popup-frame.tsx, ui/dialog.tsx's crossfade), never in a
+ * page's first load. Static imports only; `import type` and `import()` don't count.
+ */
+it("nothing every page loads imports the motion library", () => {
+  const src = fileURLToPath(new URL("..", import.meta.url));
+  const resolve = (from: string, spec: string): string | null => {
+    const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
+    if (!base) return null;
+    for (const p of [base, `${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx")]) {
+      try {
+        if (readFileSync(p, "utf8") !== undefined) return p;
+      } catch {
+        // not this one
+      }
+    }
+    return null;
+  };
+  const from = new Map<string, string>(); // file -> the file that imported it
+  const queue = [join(src, "components/app-shell.tsx")];
+  from.set(queue[0], "");
+  const found: string[] = [];
+  while (queue.length) {
+    const file = queue.shift()!;
+    const text = readFileSync(file, "utf8");
+    for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion") {
+        const chain = [];
+        for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
+        found.push(chain.join(" → "));
+        continue;
+      }
+      const next = resolve(file, spec);
+      if (next && !from.has(next)) {
+        from.set(next, file);
+        queue.push(next);
+      }
+    }
+  }
+  expect(found, "Load it with the code that animates (`onDemand`, `lazy`, `import()`), not where the shell can reach it statically.").toEqual([]);
+});
