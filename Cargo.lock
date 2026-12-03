@@ -5193,6 +5193,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "roll-auth",
  "rusqlite",
  "serde",
  "serde_json",
