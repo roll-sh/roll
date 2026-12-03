@@ -121,6 +121,18 @@ impl Workspace {
         self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
             let old = policy_of(c, project)?;
+            // A group named anew as approvers is one the project already gives a role, or one the
+            // admin naming it is in (D11's rule for giving a group a role): never another tenant's,
+            // whose members would then see and decide this project's elevations.
+            for g in policy.approvers.iter().filter_map(|a| a.strip_prefix("group:")).filter(|g| !old.approvers.iter().any(|x| x.strip_prefix("group:") == Some(*g))) {
+                if crate::groups::load(c, g)?.is_none() {
+                    return Err(Error::BadRequest(format!("no group {g}")));
+                }
+                let has_role = c.query_row("SELECT 1 FROM group_roles WHERE project_id = ? AND group_id = ?", [project, g], |r| r.get::<_, i64>(0)).optional()?.is_some();
+                if !has_role {
+                    crate::groups::may_assign(c, actor, g).map_err(|_| Error::Forbidden(format!("group {g} has no role on this project, and you aren't in it: only a group the project already gives a role, or one you're in, approves its elevations")))?;
+                }
+            }
             c.execute("UPDATE projects SET elevation = ? WHERE id = ?", params![text, project])?;
             record(c, now, "elevation.policy", project, actor, None, json!({ "old": old, "new": policy }))?;
             Ok::<_, Error>(())
