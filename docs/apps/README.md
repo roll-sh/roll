@@ -1258,6 +1258,15 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   no cookie or redirect, and take `roll_hook` out of the query before the app sees it; a wrong
   token or another path gets the gate's own answer, never a hint. Only their paths are listed
   back (`webhook_paths`); roll previews sends the access again when one is made or revoked.
+  CI can open a preview with its own OIDC token instead of the bypass secret (roll previews'
+  `bypass_issuers`, Vercel's Trusted Sources): roll previews sends its project's issuers on each
+  trusted private preview's `access.bypass_issuers`, each subject resolved for that preview (the
+  operator's only, a `pv-` environment's only), and a request whose `X-Roll-Preview-Oidc` one of
+  them takes goes in as the secret's does, the header never reaching the app. `roll-oidc` checks
+  it at every request (the issuer's keys through rolld's guarded client, cached; `iss`, `aud`,
+  times, `sub` against the subject's pattern, the claim rules; a shared issuer's subject names
+  one repo). Never on an `untrusted` preview, and without the fetcher never at all.
+  `api.rs::ci_opens_a_private_preview_with_its_oidc_token`.
   A private preview's services reach each other as on roll previews' own runtime (its #1451 and
   #1502; `preview_gate.rs`). Its hosts are the same `pv-` environment's names across the
   project's public services: on the apps domain, under the project's active preview domain, and
@@ -1304,7 +1313,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `api.rs::a_private_previews_services_reach_each_other`.
   A team's own tests can send a preview's snapshots to roll previews' visual review: `POST
   /__roll/snapshot?name=` on a `pv-` host with `X-Roll-Preview-Bypass` (the project's bypass
-  secret, constant time; never a visitor's cookie, on a public preview too), a PNG of at most
+  secret, constant time; or CI's token in `X-Roll-Preview-Oidc` that its `bypass_issuers` take;
+  never a visitor's cookie, on a public preview too), a PNG of at most
   2 MiB, handed to roll previews (`PreviewSnapshots`) and never to the app: 401 without the
   secret, 413 past the size, 400 for what isn't a PNG or a name roll previews refuses, 409 when
   the preview can't take one, a 404 where roll previews isn't on the node or no bypass is set.
