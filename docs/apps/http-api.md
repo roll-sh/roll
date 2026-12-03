@@ -297,8 +297,11 @@ points of the first deployment after `dep` that recorded them. `dry_run: true` a
 rights); 409 naming each database that can't be rewound (no restore point, unlinked, or past its
 product's history window), when the environment links none, when no later deployment recorded
 restore points, or while another of the environment's goes (`stale`). Then 202 `DataRollback`: it
-goes on in the background on the service's owner (maintenance, each rewind, the image's rollback,
-out of maintenance), resumed there after a crash; `GET …/data-rollback` follows it.
+goes on in the background on the service's owner (maintenance on, paused and its schedules off;
+each rewind; the image's rollback; what it stopped started again), resumed there after a crash;
+`GET …/data-rollback` follows it. Until it's `done` or `failed`, every other deploy of the
+environment (any route, a push, a landing) is a 409, and so are `PUT …/environments/{env}` with
+`paused: false` or `scheduled: true`.
 
 ## Shapes
 

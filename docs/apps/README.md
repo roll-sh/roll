@@ -3677,24 +3677,33 @@ the data") rewinds the environment's linked roll Postgres and Redis too.
 - **The steps**, each kept before the next (`data_rollbacks`) and each in the audit log
   (`audit.data_rollback.started`, `.maintenance`, `.rewound` per database with what keeps its
   state, `.deploying`, then `.done` or `.failed`):
-  1. The environment goes into maintenance ("Maintenance and draining"); one in maintenance
-     already keeps its note, and what it had is put back at the end.
+  1. Nothing of the environment's writes to its databases, as a data copy's cutover stops it:
+     maintenance on ("Maintenance and draining"), paused (its instances scaled to zero: workers,
+     in-process jobs, callers on its private network) and its schedules off. What it stopped is
+     kept in its record before any of it is, so a resumed one puts back exactly that; one in
+     maintenance already keeps its note, and is left so.
   2. Each database is rewound through its own product's restore route, as the caller: through
      rolld's gate with `ActAsPerson` or `ActAs` (`secrets::Api::post_as`), never roll apps'
      rights, so the product audits it as them. roll Postgres keeps what the branch held as a
      branch (`<name>_old_<time>`), roll Redis as an archive to branch from.
   3. The image is rolled back as any rollback is: a new deployment that goes live through
-     `Store::switch_active`, with the variables as they were (or `keep_variables`).
-  4. Once it's live, the environment leaves maintenance.
+     `Store::switch_active`, with the variables as they were (or `keep_variables`). The
+     environment is resumed first (a paused one deploys nothing) on the image it rolls back to,
+     so the code the data was rewound from never starts again.
+  4. Once it's live, what it stopped starts again: maintenance lifted, its schedules on.
 - **A crash midway** resumes on the service's owner from the last kept step: when a node takes
   the service (`resume_service`), and from the keeper, which gives a service with an unfinished
   one an owner and drives it there. A rewind that may have run before the crash is asked again:
   the same point twice leaves the same data (and one more kept copy). A rollback deployment a
   crash left made is found again, never made twice. One at a time per environment (409 `stale`).
+- **Nothing else deploys meanwhile.** Until it's done or failed, every new deploy of the
+  environment is refused with 409 (a push, auto-deploy, a landing, a person's or the API's:
+  `Store::queue_deployment`, which every deployment is made through; only its own image's
+  rollback is let through), and so are resuming it and turning its schedules on.
 - **A failure** ends it as `failed`, in the log and the audit log. Before any database was
-  rewound, the environment's maintenance is put back as it was; after, it stays in maintenance,
-  since the live code would meet data from before it: a person ends it (`roll apps env --serve`)
-  or rolls back again. `GET …/data-rollback` (`apps_data_rollback`) shows where it is.
+  rewound, what it stopped starts again; after, it stays stopped (in maintenance, paused, its
+  schedules off), since the live code would meet data from before it: a person ends it (`roll
+  apps env --serve` and `--resume`, `scheduled: true`) or rolls back again. `GET …/data-rollback` (`apps_data_rollback`) shows where it is.
 - `api.rs::a_rollback_with_its_data_rewinds_each_database_as_the_caller` (fake link providers).
 
 ## Moving a database's data in

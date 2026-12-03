@@ -2559,6 +2559,14 @@ impl Apps {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("paused is a boolean".into())),
         };
+        // A rollback with its data stops what writes to the databases until it's done: nothing
+        // starts it again before then.
+        if paused == Some(false) {
+            self.refuse_data_rollback(service, env, "resuming it").await?;
+        }
+        if o.get("scheduled") == Some(&Value::Bool(true)) {
+            self.refuse_data_rollback(service, env, "turning its schedules on").await?;
+        }
         // CORS preflights to these paths reach the app past its gate (Vercel's OPTIONS Allowlist);
         // on its own, so setting it never resends the access's secrets.
         let preflight: Option<Vec<String>> = match o.get("preflight") {

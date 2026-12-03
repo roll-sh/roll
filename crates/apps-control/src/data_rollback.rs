@@ -12,20 +12,28 @@
 //!   database must be rewindable (recorded, still linked, inside its product's history) and the
 //!   caller must be allowed its product's restore route ([`Resources::may_rewind`]: roll-access
 //!   decides it as it would the caller's own request); otherwise it's refused, naming each.
-//! - **Steps**, each kept before the next ([`DataRollback`]) and each in the audit log: the
-//!   environment goes into maintenance (what it had before is kept and put back), each database is
-//!   rewound through its product's own restore route as the caller ([`Resources::rewind`], through
-//!   rolld's gate with the caller's own grant, never roll apps' rights; the product keeps what it
-//!   had as a branch or an archive), the image is rolled back as any rollback is (a new deployment
-//!   that goes live through `Store::switch_active`), and once it's live the environment leaves
-//!   maintenance.
+//! - **Steps**, each kept before the next ([`DataRollback`]) and each in the audit log:
+//!   - Nothing of the environment's writes to its databases, as a data copy's cutover stops it
+//!     (`crate::data_follow`): maintenance on, its instances paused (workers, in-process jobs,
+//!     callers on its private network) and its schedules off. What it stopped is kept in the
+//!     record before any of it is ([`Stopped`]), so a resumed one puts back exactly that.
+//!   - Each database is rewound through its product's own restore route as the caller
+//!     ([`Resources::rewind`], through rolld's gate with the caller's own grant, never roll apps'
+//!     rights; the product keeps what it had as a branch or an archive).
+//!   - The image is rolled back as any rollback is (a new deployment that goes live through
+//!     `Store::switch_active`): resumed first on the image it rolls back to (a paused environment
+//!     deploys nothing), so the code that ran never meets the rewound data.
+//!   - Once it's live, what it stopped starts again: maintenance lifted, its schedules on.
+//! - **Until it's done or failed nothing else deploys there** (a push, a landing, a person, the
+//!   API: `Store::queue_deployment` refuses with 409), and the environment can't be resumed or its
+//!   schedules turned on.
 //! - **A crash midway** is resumed on the service's owner from the last kept step: when it takes
 //!   the service (`resume_service`) and from the keeper, which gives a service with an unfinished
 //!   one an owner. A rewind that may have run before the crash is asked again: going back to the
 //!   same point twice leaves the same data (and one more kept copy).
 //! - **A failure** ends it as `failed`, said in the log and the audit log. Before any database was
-//!   rewound, the environment's maintenance goes back to what it was; after, it stays in
-//!   maintenance (the live code would meet data from before it), for a person to decide.
+//!   rewound, what it stopped starts again; after, it stays stopped (in maintenance, paused, its
+//!   schedules off: the live code would meet data from before it), for a person to decide.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +42,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::data_follow::Stopped;
 use crate::integrations::Acting;
 use crate::logs::{LogSink, Stream};
 use crate::model::{DataRollback, DataRollbackDb, DataRollbackState, DeployStatus, LinkKind, RestorePoint, Trigger};
@@ -254,16 +263,21 @@ impl Apps {
             let sys = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
             match d.state {
                 DataRollbackState::Maintenance => {
+                    // What's stopped is kept before any of it is: one already in maintenance (its
+                    // note too), paused or unscheduled stays as it is, and is left so after.
                     let (sid, e, rid) = (service.clone(), env.clone(), id.to_string());
-                    let prior = self.db(move |s| s.environment(&sid, &e)).await?.maintenance;
-                    let p = prior.clone();
-                    self.db(move |s| s.keep_prior_maintenance(&rid, p.as_deref())).await?;
-                    // One in maintenance already stays as it is (its note too).
-                    if prior.is_none() {
-                        self.set_rollback_maintenance(&service, &env, Some("")).await?;
+                    let stopped = self
+                        .db(move |s| {
+                            let row = s.environment(&sid, &e)?;
+                            let want = Stopped { maintenance: row.maintenance.is_none(), paused: !row.paused, schedules: s.scheduled(&sid, &e)? };
+                            s.keep_stopped(&rid, want)
+                        })
+                        .await?;
+                    if let Err(e) = self.stop_writers(&service, &env, stopped).await {
+                        return self.fail_data_rollback(&d, format!("its writers couldn't be stopped: {e}")).await;
                     }
-                    sys.line(format!("rollback with its data ({id}): in maintenance while its databases are rewound"));
-                    self.audit("data_rollback.maintenance", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "was_in_maintenance": prior.is_some() })).await;
+                    sys.line(format!("rollback with its data ({id}): in maintenance, paused and its schedules off while its databases are rewound"));
+                    self.audit("data_rollback.maintenance", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "stopped": stopped })).await;
                     self.advance(id, |r| r.state = DataRollbackState::Rewinding).await?;
                 }
                 DataRollbackState::Rewinding => {
@@ -310,10 +324,15 @@ impl Apps {
                             let made = all.iter().find(|x| x.trigger == Trigger::Rollback && x.rollback_of.as_deref() == Some(d.to.as_str()) && x.created_at >= d.started_at).map(|x| x.id.clone());
                             let dep = match made {
                                 Some(m) => m,
-                                None => match self.rollback(&service, &env, &d.to, d.actor.clone(), d.keep_variables, false).await {
-                                    Ok(x) => x.id,
-                                    Err(e) => return self.fail_data_rollback(&d, format!("the image wasn't rolled back: {e}")).await,
-                                },
+                                None => {
+                                    if let Err(e) = self.resume_on(&d).await {
+                                        return self.fail_data_rollback(&d, format!("it couldn't be resumed on {}'s image: {e}", d.to)).await;
+                                    }
+                                    match self.rollback(&service, &env, &d.to, d.actor.clone(), d.keep_variables, false).await {
+                                        Ok(x) => x.id,
+                                        Err(e) => return self.fail_data_rollback(&d, format!("the image wasn't rolled back: {e}")).await,
+                                    }
+                                }
                             };
                             let m = dep.clone();
                             self.advance(id, move |r| r.deployment = Some(m.clone())).await?;
@@ -326,16 +345,17 @@ impl Apps {
                         Ok(()) => {}
                         Err(why) => return self.fail_data_rollback(&d, why).await,
                     }
+                    // Started again: what it stopped (it was resumed for the image's rollback).
                     let rid = id.to_string();
-                    let prior = self.db(move |s| s.keep_prior_maintenance(&rid, None)).await?;
-                    self.set_rollback_maintenance(&service, &env, prior.as_deref()).await?;
+                    let stopped = self.db(move |s| s.data_rollback_stopped(&rid)).await?.unwrap_or_default();
+                    self.start_again(&service, &env, stopped).await;
                     self.advance(id, |r| {
                         r.state = DataRollbackState::Done;
                         r.finished_at = Some(code_sql::now_ms());
                     })
                     .await?;
-                    sys.line(format!("rollback with its data ({id}): {dep} is live; out of maintenance"));
-                    self.audit("data_rollback.done", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "deployment": dep, "in_maintenance": prior.is_some() })).await;
+                    sys.line(format!("rollback with its data ({id}): {dep} is live; what it stopped runs again"));
+                    self.audit("data_rollback.done", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "deployment": dep, "started_again": stopped })).await;
                     return Ok(());
                 }
                 DataRollbackState::Done | DataRollbackState::Failed => return Ok(()),
@@ -366,14 +386,47 @@ impl Apps {
         }
     }
 
-    /// The environment's maintenance set as a rollback with its data wants it, and served so at
-    /// once.
-    async fn set_rollback_maintenance(self: &Arc<Self>, service: &str, env: &str, message: Option<&str>) -> Result<()> {
-        let (sid, e, m) = (service.to_string(), env.to_string(), message.map(str::to_string));
-        self.db(move |s| s.set_maintenance(&sid, &e, m.as_deref())).await?;
-        self.live(service, env).forget_gate();
-        self.changed(service);
+    /// What `stopped` names, stopped (again: each is idempotent): maintenance on, served so at
+    /// once, its schedules off, paused (what runs stops at once).
+    async fn stop_writers(self: &Arc<Self>, service: &str, env: &str, stopped: Stopped) -> Result<()> {
+        if stopped.maintenance {
+            let (sid, e) = (service.to_string(), env.to_string());
+            self.db(move |s| s.set_maintenance(&sid, &e, Some(""))).await?;
+            self.live(service, env).forget_gate();
+            self.changed(service);
+        }
+        if stopped.schedules {
+            let (sid, e) = (service.to_string(), env.to_string());
+            self.db(move |s| s.set_scheduled(&sid, &e, false)).await?;
+        }
+        if stopped.paused {
+            self.set_env_paused(service, env, true).await?;
+        }
         Ok(())
+    }
+
+    /// Resumed for the image's rollback (a paused environment deploys nothing), on the image it
+    /// rolls back to: what starts until that deployment is live is that code, never the code the
+    /// data was rewound from. As a cutover resumes on its new database (`crate::data_follow`).
+    async fn resume_on(self: &Arc<Self>, d: &DataRollback) -> Result<()> {
+        let (sid, e, rid, to) = (d.service.clone(), d.environment.clone(), d.id.clone(), d.to.clone());
+        let (stopped, svc, row, old) = self.db(move |s| Ok((s.data_rollback_stopped(&rid)?, s.service(&sid)?, s.environment(&sid, &e)?, s.deployment(&to)?))).await?;
+        if !stopped.is_some_and(|s| s.paused) || !row.paused {
+            return Ok(());
+        }
+        let tpl = self.template(&svc, &row, &old).await?;
+        self.live(&d.service, &d.environment).set_template(Arc::new(tpl));
+        self.set_env_paused(&d.service, &d.environment, false).await
+    }
+
+    /// Whether a rollback with its data is going in the environment: what can't happen then
+    /// (resuming it, turning its schedules on) is refused with 409.
+    pub(crate) async fn refuse_data_rollback(self: &Arc<Self>, service: &str, env: &str, what: &str) -> Result<()> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        match self.db(move |s| s.going_data_rollback(&sid, &e)).await? {
+            Some(going) => Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: {what} waits until it's done or has failed (GET …/environments/{env}/data-rollback)"))),
+            None => Ok(()),
+        }
     }
 
     async fn advance(self: &Arc<Self>, id: &str, f: impl FnMut(&mut DataRollback) + Send + 'static) -> Result<DataRollback> {
@@ -382,15 +435,21 @@ impl Apps {
         self.db(move |s| s.update_data_rollback(&rid, &mut f)).await
     }
 
-    /// Ended as `failed`: before any database was rewound, its maintenance goes back to what it
-    /// was; after, it stays in maintenance (the live code would meet data from before it).
+    /// Ended as `failed`: before any database was rewound, what it stopped starts again; after,
+    /// it stays stopped (paused again if it was resumed for the image's rollback): the live code
+    /// would meet data from before it.
     async fn fail_data_rollback(self: &Arc<Self>, d: &DataRollback, why: String) -> Result<()> {
         let rewound: Vec<String> = d.databases.iter().filter(|x| x.state == "rewound").map(|x| x.point.label()).collect();
         let (service, env, id) = (d.service.clone(), d.environment.clone(), d.id.clone());
-        if rewound.is_empty() {
-            let rid = id.clone();
-            let prior = self.db(move |s| s.keep_prior_maintenance(&rid, None)).await?;
-            self.set_rollback_maintenance(&service, &env, prior.as_deref()).await?;
+        let rid = id.clone();
+        let stopped = self.db(move |s| s.data_rollback_stopped(&rid)).await?.unwrap_or_default();
+        match rewound.is_empty() {
+            true => self.start_again(&service, &env, stopped).await,
+            false => {
+                if let Err(e) = self.stop_writers(&service, &env, stopped).await {
+                    warn!(data_rollback = %id, error = %e, "apps: a failed rollback with its data couldn't stop its environment again");
+                }
+            }
         }
         let w = why.clone();
         self.advance(&id, move |r| {
@@ -401,10 +460,32 @@ impl Apps {
         .await?;
         let sys = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
         match rewound.is_empty() {
-            true => sys.line(format!("rollback with its data ({id}) failed: {why}. Nothing was rewound, and its maintenance is as it was")),
-            false => sys.line(format!("rollback with its data ({id}) failed: {why}. {} rewound already, so it stays in maintenance until you end it (roll apps env --serve)", rewound.join(", "))),
+            true => sys.line(format!("rollback with its data ({id}) failed: {why}. Nothing was rewound, and what it stopped runs again")),
+            false => sys.line(format!(
+                "rollback with its data ({id}) failed: {why}. {} rewound already, so it stays stopped until you end it: {}",
+                rewound.join(", "),
+                stopped_says(stopped)
+            )),
         }
-        self.audit("data_rollback.failed", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "error": why, "rewound": rewound, "in_maintenance": !rewound.is_empty() })).await;
+        self.audit("data_rollback.failed", &service, &env, d.actor.clone(), json!({ "data_rollback": id, "error": why, "rewound": rewound, "left_stopped": if rewound.is_empty() { Stopped::default() } else { stopped } })).await;
         Ok(())
+    }
+}
+
+/// How a person ends what a failed rollback with its data left stopped.
+fn stopped_says(s: Stopped) -> String {
+    let mut how = Vec::new();
+    if s.maintenance {
+        how.push("in maintenance (roll apps env --serve)");
+    }
+    if s.paused {
+        how.push("paused (roll apps env --resume)");
+    }
+    if s.schedules {
+        how.push("its schedules off (scheduled: true)");
+    }
+    match how.is_empty() {
+        true => "it was stopped already before it began".into(),
+        false => how.join(", "),
     }
 }

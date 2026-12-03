@@ -370,16 +370,16 @@ CREATE TABLE IF NOT EXISTS deploy_restore_points (
     points TEXT NOT NULL
 ) WITHOUT ROWID;
 -- Rollbacks with their data (`data_rollback.rs`): `body` is the `DataRollback` as its GET answers,
--- `acting` who its products' restore routes are called as (`Acting::as_kept`), `prior` the
--- environment's maintenance before it (JSON: null, or its message) once read (`prior_read`), so a
--- resumed one puts back what was there. `finished` is 0 until it's done or failed.
+-- `acting` who its products' restore routes are called as (`Acting::as_kept`), `stopped` what it
+-- stopped of the environment (`data_follow::Stopped` as JSON: maintenance, the pause, its
+-- schedules), kept before any of it is stopped, so a resumed one puts back exactly that.
+-- `finished` is 0 until it's done or failed; until then nothing else deploys there.
 CREATE TABLE IF NOT EXISTS data_rollbacks (
     id TEXT PRIMARY KEY,
     service TEXT NOT NULL,
     env TEXT NOT NULL,
     acting TEXT NOT NULL,
-    prior TEXT,
-    prior_read INTEGER NOT NULL DEFAULT 0,
+    stopped TEXT,
     finished INTEGER NOT NULL DEFAULT 0,
     started_at INTEGER NOT NULL,
     body TEXT NOT NULL
@@ -3360,6 +3360,17 @@ impl Store {
                     return Ok((have, false));
                 }
             }
+            // A rollback with its data going in the environment: nothing else deploys there until
+            // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
+            // deployment would replace the image it rolls back), whichever way it comes (a push, a
+            // landing, a person, the API). Only its own image's rollback is made then.
+            if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+                let own = serde_json::from_str::<crate::model::DataRollback>(&body)
+                    .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
+                if !own {
+                    return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
+                }
+            }
             if let Some(k) = key {
                 c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
             }
@@ -3510,14 +3521,25 @@ impl Store {
         })
     }
 
-    /// The environment's maintenance before the rollback, kept the first time (`prior`): what's
-    /// kept, whichever call kept it.
-    pub fn keep_prior_maintenance(&self, id: &str, prior: Option<&str>) -> Result<Option<String>> {
+    /// What the rollback stops of its environment, kept the first time: what's kept, whichever
+    /// call kept it (a resumed one stops and puts back exactly what the first read).
+    pub(crate) fn keep_stopped(&self, id: &str, stopped: crate::data_follow::Stopped) -> Result<crate::data_follow::Stopped> {
         self.db.write(|c| {
-            c.execute("UPDATE data_rollbacks SET prior = ?, prior_read = 1 WHERE id = ? AND prior_read = 0", params![to_json(&prior), id])?;
-            let kept: Option<String> = c.query_row("SELECT prior FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
-            Ok(kept.and_then(|k| serde_json::from_str::<Option<String>>(&k).ok()).flatten())
+            c.execute("UPDATE data_rollbacks SET stopped = ? WHERE id = ? AND stopped IS NULL", params![to_json(&stopped), id])?;
+            let kept: Option<String> = c.query_row("SELECT stopped FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+            kept.map(|k| serde_json::from_str(&k).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))).transpose()?.ok_or_else(|| Error::NotFound(format!("no data rollback {id}")))
         })
+    }
+
+    /// What the rollback stopped of its environment, once it's kept.
+    pub(crate) fn data_rollback_stopped(&self, id: &str) -> Result<Option<crate::data_follow::Stopped>> {
+        let kept: Option<String> = self.db.query_row("SELECT stopped FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+        kept.map(|k| serde_json::from_str(&k).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))).transpose()
+    }
+
+    /// The environment's rollback with its data that hasn't finished, if one is going.
+    pub fn going_data_rollback(&self, service: &str, env: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT id FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", [service, env], |r| r.get(0)).optional()?)
     }
 
     pub fn steps(&self, deployment: &str) -> Result<Vec<Step>> {

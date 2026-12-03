@@ -197,6 +197,9 @@ static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
 /// What the fake rewound for rollbacks with their data, as whom, in order.
 static REWOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// While set, a rewind waits (10 s at most) once it has said it began (`REWINDING`).
+static REWIND_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REWINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[async_trait]
 impl apps_control::integrations::Resources for FakeResources {
@@ -214,6 +217,13 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     async fn rewind(&self, who: &apps_control::integrations::Acting, p: &apps_control::model::RestorePoint) -> anyhow::Result<String> {
+        REWINDING.store(true, Ordering::SeqCst);
+        for _ in 0..1000 {
+            if !REWIND_HOLD.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         REWOUND.lock().push(format!("{} {} as {}", p.label(), p.lsn.clone().unwrap_or_else(|| p.at.to_string()), who.as_kept()));
         Ok(format!("{}_old", p.r#ref))
     }
@@ -7471,8 +7481,9 @@ fn lsn_timeline(kind: apps_control::model::LinkKind) -> Option<u32> {
 /// The data rolled back with the code: each deployment records where its linked Postgres and
 /// Redis were before its pre-deploy; a rollback with its data to the one before lists them (dry
 /// run), is refused before anything changes when the caller lacks the right on one, and
-/// otherwise puts the environment in maintenance, rewinds each database as the caller, rolls the
-/// image back and leaves maintenance, each step in the audit log.
+/// otherwise stops what writes (maintenance, paused, schedules off; deploys and a resume refused
+/// meanwhile), rewinds each database as the caller, rolls the image back and starts again what
+/// it stopped, each step in the audit log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let w = world().await;
@@ -7511,8 +7522,24 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let env = w.apps.store.environment(&id, "production").unwrap();
     assert_eq!((env.maintenance, env.active.as_deref()), (None, d2["id"].as_str()));
     // Ada may: each database rewound as her, then the image, then out of maintenance.
+    REWIND_HOLD.store(true, Ordering::SeqCst);
     let (st, r) = as_person("usr_ada", format!("{base}/deploys/{}/rollback", d1["id"].as_str().unwrap()), json!({"data": true})).await;
     assert_eq!((st, &r["state"]), (StatusCode::ACCEPTED, &json!("maintenance")), "{r}");
+    // While a database is rewound nothing of the environment's writes: in maintenance, paused,
+    // its schedules off; no deploy of any kind, and no resume.
+    for _ in 0..1000 {
+        if REWINDING.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let env = w.apps.store.environment(&id, "production").unwrap();
+    assert!(env.maintenance.is_some() && env.paused && !w.apps.store.scheduled(&id, "production").unwrap(), "stopped while rewinding");
+    for (method, path, body) in [("POST", format!("{base}/deploys"), json!({})), ("POST", format!("{base}/redeploy"), json!({})), ("PUT", base.clone(), json!({"paused": false})), ("PUT", base.clone(), json!({"scheduled": true}))] {
+        let (st, e) = call(&w.api, method, &path, Some(body.clone())).await;
+        assert!(st == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("rollback with its data"), "{method} {path} {body}: {st} {e}");
+    }
+    REWIND_HOLD.store(false, Ordering::SeqCst);
     let mut done = Value::Null;
     for _ in 0..1000 {
         done = call(&w.api, "GET", &format!("{base}/data-rollback"), None).await.1;
@@ -7528,6 +7555,7 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
     let env = w.apps.store.environment(&id, "production").unwrap();
     let live = w.apps.store.deployment(env.active.as_deref().unwrap()).unwrap();
     assert_eq!((env.maintenance, live.rollback_of.as_deref(), Some(live.id.as_str())), (None, d1["id"].as_str(), done["deployment"].as_str()));
+    assert!(!env.paused && w.apps.store.scheduled(&id, "production").unwrap(), "what it stopped runs again");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let steps: Vec<&str> = act.as_array().unwrap().iter().rev().filter_map(|e| e["kind"].as_str()).filter(|k| k.starts_with("audit.data_rollback.")).collect();
     assert_eq!(steps, ["audit.data_rollback.started", "audit.data_rollback.maintenance", "audit.data_rollback.rewound", "audit.data_rollback.rewound", "audit.data_rollback.deploying", "audit.data_rollback.done"], "{act}");
