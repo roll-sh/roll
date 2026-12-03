@@ -89,10 +89,10 @@ impl Secrets {
                 health.insert(project.clone(), found);
             }
             // `decoy_used` only to a URL a session or the operator set (`tells_decoy`).
-            let findings: Vec<&crate::health::Finding> = health[&project].iter().filter(|f| f.environment == slug && !matches!(f.issue, Issue::Weak | Issue::Unread) && (session || f.issue != Issue::DecoyUsed)).collect();
+            let findings: Vec<&crate::health::Finding> = health[&project].iter().filter(|f| f.environment == slug && f.dismissed.is_none() && !matches!(f.issue, Issue::Weak | Issue::Unread) && (session || f.issue != Issue::DecoyUsed)).collect();
             let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?view=health", w.trim_end_matches('/')));
             let mut parts = vec![];
-            for issue in [Issue::Expired, Issue::Missing, Issue::Exposed, Issue::Public, Issue::Expiring, Issue::Stale] {
+            for issue in [Issue::Leaked, Issue::Expired, Issue::Missing, Issue::Exposed, Issue::Public, Issue::Expiring, Issue::Stale] {
                 let these: Vec<String> = findings.iter().filter(|f| f.issue == issue).map(|f| format!("{} ({}{})", f.key, shown(f), f.owner.as_ref().map(|o| format!("; ask {o}")).unwrap_or_default())).collect();
                 if these.is_empty() {
                     continue;
