@@ -165,8 +165,14 @@ fn codex(path: &Path, url: &str, drop: &[String], dry: bool) -> anyhow::Result<O
 fn without_sections(text: &str, names: &[String]) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut skipping = false;
+    // Comments and blank lines at the end of a dropped section: the next section's, if it stays.
+    let mut pending = String::new();
     for l in text.split_inclusive('\n') {
         let t = l.trim();
+        if skipping && (t.is_empty() || t.starts_with('#')) {
+            pending.push_str(l);
+            continue;
+        }
         if t.starts_with('[') {
             // A header's path, read by parsing it alone (quoted names, spaces, `[[…]]`).
             let header: Option<toml::Table> = format!("{t}\n").parse().ok();
@@ -179,10 +185,14 @@ fn without_sections(text: &str, names: &[String]) -> Option<String> {
             }
             skipping = path.len() >= 2 && path[0] == "mcp_servers" && names.contains(&path[1]);
         }
-        if !skipping {
+        if skipping {
+            pending.clear();
+        } else {
+            out.push_str(&std::mem::take(&mut pending));
             out.push_str(l);
         }
     }
+    out.push_str(&pending);
     let left: toml::Table = out.parse().ok()?;
     let servers = left.get("mcp_servers");
     (!names.iter().any(|n| servers.and_then(|m| m.get(n)).is_some())).then_some(out)
