@@ -2912,6 +2912,79 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## The join search PostgreSQL 18.6 makes: the plain dist pair (2026-12-03, agent 361)
+
+HANDOFF "The join search PostgreSQL 18.6 makes" has what changed: planner compatibility, no performance item, so
+these are the gates only. Plain dist builds (`tools/dist.sh`): **b1** = origin's `994a7bb2b5`, **n1** = cand/a361's
+code on it (`7da6eae263`). Harness `~/.cache/a361/bench` (agent 360's `~/.cache/a360/bench` under my prefix and
+ports, its loaded SF1 data directory copied): `tpch.sh run`, `oltp.sh`. G user instructions of the server's cgroup.
+Every pass and cell ran above the 1.0 foreign core a counted pair may have (the readings are in the tables; lanes A
+and C were at 3-6 foreign cores over their eight CPUs all day), so only instructions are read.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b1 / n1 / n1 / b1; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b1 against n1 on one copy of the data: all 582 lines the same.
+
+| | b1 -> n1, G user instructions | passes |
+|---|---|---|
+| q01 | 7.3954 -> 7.3953 (-0.00%) | 2 / 2 |
+| q02 | 1.8335 -> 1.8281 (-0.30%) | 2 / 2 |
+| q03 | 3.5099 -> 3.5099 (-0.00%) | 2 / 2 |
+| q04 | 0.9688 -> 0.9688 (-0.00%) | 2 / 2 |
+| q05 | 1.8937 -> 1.8952 (+0.08%) | 2 / 2 |
+| q06 | 2.9034 -> 2.9035 (+0.00%) | 2 / 2 |
+| q07 | 2.3742 -> 2.3754 (+0.05%) | 2 / 2 |
+| q08 | 1.1890 -> 1.1909 (+0.16%) | 2 / 2 |
+| q09 | 7.2728 -> 7.2721 (-0.01%) | 2 / 2 |
+| q10 | 4.5785 -> 4.5751 (-0.07%) | 2 / 2 |
+| q11 | 0.6371 -> 0.6384 (+0.21%) | 2 / 2 |
+| q12 | 5.9274 -> 5.9293 (+0.03%) | 2 / 2 |
+| q13 | 3.8520 -> 3.8817 (+0.77%) | 2 / 2 |
+| q14 | 1.3397 -> 1.3359 (-0.28%) | 2 / 2 |
+| q15 | 1.1221 -> 1.1221 (-0.00%) | 2 / 2 |
+| q16 | 2.1690 -> 2.1708 (+0.08%) | 2 / 2 |
+| q17 | 1.3689 -> 1.3699 (+0.07%) | 2 / 2 |
+| q18 | 14.9794 -> 14.9805 (+0.01%) | 2 / 2 |
+| q19 | 0.4591 -> 0.4591 (-0.00%) | 2 / 2 |
+| q20 | 0.8273 -> 0.8268 (-0.07%) | 2 / 2 |
+| q21 | 4.8913 -> 4.8915 (+0.00%) | 2 / 2 |
+| q22 | 0.5859 -> 0.5860 (+0.01%) | 2 / 2 |
+| sum | 72.079 -> 72.106 (+0.04%) | |
+
+Foreign cores on the servers' CPUs per pass: b1 2.09, n1 1.36, n1 1.31, b1 1.85. Peak anon + shmem (MB): b1 1600.6,
+n1 1609.3, n1 1610.2, b1 1594.9. q13's +0.77% is in both passes
+(3.854 / 3.850 -> 3.884 / 3.879 G) with its plan, its costs and the executor's code unchanged; not explained, and
+under the 1% a single query moves with code layout.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b1: 35,898 (60,926 tps, L0 empty, 1.36 foreign) | n1: 38,332 (47,692 tps, three L0 files, 1.99 foreign) |
+| 2 | n1: 38,295 (46,911 tps, L0 empty, 1.81 foreign) | b1: 37,674 (50,358 tps, L0 empty, 1.53 foreign) |
+| 3 | b1: 37,745 (64,604 tps, three L0 files, 1.08 foreign) | n1: 39,229 (51,576 tps, three L0 files, 1.68 foreign) |
+| 4 | n1: 35,465 (52,470 tps, L0 empty, 1.74 foreign) | b1: 38,545 (56,703 tps, three L0 files, 1.31 foreign) |
+| 5 | b1: 37,919 (53,411 tps, three L0 files, 1.42 foreign) | n1: 35,868 (55,881 tps, L0 empty, 1.38 foreign) |
+| 6 | n1: 39,847 (29,980 tps, three L0 files, 2.47 foreign) | b1: 35,063 (57,766 tps, L0 empty, 1.55 foreign) |
+
+The cell follows the state the load left (an L0 file or none: the harness's load ends either way) more than the
+arm. With L0 empty: b1 35,898 / 37,674 / 35,063, n1 38,295 / 35,465 / 35,868 (means +0.9%). With three L0 files:
+b1 37,745 / 38,545 / 37,919, n1 38,332 / 39,229 / 39,847 (means +2.8%; the last cell at 2.47 foreign cores and
+half the throughput). One arm's cells in one state spread 7%. The two pairs whose arms met the same state (2 and
+3) both have n1 higher, by 1.6% and 3.9%; the four others differ by state first. A point select has no join: none
+of the changed code runs for it. So no difference is shown, and none this size is ruled out: the measure does not
+resolve under 5% at this load.
+
+### Planning time of large join searches (n1, psql `\timing` through docker, one run each; PostgreSQL 18.6 the same way)
+
+| | roll n1 | PostgreSQL 18.6 |
+|---|---|---|
+| twelve relations in a chain, geqo off | 22 ms | 5.6 ms |
+| ten relations joined on one key (every pair joinable) | 451 ms | 195 ms |
+| twelve relations, GEQO | 110 ms | 42 ms |
+
+The plans are PostgreSQL's in all three. b1 planned none of them (more than eight items: the tree as written).
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on

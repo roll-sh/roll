@@ -24916,6 +24916,151 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## The join search PostgreSQL 18.6 makes: hash sides, joinlists, more than eight items, the genetic optimizer (agent 361)
+
+Planner compatibility, not performance: the plans EXPLAIN shows, the executed plans, the rows' order where the plan
+defines one, the scans counted and EXPLAIN ANALYZE's rows and loops. Agent 360's two plans that were not
+PostgreSQL's (round 23, the `a360_x` / `a360_o` / `a360_f` paragraph) and what the same code did around them. Every
+case was run on a PostgreSQL 18.6 of my own (`a361-pg`, the pinned image) with the same tables and statistics,
+EXPLAIN with costs on both sides. cand/a361.
+
+**Root causes.**
+
+- **The hash side** (360's first plan: PostgreSQL hashes the nested loop `(o, f)` and probes with `a360_x`, roll
+  hashed `a360_x`). `final_cost_hashjoin` keeps a hash clause's inner bucket statistics in its RestrictInfo
+  (`left_bucketsize` / `right_bucketsize`, `left_mcvfreq` / `right_mcvfreq`): the first hash path costed over the
+  clause works them out for *its* table's buckets, and every later hash path over the clause reads them, whatever
+  its own table's size. PostgreSQL 18 makes one clause for a pair of equivalence members whichever way round
+  (`ec_search_clause_for_ems`), so the clause `(x.id % 400) = f.k` is first costed at the join of `x` and `f`,
+  hashing all of `f`: a table of more buckets than `f.k` has values, so a small bucket fraction. The Hash over
+  the nested loop's 1,299 rows is then costed with that fraction, not with the one its own 2,048 buckets would
+  give (far larger: the plan then loses to hashing `a360_x`, which is what roll chose: 16,010 against PostgreSQL's
+  7,177 for the join). roll
+  worked the statistics out again for every path. Now `Search::buckets` keeps them per clause and inner side, filled
+  by the first hash path that `add_path_precheck` lets through (only such a path reaches `final_cost_hashjoin`;
+  `Search::precheck` / `partial_precheck` from `joins::hashjoin_initial`'s lower bound), never by a unique-ified
+  inner side (which reads none). A join costed with kept statistics that differ from its own carries them
+  (`JoinMeta::hash_bucket`), and EXPLAIN, which costs a planned join again from the plan, uses them.
+- **join_collapse_limit lost under a WHERE** (360's second plan). `optimize::add_filter` builds an inner join again
+  when a WHERE clause is pushed through it and put back what the join was written as, its equalities and its
+  PlaceHolderVars, but not that it is JOIN syntax (`JoinMeta::explicit`): with any WHERE clause over the tree the
+  limit saw a FROM list and folded everything. Kept now (and `from_top`, below).
+
+**The neighbours of the same code** (all fixed; what is not exact yet is under "Left").
+
+- **A sub-list is part of the same join problem.** roll planned a side that join_collapse_limit keeps apart as a
+  leaf of the group above: a plan made beforehand, opaque. PostgreSQL's `make_rel_from_joinlist` makes the
+  sub-list's join relation first and uses it as one of the list's initial relations: its relations are still
+  members of the query's equivalence classes (the join above `(d JOIN b ON b.d = d.id)` written `ON d.id = e.id`
+  is `b.d = e.id`, the first member pair), and every path of the join relation is there for the join above (a
+  parameterized index scan under a nested loop over it). `gather` and `outerjoins::walk` now return the tree's
+  joinlist (`JItem`: a leaf or a sub-list, `join_expr_list` for a JoinExpr, `comma_list` for a FROM list), all the
+  relations are leaves of one `Search`, and `Search::join_list` / `join_search` are `make_rel_from_joinlist` /
+  `standard_join_search` over a list's initial relations, the levels as before. Self-join elimination takes its
+  relation out of the list (`joinlist_without`).
+- **join_collapse_limit asks about every JoinExpr**: LEFT / RIGHT joins, the semi and anti joins pull_up_sublinks
+  makes, and an outer join reduce_outer_joins made an inner one (`join_expr`: `explicit` or `written_kind`). roll
+  asked only about inner joins written with JOIN. A FULL JOIN's order is forced as before (its two sides are
+  leaves).
+- **from_collapse_limit** was read only for LATERAL subqueries. Now deconstruct_recurse's FromExpr rule: an item of
+  a FROM list that is a list of several members (a pulled-up subquery's own FROM list, JOIN syntax) joins the list
+  when `list so far + its members + the items still to come <= from_collapse_limit`, else it is a sub-list
+  (`from_item_list`; `Limits::remaining` counts the items still to come down the left-deep chain of commas;
+  `lift` marks a pulled-up subquery's top join `JoinMeta::from_top`).
+- **More than eight items.** A group of more than 8 FROM items was not searched at all (the tree stayed as
+  written): PostgreSQL searches every order of one list below geqo_threshold (12), and of any size with geqo off.
+  The cap is now what the relation sets hold (31 leaves, `MAX_ITEMS`; more: JOIN syntax's kept sides are leaves
+  planned apart, as before).
+- **The genetic optimizer** (`joinpath/geqo.rs`, a port of optimizer/geqo). roll ignored `geqo`, `geqo_threshold`,
+  `geqo_effort`, `geqo_pool_size`, `geqo_generations`, `geqo_selection_bias` and `geqo_seed` (it searched every
+  order up to 8 items and left larger trees as written). A list of geqo_threshold relations or more, with geqo on,
+  is now planned as PostgreSQL plans it, to the plan: GEQO is deterministic (its generator is pg_prng's
+  xoroshiro128** seeded from geqo_seed for every list), so everything it depends on is ported exactly: the
+  generator and its ranged integers, the pool's size and generations, `init_tour`, the linear-bias selection, edge
+  recombination (`gimme_edge_table`, `gimme_tour`, `gimme_gene`, `edge_failure`), `spread_chromo`, the pool's
+  initial `pg_qsort` (the order equal tours land in), and `gimme_tree` / `merge_clump` (a relation joins the first
+  clump it has a join clause or join order restriction with, the clumps left are joined by force). A tour's join
+  relations go again after it is evaluated (`geqo_eval`: `rels`, the ParamPathInfos, the partial path jobs); what
+  PostgreSQL keeps in the planner's context stays: the classes' derived clauses (whichever tour first joined two
+  members' relations fixes the clause's operand order, so EXPLAIN shows `c.id = a.b` where the exhaustive search
+  shows `a.b = c.id`; `Search::in_geqo`) and the clauses' bucket statistics. A partitionwise child join has no
+  search of its own in PostgreSQL and none here.
+- **A FROM subquery written with JOIN syntax.** roll plans a subquery's level before the query above pulls its
+  join tree up, and the planned tree no longer says what was JOIN syntax (nor has the written shape). With either
+  limit below its default (`Limits::lowered`) `lift` now pulls the tree up as its level had it before planning
+  (`ExecCtx::bound_trees`, the path semi join trees and LATERAL readers already take), so the subquery's JoinExprs
+  are sub-lists by join_collapse_limit and its FROM list one by from_collapse_limit, as written.
+
+**Checked against PostgreSQL 18.6** (`~/.cache/a361/nb.sql`, `nb2.sql`, `nb3.sql`, `many.sql`, `geqo.sql`, `time.sql`
+through `probes.sh`: 104 EXPLAINs, each compared with PostgreSQL's plan line for line; "before" is the plain dist
+build of origin's `994a7bb2b5`, "now" the candidate's plain dist build):
+
+| probe file | what | EXPLAINs | PostgreSQL's plan before | now |
+|---|---|---|---|---|
+| nb | a JOIN chain of five at join_collapse_limit default / 1 / 2 / 3 / 4 with a WHERE (2 of 5 before); nested JOIN syntax (4 of 4); a class across a kept sub-list (2 of 4); from_collapse_limit 1 / 2 / 3 / default over a subquery of two and of three (6 of 8); JOIN syntax among a FROM list's items (0 of 2); LEFT / FULL / EXISTS / IN under join_collapse_limit 1 and 2 (6 of 11) | 34 | 20 | 34 |
+| nb2 | the same with costs shown; nested subqueries; two subqueries among five items; a subquery with JOIN syntax; outer join chains with a WHERE; a reduced LEFT JOIN; NOT EXISTS; IN over a join; comma lists with JOIN items; a FULL JOIN inside JOIN syntax | 32 | 19 | 32 |
+| nb3 | FROM subqueries written with JOIN syntax under lowered limits: computed and filtered outputs, a LEFT JOIN inside, under a LEFT JOIN, nested, with EXISTS, LATERAL, among three items; two at the default limits | 10 | 4 | 10 |
+| many | nine items (a comma list; JOIN syntax), twelve with geqo on and off, five at geqo_threshold 4, three at geqo_threshold 2 | 6 | 2 | 6 |
+| geqo | GEQO: twelve items; threshold 2 on three and five items (with costs); geqo_seed 0.5 and 1; geqo_effort 1; geqo_pool_size 2; geqo_generations 1; geqo_selection_bias 1.5; LEFT joins, EXISTS + IN, NOT EXISTS; one class over six relations; a relation without a clause; sub-lists under both limits at threshold 3; nested loops only; geqo off | 19 | 8 | 19 |
+| time | nine items in a chain, twelve with geqo off, ten relations joined on one key | 3 | 0 | 3 |
+| | | 104 | 53 | 104 |
+
+Planning time of the larger searches (plain dist build, psql's `\timing` through docker, PostgreSQL 18.6 through the
+same client; one run each, a loaded machine): twelve items with geqo off 22 ms (PostgreSQL 5.6 ms), ten relations
+joined on one key, every pair joinable, 451 ms (195 ms), twelve items through GEQO 110 ms (42 ms). roll's search
+is 2 to 4 times PostgreSQL's there; before, roll did not search these at all (the tree stayed as written).
+
+**Tests.** `tests/sql/a361_join_search.sql` (golden, recorded from PostgreSQL 18.6, raw order; `golden` takes 1 s for it on the verify
+build): the hash side with costs (a 21,250-row table: every statistic exact, the EXPLAIN lines are PostgreSQL's to
+the cost), join_collapse_limit 1 with a WHERE and without the limit (EXPLAIN, EXPLAIN ANALYZE, the rows in the
+plan's order, `idx_scan` / `idx_tup_read` / `idx_tup_fetch` after each group), a class across a sub-list with
+costs, nested JOIN syntax, LEFT / EXISTS / NOT EXISTS / a reduced LEFT JOIN under the limit, limits 3 and 4,
+from_collapse_limit 2 / 3 / 4 with one and two subqueries and with JOIN syntax among the items, a subquery written
+with JOIN syntax under each limit, nine items, twelve with geqo off; the genetic optimizer: twelve items (plan and
+count), five at threshold 2 with costs and with geqo_seed 0.5, nine at geqo_effort 1, LEFT joins (plan and count),
+a sub-list under join_collapse_limit, a class's clause in its first tour's order.
+
+**TPC-H and the gates** (BENCH "The join search PostgreSQL 18.6 makes" has the tables). The 22 queries' EXPLAIN
+on the SF1 data with costs shown, base against candidate: all 582 lines the same (no plan and no cost changed, so
+none needed comparing with PostgreSQL's). Plain dist pair b1 (origin `994a7bb2b5`) against n1 (the candidate), the
+22 two passes each, alternated: 72.079 -> 72.106 G user instructions (+0.04%), result hashes equal in every pass,
+peak memory level; q13 +0.77% in both passes with its plan and EXPLAIN unchanged and no executor code touched (not
+explained: under the 1% a single query moves with code layout; no PGO pair, the total moved 0.04%). Point select
+(pgbench -S, 8 clients): six alternated pairs; the cell follows the load's LSM state more
+than the arm (an L0 file left by the load or not: 38-39 thousand user instructions a read against 35-36); by state
+n1 is +0.9% and +2.8% on means of three (+1.9% without the cell that ran at 2.5 foreign cores and half the
+throughput), where one arm's own cells spread 7%; the two pairs whose arms met the same state have n1 higher by
+1.6% and 3.9%. No join, so none of the changed code runs for it: no difference is shown, and one of a few percent
+is not ruled out by a measure this coarse under load. Every
+pass and cell ran at 1.1-2.5 foreign cores on the servers' CPUs (above the 1.0 a counted pair may have: the lanes
+were not quieter all day), so cycles are not read. `quick-check.sh` with `QC_CHECKED=1` on `7da6eae263`: all ok
+(170 tests in 10 binaries in both builds, regress 51,148 / 51,150 with none newly differing, isolation 1,647 /
+1,648, pg_dump 14,609, clippy with no new warning). `crash-binary.py` on n1 (seed 1, 7 rounds): ok.
+
+**Found, not fixed.** `EXPLAIN ANALYZE` of the first plan's Hash (the nested loop's 1,453 rows hashed): PostgreSQL
+shows `Memory Usage: 79kB`, roll `73kB`; the rows, the buckets and the batches are the same. That is 4 bytes a row,
+what one more int4 column in the hashed tuple would be (PostgreSQL keeps a class member's column in a join
+relation's target list up to the join of all the class's relations); not traced further, the executor's rows are
+agent 360's (`exec/nodes.rs`, `exec::hashjoin`). The golden has EXPLAIN (not ANALYZE) for that plan. No edit was
+made in `exec/nodes.rs`: the executed plans are the planned ones in every probe (EXPLAIN ANALYZE's rows and loops
+and the index scan counts in the golden are PostgreSQL's).
+
+**Left.**
+- The Hash's `Memory Usage` above (the executor's row for a join under a Hash lacks the class member column
+  PostgreSQL's target list carries).
+- Planning time of large searches (2 to 4 times PostgreSQL's at ten to twelve relations, above). `make_join_rel`
+  looks a join relation up by scanning `rels` (`rel_index`), and `crossing` walks every clause per pair; PostgreSQL
+  has a hash of join relations past 32 and per-class member indexes. GEQO evaluates up to 500 tours at the default effort, each making
+  its join relations again.
+- A FROM subquery with JOIN syntax keeps it only when a limit is below its default (`Limits::lowered`): at the
+  defaults the planned tree is pulled up as before, which is the same list unless the query has more than eight
+  items in all (then PostgreSQL would keep the subquery's JoinExprs, or its FROM list, as sub-lists and roll folds
+  them). Pulling every subquery up as bound is the fix; it changes which path every pulled-up subquery takes, so
+  it wants its own run of the EXPLAIN suites.
+- More than 31 relations in one tree: JOIN syntax's kept sides are planned apart as before (a `u32` of relations).
+- A partitionwise child join's relations under GEQO follow the parent's tour in PostgreSQL (try_partitionwise_join
+  from each make_join_rel); here the child searches exhaustively as before. Not probed.
+
 ## EXPLAIN plans against PostgreSQL 18.6's, round 6 (agent 296, 2026-11-23)
 
 Harness: agent 288's `~/.cache/a288/rx`, copied to `~/.cache/a296/rx` (`run.sh <port> <label>`,
