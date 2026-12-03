@@ -4756,7 +4756,7 @@ expires (#1743); and the visitor's waiting and failure pages saying what's happe
 visitor sees": deleted told apart from waiting for approval, the waking page's services and usual
 time, what didn't start, linked to the sheet for a signed-in member) (#1755); and relations the
 database doesn't declare (`relations`: an ORM's keys, followed by subsets and carried by masks as
-foreign keys, gap 9 of the twenty-first review) (#RELATIONS_PR).
+foreign keys, gap 9 of the twenty-first review) (#1773).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
