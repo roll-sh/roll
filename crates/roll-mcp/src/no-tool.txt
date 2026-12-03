@@ -18,6 +18,9 @@ POST /v1/access/tokens/{id}/deny                                               a
 POST /v1/access/tokens/{id}/rotate                                             answers or sets a credential
 DELETE /v1/access/tokens/{id}/temporary/{approval}                             a person's call (approving, accepting, cutting off)
 POST /v1/access/tokens/{id}/tighten                                            a person's call (approving, accepting, cutting off)
+POST /v1/access/tokens/{id}/resume                                             a person's call (what was suspended works again only on a person's say, never an agent's)
+PUT /v1/access/tokens/{id}/sponsor                                             a person's call (an admin names who answers for a token)
+POST /v1/access/tokens/{id}/confirm                                            a person's call (an access review is its sponsor's own word, never a token's)
 GET /v1/access/tokens/{id}/tools                                               the dashboard's (what a token's connection lists)
 GET /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
 PUT /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
