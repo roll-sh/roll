@@ -2313,13 +2313,30 @@ brings it there). `ci_hosts::tests::statuses_are_read_and_posted_as_each_host_ta
 ## Audit trail
 
 Every change someone makes to a service is an event in the event log, `audit.<what>` with the
-actor (as `Deployment.actor`: what rolld's gate saw): settings (the keys a PATCH set), variables
-(the names set and removed), a reveal of the values, an environment's settings or deletion,
-domains (added, removed, redirected), links and the registry login. Never a value: variables by
-name, an access token as "access changed". `GET /v1/apps/services/{id}/activity` reads it, newest
-first: Settings' Audit log and `roll apps events --changes` show who changed what, and the Events
-tab and `roll apps events` (`?all=1`) the whole timeline, roll's own events too, paging back with
-`--before`. Audit events are kept 90 days (the rest of the log 7).
+actor (as `Deployment.actor`: what rolld's gate saw): settings, variables (the names set and
+removed), a reveal of the values, an environment's settings or deletion, domains (added, removed,
+redirected), links and the registry login. A settings change says each key it set with its value
+before and after (`data.changes`: `run.min_instances` 1 → 2, as the service's or environment's GET
+shows them), so a reviewer sees what moved, not only that something did. Never a secret's value:
+variables by name, and an environment's access (its token, password), runtime config, data,
+checks, heartbeats, headers and snippets by key only, as is any value over 1 KiB.
+`GET /v1/apps/services/{id}/activity` reads it, newest first: Settings' Audit log and
+`roll apps events --changes` show who changed what, and the Events tab and `roll apps events`
+(`?all=1`) the whole timeline, roll's own events too, paging back with `--before`. Audit events
+are kept 90 days (the rest of the log 7).
+
+A project has an audit log too (Vercel's, Netlify's, Render's and Northflank's team audit logs;
+Heroku's audit trail): `GET /v1/apps/projects/{project}/activity`, Project settings → Services →
+Audit log, and `roll apps events --project <p>` (no `--service`). It holds the project's own
+changes, log drains (added, changed, removed: the host, format and sources, never the URL's path
+or a header's value), spend limits (before → after), notification targets (the kind and host,
+never a URL or key), chat bindings and the signing rule, and every service's entries in the
+project it was in when each was made, so a service moved or deleted for good keeps its history
+where it happened. Narrow it by `service`, `actor` or `action` (`drain` also takes
+`drain.added`; `--actor`, `--action` in the CLI) and page back with `before`, 50 at a time. Each
+event carries its project and actor in their own columns, so a page is one indexed read whatever
+the filter. The project's own entries go to its webhooks and to drains that take `audit` and
+aren't narrowed to services or environments.
 
 ## Incidents
 

@@ -1,7 +1,48 @@
 import { useEffect, useState } from "react";
-import { appsApi, type AppEvent } from "@/lib/apps-api";
+import { appsApi, type AppEvent, type AuditChange } from "@/lib/apps-api";
 import { Connecting, Panel } from "../ui";
 import { clock } from "./shared";
+
+/** A setting's value as one short line: none for null, a string as it is, the rest as JSON. */
+export function shownValue(v: unknown): string {
+  if (v === null || v === undefined) return "none";
+  if (typeof v === "string") return v === "" ? '""' : v;
+  return JSON.stringify(v);
+}
+
+/** What an entry's `data.changes` says, a line each: a plain setting's before → after, the rest
+ *  (a secret, a long value) by its key only. */
+export function auditChanges(e: AppEvent): { key: string; before?: string; after?: string }[] {
+  const changes = e.data?.changes;
+  if (!Array.isArray(changes)) return [];
+  return (changes as AuditChange[])
+    .filter((c) => c && typeof c.key === "string")
+    .map((c) => ("before" in c || "after" in c ? { key: c.key, before: shownValue(c.before), after: shownValue(c.after) } : { key: c.key }));
+}
+
+/** An audit entry's settings, a line each: before → after, or "changed" for one shown by key. */
+export function ChangeLines({ event }: { event: AppEvent }) {
+  const changes = auditChanges(event);
+  if (changes.length === 0) return null;
+  return (
+    <ul className="mt-1 space-y-0.5 font-mono text-[11.5px]">
+      {changes.map((c) => (
+        <li key={c.key} className="flex min-w-0 gap-2">
+          <span className="shrink-0 text-subtle">{c.key}</span>
+          {c.before === undefined ? (
+            <span className="text-subtle">changed</span>
+          ) : (
+            <span className="min-w-0 truncate" title={`${c.before} → ${c.after}`}>
+              <span className="text-muted line-through decoration-line-2">{c.before}</span>
+              <span className="px-1.5 text-subtle">→</span>
+              <span className="text-fg">{c.after}</span>
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** One entry of the audit trail as a sentence: what changed (names, never values). */
 export function describe(e: AppEvent): string {
@@ -48,6 +89,26 @@ export function describe(e: AppEvent): string {
       return "deleted the service";
     case "audit.restored":
       return "restored the service";
+    case "audit.drain.added":
+      return `added a log drain to ${String(d.host ?? "a host")}`;
+    case "audit.drain.changed":
+      return `changed the log drain to ${String(d.host ?? "a host")}`;
+    case "audit.drain.removed":
+      return `removed the log drain to ${String(d.host ?? "a host")}`;
+    case "audit.limits":
+      return "changed the spend limits";
+    case "audit.notification.added":
+      return `added a ${String(d.kind ?? "notification")} target${d.host ? ` (${String(d.host)})` : ""}`;
+    case "audit.notification.changed":
+      return `changed the ${String(d.kind ?? "notification")} target${d.host ? ` (${String(d.host)})` : ""}`;
+    case "audit.notification.removed":
+      return `removed the ${String(d.kind ?? "notification")} target${d.host ? ` (${String(d.host)})` : ""}`;
+    case "audit.chat.bound":
+      return `bound a chat${d.to ? ` (${String(d.to)})` : ""}`;
+    case "audit.signing.set":
+      return `required signed images (${String(d.keys ?? 0)} ${d.keys === 1 ? "key" : "keys"})`;
+    case "audit.signing.removed":
+      return "removed the image signing rule";
     // What roll did or saw (its timeline).
     case "deploy.active":
       return `put a deployment live${where}`;
@@ -144,6 +205,7 @@ export function ActivityPanel({ service }: { service: string }) {
                 <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">{clock(e.at, true)}</span>
                 <span className="min-w-0 flex-1">
                   <span className="text-fg">{who ?? "the operator"}</span> <span className="text-muted">{describe(e)}</span>
+                  <ChangeLines event={e} />
                 </span>
               </li>
             );
