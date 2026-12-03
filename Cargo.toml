@@ -61,6 +61,9 @@ zxcvbn = { version = "3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 croner = "3"
+# roll secrets' deployment key on a PKCS#11 HSM: the vendor's module is loaded at run time
+# (libloading), with committed bindings, so no build needs a PKCS#11 library.
+cryptoki = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 url = "2"
