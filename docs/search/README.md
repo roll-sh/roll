@@ -1208,16 +1208,25 @@ the earliest one, never a reset to nothing. What it decides:
   cluster (`Store::begin_reset`), as a restore does, so a follower of a reset index moves to the
   new history whole (#1475's rebase) and never serves operations of both; nothing needs following
   again. A cluster that has follower indices itself isn't reset to a moment (400: unfollow first):
-  its shards would come back without their follow cursors.
+  its shards would come back without their follow cursors. Nor is one to a moment when an index
+  followed a leader then (unfollowed since): checked on the point-in-time copy.
 - *IP allowlists*: the cluster's list decides the request (a reset isn't management: it moves
   data), and a reset `from` a copy also needs the copy's list to admit the caller (403, a refused
   read in the copy's log) and, when the copy's list differs from the cluster's, admin on the copy,
-  as giving a branch its own list does (#1539).
-- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, and the undo
-  copy's name). What a crash midway leaves (the point-in-time copy, stored as `reset_<id>`, which
-  no cluster can be named; an undo copy's storage made before its row) is removed by the
-  cluster's next reset, or by the purge sweep once the mark is an hour old. An undo copy is
-  removed when the reset failed, unless the reset may still apply (its record is in the store).
+  as giving a branch its own list does (#1539). rolld's own calls are roll's, which no list
+  filters: in process (`search_control::audit::InProcess`, carried across a forward as
+  `INTERNAL_CLIENT`), and for now the operator's token from a loopback peer, which is how roll
+  previews call (over HTTP: their restore points). The operator's token from anywhere else is
+  filtered like any caller.
+- *Crashes*: the reset is marked on the cluster's row before it makes anything (when, in ms, and
+  the undo copy's name). What a crash midway leaves (the point-in-time copy, stored as
+  `reset_<id>_<ms>`, which no cluster can be named; an undo copy's storage made before its row) is
+  removed by the cluster's next reset, by its owner as the cluster loads (a cluster that stays
+  loaded never lets the sweep take its lease), or by the purge sweep once the mark is an hour old.
+  Each takes the cluster's operation (the sweep its lease too) as a reset does, reads the mark
+  again, removes only the copy that mark names (and #1559's `reset_<id>`) and clears the mark only
+  if it's still that one, so it never touches a reset that began since. An undo copy is removed when the reset failed, unless
+  the reset may still apply (its record is in the store).
 - *Alerts* keep running: health alerts read request metrics, which a reset doesn't change. Watches
   and monitors are configuration and stay.
 - *Billing*: the undo copy is a branch, billed as one: its `stored_bytes` in full, segments it
@@ -1235,7 +1244,20 @@ inside it; 0 keeps none. Its owner keeps its history by it (`ClusterSpec::histor
 `set_history_window`, capped at the maximum), and garbage collection reads every cluster's from the
 catalog before each pass. Lowering the node's maximum caps every cluster's window at once. A
 window that grows (a `PATCH`, or the node's default or maximum raised, noticed as a node starts)
-records `history_from`: moments before it less the old window were pruned and stay refused.
+records `history_from` (it only ever moves later): moments before it less the old window were
+pruned and stay refused. Each node records its own settings and says they're still its own every
+purge interval, whatever singletons it holds (`search_node_history`), and every node keeps by the
+largest of the nodes seen in the last half hour, in its checks and in what its store prunes, so in
+a rolling deploy that raises the window a node still on the old flags keeps what the new ones
+promise from its next refresh (the floor allows for that refresh, and a minute of clock skew, on a
+fleet); a node that left drops out. A node starting after an outage compares against the newest
+records, not a node long gone. On this code's first start against a catalog nothing was
+recorded, so every cluster's history starts then. A branch to a moment the store no longer has is
+refused the same way (400), never made empty.
+
+**Raising the window is its own deploy.** Nodes from before this (#1559's) neither record nor
+read the fleet's settings: raise `--search-history` or `--search-history-max` only once every node
+runs this code, or they go on pruning by the old window until they restart.
 
 The maximum is the node's default unless the operator raises it, because a window keeps more than
 the cluster's own objects: an older commit point's WAL ranges point into the node's WAL files,
@@ -1785,8 +1807,12 @@ Then:
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
   logs and audit to the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
-  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
-  LOW-5 (a drop recorded in the index's metadata).
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
+  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
+  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
+  over loopback HTTP; the rule goes once previews call in process with
+  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
+  local, though the operator's token can rewrite the list anyway).
 
 In review (#1664): the node's memory is its cgroup's `memory.max`
 when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
