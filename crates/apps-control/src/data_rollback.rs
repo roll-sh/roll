@@ -58,7 +58,8 @@ use crate::{Apps, Error, Result};
 const KINDS: [LinkKind; 2] = [LinkKind::Postgres, LinkKind::Redis];
 
 /// How long the rolled-back image may take to go live before the rollback fails (its build is
-/// none: an image again, health-checked).
+/// none: an image again, health-checked), from when its deployment was made: slow rewinds before
+/// it don't count.
 const LIVE_WITHIN: Duration = Duration::from_secs(30 * 60);
 
 /// What a rollback with its data would rewind (`dry_run`), and whether it may.
@@ -378,7 +379,7 @@ impl Apps {
                             dep
                         }
                     };
-                    match self.wait_live(&dep, d.started_at).await? {
+                    match self.wait_live(&dep).await? {
                         Ok(()) => {}
                         Err(why) => return self.fail_data_rollback(&d, why).await,
                     }
@@ -401,8 +402,8 @@ impl Apps {
     }
 
     /// Until `dep` is live: `Err(why)` once it can't be (failed, canceled, replaced, or not live
-    /// within [`LIVE_WITHIN`] of the rollback's start).
-    async fn wait_live(self: &Arc<Self>, dep: &str, started_at: i64) -> Result<std::result::Result<(), String>> {
+    /// within [`LIVE_WITHIN`] of its being made).
+    async fn wait_live(self: &Arc<Self>, dep: &str) -> Result<std::result::Result<(), String>> {
         loop {
             let did = dep.to_string();
             let d = self.db(move |s| s.deployment(&did)).await?;
@@ -413,7 +414,7 @@ impl Apps {
                 }
                 _ => {}
             }
-            if code_sql::now_ms() - started_at > LIVE_WITHIN.as_millis() as i64 {
+            if code_sql::now_ms() - d.created_at > LIVE_WITHIN.as_millis() as i64 {
                 return Ok(Err(format!("the image's rollback {dep} wasn't live within {} minutes", LIVE_WITHIN.as_secs() / 60)));
             }
             tokio::select! {

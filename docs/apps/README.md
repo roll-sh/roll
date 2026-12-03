@@ -3687,11 +3687,14 @@ the data") rewinds the environment's linked roll Postgres and Redis too.
      maintenance already keeps its note, and is left so.
   2. Each database is rewound through its own product's restore route, as the caller: through
      rolld's gate with `ActAsPerson` or `ActAs` (`secrets::Api::post_as`), never roll apps'
-     rights, so the product audits it as them. roll Postgres keeps what the branch held as a
+     rights, so the product audits it as them (a request that is neither a person's, a token's
+     nor the operator's is refused). Each call is waited for 20 minutes at most: past that the
+     rollback fails, and the call may still finish. roll Postgres keeps what the branch held as a
      branch (`before-<rollback>`), roll Redis as an archive to branch from
      (`<database>.before-<rollback>`).
   3. The image is rolled back as any rollback is: a new deployment that goes live through
-     `Store::switch_active`, with the variables as they were (or `keep_variables`). The
+     `Store::switch_active`, with the variables as they were (or `keep_variables`), within 30
+     minutes of its being made. The
      environment is resumed first (a paused one deploys nothing) on the image it rolls back to,
      so the code the data was rewound from never starts again.
   4. Once it's live, what it stopped starts again: maintenance lifted, its schedules on.

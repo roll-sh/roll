@@ -474,6 +474,9 @@ struct RollResources {
 }
 
 /// A restore point's database: its product's restore route and the body that goes back to it.
+/// How long a rollback with its data waits for one database's restore route.
+const REWIND_WITHIN: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
 /// `backup`: the name what it holds now is kept under (Postgres' backup branch, Redis' archive's
 /// suffix), so a retry with the same name keeps that one rather than making another.
 fn restore_call(p: &RestorePoint, backup: Option<&str>) -> anyhow::Result<(String, serde_json::Value)> {
@@ -957,9 +960,18 @@ impl Resources for RollResources {
     /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
     /// branch held as a branch named `backup`, Redis as an archive to branch from
     /// (`<database>.<backup>`). Asked again with the same name, each keeps the first.
+    /// Waited for [`REWIND_WITHIN`] at most: the call goes on in its own task past that (a restore
+    /// cut off midway could leave its branch suspended), and the rollback fails, in maintenance,
+    /// naming the backup a retry keeps.
     async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint, backup: &str) -> anyhow::Result<String> {
         let (path, body) = restore_call(p, Some(backup))?;
-        let (status, answer) = self.products.post_as(&path, body, who).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (products, who) = (self.products.clone(), who.clone());
+        let call = tokio::spawn(async move { products.post_as(&path, body, &who).await });
+        let (status, answer) = match tokio::time::timeout(REWIND_WITHIN, call).await {
+            Ok(Ok(answered)) => answered.map_err(|e| anyhow::anyhow!("{e}"))?,
+            Ok(Err(e)) => anyhow::bail!("its restore call stopped: {e}"),
+            Err(_) => anyhow::bail!("its product didn't answer within {} minutes (it may still finish; what it held is kept as {backup})", REWIND_WITHIN.as_secs() / 60),
+        };
         anyhow::ensure!(status.is_success(), "its product answered {}: {}", status.as_u16(), answer["error"].as_str().unwrap_or("no reason given"));
         Ok(match p.kind {
             LinkKind::Postgres => format!("branch {} ({})", answer["backup_branch"]["name"].as_str().unwrap_or("?"), answer["backup_branch"]["id"].as_str().unwrap_or("?")),

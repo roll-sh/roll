@@ -1890,15 +1890,19 @@ fn with_data(o: &Value) -> Result<Option<bool>, Error> {
 }
 
 /// Who a request is, for another product's route roll apps calls for them: their own token, a
-/// signed-in person (as their session), or the operator.
-fn acting(ext: &Extensions) -> crate::integrations::Acting {
+/// signed-in person (as their session), or the operator (its token, an open daemon). Anyone else
+/// is refused: roll apps never calls another product with rights nobody showed.
+fn acting(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
     use crate::integrations::Acting;
     if let Some(g) = token(ext) {
-        return Acting::Grant(g.id.to_string());
+        return Ok(Acting::Grant(g.id.to_string()));
     }
-    match ext.get::<roll_auth::SignedIn>() {
-        Some(u) => Acting::Person(u.user.clone()),
-        None => Acting::Operator,
+    if let Some(u) = ext.get::<roll_auth::SignedIn>() {
+        return Ok(Acting::Person(u.user.clone()));
+    }
+    match roll_auth::Operator::on(ext) || apps.cfg.open {
+        true => Ok(Acting::Operator),
+        false => Err(Error::Forbidden("a rollback with its data calls each database's restore route as you: sign in, or use a token".into())),
     }
 }
 
@@ -1907,9 +1911,9 @@ fn acting(ext: &Extensions) -> crate::integrations::Acting {
 #[allow(clippy::too_many_arguments)]
 async fn rollback_with_data(apps: &Arc<Apps>, id: &str, env: &str, to: Option<&str>, from: Option<&str>, ext: &Extensions, keep: bool, dry_run: bool) -> R {
     if dry_run {
-        return ok(apps.data_rollback_plan(id, env, to, from, &acting(ext)).await?);
+        return ok(apps.data_rollback_plan(id, env, to, from, &acting(apps, ext)?).await?);
     }
-    let d = apps.start_data_rollback(id, env, to, from, acting(ext), actor(ext), keep).await?;
+    let d = apps.start_data_rollback(id, env, to, from, acting(apps, ext)?, actor(ext), keep).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
 
