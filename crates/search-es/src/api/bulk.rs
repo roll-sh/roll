@@ -262,7 +262,30 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
         .zip(&auto)
         .map(|(it, &a)| if a { Some(crate::meta::names::time_based_id()) } else { it.args.id.clone() })
         .collect();
-    let denied = authorize_items(ctx, &items, &ids);
+    // OpenSearch Dashboards' tenants: each `.kibana` item goes to its tenant's index or is
+    // refused on its own (`indices:data/write/bulk[s]`), as the plugin decides each shard request.
+    let mut tenant_denied: Vec<Option<EsError>> = Vec::new();
+    if ctx.tenant.get().is_some() {
+        for (i, it) in items.iter_mut().enumerate() {
+            let Some(index) = it.index.clone() else { continue };
+            match crate::xpack::security::opensearch::tenants::item(ctx, &index, "indices:data/write/bulk[s]").await {
+                Ok(to) => it.index = Some(to),
+                Err(e) => {
+                    tenant_denied.resize(i + 1, None);
+                    tenant_denied[i] = Some(e);
+                }
+            }
+        }
+    }
+    let mut denied = authorize_items(ctx, &items, &ids);
+    if !tenant_denied.is_empty() {
+        denied.resize(items.len(), None);
+        for (i, e) in tenant_denied.into_iter().enumerate() {
+            if e.is_some() {
+                denied[i] = e;
+            }
+        }
+    }
     let mut items = items;
     let mut embed_failed = embed_ahead(ctx, &mut items, &denied).await;
     let items = items;

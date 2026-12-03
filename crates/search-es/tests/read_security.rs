@@ -558,10 +558,11 @@ async fn the_workbench_reads_as_its_caller() {
 /// - a tenant header never names an index outside the tenant pattern;
 /// - a private tenant whose index would be a shared tenant's (or a shared tenant whose index
 ///   would be a user's private one) is refused, where the plugin would hand both the same index;
-/// - index privileges never reach another user's private tenant index (`kibana_user`'s `.kibana_*`
-///   does on OpenSearch): no direct read, write or search, and no making a victim's index or
-///   alias before its first use. The security admin still reaches it; shared tenants' indices
-///   stay reachable as the roles say.
+/// - index privileges never reach a private tenant's index but the caller's own (`kibana_user`'s
+///   `.kibana_*` does on OpenSearch), whether its user exists or not: a name given outright is a
+///   403 (read, write, making the index or an alias for a user to come), a wildcard skips it,
+///   and a deleted user's stays closed. The security admin still reaches it; shared tenants'
+///   indices stay reachable as the roles say.
 #[tokio::test]
 async fn a_private_tenant_is_its_users_alone() {
     let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("mt") };
@@ -613,17 +614,28 @@ async fn a_private_tenant_is_its_users_alone() {
         ("GET", "/.kibana_96737_ann/_doc/config:1", ""),
         ("GET", "/.kibana_96737_ann_1/_doc/config:1", ""),
         ("PUT", "/.kibana_96737_ann_1/_doc/x", doc),
-        ("POST", "/.kibana_*/_search", "{}"),
-        // Making a victim's private index, or the alias, before its first use.
+        // Making a victim's private index, or the alias, before its first use, also for a user
+        // who doesn't exist yet (`newbie`).
         ("PUT", "/.kibana_97717_bob_1", "{}"),
         ("PUT", "/kib-own/_alias/.kibana_97717_bob", ""),
+        ("PUT", "/.kibana_-1048842402_newbie_1", "{}"),
+        ("PUT", "/kib-own/_alias/.kibana_-1048842402_newbie", ""),
     ];
     for (m, uri, body) in refused {
         let (s, v) = as_user("kib", None, m, uri, body).await;
         assert_eq!(s, 403, "{m} {uri}: {}", v.to_json());
     }
+    // A wildcard skips Ann's index (the shared tenant's stays).
+    let (s, v) = as_user("kib", None, "POST", "/.kibana_*/_search?filter_path=hits.hits._index", "{}").await;
+    let indices: Vec<String> = v.pointer(&["hits", "hits"]).and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.get("_index").and_then(Value::as_str).map(str::to_string)).collect();
+    assert_eq!((s, indices), (200, vec![".kibana_3555933_team_1".to_string()]), "{}", v.to_json());
     let (s, v) = as_user("sec", None, "GET", "/.kibana_96737_ann/_doc/config:1", "").await;
     assert_eq!(s, 200, "the security admin: {}", v.to_json());
+    // A deleted user's private index stays closed.
+    let (s, v) = call_as(&c, "DELETE", "/_plugins/_security/api/internalusers/ann", "", None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (s, v) = as_user("kib", None, "GET", "/.kibana_96737_ann_1/_doc/config:1", "").await;
+    assert_eq!(s, 403, "a deleted user's index: {}", v.to_json());
     // User `crew`'s private tenant would be tenant `crew`'s index: refused both ways.
     let (s, v) = as_user("crew", Some("__user__"), "PUT", "/.kibana/_doc/config:1", doc).await;
     assert_eq!(s, 403, "{}", v.to_json());

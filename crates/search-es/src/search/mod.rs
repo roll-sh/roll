@@ -4687,9 +4687,16 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
     for ((mut req, body), watch) in reqs.into_iter().zip(watches) {
         // Each search is authorized as a search request of its own: one on a point in time
         // against the point in time's indices (its own stay empty, or `run` refuses them).
-        let authorized = match &req.source.pit {
-            Some(pit) => crate::xpack::security::authorize_search_pit(ctx, &pit.id).map(|()| None),
-            None => crate::xpack::security::authorize_search(ctx, &req.indices, &req.opts),
+        // OpenSearch Dashboards' tenants: a search of `.kibana` reads its tenant's index, or is
+        // refused on its own, as the plugin decides each search of a multi-search.
+        let tenant = match req.source.pit.is_none() && ctx.tenant.get().is_some() {
+            true => crate::xpack::security::opensearch::tenants::item_names(ctx, &req.indices, "indices:data/read/search").map(|n| req.indices = n),
+            false => Ok(()),
+        };
+        let authorized = match (tenant, &req.source.pit) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(pit)) => crate::xpack::security::authorize_search_pit(ctx, &pit.id).map(|()| None),
+            (Ok(()), None) => crate::xpack::security::authorize_search(ctx, &req.indices, &req.opts),
         };
         let r = match authorized {
             Ok(narrowed) => {

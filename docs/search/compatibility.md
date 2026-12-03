@@ -1135,66 +1135,91 @@ between tokens isn't kept); Jackson's 20 MB limit on one string isn't applied.
 ### OpenSearch Dashboards multitenancy
 
 The Security plugin's tenants on an opensearch-flavor cluster, as OpenSearch 3.9 runs them
-(`search_es::xpack::security::opensearch::tenants`; `tests/fixtures/rest/os_security_tenants.json`,
-56 steps captured from OpenSearch 3.9.0 with its demo security configuration, and
-`os_security_tenants_more.json`, 39: tenant patterns with `${user_name}`, the user's own name,
-escaped and date-math names, mixed multi-item requests, scroll continuation):
+(`search_es::xpack::security::opensearch::tenants`). The fixtures were captured from OpenSearch
+3.9.0 with its demo security configuration:
+- `tests/fixtures/rest/os_security_tenants.json`, 56 steps.
+- `os_security_tenants_more.json`: tenant patterns with `${user_name}`, the user's own name,
+  escaped and date-math names, multi-item requests, scroll continuation, the global tenant of
+  `kibana_user`, and items decided one by one.
 
-- Dashboards sends its saved-object requests to `.kibana` as the signed-in user with the tenant
-  in a `securitytenant` header (`security_tenant` also counts): none or empty for the global
-  tenant, `__user__` (or the user's own name) for the user's private tenant, else a tenant's
-  name (`global_tenant` is an ordinary tenant name here). `authinfo` and `account` report it as `user_requested_tenant`, and
-  every 403 names it (`requestedTenant=…`).
-- A request whose only target is `.kibana` (with a tenant header, a name written with a JSON
-  escape or as date math too) needs the tenant from the user's roles (`tenant_permissions`, `${user_name}` and the
-  user's other variables substituted in their patterns: `kibana_all_write`, or `kibana_all_read`,
-  which allows only getting and searching), and a
-  tenant other than the private one must exist. The global tenant then goes on to the usual
-  index privileges on `.kibana`. Any other tenant's request runs on the tenant's index,
-  `.kibana_<Java hashCode of the name>_<name lowercased, only [a-z0-9]>`, without index
-  privileges of its own; a write to a tenant without an index makes `<index>_1` with the alias
-  `<index>` first (one shard, `auto_expand_replicas: 0-1`; `PUT .kibana` makes it with the
-  request's body); a single document's write also needs `indices:data/write/bulk`. The
-  dashboards server user (`kibanaserver`) is never moved.
-- `dashboardsinfo` reports multitenancy and private tenants on (the plugin's defaults);
+- Dashboards sends its saved-object requests to `.kibana` as the signed-in user, with the
+  tenant in a `securitytenant` header (`security_tenant` also counts):
+  - none or empty for the global tenant;
+  - `__user__`, or the user's own name, for the user's private tenant;
+  - otherwise a tenant's name (`global_tenant` is an ordinary tenant name here).
+
+  `authinfo` and `account` report the header as `user_requested_tenant`, and every 403 names it
+  (`requestedTenant=…`).
+- The tenant needs the user's roles. Each role's `tenant_permissions` grants
+  `kibana_all_write`, or `kibana_all_read`, which allows only getting and searching; the
+  patterns have `${user_name}` and the user's other variables substituted. A tenant other than
+  the private one must exist.
+  - A holder of the `kibana_user` role has the global tenant, writable, unless one of its roles
+    names `global_tenant` (a copy of `kibana_user`'s permissions under another name doesn't
+    get it).
+  - The global tenant is `.kibana` itself, under the usual index privileges.
+  - Any other tenant is its index, `.kibana_<Java hashCode of the name>_<name lowercased, only
+    [a-z0-9]>`, used without index privileges of its own.
+  - A write to a tenant without an index first makes `<index>_1` with the alias `<index>`: one
+    shard, `auto_expand_replicas: 0-1`. `PUT .kibana` makes it with the request's body.
+  - The dashboards server user (`kibanaserver`) is never moved.
+- A request whose path names `.kibana` (date math too) is decided as a whole, before
+  authorization. A single document's write also needs `indices:data/write/bulk`.
+- Some requests' `.kibana` items are each decided where the request's own handler has read
+  them, as the plugin decides each shard request. These are:
+  - each item of a bulk or multi-get;
+  - each search of a multi-search;
+  - a reindex's source and destination.
+
+  This includes items whose names are written with a JSON escape or as date math, and bodies
+  with blank or comment lines. Each item goes to its tenant's index, or stays on `.kibana` for
+  the global tenant. If the tenant doesn't allow the item's action, the item gets the plugin's
+  403 for that action on its own: `indices:data/write/bulk[s]`,
+  `indices:data/read/mget[shard]`, or `indices:data/read/search` for a multi-search's search
+  or a reindex's source.
+
+  So a read-only global tenant can't write shared objects, and a user without a tenant can't
+  read it, through any of these requests. OpenSearch refuses a multi-search or reindex
+  touching a tenant the user lacks as a whole, roll refuses each such search. OpenSearch also
+  mishandles two of these cases, and roll doesn't copy them; both are skipped steps in
+  `os_security_tenants_more.json`:
+  - a tenant user's `.kibana` item in a mixed bulk lands in the global `.kibana`;
+  - one in a mixed multi-get is read as a missing index.
+- `dashboardsinfo` reports multitenancy and private tenants on (the plugin's defaults).
   `tenantinfo` lists the tenant indices and aliases by name with their tenant (`__private__` for
-  a user's), for the dashboards server user only; `authinfo` and `account` list a user's tenants
+  a user's), for the dashboards server user only. `authinfo` and `account` list a user's tenants
   in the plugin's order.
 - A tenant name only ever becomes that one sanitized index name, and only for a tenant the
-  user's roles grant, so no header reaches another index. Reading a request for its tenant is
-  one pass over its body, whatever its number of items (it runs before authorization).
+  user's roles grant, so no header reaches another index. Deciding a request's items is linear
+  in them: the tenant is decided once per request.
 - Two rules are roll's own, deliberately stronger than OpenSearch 3.9, so a private tenant
   stays its user's:
-  - Index privileges never reach another user's private tenant index (`.kibana_<hash>_<user>`
-    and its versions): no direct read, write or search, and no making the index or the alias.
+  - Index privileges never reach a private tenant's index, whether its user exists yet or
+    not. This covers any name shaped like a tenant's index, `.kibana_<int>_<[a-z0-9]*>` and its
+    versions (`_<n>`), that isn't a shared tenant's or the caller's own.
+    - A name given outright is a 403: a read, a write, making the index, or putting an alias
+      named like one.
+    - A wildcard or an empty expression (`*`, `_cat/indices`, `_field_caps`, `_search` with no
+      index) skips these indices, as Elasticsearch narrows wildcards to what the caller may
+      use.
+
     On OpenSearch the static `kibana_user` role (`.kibana_*`, given to every Dashboards user)
-    reads and writes every user's private tenant. A user can also make a victim's private
-    index before the victim's first use and then read what lands in it. Only the dashboards
-    server user and the security admin (the owner, `all_access`, `security_rest_api_access`)
-    are exempt.
+    reads and writes every user's private tenant. A user can also make the private index of a
+    user who doesn't exist yet, or read a deleted user's, and read what lands in it. Only the
+    dashboards server user and the security admin (the owner, `all_access`,
+    `security_rest_api_access`) are exempt.
   - The plugin gives a private tenant the index a shared tenant of the same name has, and
     Java's hash makes other collisions easy to build. roll refuses a private tenant whose index
     is a shared tenant's or another user's, and a shared tenant whose index is a user's
     private one.
-- A bulk or multi-get whose items are all `.kibana` is decided as a whole, as above. In one
-  that mixes `.kibana` with other indices, and in every multi-search, each `.kibana` item moves
-  to the tenant on its own. The tenant's grant covers it when the tenant allows the item's
-  action; otherwise only the user's own index privileges on the tenant's index decide, and
-  the item usually fails with `security_exception`, as on OpenSearch. OpenSearch mishandles
-  two of these, and roll doesn't copy them (both are skipped steps in
-  `os_security_tenants_more.json`): a tenant user's `.kibana` item in a mixed bulk lands in the
-  global `.kibana`, and one in a mixed multi-get is read as a missing index. A refused item of a
-  user without the tenant names the tenant's index in roll, `.kibana` on OpenSearch.
 - A request that also names another tenant's index (`.kibana_<hash>_<name>`) is refused as a
   whole on OpenSearch; roll refuses those items one by one and answers the rest.
 - A tenant's scroll continues as on OpenSearch: its user may continue it with or without the
-  tenant header, and continuing or clearing a scroll needs the cluster actions
-  `indices:data/read/scroll` and `indices:data/read/scroll/clear` (`cluster_composite_ops_ro`
-  grants the first). Another user's continuation is refused as a missing context (404, as
-  Elasticsearch does) where OpenSearch answers 403 `Wrong user in reader context`.
-- Without a tenant header, a `.kibana` written with a JSON escape in a bulk, multi-get or
-  multi-search item isn't read as `.kibana`: the global tenant's check is skipped, and the
-  user's own index privileges still apply.
+  tenant header.
+  - Continuing a scroll needs the cluster action `indices:data/read/scroll`, which
+    `cluster_composite_ops_ro` grants, and clearing it needs `indices:data/read/scroll/clear`.
+  - Another user's continuation is refused as a missing context (404, as Elasticsearch does),
+    where OpenSearch answers 403 `Wrong user in reader context`.
 
 ## Performance
 

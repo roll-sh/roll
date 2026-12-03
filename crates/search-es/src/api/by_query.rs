@@ -1620,9 +1620,20 @@ async fn reindex_doc(ctx: &Ctx<'_>, p: &ReindexPlan, writes: &crate::xpack::secu
 
 /// `POST /_reindex`.
 pub async fn reindex(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    let req = super::by_query_request::parse_reindex(ctx)?;
+    let mut req = super::by_query_request::parse_reindex(ctx)?;
     if let Some(r) = &req.remote {
         super::remote::Rules::of_cluster(ctx.cluster)?.check(r)?;
+    }
+    // OpenSearch Dashboards' tenants: a `.kibana` source is read, and a `.kibana` destination
+    // written, in the tenant, or refused, as the plugin decides the reindex's own requests.
+    if ctx.tenant.get().is_some() {
+        use crate::xpack::security::opensearch::tenants;
+        if req.remote.is_none() {
+            req.search.indices = tenants::item_names(ctx, &req.search.indices, "indices:data/read/search")?;
+        }
+        if let Some(d) = req.dest.index.clone() {
+            req.dest.index = Some(tenants::item(ctx, &d, "indices:data/write/bulk[s]").await?);
+        }
     }
     // A place in the node's limits, taken by the request (a 429 past them); its background run
     // finds it in the task's state.

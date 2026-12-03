@@ -199,6 +199,9 @@ pub struct Ctx<'a> {
     pub ingest_nanos: std::sync::atomic::AtomicU64,
     /// Who sent the request, once authenticated (`crate::xpack::security`).
     pub principal: std::sync::OnceLock<crate::xpack::security::Principal>,
+    /// An OpenSearch Dashboards request's tenant, once decided
+    /// ([`crate::xpack::security::opensearch::tenants::intercept`]).
+    pub tenant: std::sync::OnceLock<crate::xpack::security::opensearch::tenants::Tenant>,
     /// The principal's read restrictions, once looked up ([`crate::xpack::security::dls::ReadSecurity::of`]):
     /// one per request, so a browser key's fetch budget is the whole request's (every `_msearch` item).
     pub read_security: std::sync::OnceLock<Option<crate::xpack::security::dls::ReadSecurity>>,
@@ -677,6 +680,7 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
         principal: std::sync::OnceLock::new(),
         read_security: std::sync::OnceLock::new(),
+        tenant: std::sync::OnceLock::new(),
         now_ms: crate::time::now_millis(),
         human,
     };
@@ -868,6 +872,7 @@ pub(crate) fn with_ctx<R>(cluster: &Cluster, req: &EsRequest, f: impl FnOnce(&Ct
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
         principal: std::sync::OnceLock::new(),
         read_security: std::sync::OnceLock::new(),
+        tenant: std::sync::OnceLock::new(),
         now_ms: crate::time::now_millis(),
         human: false,
     };

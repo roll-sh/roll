@@ -520,9 +520,9 @@ pub struct Effective {
     /// A linked OpenSearch cluster's user: the names it never reaches, whatever a role's or the
     /// ceiling's patterns say ([`off_limits_to_links`]). `None` for everyone else.
     pub off_limits: Option<std::collections::HashSet<String>>,
-    /// An OpenSearch user's view of the other users' private Dashboards tenants: their indices,
-    /// which its index privileges never reach ([`opensearch::tenants::others_private`]).
-    pub others_private: Option<std::collections::HashSet<String>>,
+    /// The private Dashboards tenant indices an OpenSearch user's index privileges never reach
+    /// ([`opensearch::tenants::Guard`]); wildcards skip them ([`os_check`]).
+    pub private_guard: Option<opensearch::tenants::Guard>,
 }
 
 /// What a linked cluster's user never reaches here: dot-prefixed, hidden and restricted indices,
@@ -596,7 +596,7 @@ impl Effective {
     /// Whether `index` is off limits to the principal ([`Effective::off_limits`]): a name in the
     /// set, or a dot-prefixed name that isn't a reachable data stream's backing index.
     fn off_limits(&self, index: &str) -> bool {
-        if self.others_private.as_ref().is_some_and(|o| opensearch::tenants::is_private_of(o, index)) {
+        if self.private_guard.as_ref().is_some_and(|g| g.hides(index)) {
             return true;
         }
         let Some(off) = &self.off_limits else { return false };
@@ -803,11 +803,11 @@ pub fn effective(file: &FileRoles, st: &crate::meta::ClusterState, p: &Principal
     }
     let off_limits = matches!(&p.kind, AuthKind::OpenSearch(id) if id.link.is_some()).then(|| off_limits_to_links(st));
     let failure_parents = st.metadata.data_streams.values().flat_map(|d| d.failure_indices.iter().map(|i| (i.clone(), d.name.clone()))).collect();
-    let others_private = match &p.kind {
-        AuthKind::OpenSearch(id) => opensearch::tenants::others_private(st, p, id),
+    let private_guard = match &p.kind {
+        AuthKind::OpenSearch(id) => opensearch::tenants::Guard::of(st, p, id),
         _ => None,
     };
-    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits, others_private }
+    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits, private_guard }
 }
 
 /// Read APIs whose wildcard index expressions Elasticsearch expands to the indices the user
@@ -1103,7 +1103,7 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         if scope == Scope::Index && OS_WHOLE.contains(&ctx.api.name()) {
             let defaults = narrow_defaults(ctx.api.name());
             let opts = ctx.indices_options(defaults).unwrap_or(defaults);
-            return check_all(ctx, p, &eff, &action, crate::api::index_expressions(ctx), &opts).map(|_| None);
+            return os_check(ctx, p, &eff, &action, crate::api::index_expressions(ctx), &opts).map(|n| n.map(|v| v.join(",")));
         }
     }
     match scope {
@@ -1541,7 +1541,7 @@ pub fn authorize_search(ctx: &Ctx, exprs: &[String], opts: &crate::meta::resolve
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(None) };
     let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
     if p.os().is_some() {
-        return check_all(ctx, p, &eff, SEARCH, exprs.to_vec(), opts).map(|_| None);
+        return os_check(ctx, p, &eff, SEARCH, exprs.to_vec(), opts);
     }
     narrow_exprs(ctx, p, &eff, SEARCH, exprs.to_vec(), opts, opts.ignore_unavailable)
 }
@@ -1583,6 +1583,39 @@ fn check_all(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, exprs: Vec
 
 /// The indices one group of expressions reads ([`check_all`]); naming none (or only
 /// exclusions), every index, as its wildcard resolves (dot-prefixed ones too).
+/// OpenSearch's check of every index a request names, its wildcards expanded ([`check_all`]:
+/// nothing narrowed, as the plugin's `do_not_fail_on_forbidden` is off), except that the private
+/// Dashboards tenant indices of others ([`Effective::private_guard`]) a wildcard or an empty
+/// expression reaches are skipped, as Elasticsearch narrows wildcards: the names to run on
+/// instead, when any were skipped. A name given outright is checked as given.
+fn os_check(ctx: &Ctx, p: &Principal, eff: &Effective, action: &str, exprs: Vec<String>, opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Option<Vec<String>>> {
+    let wildcard = |e: &str| e.contains('*') || e == "_all";
+    let st = ctx.state();
+    let Some(guard) = &eff.private_guard else { return check_all(ctx, p, eff, action, exprs, opts).map(|_| None) };
+    if (!exprs.is_empty() && !exprs.iter().any(|e| wildcard(e))) || crate::remote::plan(ctx.cluster, &st, &exprs)?.is_some() {
+        return check_all(ctx, p, eff, action, exprs, opts).map(|_| None);
+    }
+    let named: Vec<String> = exprs.iter().filter(|e| !e.starts_with('-') && !wildcard(e)).map(|e| authz_name(e, ctx.now_ms)).collect();
+    let all = group_names(ctx, &st, &exprs, opts)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut skipped = false;
+    let mut kept: Vec<String> = Vec::with_capacity(all.len());
+    for n in all {
+        if guard.hides(&n) && !named.contains(&n) {
+            skipped = true;
+        } else if seen.insert(n.clone()) {
+            kept.push(n);
+        }
+    }
+    if !kept.iter().all(|n| eff.allows_index(action, n)) {
+        return Err(denied(p, action, Some(&kept)));
+    }
+    if !skipped {
+        return Ok(None);
+    }
+    Ok(Some(if kept.is_empty() { vec!["-*".to_string()] } else { kept }))
+}
+
 fn group_names(ctx: &Ctx, st: &crate::meta::ClusterState, exprs: &[String], opts: &crate::meta::resolve::IndicesOptions) -> EsResult<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
     if exprs.iter().all(|e| e.starts_with('-')) {

@@ -171,8 +171,9 @@ pub struct Identity {
     /// The Dashboards tenant the request asked for (its `securitytenant` header).
     pub requested_tenant: Option<String>,
     /// The tenant index (and what it names) a tenant's request runs on, whatever its roles
-    /// say ([`tenants::intercept`]).
+    /// say ([`tenants::intercept`]), for every action when `tenant_write`, else reading.
     pub tenant_indices: Vec<String>,
+    pub tenant_write: bool,
 }
 
 /// What a linked cluster's user is besides the user sent ([`Identity::link`]).
@@ -204,8 +205,7 @@ fn principal_of(st: &ClusterState, name: &str, user: &Value, owner: bool) -> Pri
             owner,
             reserved: flag(user, "reserved"),
             link: None,
-            requested_tenant: None,
-            tenant_indices: Vec::new(),
+            ..Identity::default()
         })),
     }
 }
