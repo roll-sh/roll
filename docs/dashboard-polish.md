@@ -451,14 +451,11 @@ Ranked by what a person notices first. The top item is in progress.
    (#1658) and search's cost that follows use (#1604) once they land. Then, in the files #1604
    edits: search's cluster list's id line, cut on a phone like storage's was (#1689), and the
    cluster page's `<pre>` that scrolls sideways but takes no focus (axe `scrollable-region-focusable`).
-2. **The agents canvas's cards are buttons with buttons inside** (axe `nested-interactive`, four on
-   the demo): each card is `role="button"` around its own controls, so a screen reader reads one
-   button and may never reach the ones inside. A stretched real button for the card's main action
-   (open the thread), the card a labelled group; the canvas's focus finds cards by
-   `[data-drag][role=button]` (`focusTarget`) and three test files ask for the button role.
-3. **The keyboard on this week's new forms**: Enter submits, Escape backs out, focus after an error,
-   in access's daily quotas, the MCP catalogue's "Start from", Kubernetes clusters and previews'
-   Subset.
+2. **Other threads' open pull requests, read for what they undo.** One (#1690, since fixed) carried
+   214 deleted lines in 28 dashboard files it never meant to touch: a merge of main had kept its
+   older copies. Diffing each open PR's `apps/dashboard` against its merge base takes a minute
+   (`git diff --stat $(git merge-base origin/main <head>) <head> -- apps/dashboard`); do it at each
+   fresh look, before their land.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -547,6 +544,14 @@ Looked at and fixed on 2026-12-02:
 - The agents canvas's "Canvas views" tablist held its "Other views" menu and New view button among
   the tabs (axe `aria-required-children`); the tablist is the tabs alone, the two sit just after it
   (#1699).
+- The agents canvas's cards were `role="button"` round their own controls (axe
+  `nested-interactive`): a screen reader read one button and might never reach the ones inside. A
+  card that opens is a frame with a real button over it that opens it (`data-card-open`: the
+  canvas's tab stop, arrows, Enter and its ring) and lets the pointer through to what's inside; one
+  that doesn't is a labelled group (#1702).
+- The keyboard on this week's new forms: all submit on Enter. Escape did nothing in secrets'
+  Kubernetes add and edit forms or the access page's add-a-server form, where secrets' other inline
+  forms close on it; now it closes them (#1703).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
