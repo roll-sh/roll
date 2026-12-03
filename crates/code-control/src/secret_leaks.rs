@@ -311,19 +311,22 @@ impl Code {
 
     /// One `secret_unstored` finding per credential `c` adds that roll secrets doesn't hold and the
     /// default branch's `.roll/secrets-allow` doesn't allow (from what
-    /// [`prepare_leaks`](Self::prepare_leaks) last found): a notice, or a blocker under
-    /// `[secrets] unstored_credentials = "block"`. The first [`UNSTORED_SHOWN`], then one that
-    /// counts the rest. Kind, path and line, never the value. Under `block`, a head whose diff
-    /// couldn't be read is a blocker too (an admin may land over it).
-    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings) -> Vec<Blocker> {
-        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
+    /// [`prepare_leaks`](Self::prepare_leaks) last found): the ones that block (`blockers`), or
+    /// the ones that are notices. All are notices by default; under `[secrets]
+    /// unstored_credentials = "block"` they block, except one its provider said is revoked or
+    /// invalid (a fresh validity result, on a change of the repo's own), which stays a notice:
+    /// unknown and live ones block. The first [`UNSTORED_SHOWN`], then one that counts the rest.
+    /// Kind, path and line, never the value. Under `block`, a head whose diff couldn't be read is
+    /// a blocker too (an admin may land over it).
+    pub(crate) fn unstored_findings(&self, r: &RepoRow, c: &Change, settings: &crate::settings::Settings, blockers: bool) -> Vec<Blocker> {
+        let block = settings.secrets.unstored_credentials == crate::settings::Unstored::Block;
+        if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || (blockers && !block) {
             return Vec::new();
         }
         let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Vec::new() };
         let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         if facts.unread {
-            let block = settings.secrets.unstored_credentials == crate::settings::Unstored::Block;
-            return if block { vec![Blocker::new("secret_unstored", "couldn't check this change for credentials: try again, or an admin can land it over this")] } else { Vec::new() };
+            return if blockers { vec![Blocker::new("secret_unstored", "couldn't check this change for credentials: try again, or an admin can land it over this")] } else { Vec::new() };
         }
         let now = now_ms();
         let mut found: Vec<(&Unstored, Option<crate::model::CredentialValidity>)> = facts
@@ -331,6 +334,7 @@ impl Code {
             .iter()
             .filter(|u| !u.allowed(&settings.secrets_allow))
             .map(|u| (u, self.validity_facts.get(&(r.id.clone(), u.fingerprint.clone())).filter(|v| c.trusted && fresh(v, now))))
+            .filter(|(_, v)| !block || v.as_ref().is_some_and(|v| v.result == "invalid") != blockers)
             .collect();
         // A credential that works ranks first: it's the one to rotate now.
         found.sort_by_key(|(_, v)| v.as_ref().is_none_or(|v| v.result != "live"));

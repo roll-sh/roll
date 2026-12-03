@@ -215,6 +215,35 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/projects/{project}/activity": {
+      "get": {
+        "description": "Answers `Event[]`: the project's audit log, newest first, at most `limit` (1–200, default 50; anything else is a 400): its own changes (`audit.drain.added`, `.changed`, `.removed`, `audit.limits`, `audit.notification.added`, `.changed`, `.removed`, `audit.chat.bound`, `audit.signing.set`, `.removed`, with `service` \"\") and every service's it had when each was made (a service moved or deleted since stays in the project it was in). `service`: one service's (its id); `actor`: one person's or token's, as `data.actor` names them; `action`: a kind without `audit.` (`settings`), which also takes the kinds under it (`drain`: `drain.added`), lowercase letters, digits, `_` and `.` (else 400); `before`: older than that entry's `seq` (the last one's: the next page; a page shorter than `limit` is the last). Settings entries carry `data.changes` (`AuditChange[]`).",
+        "operationId": "getProjectsProjectActivity",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`Event[]`: the project's audit log, newest first, at most `limit` (1–200, default 50; anything else is a 400): its own changes (`audit.drain.added`, `.changed`, `.removed`, `audit.limits`, `audit.notification.added`, `.changed`, `.removed`, `audit.chat.bound`, `audit.signing.set`, `.removed`, with `service` \"\") and every service's it had when each was made (a service moved or deleted since stays in the project it was in). `service`: one service's (its id); `actor`: one person's or token's, as `data.actor` names them; `action`: a kind without `audit.` (`settings`), which also takes the kinds under it (`drain`: `drain.added`), lowercase letters, digits, `_` and `.` (else 400); `before`: older than that entry's `seq` (the last one's: the next page; a page shorter than `limit` is the last). Settings entries carry `data.changes` (`AuditChange[]`)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get activity",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/alerts": {
       "get": {
         "description": "Answers `Alert[]`, newest first by the event that opened them, at most `limit` (1–100, default 100). `state`: `open` (the default: from the opening event until one closing its key, an `alert.resolved` or a live deploy for a failed one), `closed` (the project's history: each with its `closed_at`, kept 30 days) or `all`; anything else is a 400. `before`: only alerts opened before that event (the last one's `seq`: the next page; a page shorter than `limit` is the last).",

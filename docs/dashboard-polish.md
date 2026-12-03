@@ -448,10 +448,14 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
-   (#1658) and search's cost that follows use (#1604) once they land; then search's cluster list's
-   id line, cut on a phone like storage's was (#1689), which waits on #1604's edit of that file.
-2. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
-   `Teach`'s wrapped commands, the restore and reauth dialogs.
+   (#1658) and search's cost that follows use (#1604) once they land. Then, in the files #1604
+   edits: search's cluster list's id line, cut on a phone like storage's was (#1689), and the
+   cluster page's `<pre>` that scrolls sideways but takes no focus (axe `scrollable-region-focusable`).
+2. **Other threads' open pull requests, read for what they undo.** One (#1690, since fixed) carried
+   214 deleted lines in 28 dashboard files it never meant to touch: a merge of main had kept its
+   older copies. Diffing each open PR's `apps/dashboard` against its merge base takes a minute
+   (`git diff --stat $(git merge-base origin/main <head>) <head> -- apps/dashboard`); do it at each
+   fresh look, before their land.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -529,6 +533,25 @@ Looked at and fixed on 2026-12-02:
   queue client). It loads when it first opens or once the page is idle now
   (`workspace/new-project-open.tsx`), and `conventions.test.ts` fails on a static import of it.
   Home 420, secrets 531, search 461, apps 461, access 409 KiB: under the morning's (#1692).
+- Light mode for this week's pieces (the scroll fades, the restore dialog, the namespace line,
+  `Teach`'s wrapped commands, the token rules on a phone) reads as dark does.
+- axe again, every page plus this week's (secrets' views, previews, members, a search cluster, an
+  apps service and its settings), dark and light. The solid red buttons (Delete, Purge, a confirm's
+  red verb) put white on `#ff3b30`, 3.5:1 in dark mode; they're on `--danger-fill` (light mode's
+  red, 5:1) in both, and `conventions.test.ts` fails on white text on `bg-danger`. In light mode
+  the sidebar's shaded project row (the one you're in, or under the pointer) drew its second lines
+  at 4.4:1; they take the muted grey there.
+- The agents canvas's "Canvas views" tablist held its "Other views" menu and New view button among
+  the tabs (axe `aria-required-children`); the tablist is the tabs alone, the two sit just after it
+  (#1699).
+- The agents canvas's cards were `role="button"` round their own controls (axe
+  `nested-interactive`): a screen reader read one button and might never reach the ones inside. A
+  card that opens is a frame with a real button over it that opens it (`data-card-open`: the
+  canvas's tab stop, arrows, Enter and its ring) and lets the pointer through to what's inside; one
+  that doesn't is a labelled group (#1702).
+- The keyboard on this week's new forms: all submit on Enter. Escape did nothing in secrets'
+  Kubernetes add and edit forms or the access page's add-a-server form, where secrets' other inline
+  forms close on it; now it closes them (#1703).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

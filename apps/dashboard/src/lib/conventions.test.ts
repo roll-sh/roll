@@ -47,6 +47,11 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
   expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
 });
 
+it("a solid red button's label is on the fill that reads (AA)", () => {
+  const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
+  expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);

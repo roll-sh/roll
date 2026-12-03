@@ -812,6 +812,28 @@ async fn ilm_rolls_an_index_over_on_its_own() {
     .expect("the first document rolls the index over");
 }
 
+/// A node still on a shorter history configuration keeps what another node's promises: every
+/// node keeps the largest window of the nodes recently seen, in its checks and in its store, from
+/// its next refresh on (every node refreshes, whatever singletons it holds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_keeps_the_longest_window_the_fleet_promises() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("windows");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let (tick, two_days) = (Duration::from_millis(200), Duration::from_secs(2 * 86_400));
+    // b first, on the defaults: what it saw at its start is only its own.
+    let b = node_with("b", &leases, &objects, &catalog, |c| c.purge_interval = Some(tick)).await;
+    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", b.api), None, Some(json!({"name": "win"}))).await;
+    assert_eq!((s, &c["history_window_s"]), (200, &json!(86_400)), "{c}");
+    let _a = node_with("a", &leases, &objects, &catalog, |c| (c.history_retention, c.history_max, c.purge_interval) = (two_days, two_days, Some(tick))).await;
+    let seen = eventually(10, async || {
+        let w = (b.control.history_max_s(), b.control.data.history_window("win"));
+        (w == (172_800, 172_800_000), w)
+    })
+    .await;
+    assert!(seen.is_ok(), "b never kept a's window: {seen:?}");
+}
+
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
 /// out under its claim (the commit points are fenced writes): either front reads the copy's data.
 /// So does a reset to a moment, whose undo copy and point-in-time copy are made there too.

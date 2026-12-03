@@ -1577,6 +1577,40 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
+/// A landing read only after a service was connected to its repo (it landed just before): the
+/// service's own first deploy is of that revision, so the landing deploys nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_just_before_a_service_is_made_deploys_it_once() {
+    let w = world().await;
+    let deploys = |id: &str| format!("/v1/apps/services/{id}/environments/production/deploys");
+    let made = |name: &'static str| {
+        let w = &w;
+        async move {
+            let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            svc
+        }
+    };
+    // The landing follower is past its first look (it starts from the head then).
+    let a = made("a").await;
+    let a = a["id"].as_str().unwrap().to_string();
+    w.code.push("f0f0f0f0f0f0", "warm", &[]);
+    get_until(&w.api, &deploys(&a), |d| d.as_array().is_some_and(|d| d.iter().any(|x| x["revision"] == "f0f0f0f0f0f0"))).await;
+    // Landed, the service made, and only then the landing read.
+    let landing = w.code.landings.lock().len() as i64 + 1;
+    *w.code.head.lock() = ("e5e5e5e5e5e5".into(), "just landed".into());
+    let svc = made("b").await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let rev = |sha: &str| Revision { sha: sha.into(), message: "just landed".into() };
+    w.code.landings.lock().push(Landing { seq: landing, repo: "acme/site".into(), branch: "main".into(), revision: rev("e5e5e5e5e5e5"), author: None });
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    get_until(&w.api, &format!("{base}/logs?q=e5e5e5e5e5e5%20not%20deployed%20again"), |l| l.as_array().is_some_and(|a| !a.is_empty())).await;
+    let first = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((first["status"].as_str(), first["revision"].as_str()), (Some("active"), Some("e5e5e5e5e5e5")), "{first}");
+    let (_, all) = call(&w.api, "GET", &deploys(&id), None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1, "one deployment: {all}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -8861,12 +8895,18 @@ async fn a_tcp_service_answers_on_its_own_port() {
     client.connect(("127.0.0.1", ufree)).await.unwrap();
     let mut buf = [0u8; 512];
     let mut got = None;
-    // Sent until it's answered: the port is bound a moment after its address shows.
-    for _ in 0..200 {
+    // Sent until it's answered: the port is bound a moment after its address shows (until then
+    // a send is refused at once, so the wait is by the clock, not by tries).
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
         let _ = client.send(b"ping").await;
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
-            got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
-            break;
+        match tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
+                break;
+            }
+            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => {}
         }
     }
     let got = got.expect("an answer");
@@ -11592,4 +11632,54 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let (_, ev) = call(&w.api, "GET", "/v1/apps/events?after=0", None).await;
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
+}
+
+/// A project's audit log (Vercel's, Render's team audit logs): its own changes (drains, limits)
+/// and every service's in one listing, newest first, a page at a time; a plain setting before and
+/// after, a variable only by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"min_instances": 2}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"API_KEY": "sk-very-secret"}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let base = format!("/v1/apps/projects/{}", w.project);
+    let (st, d) = call(&w.api, "POST", &format!("{base}/drains"), Some(json!({"url": "http://127.0.0.1:9/logs", "headers": {"DD-API-KEY": "k-123"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{d}");
+    let (st, _) = call(&w.api, "PUT", &format!("{base}/limits"), Some(json!({"alert_usd": 50, "hard_usd": 100}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, log) = call(&w.api, "GET", &format!("{base}/activity"), None).await;
+    assert_eq!(st, StatusCode::OK, "{log}");
+    let entries = log.as_array().unwrap();
+    let kinds: Vec<&str> = entries.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in ["audit.limits", "audit.drain.added", "audit.variables", "audit.settings"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(entries.windows(2).all(|p| p[0]["seq"].as_i64() > p[1]["seq"].as_i64()), "newest first");
+    let settings = entries.iter().find(|e| e["kind"] == "audit.settings").unwrap();
+    assert_eq!(settings["service"], id, "a service's entry is in its project's listing");
+    assert!(settings["data"]["changes"].as_array().unwrap().contains(&json!({"key": "run.min_instances", "before": 0, "after": 2})), "{settings}");
+    let limits = entries.iter().find(|e| e["kind"] == "audit.limits").unwrap();
+    assert!(limits["data"]["changes"].as_array().unwrap().contains(&json!({"key": "hard_usd", "before": null, "after": 100.0})), "{limits}");
+    let text = log.to_string();
+    assert!(text.contains("API_KEY") && !text.contains("sk-very-secret"), "a variable by name only");
+    assert!(!text.contains("k-123") && !text.contains("/logs"), "a drain's header value and URL path never");
+
+    // Narrowed and paged: one service's, one kind's, then older than the newest.
+    let (_, only) = call(&w.api, "GET", &format!("{base}/activity?action=drain"), None).await;
+    assert_eq!(only.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["audit.drain.added"]);
+    let (_, mine) = call(&w.api, "GET", &format!("{base}/activity?service={id}"), None).await;
+    assert!(mine.as_array().unwrap().iter().all(|e| e["service"] == id) && !mine.as_array().unwrap().is_empty(), "{mine}");
+    let (_, page) = call(&w.api, "GET", &format!("{base}/activity?limit=1"), None).await;
+    let newest = page[0]["seq"].as_i64().unwrap();
+    let (_, next) = call(&w.api, "GET", &format!("{base}/activity?limit=1&before={newest}"), None).await;
+    assert_eq!(next[0]["seq"], entries[1]["seq"]);
+    assert_eq!(call(&w.api, "GET", &format!("{base}/activity?action=Drain%25"), None).await.0, StatusCode::BAD_REQUEST);
+    // Another project's listing has none of it.
+    let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
+    assert_eq!(other, json!([]));
 }
