@@ -2682,7 +2682,8 @@ the rest are skipped by the tests' own prerequisites.
     (each with `is_write_index: false`) and its parse-time settings (every `index.mapping.*`
     setting, `index.max_ngram_diff`, `index.max_shingle_diff`, as 9.5.5 does), at the look that
     sees them rather than with the next operation read. A resume asks the leader as a follow
-    does, so it needs the same remote privileges. `forget_follower`, the leader's retention leases
+    does, so it needs the same remote privileges, and is refused, as on 9.5.5, when the leader
+    changed one of those settings while the follower was paused. `forget_follower`, the leader's retention leases
     in `_stats` and auto-follow answer as not implemented.
   - `_ccr/stats` counts reads of the leader's WAL objects, not read requests to a primary:
     `outstanding_read_requests` is 1, the write buffer fields 0, and the leader's checkpoint is

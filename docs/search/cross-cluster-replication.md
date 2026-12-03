@@ -970,7 +970,14 @@ they go back to their defaults, which `_ccr/info` shows. Answers, as observed (�
 - a follower that follows: 400 `resource_already_exists_exception` `task with id {<uuid>-0}
   already exist`, one suppressed per other shard;
 - its leader index deleted: 404; created again under its name: 400 `follow index [f] should
-  reference [<new uuid>] as leader index but instead reference [<old uuid>] as leader index`.
+  reference [<new uuid>] as leader index but instead reference [<old uuid>] as leader index`;
+- the leader changed a setting both must share while the follower was paused (a replicated
+  `index.mapping.*` setting, `max_ngram_diff`, `max_shingle_diff`, the analysis, the shard
+  count): 400 `illegal_argument_exception` `the leader index settings [{…}] and follower index
+  settings [{…}] must be identical`, each side's shared settings in key order, and the follower
+  stays paused. A paused follower copies nothing, so this is the way out: unfollow and follow
+  again. Captured from 9.5.5 in `search-server/tests/fixtures/ccr-resume-settings-9.5.5.json`,
+  which a test replays.
 
 Resume asks the leader's owner as a follow does (§5, the same authorize request): the link's key
 and the caller's `remote_indices` must still carry replication of the leader index, and the
@@ -981,7 +988,9 @@ the record names, else it is the uuid-mismatch 400 (and the grant just made is g
 Then resume sets the record to following, starts the stats again, and waits for the first look,
 which rebases the follower on the leader's newest trusted commit points and carries its cursor
 (§10, "A rebase keeps what the follower served"), as a reopened follower does. A first look that
-fails doesn't fail the resume: it shows in the stats, and the follow task tries again. A failed
+fails doesn't fail the resume: it shows in the stats, and the follow task tries again; one that
+stops the follower again at once (its grant went between the leader's yes and the look) answers
+that (403 for a grant, else 409). A failed
 follower (its leader index was deleted) answers the leader's 404: an index uuid never comes
 back.
 
