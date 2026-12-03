@@ -1046,6 +1046,9 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     // Under a two-person rule a chat press counts only as the account the operator linked it to,
     // and never for that person's own token's request.
     let notify = json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1", "U3"], "people": { "U1": "usr_ana", "U3": "usr_ben" } } });
+    // Linked accounts count while they can sign in (a rule naming nobody: the people the operator chose).
+    d.people.add("usr_ana", "ana");
+    d.people.add("usr_ben", "ben");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U2": "usr_x" } } }))).await.0, StatusCode::BAD_REQUEST, "people are approvers");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(notify)).await.0, StatusCode::OK);
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
@@ -4701,7 +4704,17 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     let group = g["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_dee"), None).await.0, StatusCode::NO_CONTENT);
     let policy = json!({ "enabled": true, "approvers": ["role:admin", "role:owner", format!("group:{group}")] });
-    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // Only a group the project gives a role, or one its admin is in, approves (another tenant's
+    // never): ada isn't in oncall, so roll's operator names it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // roll's own rule covers it too, naming no approvers: that's roll's admin accounts, never any
+    // signed-in person (58th review, item 2).
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rule = json!({ "approval_rules": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"], "approvals": 1 }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(rule)).await.0, StatusCode::OK);
+    d.access.policy();
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
@@ -4716,7 +4729,22 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     };
     // Never the requester, a stranger, a token or the operator's token; never remembered.
     assert_eq!(approve("usr_bob").await.1["code"], "own_request");
-    assert_eq!(approve("usr_eve").await.0, StatusCode::NOT_FOUND);
+    // Eve, in no project of theirs (another tenant), never learns it exists: 404 to read, approve,
+    // deny or withdraw it, and it's not in her list.
+    let strange = |m: Method, path: String| {
+        let d = &d;
+        async move { d.as_user("usr_eve", m, &path, None).await.0 }
+    };
+    for (m, path) in [(Method::GET, format!("/v1/access/elevations/{apr}")), (Method::POST, format!("/v1/access/approvals/{apr}/approve")), (Method::POST, format!("/v1/access/approvals/{apr}/deny")), (Method::GET, format!("/v1/access/approvals/{apr}")), (Method::DELETE, format!("/v1/access/elevations/{apr}"))] {
+        assert_eq!(strange(m.clone(), path.clone()).await, StatusCode::NOT_FOUND, "{m} {path}");
+    }
+    let listed = |who: &'static str| {
+        let d = &d;
+        async move { d.as_user(who, Method::GET, "/v1/access/elevations", None).await.1.to_string() }
+    };
+    assert!(!listed("usr_eve").await.contains(&apr), "not in a stranger's list");
+    let (_, theirs) = d.as_user("usr_eve", Method::GET, "/v1/access/approvals", None).await;
+    assert!(!theirs.to_string().contains(&apr), "nor among approvals: {theirs}");
     let (bobs, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
     assert_eq!(d.call(&bobs, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.1["code"], "not_approver");
@@ -4728,11 +4756,32 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     assert_eq!(approve("usr_dee").await.0, StatusCode::OK, "a group: approver");
     let s = state().await;
     assert_eq!((s["state"].as_str(), &s["gates"][0]["approved"]), (Some("pending"), &json!(1)), "{s}");
-    // Bob can't see whom it's waiting for beyond his own; ada, an owner, approves: it starts.
+    // Ada, an owner, approves: the project's gate is met, roll's rule waits for an admin account.
     assert_eq!(approve("usr_ada").await.0, StatusCode::OK);
+    assert_eq!(state().await["state"], "pending");
+    // The outbox tells a start only once its hooks succeed (58th review, item 4): the first try
+    // fails, and a claim a stopped node held is retaken after `CLAIM_MS`.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    d.access.on_elevation(move |_, end| if !end && c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { Err("chain down".into()) } else { Ok(()) });
+    assert_eq!(approve("usr_root").await.0, StatusCode::OK);
     let s = state().await;
     assert_eq!(s["state"], "active", "{s}");
-    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada"]));
+    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada", "usr_root"]));
+    let starts = |at: i64| d.access.store.claim_untold_elevations(at).unwrap().into_iter().filter(|(r, end)| r.id == apr && !end).count();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "told once, and it failed");
+    let now = code_sql::now_ms();
+    assert_eq!(starts(now), 1, "still untold: a node claims it, then stops");
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "held by that node's claim");
+    assert_eq!(starts(now + roll_access::store::CLAIM_MS + 1), 1, "retaken once the claim is stale");
+    d.access.store.untell_elevation(&apr, false).unwrap();
+    d.access.tell_elevations();
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "told, then never again");
+    // Live, a stranger still can't see or end it.
+    assert_eq!(strange(Method::DELETE, format!("/v1/access/elevations/{apr}")).await, StatusCode::NOT_FOUND);
+    assert!(!listed("usr_eve").await.contains(&apr));
     // At most 5 pending or active; a pending one expires after 24 hours.
     for env in ["a", "b", "c", "d"] {
         assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": env, "for": "15m", "reason": "x" }))).await.0, StatusCode::ACCEPTED);
