@@ -160,6 +160,71 @@ async fn a_branch_moved_with_no_change_wakes_its_preview_not_the_sweep() {
     assert_eq!(engine.store.row(&p.id).unwrap().head, second.to_string(), "the branch's preview follows it on the next pass, not the sweep");
 }
 
+/// With the project's `notes` rule `required`, open notes on a change's preview keep it from
+/// landing in roll (a guest's too, said as from outside the team), and resolving them frees it at
+/// once, with no poll: real roll code in process, each note a review through roll code's own path,
+/// the preview reporting through the real `CodeSource` and `Backend`.
+#[tokio::test]
+async fn open_notes_hold_a_change_until_they_are_resolved() {
+    struct NoPreviews;
+    #[async_trait::async_trait]
+    impl code_control::ext::PreviewBackend for NoPreviews {
+        async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+            anyhow::bail!("no container previews here")
+        }
+        async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required" })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    let (p, _) = engine.create(&shop.id, "acme/web", None, Some(&c.id), "roll").await.unwrap();
+
+    // What would keep the change from landing now, as roll's queue asks.
+    let held = || async {
+        let c = code.change_or_404(&c.id).unwrap();
+        code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| (b.kind, b.message)).collect::<Vec<_>>()
+    };
+    let now = held().await;
+    assert!(now.is_empty(), "no note, nothing holds it: {now:?}");
+    let note = |by: &str, outside: bool| {
+        let (code, repo, c) = (code.clone(), repo.clone(), code.change_or_404(&c.id).unwrap());
+        let by = by.to_string();
+        async move {
+            let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+            let origin = code_control::review::Origin { outside, ..code_control::review::Origin::ROLL };
+            code.submit_review(&repo, &c, &code_control::review::Reviewer::user(&by), &body, &origin).await.unwrap().id
+        }
+    };
+    let team = note("bob", false).await;
+    assert_eq!(held().await, [("notes".to_string(), "1 open note on its preview: resolve them there".to_string())], "held as soon as it's said");
+    let guest = note("guest:Eve", true).await;
+    assert_eq!(held().await, [("notes".to_string(), "2 open notes (1 from outside the team) on its preview: resolve them there".to_string())]);
+    engine.resolve_note(&p.id, &team, "bob").await.unwrap();
+    assert_eq!(held().await.len(), 1, "one still open");
+    engine.resolve_note(&p.id, &guest, "bob").await.unwrap();
+    let now = held().await;
+    assert!(now.is_empty(), "every note resolved frees it at once: {now:?}");
+}
+
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
 /// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
 /// projects that are due by that. Nothing waits for the sweep.

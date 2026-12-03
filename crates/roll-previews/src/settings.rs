@@ -69,6 +69,11 @@ pub struct Settings {
     /// and failing while one fails; `required` also keeps the change from landing in roll until
     /// they pass at its head.
     pub browser_checks: BrowserChecksRule,
+    /// Notes left on a change's preview's pages (Vercel's check for unresolved comments): `check`
+    /// posts `roll/notes` on the change's head, pending while any is open and passing once every
+    /// one is resolved; `required` also keeps the change from landing in roll until then. Every
+    /// open note counts, the team's and guests' (a share link's, a fork's preview's) alike.
+    pub notes: NotesRule,
     /// `catch` (the default): services send mail to roll's catcher (`SMTP_*` are roll's, mail
     /// providers' API keys are removed), listed on the preview, never delivered; `deliver`: the
     /// project's own mail settings reach previews.
@@ -345,6 +350,15 @@ pub enum RegressionsRule {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleaseChecksRule {
+    #[default]
+    Off,
+    Check,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotesRule {
     #[default]
     Off,
     Check,
@@ -1113,6 +1127,7 @@ impl Default for Settings {
             visual_review: VisualReviewRule::Off,
             regressions: RegressionsRule::Off,
             browser_checks: BrowserChecksRule::Report,
+            notes: NotesRule::Off,
             mail: MailRule::Catch,
             traces: false,
             egress: EgressRule::Open,
