@@ -26,6 +26,10 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/tokens/revoke", post(revoke_many))
         .route("/v1/access/tokens/{id}", get(get_one).patch(update).delete(revoke))
         .route("/v1/access/tokens/{id}/rotate", post(rotate))
+        .route("/v1/access/tokens/{id}/suspend", post(crate::sponsors::suspend))
+        .route("/v1/access/tokens/{id}/resume", post(crate::sponsors::resume))
+        .route("/v1/access/tokens/{id}/sponsor", axum::routing::put(crate::sponsors::set_sponsor))
+        .route("/v1/access/tokens/{id}/confirm", post(crate::sponsors::confirm))
         .route("/v1/access/tokens/{id}/approve", post(approve_token))
         .route("/v1/access/tokens/{id}/deny", post(deny_token))
         .route("/v1/access/tokens/{id}/tighten", get(tighten).post(apply_tighten))
@@ -174,7 +178,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
     res
 }
 
-async fn blocking<T: Send + 'static>(a: Arc<Access>, f: impl FnOnce(&Access) -> crate::Result<T> + Send + 'static) -> crate::Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(a: Arc<Access>, f: impl FnOnce(&Access) -> crate::Result<T> + Send + 'static) -> crate::Result<T> {
     tokio::task::spawn_blocking(move || f(&a)).await.map_err(|e| Error::Internal(e.to_string()))?
 }
 
@@ -217,6 +221,13 @@ pub(crate) fn who(access: &Access, ext: &Extensions) -> crate::Result<Who> {
 /// A token `who` may see: every one for the operator, else only the user's own.
 fn visible(who: &Who, g: &crate::store::Grant) -> bool {
     who.mine().is_none_or(|u| g.user.as_deref() == Some(u))
+}
+
+/// A token `who` may look at: one they may see ([`visible`]), or one they sponsor (docs/permissions.md,
+/// "Sponsors"): they answer for it, so they see it, its checkup findings and its review.
+/// Changing it stays [`visible`]'s.
+fn sees(who: &Who, g: &crate::store::Grant) -> bool {
+    visible(who, g) || who.mine().is_some_and(|u| g.sponsor.as_deref() == Some(u))
 }
 
 /// The token `id`, when `who` may see it (else 404, as if it weren't there).
@@ -667,7 +678,7 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
     let (grants, activity) = blocking(a, move |a| Ok((if workloads { a.store.workloads(500, mine.as_deref())? } else { a.store.list()? }, a.store.activity()?))).await?;
     let out: Vec<Value> = grants
         .into_iter()
-        .filter(|g| visible(&who, g))
+        .filter(|g| sees(&who, g))
         .filter(|g| f.product.as_deref().is_none_or(|p| made_for(g, p, f.resource.as_deref())))
         .map(|g| {
             let (allowed, denied, asked) = activity.get(&g.id).copied().unwrap_or_default();
@@ -681,7 +692,11 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    let g = visible_grant(&a, &who, &id).await?;
+    let id2 = id.clone();
+    let g = blocking(a.clone(), move |a| a.store.get(&id2)).await?;
+    if !sees(&who, &g) {
+        return Err(Error::NotFound(format!("no token {id}")));
+    }
     let mut v = json!(g);
     // Today's use of each daily quota (docs/permissions.md, "Quotas").
     if let Some(q) = blocking(a, move |a| a.store.quota_use(&g, code_sql::now_ms())).await? {
@@ -710,7 +725,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
     let since = now - crate::checkup::UNUSED_DAYS * 86_400_000;
     let mut checked = 0;
     let mut out = Vec::new();
-    for g in a.store.list()?.into_iter().filter(|g| g.live(now) && visible(who, g)) {
+    for g in a.store.list()?.into_iter().filter(|g| g.live(now) && sees(who, g)) {
         // Whether its proposal is narrower: for tokens used lately, a bounded number of them.
         let used_lately = g.last_used_at.is_some_and(|t| t >= since);
         let narrower = if used_lately && checked < CHECKUP_TIGHTEN {
@@ -721,7 +736,9 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
             false
         };
         let machine = machines.get(&g.id).map(|c| crate::checkup::Machine { secret: !c.signs_with_key && c.trusts.is_none(), last_sign_in: c.last_sign_in });
-        let seen = crate::checkup::Seen { networks: counts.get(&g.id).copied().unwrap_or(0), narrower, machine };
+        // A sponsored grant past its review's due date (the policy's `reviews`).
+        let review_due = policy.reviews.as_ref().is_some_and(|r| g.sponsor.is_some() && g.sponsorable() && now >= crate::store::review_due_at(&g, r.every_ms(), r.since.unwrap_or(0)));
+        let seen = crate::checkup::Seen { networks: counts.get(&g.id).copied().unwrap_or(0), narrower, machine, review_due };
         let mut findings = crate::checkup::findings(&g, &seen, now);
         // A person sees that their own waits elsewhere; deciding it isn't theirs.
         if matches!(who, Who::User(_)) {
@@ -733,7 +750,7 @@ pub(crate) fn checkup_rows(a: &Access, who: &Who) -> crate::Result<Vec<Value>> {
         }
         if !findings.is_empty() {
             out.push(json!({
-                "grant": { "id": g.id, "name": g.name, "kind": g.kind, "last_used_at": g.last_used_at, "expires_at": g.expires_at, "created_at": g.created_at },
+                "grant": { "id": g.id, "name": g.name, "kind": g.kind, "last_used_at": g.last_used_at, "expires_at": g.expires_at, "created_at": g.created_at, "sponsor": g.sponsor, "suspended": g.suspended },
                 "findings": findings,
             }));
         }
@@ -849,9 +866,21 @@ impl Access {
             Who::User(u) => (u.user.clone(), Some(u.user)),
             Who::Grant(g) => {
                 check_within(self, &g, &Shape { rules: &new.rules, expires_at: new.expires_at, ip_allow: &new.ip_allow, rate: new.rate_per_minute, ask_otherwise: new.ask_otherwise }).await?;
+                // One a grant of no person's makes answers to the same sponsor (docs/permissions.md,
+                // "Sponsors"): nothing it makes runs with nobody answering for it.
+                if g.user.is_none() {
+                    let id = g.id.to_string();
+                    new.sponsor = blocking(self.clone(), move |a| a.store.get(&id)).await?.sponsor;
+                }
                 (g.id.to_string(), g.user.as_deref().map(str::to_string))
             }
         };
+        // Made by a person for no person (an admin's call with `roll_auth::SignedIn` but no owner):
+        // they sponsor it. Today a person's call always owns what it makes, so this is the rule for
+        // any path that doesn't.
+        if user.is_none() && new.sponsor.is_none() {
+            new.sponsor = ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone());
+        }
         self.meets_policy(&new.rules, new.expires_at)?;
         let made = blocking(self.clone(), move |a| a.store.create(&new, GrantKind::Token, &by, None, user.as_deref())).await?;
         self.tell_added(&made.0, Added::Token, ext);
@@ -976,7 +1005,7 @@ async fn check_within(a: &Arc<Access>, g: &roll_auth::Grant, shape: &Shape<'_>) 
 }
 
 /// The target as `g` may touch it: itself (not its addresses), or a token it covers entirely.
-async fn may_touch(a: &Arc<Access>, g: &roll_auth::Grant, target: &crate::store::Grant) -> crate::Result<()> {
+pub(crate) async fn may_touch(a: &Arc<Access>, g: &roll_auth::Grant, target: &crate::store::Grant) -> crate::Result<()> {
     if *g.id == *target.id {
         return Ok(());
     }
@@ -1805,10 +1834,15 @@ async fn policy(State(a): S) -> crate::Result<Json<Value>> {
     Ok(Json(json!(blocking(a, |a| Ok(a.policy())).await?)))
 }
 
-async fn set_policy(State(a): S, ext: Extensions, Json(p): Json<crate::Policy>) -> crate::Result<Json<Value>> {
+async fn set_policy(State(a): S, ext: Extensions, Json(mut p): Json<crate::Policy>) -> crate::Result<Json<Value>> {
     operator_only(&a, &ext, "set roll's token policy")?;
     if let Some(problem) = p.problems() {
         return Err(Error::BadRequest(problem));
+    }
+    // When reviews were turned on is roll's to say: kept while they stay on, now when they start.
+    let was = blocking(a.clone(), |a| Ok(a.policy())).await?;
+    if let Some(r) = p.reviews.as_mut() {
+        r.since = was.reviews.and_then(|w| w.since).or(Some(code_sql::now_ms()));
     }
     // Guardrails bind admins, so an admin (or whoever holds their session) only adds them: taking
     // one away, changing one, or exempting admins is the operator's own token's, as break-glass.
