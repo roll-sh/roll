@@ -12,6 +12,7 @@ import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
+import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
@@ -1639,15 +1640,17 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
  * project replies (a comment review naming the note, which the page lists under it; on a preview
  * of no change, the preview's own, `POST …/notes`) or resolves it (`POST …/notes/{review}/resolve`,
  * kept by previews), and the page stops listing it. */
-function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number">; onDone?: () => void }) {
+function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number" | "project">; onDone?: () => void }) {
   const [note, setNote] = useState<string | null>(null);
+  // Its words are someone's outside the team (a guest's, a reader's who can't push): they mention nobody.
+  const [outside, setOutside] = useState(false);
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
   // Its reviewer's own requests through roll before it, when they kept them.
   const [requests, setRequests] = useState<RequestLine[]>([]);
   // Whether it keeps a session replay (read only when it's opened).
   const [recorded, setRecorded] = useState(false);
-  const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
+  const [replies, setReplies] = useState<{ id: string; by: string; text: string; outside?: boolean }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -1677,9 +1680,10 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         const mine = n.notes.find((x) => x.id === review);
         if (!mine) return setError("That note isn't open on this preview.");
         setNote(mine.note);
+        setOutside(mine.by.startsWith("guest:"));
         setRequests(mine.requests ?? []);
         setRecorded(mine.recording === true);
-        setReplies(mine.replies.map((x) => ({ id: x.id, by: x.by, text: x.note })));
+        setReplies(mine.replies.map((x) => ({ id: x.id, by: x.by, text: x.note, outside: x.outside })));
       },
       (e) => setError(errorText(e)),
     );
@@ -1691,6 +1695,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             const r = all.find((x) => x.id === review);
             if (!r) return setError("That note isn't on this change.");
             setNote(r.body.split("\n\n")[1] ?? r.body);
+            setOutside(r.outside === true || r.reviewer.name.startsWith("guest:"));
             previewsApi.notes(previewId).then(
               (n) => {
                 const mine = n.notes.find((x) => x.id === review);
@@ -1704,7 +1709,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
               all
                 .filter((x) => !x.dismissed && replyOf(x.body)?.note === review)
                 .sort((a, b) => a.created_at - b.created_at)
-                .map((x) => ({ id: x.id, by: x.reviewer.name, text: replyOf(x.body)?.text ?? "" })),
+                .map((x) => ({ id: x.id, by: x.reviewer.name, text: replyOf(x.body)?.text ?? "", outside: x.outside === true || x.reviewer.name.startsWith("guest:") })),
             );
           },
           (e) => setError(errorText(e)),
@@ -1719,7 +1724,11 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   return (
     <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] inset-shadow-highlight">
       <p className="text-muted">A note on the preview's page</p>
-      {note && <p className="mt-1 break-words text-fg">{note}</p>}
+      {note && (
+        <p className="mt-1 break-words text-fg">
+          <MentionText text={note} project={outside ? undefined : where.project} />
+        </p>
+      )}
       {crop && (
         <figure className="mt-1.5">
           <img src={crop.url} alt={crop.own ? "Their screen when they left the note" : "The part of the page the note is about"} className="max-h-48 max-w-full rounded-md border border-line-2" />
@@ -1735,13 +1744,16 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>
-          <p className="break-words text-fg">{r.text}</p>
+          <p className="break-words text-fg">
+            <MentionText text={r.text} project={r.outside ? undefined : where.project} />
+          </p>
         </div>
       ))}
-      <textarea
+      <MentionTextarea
+        project={where.project}
         aria-label="Reply"
         value={reply}
-        onChange={(e) => setReply(e.target.value)}
+        onValue={setReply}
         placeholder="Reply…"
         rows={2}
         className="mt-2 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[11.5px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"

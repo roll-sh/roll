@@ -211,6 +211,35 @@ fn invalid_token_because(access: &Access, why: &str) -> Response {
     r
 }
 
+/// A request's DPoP proof (its one `DPoP` header) for a token bound to `jkt`: for this method and
+/// URL (roll's public API URL and the path), this token, that key, and a `jti` not seen before.
+fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(), &'static str> {
+    let proof = crate::dpop::header(req.headers()).ok_or("a DPoP-bound token needs one DPoP proof (the DPoP header) with each request")?;
+    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
+    let htu = format!("{}{path}", access.config.api_url.trim_end_matches('/'));
+    let now = code_sql::now_ms() / 1000;
+    let p = crate::dpop::check(proof, req.method().as_str(), &htu, Some(token), now)?;
+    if !roll_auth::constant_eq(p.jkt.as_bytes(), jkt.as_bytes()) {
+        return Err("the DPoP proof's key isn't the one this token is bound to");
+    }
+    access.dpop_seen.first(&crate::dpop::ath(token), &p, now)
+}
+
+/// A 401 for a DPoP-bound token (RFC 9449 7.1): `invalid_token` sent as Bearer, or
+/// `invalid_dpop_proof`, with the algorithms a proof may use.
+fn dpop_refused(access: &Access, error: &str, why: &str) -> Response {
+    let mut r = deny(StatusCode::UNAUTHORIZED, error, why.into(), json!({}));
+    let challenge = format!(
+        "DPoP error=\"{error}\", error_description=\"{why}\", algs=\"{}\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"",
+        crate::dpop::ALGS.join(" "),
+        access.config.api_url.trim_end_matches('/')
+    );
+    if let Ok(v) = HeaderValue::from_str(&challenge) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
 /// A create whose body names its project ([`Row::project_in_body`]): decided by that project when
 /// no `X-Roll-Project` names one, and refused when the two name different projects (never one
 /// silently over the other: the product makes it in the one it reads).
@@ -501,15 +530,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
-            // Held for its person (docs/permissions.md, "When a client changes"): the approval it
-            // waits on, asked once per version of the client.
-            crate::Standing::ClientChanged => {
-                let (a, g2) = (access.clone(), g.clone());
-                return match blocking(move || a.hold(&g2)).await {
-                    Ok(approval) => client_changed(&access, &g, &approval),
-                    Err(e) => e.into_response(),
-                };
-            }
+            // Held for its person (docs/permissions.md, "When a client changes"): answered once a
+            // bound token's proof has passed, below.
+            crate::Standing::ClientChanged => g,
             // Unused longer than the operator's policy allows, it stops (making it again is a
             // person's choice, not an agent's).
             crate::Standing::Unusable | crate::Standing::Idle => return invalid_token(&access),
@@ -531,6 +554,32 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         }
         Err(e) => return e.into_response(),
     };
+    // DPoP (RFC 9449; `crate::dpop`): a token bound to a key works only as `DPoP <token>` with a
+    // fresh proof by that key for this very request, checked before anything is decided; a
+    // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
+    // another node decided) were checked where the request came in.
+    if acting.is_none() {
+        let inner = req.extensions().get::<McpCall>().is_some() || req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()).is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
+        match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
+            (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
+            (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
+            (Some(jkt), true) if !inner => {
+                if let Err(why) = dpop_ok(&access, &req, &token, jkt) {
+                    return dpop_refused(&access, "invalid_dpop_proof", why);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Held for its person (docs/permissions.md, "When a client changes"): the approval it waits
+    // on, asked once per version of the client. After the proof, so a bad one is still a bad one.
+    if grant.client_changed.is_some() {
+        let (a, g2) = (access.clone(), grant.clone());
+        return match blocking(move || a.hold(&g2)).await {
+            Ok(approval) => client_changed(&access, &grant, &approval),
+            Err(e) => e.into_response(),
+        };
+    }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)
