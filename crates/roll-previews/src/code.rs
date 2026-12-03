@@ -346,6 +346,10 @@ impl CodeSource {
                 }),
                 visual_change: p.visual_change.as_ref().map(|v| code_control::model::PreviewVisualChange { since: v.since.clone(), percent: v.percent, phone_percent: v.phone_percent }),
                 browser_checks_rule: p.browser_checks_rule.clone(),
+                open_notes: match s.notes {
+                    crate::settings::NotesRule::Off => None,
+                    rule => p.open_notes.map(|(open, outside)| code_control::model::PreviewOpenNotes { required: rule == crate::settings::NotesRule::Required, open, outside }),
+                },
                 browser_checks: p
                     .browser_checks
                     .iter()
@@ -719,6 +723,10 @@ impl PreviewBackend for Backend {
         }
         if let Err(e) = engine.tell_on_review(&change.id, &review.id, &review.reviewer.name, &review.body, change_author, note_author.as_deref(), review.outside) {
             tracing::warn!(change = %change.id, error = %e, "previews: queueing mail about a note");
+        }
+        // A note or a reply: the project's `notes` rule counts it now (`roll/notes`, the blocker).
+        if code_control::review::preview_note::parse(&review.body).is_some() || code_control::review::preview_note::parse_reply(&review.body).is_some() {
+            engine.note_said(&change.id).await;
         }
         self.inner.reviewed(change, review).await;
     }
