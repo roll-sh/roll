@@ -7616,6 +7616,7 @@ dependencies = [
  "base64 0.22.1",
  "code-sql",
  "futures",
+ "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
  "reqwest",
