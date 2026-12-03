@@ -550,6 +550,21 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 ),
                 None => nd::of(&exprs),
             };
+            // (An output nothing reads that is a plain column: NULL, so the input's column isn't
+            // moved, and a projection reading few of a join's columns can have the join make
+            // only those, `compute_below`. TPC-H q11's aggregate reads 3 of the 16 its
+            // projection reordered.)
+            let exprs = match need {
+                Some(m) => exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| match e {
+                        Expr::Col(_, t) if !m.get(i).copied().unwrap_or(false) => Expr::Const(Value::Null, t),
+                        e => e,
+                    })
+                    .collect(),
+                None => exprs,
+            };
             Box::new(ProjectNode {
                 input: open_need(input, input_need, ctx)?,
                 exprs,
