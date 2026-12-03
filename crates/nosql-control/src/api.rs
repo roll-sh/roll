@@ -24,6 +24,7 @@ impl IntoResponse for ControlError {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
             ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
             ControlError::Internal(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "nosql control API error");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -173,7 +174,19 @@ async fn import(State(c): State<AppState>, Path(id): Path<String>, Body(r): Body
     Ok(Json(import_view(&c.start_import(&id, r)?)))
 }
 
-async fn rotate(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+/// A new password is a credential, and it cuts every client still using the old one: the gate
+/// asks `admin` on the database (the catalogue's row), and a grant needs `reveal` there too, which
+/// the gate says through `Capable` (a rule that would ask for reveal isn't asked here). The
+/// operator carries no grant. Checked before anything changes.
+async fn rotate(
+    State(c): State<AppState>,
+    Path(id): Path<String>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+) -> ApiResult<Value> {
+    if grant.is_some() && !capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal)) {
+        return Err(ControlError::Forbidden(format!("a new password for {id} is a credential: it needs reveal allowed on the database as well as admin")));
+    }
     let d = c.rotate_password(&id).await?;
     Ok(Json(c.view(&d)))
 }

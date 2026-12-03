@@ -1293,6 +1293,8 @@ static ROWS: &[Row] = &[
     // A grant waits on its own approvals (the handler checks it's its own, or access read).
     row("GET", "/v1/access/approvals/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
+    // The audit chain's head, digest keys and digests: hashes and public keys, never a row.
+    row("GET", "/v1/access/audit/digests", "access", R, Tgt::Product),
     row("GET", "/v1/access/activity", "access", R, Tgt::Product),
     row("GET", "/v1/access/alerts", "access", R, Tgt::Product),
     // Any connection may tell the operator what was hard (it changes nothing; capped an hour).
@@ -1386,8 +1388,9 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/projects/{id}/branches/{branch}", "postgres", D, one(PG, "postgres-project")),
     // A branch's own app role (feature/roll-previews): its answer has the role's password.
     // Answers the branch's own role's connection string (reveal). Rotating its password (`rotate`)
-    // changes it under the apps and environments that hold it: admin.
-    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")).admin_if_field(&["rotate"]),
+    // changes it under the apps and environments that hold it: admin, and the answer is the new
+    // password, so roll Postgres refuses a grant that can't reveal it too (`capable`).
+    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")).admin_if_field(&["rotate"]).capable(&[Action::Reveal]),
     row("GET", "/v1/projects/{id}/branches/{branch}/history", "postgres", R, one(PG, "postgres-project")),
     // Rewinds the branch in place (the old state is kept as a branch, but clients see it gone).
     row("POST", "/v1/projects/{id}/branches/{branch}/restore", "postgres", D, one(PG, "postgres-project")),
@@ -1421,7 +1424,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/redis/databases/{id}", "redis", D, one(PG, "database")),
     row("POST", "/v1/redis/databases/{id}/branches", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
     row("POST", "/v1/redis/databases/{id}/restore", "redis", D, one(PG, "database")),
-    row("POST", "/v1/redis/databases/{id}/password", "redis", REVEAL, one(PG, "database")),
+    // A new password cuts every client using the old one (roll apps' links to it): admin, as
+    // Postgres' app-role rotate and search's admin password are; it's in the answer, so the product
+    // refuses a grant that can't reveal it too (`capable`).
+    row("POST", "/v1/redis/databases/{id}/password", "redis", ADMIN, one(PG, "database")).capable(&[Action::Reveal]),
     row("GET", "/v1/redis/databases/{id}/replicas", "redis", R, one(PG, "database")).reveals(REDIS_SECRETS),
     row("POST", "/v1/redis/databases/{id}/replicas", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
     row("GET", "/v1/redis/databases/{id}/usage", "redis", R, one(PG, "database")),
@@ -1592,7 +1598,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/nosql/databases/{id}/diff", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/imports", "nosql", R, one(PG, "nosql-database")),
     row("POST", "/v1/nosql/databases/{id}/imports", "nosql", D, one(PG, "nosql-database")),
-    row("POST", "/v1/nosql/databases/{id}/password", "nosql", REVEAL, one(PG, "nosql-database")),
+    // A new superuser password: admin, with reveal for the answer (`capable`), as redis's.
+    row("POST", "/v1/nosql/databases/{id}/password", "nosql", ADMIN, one(PG, "nosql-database")).capable(&[Action::Reveal]),
     row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/schema", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/usage", "nosql", R, one(PG, "nosql-database")),
@@ -2553,6 +2560,12 @@ mod tests {
         // Rotating its password under the apps that hold it is admin.
         let rotate = serde_json::json!({ "rotate": true });
         assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
+        assert_eq!(f.row.capable, &[Action::Reveal][..], "a rotated app role's answer asks reveal too");
+        // So is a new Redis or NoSQL password, and the product asks reveal too for its answer.
+        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password"] {
+            let f = find("POST", p, "x").unwrap();
+            assert_eq!((f.row.action("POST", &[], None), f.row.capable), (Action::Admin, &[Action::Reveal][..]), "{p}");
+        }
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();

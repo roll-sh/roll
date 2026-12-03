@@ -355,7 +355,7 @@ function AgentActivity({ activity }: { activity: Activity }) {
         )}
         .
       </p>
-      <div className="overflow-x-auto px-5 py-3">
+      <div className="scroll-fade-x overflow-x-auto px-5 py-3">
         <table className="w-full text-[12px]">
           <thead className="text-left text-muted">
             <tr>
