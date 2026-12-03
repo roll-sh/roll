@@ -3565,6 +3565,8 @@ mod tests {
     /// project `shop` with it on the canvas.
     struct Queues {
         broker: Arc<mq_core::Broker>,
+        /// roll queues' own API, as the operator.
+        queues: axum::Router,
         secrets: Arc<roll_secrets::Secrets>,
         ws: Arc<roll_workspace::Workspace>,
         project: String,
@@ -3586,9 +3588,9 @@ mod tests {
             let router = mq_control::api::router(control);
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
-            api.set(router);
+            api.set(router.clone());
             let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
-            Queues { broker, secrets, ws, project, _dir: dir }
+            Queues { broker, queues: router, secrets, ws, project, _dir: dir }
         }
 
         /// A request to the project's routes (`/environments/…`) as the operator.
@@ -3693,6 +3695,8 @@ mod tests {
         assert_eq!(users[0].1.as_deref(), Some(".* .* .*"), "configure by default, on its vhost only");
         let first = users[0].0.clone();
         assert!(v["AMQP_URL"].as_str().unwrap().starts_with(&format!("amqp://{first}:")), "{v}");
+        // roll queues won't re-password the link's user (nor widen it to `.*`): the link rotates it.
+        assert_eq!(send(&q.queues, "POST", "/v1/queues/vhosts/orders/credentials", Some(json!({ "user": first }))).await.0, 409);
 
         // Rotating makes a new user; the old one is a retired lease until its grace ends, then goes.
         q.ok("POST", "/environments/production/secrets/AMQP_URL/rotate", None).await;
