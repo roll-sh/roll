@@ -1641,14 +1641,19 @@ impl Access {
     /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person
     /// approvals"): the one decision, for a token's approval and a person's elevation alike. A rule
     /// that names its approvers counts the names it lists (a person while they can sign in); one
-    /// that names none counts roll's admin accounts only, never any signed-in person, who may be
-    /// another tenant's. The operator's token and chat ids count only where a rule names them: they
-    /// aren't one person each (anyone may hold the token; a chat id isn't tied to an account).
+    /// that names none counts the people the operator chose: roll's admin accounts, and the
+    /// accounts the operator linked to chat approvers (`/v1/access/notify`); never any signed-in
+    /// person, who may be another tenant's. The operator's token and chat ids count only where a
+    /// rule names them: they aren't one person each (anyone may hold the token; a chat id isn't
+    /// tied to an account).
     pub fn rule_counts(&self, r: &ApprovalRule, by: &str) -> bool {
         let person = |u: &str| self.people.get().and_then(|p| p.person_now(u).ok().flatten());
         match &r.approvers {
             Some(l) => l.iter().any(|x| x == by) && (!by.starts_with("usr_") || person(by).is_some()),
-            None => by.starts_with("usr_") && person(by).is_some_and(|p| p.admin),
+            None => {
+                let linked = || self.store.setting("notify").ok().flatten().is_some_and(|n| n["chat"]["people"].as_object().is_some_and(|m| m.values().any(|v| v == by)));
+                by.starts_with("usr_") && person(by).is_some_and(|p| p.admin || linked())
+            }
         }
     }
 
