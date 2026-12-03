@@ -546,6 +546,16 @@ pub struct PageShot {
     pub report: crate::PageReport,
 }
 
+/// The GitHub repository a repo mirrors ([`Source::github_repo`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubRepo {
+    /// `owner/name`, which a rename hands on.
+    pub full_name: String,
+    /// GitHub's ids for the repository and its owner (`repository_id`, `repository_owner_id`),
+    /// which it never does: `None` on a link from before roll kept them.
+    pub ids: Option<(u64, u64)>,
+}
+
 /// roll code, as previews read it and report to it.
 #[async_trait]
 pub trait Source: Send + Sync {
@@ -658,9 +668,9 @@ pub trait Source: Send + Sync {
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    /// The GitHub repository `repo` mirrors (`owner/name`), if it does: whose Actions' OIDC
-    /// tokens a `bypass_issuers` rule with no subject lets into its previews.
-    async fn github_repo(&self, _repo: &str) -> anyhow::Result<Option<String>> {
+    /// The GitHub repository `repo` mirrors through a connected link, if it does: whose Actions'
+    /// OIDC tokens a `bypass_issuers` rule with no subject lets into its previews.
+    async fn github_repo(&self, _repo: &str) -> anyhow::Result<Option<GithubRepo>> {
         Ok(None)
     }
     /// The git commit of a changeset.

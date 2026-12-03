@@ -1315,8 +1315,8 @@ impl Engine {
         }
     }
 
-    /// The GitHub repository a preview's repo mirrors (`owner/name`), if it does.
-    pub async fn github_repo(&self, repo: &str) -> Option<String> {
+    /// The GitHub repository a preview's repo mirrors through a connected link, if it does.
+    pub async fn github_repo(&self, repo: &str) -> Option<crate::ports::GithubRepo> {
         self.source.github_repo(repo).await.ok().flatten()
     }
 

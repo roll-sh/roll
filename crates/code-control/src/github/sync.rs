@@ -748,12 +748,28 @@ pub(crate) async fn handle_for_repo(code: &Arc<Code>, repo_id: &str, event_name:
     // GitHub's word on its privacy, kept as the mirror last saw it (roll secrets' Health reads it):
     // a visibility event's, else only where the payload says (`private` defaults to false when a
     // slim one leaves it out).
+    let payload = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
     let private = match &event {
         Event::Visibility(v) => Some(v.private),
-        _ => serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v["repository"]["private"].as_bool()),
+        _ => payload["repository"]["private"].as_bool(),
     };
     if let Some(p) = private.filter(|p| link.private != Some(*p)) {
         link = update_link(code, &r.id, |l| l.private = Some(p))?.unwrap_or(link);
+    }
+    // GitHub's ids for a link from before they were kept, from a delivery of the link's own
+    // installation only (one that matched by name alone could be a renamed repo's successor).
+    // Never replaced once known.
+    let known = |v: &serde_json::Value| v.as_u64().filter(|id| *id != 0);
+    if link.github_ids().is_none()
+        && payload["installation"]["id"].as_u64() == Some(link.installation_id)
+        && let (Some(id), Some(owner)) = (known(&payload["repository"]["id"]), known(&payload["repository"]["owner"]["id"]))
+    {
+        link = update_link(code, &r.id, |l| {
+            if l.github_ids().is_none() {
+                (l.repository_id, l.repository_owner_id) = (Some(id), Some(owner));
+            }
+        })?
+        .unwrap_or(link);
     }
     // The owner's automations hear of it first (recorded once per delivery and repo).
     crate::chatops::github::record(code, &hub, &r, &link, receipt, &event)?;

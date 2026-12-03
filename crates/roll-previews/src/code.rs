@@ -3,7 +3,7 @@
 //! code's GitHub outbox turns into the pull request's comment, commit status and deployment).
 
 use crate::engine::Engine;
-use crate::ports::{ChangeInfo, ServiceSpec, Source};
+use crate::ports::{ChangeInfo, GithubRepo, ServiceSpec, Source};
 use crate::runtime::Trees;
 use crate::settings::Settings;
 use crate::{Kind, Preview, State};
@@ -439,12 +439,12 @@ impl Source for CodeSource {
         Ok(Some(self.info(&r, &c)))
     }
 
-    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
+    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<GithubRepo>> {
         if repo.starts_with("git:") {
             return Ok(None);
         }
         let link = self.repo(repo)?.github.and_then(|v| serde_json::from_value::<code_control::github::Link>(v).ok());
-        Ok(link.map(|l| l.full_name()))
+        Ok(link.filter(|l| l.connected).map(|l| GithubRepo { full_name: l.full_name(), ids: l.github_ids() }))
     }
 
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {

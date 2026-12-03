@@ -128,25 +128,44 @@ pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&En
 }
 
 /// Whether CI's OIDC `token` is one of `rules` (a project's `bypass_issuers`) takes, on a
-/// preview whose repo mirrors `github` on GitHub: roll-oidc's one verifier (the signature against
-/// the issuer's keys, `iss` exactly, `aud`, `exp` and `nbf`), its shared-issuer rule asked again
-/// at every use (a rule never opens to every tenant of GitHub's), then the subject's pattern and
-/// the claim rules. Blocking: a key fetch goes through `fetch`.
-pub(crate) fn oidc_admits(rules: &[crate::settings::BypassIssuer], keys: &roll_oidc::Keys, fetch: &dyn roll_oidc::Fetch, token: &str, github: Option<&str>, now_s: i64) -> bool {
-    let Ok(jwt) = roll_oidc::Jwt::parse(token) else { return false };
-    rules.iter().any(|rule| {
-        let Some(subject) = rule.subject_for(github) else { return false };
-        if roll_oidc::check_identity(&rule.issuer, &subject, &rule.claims).is_err() {
-            return false;
-        }
-        if let Err(e) = keys.verify(Some(fetch), None, &jwt, &rule.issuer, &rule.audience, now_s) {
+/// preview whose repo mirrors `github` on GitHub (through a connected link): roll-oidc's one
+/// verifier (the signature against the issuer's keys, `iss` exactly, `aud`, `exp` and `nbf`), its
+/// shared-issuer rule asked again at every use (a rule never opens to every tenant of GitHub's),
+/// then the subject's pattern, GitHub's ids under the default subject, and the claim rules.
+/// `Err(Some(why))`: a token its issuer signed that a rule with no subject would have looked at,
+/// but the mirror can't say which repository that is. Blocking: a key fetch goes through `fetch`.
+pub(crate) fn oidc_admits(rules: &[crate::settings::BypassIssuer], keys: &roll_oidc::Keys, fetch: &dyn roll_oidc::Fetch, token: &str, github: Option<&crate::ports::GithubRepo>, now_s: i64) -> Result<(), Option<&'static str>> {
+    let Ok(jwt) = roll_oidc::Jwt::parse(token) else { return Err(None) };
+    let verified = |rule: &crate::settings::BypassIssuer| match keys.verify(Some(fetch), None, &jwt, &rule.issuer, &rule.audience, now_s) {
+        Ok(()) => true,
+        Err(e) => {
             if !matches!(e, roll_oidc::Error::Invalid(_)) {
                 tracing::warn!(issuer = %rule.issuer, "a preview's bypass issuer's keys couldn't be had: {e}");
             }
-            return false;
+            false
         }
-        jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&subject, sub)) && jwt.unmatched(&rule.claims).is_none()
-    })
+    };
+    let mut why = None;
+    for rule in rules {
+        let id = match rule.identity(github) {
+            Ok(id) => id,
+            // Said only of a token its issuer signed: anyone can send one that isn't.
+            Err(reason) => {
+                if why.is_none() && reason.is_some() && verified(rule) {
+                    why = reason;
+                }
+                continue;
+            }
+        };
+        if roll_oidc::check_identity(&rule.issuer, &id.subject, &rule.claims).is_err() || !verified(rule) {
+            continue;
+        }
+        let pinned = id.github_ids.is_none_or(|(repo, owner)| jwt.matches("/repository_id", &repo.to_string()) && jwt.matches("/repository_owner_id", &owner.to_string()));
+        if jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&id.subject, sub)) && pinned && jwt.unmatched(&rule.claims).is_none() {
+            return Ok(());
+        }
+    }
+    Err(why)
 }
 
 /// Share link `token` of `preview` was followed: who did isn't known (nobody signed in), only
@@ -273,7 +292,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
-    struct NoCode;
+    /// roll code, with no changes; `github`: the GitHub repository acme/web mirrors through a
+    /// connected link, as a test sets it.
+    #[derive(Default)]
+    struct NoCode {
+        github: Arc<parking_lot::Mutex<Option<crate::ports::GithubRepo>>>,
+    }
 
     #[async_trait::async_trait]
     impl Source for NoCode {
@@ -298,9 +322,8 @@ mod tests {
         fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
             None
         }
-        /// acme/web mirrors GitHub's acme/web.
-        async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
-            Ok((repo == "acme/web").then(|| "acme/web".to_string()))
+        async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<crate::ports::GithubRepo>> {
+            Ok(self.github.lock().clone().filter(|_| repo == "acme/web"))
         }
     }
 
@@ -375,7 +398,7 @@ mod tests {
         store.put_settings(&project, &team).unwrap();
         let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), visitor_recheck: std::time::Duration::ZERO, ..Default::default() };
         let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         let ada = Arc::new(Ada { project: AtomicBool::new(true), signed_in: AtomicBool::new(true) });
         let _ = engine.visitors.set(ada.clone());
@@ -690,7 +713,7 @@ mod tests {
         let (id, other) = (previews[0].clone(), previews[1].clone());
         let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
         let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
         Pair { _dir: dir, db, store, engine, app, id, other }
@@ -1039,7 +1062,7 @@ mod tests {
         store.compare_with_base(&id, &main, "main", None).unwrap();
         let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
         let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         let app = crate::api::router(engine.clone()).layer(axum::middleware::from_fn_with_state(rt.clone(), crate::runtime::route));
         // As someone in through `preview`'s link (its cookie), or nobody.
@@ -1115,10 +1138,12 @@ mod tests {
     }
 
     /// CI opens a private preview with its own OIDC token (`bypass_issuers`): a token from the
-    /// configured issuer for the preview's own repo (the rule names none: the repo's GitHub
-    /// mirror) gets in, and the app never sees it; one for another repo, from another issuer,
-    /// signed by another key, expired, or on a fork's preview, gets the gate's 401. The
-    /// issuer's keys are fetched once (cached), the token checked every time; a rule open to
+    /// configured issuer for the preview's own repo (the rule names none: the repo's connected
+    /// GitHub mirror, by GitHub's ids for it) gets in, and the app never sees it; one for another
+    /// repo, for another repository under the same name, from another issuer, signed by another
+    /// key, expired, with the mirror disconnected or its ids unknown, or on a fork's preview, gets
+    /// the gate's 401 (the last two say why in the preview's activity, once each). The issuer's
+    /// keys are fetched once (cached), the token checked every time; a rule open to
     /// every repo of GitHub's isn't taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ci_opens_a_private_preview_with_its_oidc_token() {
@@ -1153,13 +1178,15 @@ mod tests {
             }
         });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let token = |signer: &EcdsaKeyPair, iss: &str, sub: &str, exp: i64| {
+        // GitHub's: the repository's and its owner's ids as strings.
+        let token_of = |signer: &EcdsaKeyPair, iss: &str, sub: &str, repository_id: &str, exp: i64| {
             let head = b64(serde_json::json!({ "alg": "ES256", "kid": "gh", "typ": "JWT" }).to_string().as_bytes());
-            let claims = serde_json::json!({ "iss": iss, "aud": "roll-previews", "sub": sub, "repository": "acme/web", "iat": now - 10, "nbf": now - 10, "exp": exp });
+            let claims = serde_json::json!({ "iss": iss, "aud": "roll-previews", "sub": sub, "repository": "acme/web", "repository_id": repository_id, "repository_owner_id": "7", "iat": now - 10, "nbf": now - 10, "exp": exp });
             let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
             let sig = signer.sign(&rng, signed.as_bytes()).unwrap();
             format!("{signed}.{}", b64(sig.as_ref()))
         };
+        let token = |signer: &EcdsaKeyPair, iss: &str, sub: &str, exp: i64| token_of(signer, iss, sub, "42", exp);
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
@@ -1190,7 +1217,12 @@ mod tests {
         assert!(Settings { bypass_issuers: vec![rule(Some("repo:*"))], ..Default::default() }.check().is_err());
         store.put_settings(&project, &Settings { bypass_issuers: vec![rule(None)], ..Default::default() }).unwrap();
         let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
-        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(NoCode), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
+        // acme/web mirrors GitHub's acme/web, repository 42 of owner 7.
+        let code = NoCode::default();
+        let mirror = code.github.clone();
+        let linked = |ids: Option<(u64, u64)>| Some(crate::ports::GithubRepo { full_name: "acme/web".into(), ids });
+        *mirror.lock() = linked(Some((42, 7)));
+        let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), ..Default::default() }, store.clone(), ws, Arc::new(code), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
         rt.set_oidc_fetch(issuer.clone());
         // The app: says whether it saw CI's token.
@@ -1222,10 +1254,24 @@ mod tests {
         assert_eq!(open(token(&github_key, gh, ours, now + 300)).await, (200, "service saw the token: false".to_string()));
         assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 200, "again: the keys are cached, the token checked");
         assert_eq!(open(token(&github_key, gh, "repo:acme/webshop:ref:refs/heads/main", now + 300)).await.0, 401, "another repo");
+        // GitHub's ids pin the default subject: a repository that took acme/web's name after a
+        // rename is another one.
+        assert_eq!(open(token_of(&github_key, gh, ours, "43", now + 300)).await.0, 401, "the same name, another repository");
         assert_eq!(open(token(&other_key, "https://gitlab.com", "project_path:acme/web:ref_type:branch:ref:main", now + 300)).await.0, 401, "another issuer");
         assert_eq!(open(token(&other_key, gh, ours, now + 300)).await.0, 401, "another key");
         assert_eq!(open(token(&github_key, gh, ours, now - 120)).await.0, 401, "expired");
         assert_eq!(issuer.fetched.lock().unwrap().iter().filter(|u| u.ends_with("openid-configuration")).count(), 1, "{:?}", issuer.fetched.lock().unwrap());
+        // A disconnected mirror names nobody, and one whose ids roll doesn't know opens to none,
+        // each saying why in the preview's activity, once.
+        *mirror.lock() = None;
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a disconnected mirror");
+        *mirror.lock() = linked(None);
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a mirror with no ids");
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a mirror with no ids, again");
+        let said: Vec<String> = store.activity(&row.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.starts_with("CI's OIDC token")).collect();
+        assert_eq!(said, [crate::settings::OIDC_NO_IDS, crate::settings::OIDC_NO_MIRROR]);
+        *mirror.lock() = linked(Some((42, 7)));
+        assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 200, "the ids known again");
         // A fork's preview never opens to it, as it never does to the bypass secret.
         store.update(&row.id, |r| r.trusted = false).unwrap();
         assert_eq!(open(token(&github_key, gh, ours, now + 300)).await.0, 401, "a fork's preview");

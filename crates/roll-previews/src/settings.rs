@@ -929,8 +929,9 @@ pub struct BypassIssuer {
     pub audience: String,
     /// The token's `sub`, or a pattern of it with `*`. A shared issuer's names one tenant
     /// (roll-oidc's rule: `repo:acme/web:*` for GitHub's). Left out, only for GitHub's issuer: the
-    /// preview's own repo on GitHub (`repo:<its mirror>:*`), so a preview opens only to its own
-    /// repo's jobs, and a repo with no GitHub mirror to none.
+    /// preview's own repo on GitHub (`repo:<its mirror>:*`, and GitHub's ids for it and its owner),
+    /// so a preview opens only to its own repo's jobs, and a repo with no connected GitHub mirror
+    /// to none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     /// Other claims the token must match (roll-oidc's claim rules: a name or a JSON pointer → a
@@ -948,18 +949,38 @@ fn bypass_audience() -> String {
     "roll-previews".into()
 }
 
+/// What a token must say to open a preview by a `bypass_issuers` rule ([`BypassIssuer::identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// Its `sub`, or a pattern of it.
+    pub subject: String,
+    /// What its `repository_id` and `repository_owner_id` must be: GitHub's ids for the
+    /// preview's repo's mirror and its owner, under the default subject.
+    pub github_ids: Option<(u64, u64)>,
+}
+
 impl BypassIssuer {
-    /// The subject a token must match on a preview of a repo whose GitHub mirror is `github`
-    /// (`owner/name`): the rule's own, or for GitHub's issuer by default that repo's; `None`:
-    /// nothing opens it.
-    pub fn subject_for(&self, github: Option<&str>) -> Option<String> {
-        match &self.subject {
-            Some(s) => Some(s.clone()),
-            None if self.issuer == GITHUB_ACTIONS => github.map(|repo| format!("repo:{repo}:*")),
-            None => None,
+    /// What a token must say on a preview of a repo whose connected GitHub mirror is `github`:
+    /// the rule's own subject, or for GitHub's issuer by default that repo's (`repo:<owner/name>:*`)
+    /// pinned to GitHub's ids for it and its owner, which a rename never hands to whoever takes
+    /// the old name. `Err`: nothing opens it, with why when a person can do something about it.
+    pub fn identity(&self, github: Option<&crate::ports::GithubRepo>) -> Result<Identity, Option<&'static str>> {
+        match (&self.subject, github) {
+            (Some(s), _) => Ok(Identity { subject: s.clone(), github_ids: None }),
+            (None, _) if self.issuer != GITHUB_ACTIONS => Err(None),
+            (None, None) => Err(Some(OIDC_NO_MIRROR)),
+            (None, Some(g)) => match g.ids {
+                Some(ids) => Ok(Identity { subject: format!("repo:{}:*", g.full_name), github_ids: Some(ids) }),
+                None => Err(Some(OIDC_NO_IDS)),
+            },
         }
     }
 }
+
+/// Why a token GitHub signed didn't open a preview by a rule with no subject: no mirror.
+pub const OIDC_NO_MIRROR: &str = "CI's OIDC token wasn't let in: a bypass_issuers rule with no subject takes only the GitHub repository this preview's repo mirrors, and it has no connected GitHub mirror (connect it to GitHub again, or give the rule a subject)";
+/// ... a mirror connected before roll kept GitHub's ids for it.
+pub const OIDC_NO_IDS: &str = "CI's OIDC token wasn't let in: a bypass_issuers rule with no subject takes only the GitHub repository this preview's repo mirrors, by GitHub's ids for it, and roll doesn't know them yet (they're kept from GitHub's next delivery about it, such as a push)";
 
 /// The most flags a project names (`flags`).
 pub const MAX_FLAGS: usize = 20;
@@ -1481,7 +1502,8 @@ impl Settings {
             }
             // A shared issuer's subject names one tenant (roll-oidc's rule, never optional): the
             // default names the preview's own repo, checked as one.
-            let subject = b.subject_for(Some("owner/repo")).unwrap_or_default();
+            let mirror = crate::ports::GithubRepo { full_name: "owner/repo".into(), ids: Some((1, 1)) };
+            let subject = b.identity(Some(&mirror)).map(|i| i.subject).unwrap_or_default();
             if let Err(why) = roll_oidc::check_identity(&b.issuer, &subject, &b.claims) {
                 return bad(format!("bypass_issuers: {why}"));
             }

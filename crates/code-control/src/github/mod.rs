@@ -126,6 +126,14 @@ pub struct Link {
     /// about it). `None` on links from before it was kept: nothing tells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private: Option<bool>,
+    /// GitHub's own ids for the repository and its owner (its Actions' OIDC tokens'
+    /// `repository_id` and `repository_owner_id`), which a rename never hands to someone else:
+    /// kept when it's connected, and from a delivery of the link's installation when missing.
+    /// `None` on links from before they were kept, until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_owner_id: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -144,6 +152,11 @@ pub struct MirrorView {
 impl Link {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
+    }
+
+    /// GitHub's ids for the repository and its owner, when both are known.
+    pub fn github_ids(&self) -> Option<(u64, u64)> {
+        self.repository_id.zip(self.repository_owner_id)
     }
 
     fn matches(&self, full_name: &str) -> bool {
@@ -503,6 +516,8 @@ pub(crate) async fn prepare(code: &Code, s: &Spec) -> Result<Prepared> {
             remote_head: None,
             connected: true,
             private: Some(gh.private),
+            repository_id: Some(gh.id).filter(|id| *id != 0),
+            repository_owner_id: gh.owner.as_ref().map(|o| o.id).filter(|id| *id != 0),
         },
     })
 }
