@@ -212,7 +212,11 @@ pub(crate) fn project_from_body(row: &Row, target: &mut Target, body: Option<&Va
 /// it (absent is `/`), or why the request is refused before anyone is asked.
 pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Value>) -> Result<(), String> {
     let (Some(field), Target::One(r)) = (row.path_body, target) else { return Ok(()) };
-    let named = match body.and_then(|b| b.get(field)) {
+    // A folder of the environment the body names (a share's `from`): none without one.
+    if matches!(row.env, EnvFrom::Body(_)) && row.env_in_body(body).is_none() {
+        return Ok(());
+    }
+    let named = match body.and_then(|b| catalog::body_field(b, field)) {
         None | Some(Value::Null) => "/",
         Some(Value::String(p)) => p.as_str(),
         Some(_) => return Err(format!("{field} is a folder: / or /folder/…")),
@@ -221,10 +225,12 @@ pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Val
     Ok(())
 }
 
-/// What a request is about, from its row and path. `person`: a person's grant decides it (their
-/// session, or a token of theirs), which a canvas's project reaches only where it trusts the
-/// resource ([`Access::resource_as`]).
-pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, person: bool) -> Target {
+/// What a request is about, from its row and path (and the environment its body names,
+/// [`Row::env_in_body`]). `person`: a person's grant decides it (their session, or a token of
+/// theirs), which a canvas's project reaches only where it trusts the resource
+/// ([`Access::resource_as`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, body_env: Option<String>, person: bool) -> Target {
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let product = row.product.to_string();
     // Storage acts in the account a request names. Bucket names repeat across accounts, so a
@@ -256,6 +262,12 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                     r.protected = access.resolvers.protected(row.product, &id, e);
                     r.environment = Some(e.into());
                 }
+                EnvFrom::Body(_) => {
+                    if let Some(e) = &body_env {
+                        r.protected = access.resolvers.protected(row.product, &id, e);
+                        r.environment = Some(access.resolvers.environment(row.product, &id, e));
+                    }
+                }
                 EnvFrom::None => {}
             }
             r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
@@ -279,6 +291,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
             let environment = match row.env {
                 EnvFrom::Param(p) => param(p),
                 EnvFrom::Fixed(e) => Some(e.into()),
+                EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
             Target::Create { product, project, environment }
@@ -811,14 +824,6 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    let mut target = {
-        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
-        let params = params.clone();
-        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, as_user)).await {
-            Ok(t) => t,
-            Err(e) => return Error::Internal(e.to_string()).into_response(),
-        }
-    };
     ctx.list_prefix = storage_account(row, original.query(), &parts.headers);
     // The body, when the action depends on it.
     let mut buffered: Option<bytes::Bytes> = None;
@@ -834,6 +839,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", if row.array_body { "the body is a JSON array".into() } else { "the body is a JSON object".into() }, json!({}));
     }
+    let mut target = {
+        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
+        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_ref()));
+        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
+            Ok(t) => t,
+            Err(e) => return Error::Internal(e.to_string()).into_response(),
+        }
+    };
     // A create that names its project in its body is decided by it (and by nothing else).
     if let Err(why) = project_from_body(row, &mut target, json_body.as_ref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_ref())) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);

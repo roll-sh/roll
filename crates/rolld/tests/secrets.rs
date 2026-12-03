@@ -188,6 +188,12 @@ async fn redis_auth(url: &str) -> String {
     line.trim_end().to_string()
 }
 
+/// Whether an AMQP connection with the URL's user and password opens.
+async fn amqp_connects(url: &str) -> bool {
+    let connect = lapin::Connection::connect(url, lapin::ConnectionProperties::default());
+    matches!(tokio::time::timeout(Duration::from_secs(10), connect).await, Ok(Ok(_)))
+}
+
 async fn cql_logs_in(contact: &str, user: &str, password: &str) -> bool {
     use nosql_proto::client::{Client, ClientConfig};
     match Client::connect(ClientConfig::new(contact).credentials(user, password)).await {
@@ -214,7 +220,7 @@ async fn s3_puts(endpoint: &str, region: &str, key_id: &str, secret: &str) -> bo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_product() {
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
-    let products = if docker { "postgres,apps,redis,streams,storage,nosql,search" } else { "redis,streams,storage,nosql,search" };
+    let products = if docker { "postgres,apps,redis,streams,storage,nosql,search,queues" } else { "redis,streams,storage,nosql,search,queues" };
     let r = Rolld::start(products, docker).await;
     let p = Project::new(&r).await;
 
@@ -337,6 +343,31 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_eq!(p.value("REDIS_URL").await, rotated, "a refused rotation keeps the password");
     assert_eq!(on_redis(json!({ "read": "allow", "admin": "allow", "reveal": "allow" })).await, 200, "admin and reveal");
     assert_ne!(p.value("REDIS_URL").await, rotated, "the link follows the new password");
+
+    // Queues (a managed user of its own on the vhost). `…/credentials` naming that user would
+    // re-password it and widen it to the whole vhost: admin, and reveal for the answer. Refused,
+    // the link's URL still connects. The vhost's own user is minted with reveal; a new password
+    // for it, once it exists, is admin too.
+    r.post("/v1/queues/vhosts", json!({ "name": "orders" })).await;
+    p.link("queue", "orders", &[("AMQP_URL", "url", "managed"), ("AMQP_USER", "username", "managed")]).await;
+    let (amqp, user) = (p.value("AMQP_URL").await, p.value("AMQP_USER").await);
+    assert!(amqp_connects(&amqp).await, "the linked URL connects");
+    let on_queues = |actions: Value, body: Value| {
+        let rules = json!([{ "product": "queues", "resources": "*", "actions": actions }]);
+        let r = &r;
+        async move {
+            let token = r.post("/v1/access/tokens", json!({ "name": "queues-rotator", "rules": rules })).await["token"].as_str().unwrap().to_string();
+            r.http.post(format!("{}/v1/queues/vhosts/orders/credentials", r.api)).bearer_auth(&token).json(&body).send().await.unwrap().status().as_u16()
+        }
+    };
+    let reveal = json!({ "read": "allow", "reveal": "allow" });
+    let both = json!({ "read": "allow", "reveal": "allow", "admin": "allow" });
+    assert_eq!(on_queues(reveal.clone(), json!({ "user": user })).await, 403, "reveal alone, naming the link's user");
+    assert_eq!(on_queues(json!({ "read": "allow", "admin": "allow" }), json!({ "user": user })).await, 403, "admin alone");
+    assert!(amqp_connects(&amqp).await, "a refused re-password keeps the link's password");
+    assert_eq!(on_queues(reveal.clone(), json!({})).await, 200, "the vhost's own user, minted");
+    assert_eq!(on_queues(reveal, json!({})).await, 403, "and re-passworded with reveal alone");
+    assert_eq!(on_queues(both, json!({})).await, 200, "admin and reveal");
 
     if !docker {
         eprintln!("postgres: skipped (its computes run in Docker; ROLL_SECRETS_DOCKER=1 links it)");

@@ -60,6 +60,15 @@ pub enum EnvFrom {
     None,
     Param(&'static str),
     Fixed(&'static str),
+    /// A string field of the JSON body ([`body_field`]: `from.environment`), for a route whose path
+    /// names no environment (secrets' shares' `from`). Without it the request is about every
+    /// environment, as [`EnvFrom::None`]'s are.
+    Body(&'static str),
+}
+
+/// A field of a JSON body: dots name a field of an object in it (`from.path`).
+pub fn body_field<'a>(body: &'a Value, field: &str) -> Option<&'a Value> {
+    field.split('.').try_fold(body, |v, name| v.get(name))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,8 +122,9 @@ pub struct Row {
     /// `X-Roll-Project`: the gate decides it by that project, and refuses a body and a header
     /// that name two (previews' `project`).
     pub project_in_body: Option<&'static str>,
-    /// A secrets folder its JSON body names (this top-level field; absent is `/`), as
-    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads.
+    /// A secrets folder its JSON body names (this field, [`body_field`]; absent is `/`), as
+    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads. On a
+    /// row whose environment is the body's ([`EnvFrom::Body`]), only beside that environment.
     pub path_body: Option<&'static str>,
     /// Its body is a JSON array (secrets' imports), not the object every other row decided from its
     /// body reads by field name.
@@ -331,7 +341,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -339,6 +349,12 @@ impl Row {
     /// where the gate's reads by name find nothing: a `links` or `replace` the gate never saw.
     pub fn body_shape_ok(&self, body: Option<&Value>) -> bool {
         !self.needs_body() || matches!(self.act, Act::Raw(_) | Act::GitPush) || body.is_none_or(|b| b.is_object() || (self.array_body && b.is_array()))
+    }
+
+    /// The environment its JSON body names ([`EnvFrom::Body`]), as the product reads it: a string.
+    pub fn env_in_body(&self, body: Option<&Value>) -> Option<String> {
+        let EnvFrom::Body(field) = self.env else { return None };
+        body.and_then(|b| body_field(b, field)).and_then(Value::as_str).map(str::to_string)
     }
 
     pub fn action(&self, method: &str, params: &[(String, String)], body: Option<&Value>) -> Action {
@@ -1535,7 +1551,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/tasks/runs/{id}/cancel", "tasks", D, Tgt::Product),
     row("POST", "/v1/tasks/runs/{id}/rerun", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/keys", "tasks", REVEAL, Tgt::Product),
-    row("POST", "/v1/tasks/keys/rotate", "tasks", REVEAL, Tgt::Product),
+    // New signing keys for every receiver: admin, with reveal for the answer (`capable`; roll
+    // tasks checks it on the node the request came in on, where the gate's mark is).
+    row("POST", "/v1/tasks/keys/rotate", "tasks", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("GET", "/v1/tasks/api-keys", "tasks", R, Tgt::Product),
     row("POST", "/v1/tasks/api-keys", "tasks", REVEAL, Tgt::Product),
     row("DELETE", "/v1/tasks/api-keys/{id}", "tasks", ADMIN, Tgt::Product),
@@ -1549,7 +1567,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
-    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")),
+    // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A
+    // named user, or a new password for one that exists, re-passwords it and widens it to the whole
+    // vhost (roll secrets' queue links' users too), as `PUT /v1/queues/users/{name}` does: admin.
+    // Only roll queues knows whether the vhost's own user exists yet, so it asks both (`capable`).
+    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")).admin_if_field(&["user"]).capable(&[Action::Admin, Action::Reveal]),
     row("POST", "/v1/queues/vhosts/{vhost}/suspend", "queues", W, one(&["vhost"], "vhost")),
     row("POST", "/v1/queues/vhosts/{vhost}/wake", "queues", W, one(&["vhost"], "vhost")),
     row("*", "/v1/queues/vhosts/{vhost}/", "queues", M, one(&["vhost"], "vhost")),
@@ -1608,7 +1630,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/iam", "storage", Act::Body(iam_action), Tgt::Product),
     row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
-    row("POST", "/v1/storage/api/keys/rotate", "storage", REVEAL, Tgt::Product),
+    // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
+    // answer (`capable`), as a new Redis password.
+    row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -1670,7 +1694,9 @@ static ROWS: &[Row] = &[
     // A browser key's usage: counts and reasons, top users and origins (never a body or address).
     row("GET", "/v1/search/clusters/{id}/browser-keys/{key}/usage", "search", R, one(PG, "cluster")),
     // A derivable browser key's new signing secret: a credential, in the answer.
-    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", REVEAL, one(PG, "cluster")),
+    // A new signing secret: keys derived under the old one stop working at once. Admin, with reveal
+    // for the answer (`capable`).
+    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]),
     // A branch's own browser keys after its parent's (roll previews): it revokes the ones it made
     // before (admin, as a revoke is), and the keys and secrets are in the answer (search asks
     // reveal too, the row's `capable`).
@@ -2012,7 +2038,8 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/identities/{id}/jwks", "secrets", ADMIN, one(&["project"], "project")),
     // A machine identity's bootstrap token: the identity's admin, and the answer is a credential.
     row("POST", "/v1/secrets/projects/{project}/identities/{id}/bootstrap", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
-    // Renewing a lease extends a credential whoever could read it holds.
+    // Renewing a lease extends a credential whoever could read it holds. Its environment is the
+    // lease's, which only roll secrets knows: decided about the project, and asked again there.
     row("POST", "/v1/secrets/projects/{project}/leases/{id}/renew", "secrets", REVEAL, one(&["project"], "project")),
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
@@ -2024,7 +2051,8 @@ static ROWS: &[Row] = &[
     // locks readers out until an admin lifts it: both the project admin's, as reach is.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")),
+    // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
+    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as
     // the asker, so asking is a write there; the list shows names only; cancelling is the asker's
     // (or the folder admin's: the product checks).
@@ -2596,10 +2624,17 @@ mod tests {
         assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         assert_eq!(f.row.capable, &[Action::Reveal][..], "a rotated app role's answer asks reveal too");
         // So is a new Redis or NoSQL password, and the product asks reveal too for its answer.
-        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password"] {
+        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password", "/v1/storage/api/keys/rotate", "/v1/tasks/keys/rotate", "/v1/search/clusters/{id}/browser-keys/{key}/rotate"] {
             let f = find("POST", p, "x").unwrap();
             assert_eq!((f.row.action("POST", &[], None), f.row.capable), (Action::Admin, &[Action::Reveal][..]), "{p}");
         }
+        // A queue vhost's credentials re-password a named user: admin. Without one it's reveal, and
+        // roll queues asks admin itself when the vhost's own user exists (`capable`).
+        let f = find("POST", "/v1/queues/vhosts/{vhost}/credentials", "x").unwrap();
+        let none = axum::http::HeaderMap::new();
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({})), &none), Action::Reveal);
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({ "user": "fake-user" })), &none), Action::Admin);
+        assert_eq!(f.row.capable, &[Action::Admin, Action::Reveal][..]);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();

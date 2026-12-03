@@ -333,7 +333,8 @@ yet, as `{kind, message}`. Every landing rule adds blockers there. Today they ar
 - `secret_leak`: it adds the value of a secret roll secrets holds for the repo's project.
 - `secret_unstored`: with `[secrets] unstored_credentials = "block"`, it adds a credential roll
   secrets doesn't hold (an AWS, GitHub, Stripe… key; not a placeholder, not in
-  `.roll/secrets-allow`). Without it, the same finding is a notice on the change. Both are
+  `.roll/secrets-allow`). Without it, the same finding is a notice on the change, and so is one
+  its provider said is revoked or invalid (docs/secrets.md, "Is it live?"). Both are
   docs/secrets.md's, and an admin `bypass` lands over them (audited).
 
 Settings always come from `roll.toml` on the default branch's head, never from the change being

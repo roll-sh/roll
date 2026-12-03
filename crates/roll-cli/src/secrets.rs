@@ -2128,15 +2128,22 @@ pub enum KeyCmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Wrap the deployment key with a Google Cloud KMS key, bound to `roll=secrets`, and print
-    /// the value of `ROLL_SECRET_KEY_GCP_KMS` (no gcloud needed). Google's credentials as rolld
-    /// takes them: `GOOGLE_APPLICATION_CREDENTIALS` (a service account's key file), else the
-    /// metadata server on GCE/GKE. The key is read from `--file`, else stdin (asked for without
-    /// echo on a terminal).
+    /// Wrap the deployment key with a Google Cloud KMS key (`--gcp`) or an Azure Key Vault or
+    /// Managed HSM key (`--azure`), bound to `roll=secrets`, and print the value of
+    /// `ROLL_SECRET_KEY_GCP_KMS` or `ROLL_SECRET_KEY_AZURE_KV` (no gcloud or az needed). The cloud's
+    /// credentials as rolld takes them: `GOOGLE_APPLICATION_CREDENTIALS` or the metadata server;
+    /// `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (or
+    /// `AZURE_CLIENT_CERTIFICATE_PATH`), or the managed identity. The key is read from `--file`,
+    /// else stdin (asked for without echo on a terminal).
+    #[command(group(clap::ArgGroup::new("kms").required(true).args(["gcp", "azure"])))]
     Wrap {
         /// The key: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>.
         #[arg(long, value_name = "KEY_NAME")]
-        gcp: String,
+        gcp: Option<String>,
+        /// The key: https://<vault>.vault.azure.net/keys/<name>, or a Managed HSM's
+        /// https://<hsm>.managedhsm.azure.net/keys/<name>.
+        #[arg(long, value_name = "KEY_ID")]
+        azure: Option<String>,
         /// A file holding the deployment key (`<home>/secrets.key`).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
@@ -5930,14 +5937,31 @@ async fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
     use std::io::IsTerminal as _;
     let terminal = std::io::stdin().is_terminal();
     match cmd {
-        KeyCmd::Wrap { gcp, file } => {
-            use roll_secrets_wrap::Wrapper as _;
-            roll_secrets_wrap::gcp::check_key_name(gcp.trim()).map_err(anyhow::Error::msg)?;
+        KeyCmd::Wrap { gcp, azure, file } => {
+            use roll_secrets_wrap::{Kind, azure as az, gcp as g};
+            let (kind, target) = match (gcp, azure) {
+                (Some(t), _) => (Kind::GcpKms, t.trim().to_string()),
+                (None, Some(t)) => (Kind::AzureKeyVault, t.trim().to_string()),
+                (None, None) => bail!("--gcp <key name> or --azure <key id>"),
+            };
+            let section = match kind {
+                Kind::AzureKeyVault => {
+                    az::check_key_id(&target).map_err(anyhow::Error::msg)?;
+                    "The deployment key from Azure Key Vault"
+                }
+                _ => {
+                    g::check_key_name(&target).map_err(anyhow::Error::msg)?;
+                    "The deployment key from Google Cloud KMS"
+                }
+            };
             let key = read_key(file.as_deref(), terminal)?;
-            let wrapper = roll_secrets_wrap::gcp::GcpKms::from_env().map_err(anyhow::Error::msg)?;
-            let setting = wrapper.wrap(gcp.trim(), &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
+            let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match kind {
+                Kind::AzureKeyVault => Box::new(az::AzureKeyVault::from_env().map_err(anyhow::Error::msg)?),
+                _ => Box::new(g::GcpKms::from_env().map_err(anyhow::Error::msg)?),
+            };
+            let setting = wrapper.wrap(&target, &key, roll_secrets_wrap::DEPLOYMENT_KEY).await.map_err(anyhow::Error::msg)?;
             println!("{setting}");
-            eprintln!("Set it as ROLL_SECRET_KEY_GCP_KMS (ROLL_SECRET_KEY_GCP_KMS_PREVIOUS for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"The deployment key from Google Cloud KMS\").");
+            eprintln!("Set it as {} ({} for the previous key of a rotation), in place of ROLL_SECRET_KEY (docs/secrets.md, \"{section}\").", kind.setting(), kind.previous_setting());
         }
         KeyCmd::Split { shares, threshold, file, out_dir } => {
             let key = read_key(file.as_deref(), terminal)?;

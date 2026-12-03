@@ -5194,6 +5194,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "roll-auth",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7797,6 +7798,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "urlencoding",
  "zeroize",
 ]
 
