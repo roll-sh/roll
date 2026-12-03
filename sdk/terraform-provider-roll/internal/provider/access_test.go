@@ -55,6 +55,15 @@ resource "roll_token" "agent" {
   expires_at = "2030-01-01T00:00:00Z"
   depends_on = [data.roll_access_check.delete]
 }
+data "roll_access_simulation" "guardrail" {
+  policy = jsonencode({ never = [{ product = "postgres", actions = ["read"], environments = ["production"] }] })
+  lifecycle {
+    postcondition {
+      condition     = self.lost == 0
+      error_message = "the guardrail would refuse requests that went through"
+    }
+  }
+}
 resource "roll_access_policy" "tokens" {
   max_days       = %d
   require_expiry = true
@@ -93,6 +102,8 @@ resource "roll_mcp_upstream" "docs" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data.roll_access_check.delete", "decision", "ask"),
 					resource.TestCheckResourceAttr("data.roll_access_check.delete", "action", "delete"),
+					resource.TestCheckResourceAttr("data.roll_access_simulation.guardrail", "replayed", "3"),
+					resource.TestCheckResourceAttr("data.roll_access_simulation.guardrail", "rows", "[]"),
 					resource.TestCheckResourceAttr("roll_token.agent", "id", "tok_1"),
 					resource.TestCheckResourceAttr("roll_token.agent", "token", "rlt_made_tok_1"),
 					resource.TestCheckResourceAttr("roll_access_policy.tokens", "approve_people.#", "2"),

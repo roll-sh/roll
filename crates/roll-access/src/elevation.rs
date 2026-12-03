@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// A person's session as the evaluator decides it: the grant (standing rules and live
 /// elevations'), the standing rules alone, and each elevation's rules with its approval and end.
+#[derive(Clone)]
 pub struct Session {
     pub grant: roll_auth::Grant,
     pub standing: Arc<Scope>,

@@ -133,6 +133,8 @@ impl Apps {
     pub(crate) async fn refuse_paused(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         if self.db(move |s| Ok(s.environment(&sid, &e).map(|r| r.paused).unwrap_or(false))).await? {
+            // Paused by a rollback with its data: that's what to wait for, not a resume.
+            self.refuse_data_rollback(service, env, "deploying").await?;
             return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to deploy".into()));
         }
         Ok(())
@@ -145,6 +147,10 @@ impl Apps {
         let Ok(envs) = self.db(|s| s.all_environments()).await else { return };
         for e in envs.into_iter().filter(|e| e.pause_schedule.is_some() && services.iter().any(|s| s.id == e.service && self.owns(&s.id))) {
             let on = e.pause_schedule.as_ref().is_some_and(|p| p.on(now));
+            // A rollback with its data holds it as it is (it puts back what it paused itself).
+            if !on && self.refuse_data_rollback(&e.service, &e.name, "resuming").await.is_err() {
+                continue;
+            }
             let key = format!("sched-paused:{}/{}", e.service, e.name);
             let (k, k2) = (key.clone(), key.clone());
             let ours = self.db(move |s| s.get_state(&k)).await.ok().flatten();

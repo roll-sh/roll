@@ -1056,6 +1056,49 @@ export interface NewDeploy {
   no_traffic?: boolean;
 }
 
+/** Where a linked database was before a deployment's pre-deploy ran: what a rollback with its data rewinds it to. */
+export type RestorePoint = {
+  kind: "postgres" | "redis";
+  ref: string;
+  /** What's rewound: a Postgres branch (the main one, or the environment's own), a Redis branch's database. */
+  branch?: string;
+  /** Unix seconds. */
+  at: number;
+  lsn?: string;
+  timeline?: number;
+  /** It wasn't read when the deploy ran: it can't be rewound to that deployment. */
+  error?: string;
+};
+
+export type DataRollbackPlan = {
+  to: string;
+  from: string | null;
+  /** The deployment whose restore points it goes back to. */
+  points_of: string;
+  databases: (RestorePoint & { unrewindable?: string; allowed: boolean })[];
+  /** Every database can be rewound, and the caller may rewind each. */
+  ready: boolean;
+};
+
+export type DataRollbackState = "maintenance" | "rewinding" | "deploying" | "done" | "failed";
+
+export type DataRollback = {
+  id: string;
+  service: string;
+  environment: string;
+  to: string;
+  from: string | null;
+  points_of: string;
+  state: DataRollbackState;
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string; backup?: string; error?: string })[];
+  deployment: string | null;
+  keep_variables: boolean;
+  actor: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+};
+
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
@@ -1119,6 +1162,8 @@ export interface Deployment {
   image: string | null;
   plan: Plan | null;
   rollback_of: string | null;
+  /** Where each linked roll Postgres and Redis was before its pre-deploy ran (a single deployment's GET). */
+  restore_points?: RestorePoint[];
   error: string | null;
   created_at: number;
   started_at: number | null;
@@ -2220,6 +2265,12 @@ export const appsApi = {
   output: (id: string, e: string, d: string, path?: string) => call<{ files?: { path: string; bytes: number }[]; truncated?: boolean; path?: string; bytes?: number; text?: string }>("GET", `${dep(id, e, d)}/output${qs({ path })}`),
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
+  /** What a rollback to `d` with its data would rewind (`dry_run`): each database, the time it goes back to, whether the caller may. */
+  rollbackPlan: (id: string, e: string, d: string) => call<DataRollbackPlan>("POST", `${dep(id, e, d)}/rollback`, { data: true, dry_run: true }),
+  /** A rollback to `d` with its data: maintenance, each database rewound as the caller, the image, out of maintenance (it goes on in the background). */
+  rollbackWithData: (id: string, e: string, d: string, keepVariables = false) => call<DataRollback>("POST", `${dep(id, e, d)}/rollback`, { data: true, ...(keepVariables ? { keep_variables: true } : {}) }),
+  /** The environment's newest rollback with its data, as it goes. */
+  dataRollback: (id: string, e: string) => call<DataRollback>("GET", `${env(id, e)}/data-rollback`),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
   /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
   rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
