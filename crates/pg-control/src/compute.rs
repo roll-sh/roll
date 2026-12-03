@@ -141,6 +141,14 @@ fn mask(len: u8) -> u32 {
     if len == 0 { 0 } else { u32::MAX << (32 - len) }
 }
 
+/// The addresses of `subnet` (its first address and length) none of `taken` holds, from the top
+/// down: not its broadcast address, its network address or its gateway (the first after it).
+fn top_free(subnet: (u32, u8), taken: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let (start, len) = (subnet.0 & mask(subnet.1), subnet.1);
+    let last = start | !mask(len);
+    (start.saturating_add(2)..last).rev().filter(move |a| !taken.contains(a))
+}
+
 /// `a.b.c.d/len` as its first address and length; anything else (IPv6) is `None`.
 fn cidr(s: &str) -> Option<(u32, u8)> {
     let (ip, len) = s.split_once('/')?;
@@ -448,18 +456,47 @@ impl DockerDriver {
             }
             let (project, egress, to) = (format!("roll.project={project_id}"), format!("roll.egress={id}"), format!("ROLL_TO={target}"));
             let labelled = format!("roll.egress.to={target}");
-            let inner = format!("name={network},alias={name}");
-            let args = [
-                "run", "-d", "--name", &name, "--user", &self.user, "--label", &egress, "--label", &labelled, "--label", &project, "--label", &self.home_label,
-                "--network", EGRESS_NETWORK, "--network", &inner, "--restart", "unless-stopped",
-                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "32", "--memory", "64m",
-                "-e", &to, "--entrypoint", "sh", FRONT_IMAGE, "-c", EGRESS_SCRIPT,
-            ];
-            docker(&args).await.context("starting the relay out")?;
+            // A fixed address, which Docker keeps across restarts: the subscription dials it.
+            // Another container can take it between the look and the run: the next one down.
+            let mut started = Err(anyhow::anyhow!("no address left for a relay on {network}"));
+            for ip in self.relay_addresses(&network, project_id).await? {
+                let inner = format!("name={network},alias={name},ip={ip}");
+                let args = [
+                    "run", "-d", "--name", &name, "--user", &self.user, "--label", &egress, "--label", &labelled, "--label", &project, "--label", &self.home_label,
+                    "--network", EGRESS_NETWORK, "--network", &inner, "--restart", "unless-stopped",
+                    "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "32", "--memory", "64m",
+                    "-e", &to, "--entrypoint", "sh", FRONT_IMAGE, "-c", EGRESS_SCRIPT,
+                ];
+                started = docker(&args).await;
+                match &started {
+                    // The container was made but couldn't start: ours, by label, gone first.
+                    Err(e) if e.to_string().to_lowercase().contains("address already in use") => self.close_egress(id).await?,
+                    _ => break,
+                }
+            }
+            started.context("starting the relay out")?;
         }
         let [relay] = self.egress_ids(id).await?.try_into().map_err(|_| anyhow::anyhow!("the relay out {name} isn't there, or is there twice"))?;
         let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &relay]).await?;
         ip.parse().with_context(|| format!("the relay out has no address on {network}"))
+    }
+
+    /// Addresses a relay may take on its project's `network`, best first: from the top of the
+    /// subnet down (Docker hands computes and fronts theirs from the bottom), none a running
+    /// container holds or one of the project's relays has fixed, stopped or not. A few.
+    async fn relay_addresses(&self, network: &str, project_id: &str) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+        let subnet = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network]).await?;
+        let subnet = subnet.split_whitespace().find_map(cidr).with_context(|| format!("network {network} has no IPv4 subnet"))?;
+        let mut taken: Vec<u32> = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.IPv4Address}} {{end}}", network]).await?.split_whitespace().filter_map(cidr).map(|(a, _)| a).collect();
+        let (home, project) = (format!("label={}", self.home_label), format!("label=roll.project={project_id}"));
+        let relays = docker(&["ps", "-aq", "--filter", &home, "--filter", &project, "--filter", "label=roll.egress"]).await?;
+        let relays: Vec<&str> = relays.split_whitespace().collect();
+        if !relays.is_empty() {
+            let fixed = format!("{{{{with index .NetworkSettings.Networks \"{network}\"}}}}{{{{with .IPAMConfig}}}}{{{{.IPv4Address}}}}{{{{end}}}}{{{{end}}}}");
+            let out = docker(&[&["inspect", "-f", fixed.as_str()][..], &relays[..]].concat()).await?;
+            taken.extend(out.split_whitespace().filter_map(|a| a.parse::<std::net::Ipv4Addr>().ok()).map(u32::from));
+        }
+        Ok(top_free(subnet, &taken).take(3).map(std::net::Ipv4Addr::from).collect())
     }
 
     /// The containers of the relay `id`: this home's, labelled `roll.egress=<id>`, never by name.

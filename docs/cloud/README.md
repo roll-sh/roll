@@ -398,7 +398,8 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   --follow`; `Control::open_egress`, `close_egress`): the fronts' pinned `socat`, as the home's
   owner, read-only, every capability dropped, 32 processes and 64 MiB at most, labelled
   `roll.home`, `roll.project` and `roll.egress=<id>`. It's on the project's network under its own
-  name, and on `roll-pgout`, the one network with a route out (inter-container traffic off, like
+  name, at a fixed address from the top of the project's /26 (Docker keeps it across restarts, so
+  the subscription's connection, which names it, still reaches it), and on `roll-pgout`, the one network with a route out (inter-container traffic off, like
   `roll-edge`, which it isn't: the fronts publish there). It listens on 5432 and forwards to one IP
   literal and port, the address the caller's SSRF guard checked, checked again with `roll_net`
   (a private one only where the operator allows them, this host's loopback never), so nothing in

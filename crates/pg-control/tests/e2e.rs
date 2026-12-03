@@ -1499,6 +1499,17 @@ async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
     assert_eq!(out.host, relay);
     // Again: the same relay, kept.
     assert_eq!(h.control.open_egress(&a.project.id, &id, to, true).await.unwrap().addr, out.addr);
+    // Its address is fixed, the top of A's network's subnet (computes and fronts take theirs from
+    // the bottom), so a restart keeps it: the subscription dials that address.
+    let net = project_network(&a.project.id);
+    let subnet = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await;
+    let (base, len) = subnet.split_once('/').unwrap();
+    let top = std::net::Ipv4Addr::from((u32::from(base.parse::<std::net::Ipv4Addr>().unwrap()) | (u32::MAX >> len.parse::<u32>().unwrap())) - 1);
+    assert_eq!(out.addr, std::net::IpAddr::V4(top), "{subnet}");
+    let fixed = format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAMConfig.IPv4Address}}}}");
+    assert_eq!(docker_out(&["inspect", "-f", &fixed, &relay]).await, top.to_string());
+    assert!(docker_ok(&["restart", "-t", "0", &relay]).await);
+    assert_eq!(docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAddress}}}}"), &relay]).await, top.to_string(), "kept across a restart");
 
     // A's compute reaches the far side through it, by name and by address.
     assert_eq!(isready_from(&a_name, &relay, "5432").await, 0, "the far side through the relay, from A");

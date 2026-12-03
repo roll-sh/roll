@@ -3793,7 +3793,8 @@ copy as above, then the target keeps taking the source's changes until a cutover
   subscription alone, which forwards to the address the copy checked (`hostaddr`, the same SSRF
   guard) and nowhere else, and goes when the subscription does. While the subscription's worker
   isn't running, the minute's pass opens its relay again (made anew if it's gone) and, if it came
-  back at another address (Docker gives a restarted container another one), points the
+  back at another address (a relay keeps its address across restarts, but one made anew may not),
+  points the
   subscription at it (`ALTER SUBSCRIPTION … CONNECTION`, as quietly as it was made), saying so in
   the environment's log. A source named by a host name
   over TLS is checked and named as that host, `verify-ca` and `verify-full` against the server's

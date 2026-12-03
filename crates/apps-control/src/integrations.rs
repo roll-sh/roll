@@ -785,7 +785,7 @@ pub trait Resources: Send + Sync {
         anyhow::bail!("{} follows no source", kind.as_str())
     }
     /// The relay the subscription `name` dials `source` through opened again, and the
-    /// subscription pointed at it again if its address moved (a restarted container's): the
+    /// subscription pointed at it again if its address moved (a relay made anew): the
     /// minute's pass asks while its worker isn't running. Whether its connection changed.
     async fn copy_redial(&self, _kind: LinkKind, _ref: &str, _name: &str, _source: &FollowSource) -> anyhow::Result<bool> {
         Ok(false)

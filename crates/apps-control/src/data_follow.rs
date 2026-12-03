@@ -899,7 +899,7 @@ impl Apps {
     async fn note_lag(self: &Arc<Self>, f: &CopyFollow, now: i64, log: &crate::logs::LogSink) {
         let Ok(lag) = self.deps.resources.copy_subscription(LinkKind::Postgres, &f.target_ref, &f.name).await else { return };
         let running = lag.as_ref().is_some_and(|l| l.worker && l.enabled);
-        // Its relay out may have come back at another address (a Docker restart): dialed again.
+        // Its relay out may have been made anew at another address: dialed again.
         if lag.is_some() && !running {
             let i = f.id.clone();
             let kept: Option<Kept> = self.db(move |s| s.copy_follow_source(&i)).await.ok().and_then(|k| serde_json::from_str(&k).ok());

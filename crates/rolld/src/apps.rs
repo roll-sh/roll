@@ -938,8 +938,8 @@ impl Resources for RollResources {
     }
 
     /// The relay out the subscription `name` dials through, opened again (made if it's gone), and
-    /// the subscription pointed at it again where its address moved (Docker gives a restarted
-    /// container another one): `ALTER SUBSCRIPTION … CONNECTION`, after the same QUIET batch as
+    /// the subscription pointed at it again where its address moved (a relay made anew, its
+    /// old address taken, or one from before relays' addresses were fixed): `ALTER SUBSCRIPTION … CONNECTION`, after the same QUIET batch as
     /// at create time. Whether the connection changed.
     async fn copy_redial(&self, kind: LinkKind, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<bool> {
         if kind != LinkKind::Postgres || self.postgres.is_none() {
