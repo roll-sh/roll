@@ -1986,6 +1986,13 @@ thirty-fourth review found them in the clear.
     rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
     its services' access again.
 
+    In the dashboard it's one switch beside the secret (the preview rules' "CI's own token":
+    "GitHub Actions in this project's repos", the rule below), with "Other issuer" rows for an
+    issuer URL, an audience (`roll-previews` by default), a subject and claims as `name = pattern`
+    pairs; roll's word on a rule is said beside them, and the workflow's lines below are there to
+    copy (`previews-api.test.ts`, "builds bypass_issuers from the GitHub switch…"). The API's
+    `PUT …/settings` and Terraform's `roll_preview_settings` take the same rules.
+
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
     ```
@@ -2000,18 +2007,26 @@ thirty-fourth review found them in the clear.
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v4
-          - run: |
-              ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
-              echo "::add-mask::$ROLL_PREVIEW_OIDC"
-              ROLL_PREVIEW_OIDC=$ROLL_PREVIEW_OIDC npx playwright test
+          - run: npx playwright test
             env:
               BASE_URL: ${{ github.event.deployment_status.environment_url }}
-              # in a fixture: page.route(new URL(baseURL).origin + '/**', r => r.continue({
-              #   headers: { ...r.request().headers(), 'x-roll-preview-oidc': process.env.ROLL_PREVIEW_OIDC } }))
+              # in a fixture, with @roll/previews: bypass(page, baseURL, { oidc: true })
     ```
 
-    GitHub's tokens are short-lived: a suite that runs longer than one lasts asks for another.
+    `@roll/previews`' `bypass(page, baseURL, { oidc: true })` (and `snapshot`'s and
+    `bypassHeaders`' same option) asks GitHub for the job's token
+    (`ACTIONS_ID_TOKEN_REQUEST_URL` with `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `audience=roll-previews`
+    or `audience:`), keeps it, and asks again a minute before its `exp` (read without verifying,
+    only to know when), so a suite that runs longer than a token lasts keeps getting in; outside
+    GitHub Actions it sends `ROLL_PREVIEW_OIDC` (GitLab's `id_tokens:`) as it is. The token is
+    never logged, nor put in an error (`packages/previews/test/index.test.ts`). Without the
+    package, a step asks for it itself:
+
+    ```sh
+    ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+      "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
+    echo "::add-mask::$ROLL_PREVIEW_OIDC"   # then send it as the x-roll-preview-oidc header
+    ```
     **This retires the shared secret without removing it**: the secret keeps working beside the
     rule (a request with either gets in), so a project moves CI to its token, then deletes the
     secret (`DELETE …/bypass`, `roll preview bypass <project> --off`, or Terraform's
@@ -3890,7 +3905,8 @@ type Settings = {
 
     `@roll/previews` (`packages/previews`, no dependencies) does both for a team's tests:
     `bypass(page, baseURL)` sets the project's secret on the preview's own origin only (a header
-    set for the whole browser a page could send anywhere), `snapshot(page, name)` sends the
+    set for the whole browser a page could send anywhere), or with `{ oidc: true }` CI's own
+    token ("By CI's own OIDC token instead", above), `snapshot(page, name)` sends the
     page's picture (whole, animations stopped) with the head the test ran against
     (`ROLL_PREVIEW_HEAD`, else a pull request event's head commit, since on `pull_request`
     workflows `GITHUB_SHA` is GitHub's merge commit and every picture would be refused, else
@@ -4576,6 +4592,11 @@ reads do, the hand-off and URL grants taken on a top-level navigation only, `__H
 page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
 with no change waking its preview at the next pass (#1600).
+
+Landed from the twenty-first review: CI's OIDC way in set up without hand work (its gap 5): the
+preview rules' switch for GitHub Actions in the project's repos with other issuers' rows and the
+workflow to copy, and `@roll/previews`' `bypass(page, baseURL, { oidc: true })` asking for the
+job's token and asking again before it expires.
 
 1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
    shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
