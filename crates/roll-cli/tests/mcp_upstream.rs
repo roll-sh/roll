@@ -1,7 +1,7 @@
 //! `roll mcp upstream …`, the real binary against the MCP gateway's routes behind rolld's gate in
 //! process (docs/mcp.md, "From the CLI"), with a fake upstream MCP server on loopback: an operator
 //! registers an upstream (its credential from stdin, never the command line), reads what it lists,
-//! pins it with the hashes that were read, limits its calls, and removes it.
+//! pins it with the hashes that were read, limits its calls, masks its answers, and removes it.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -190,6 +190,11 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
     assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
+    // What's masked in its answers: set, shown, and off (a kind roll doesn't know is refused).
+    assert!(out(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--kinds", "iban,card"], None)).contains("tracker: masks card, iban in its answers"));
+    assert!(out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None)).contains("mask: card, iban in its answers"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--kinds", "passport"], None)).contains("kinds of sensitive data"));
+    assert!(out(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--off"], None)).contains("tracker: masks nothing"));
 
     // Its hook is set from the terminal: its secret is printed that once, `show` names where it
     // is (never the secret), and --off takes it off. Anything but https is refused (plain http
