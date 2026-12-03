@@ -874,9 +874,17 @@ impl Access {
         let action = row.action(method, &params, body);
         let headers = axum::http::HeaderMap::new();
         let target = |person: bool| evaluate::target(self, row, path, &params, None, &headers, row.env_in_body(body), person);
+        // The policy's `never` binds everyone the gate would hold, admins too unless they're
+        // exempt: a guardrail the gate meets on a later call would leave the caller's work half done.
+        // An in-process call isn't an agent's (no MCP context), as the gate decides it.
+        let policy = self.policy_now();
+        let guarded = |admin: bool, person: bool| crate::guardrails::Guard::new(&policy, false, policy.exempt_admins && admin).refuses(&target(person), action).is_some();
         let person_may = |user: &str| -> bool {
             let Some(people) = self.people.get() else { return false };
             let Ok(Some(p)) = people.person_now(user) else { return false };
+            if guarded(p.admin, true) {
+                return false;
+            }
             if p.admin {
                 return true;
             }
@@ -889,6 +897,10 @@ impl Access {
             return person_may(acting);
         }
         let Ok(g) = self.store.get(acting) else { return false };
+        let admin = g.user.as_deref().is_some_and(|u| self.people.get().is_some_and(|people| matches!(people.person_now(u), Ok(Some(p)) if p.admin)));
+        if guarded(admin, g.user.is_some()) {
+            return false;
+        }
         let now = code_sql::now_ms();
         if self.standing(&g, now) != Standing::Honoured || g.rules.at(now).outcome(&target(g.user.is_some()), action) != roll_auth::scope::Outcome::Allow {
             return false;
