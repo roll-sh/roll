@@ -596,7 +596,7 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         let server = stdio::Server::parse(s)?;
         let secret = g.stdio_checks(fields, auth, project.as_deref(), &server, &ext)?;
         let (a, who, limits) = (g.access.clone(), by(&ext), limits);
-        let pending = format!("{}pending/{}", upstreams::STDIO_SCHEME, stdio::ENV);
+        let pending = stdio::pending();
         let up = blocking(move || a.create_upstream(&name, &pending, None, None, limits, upstreams::Registration { project: project.as_deref(), by: &who })).await?;
         let up = g.stdio_create(up, server, secret).await?;
         tracing::info!(upstream = %up.id, name = %up.name, url = %up.url, project = up.project.as_deref().unwrap_or("-"), "a stdio MCP server was registered on roll apps");

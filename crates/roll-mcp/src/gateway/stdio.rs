@@ -31,14 +31,16 @@ use roll_access::upstreams::{STDIO_SCHEME, Upstream};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// roll apps, in process (rolld: its API router as the operator, and its waking proxy).
 pub trait Apps: Send + Sync + 'static {
-    /// One of apps' routes (`/v1/apps/…`), as the operator: the gate already decided who may
-    /// register the upstream, in its project.
-    fn route(&self, req: Request) -> BoxFuture<Response>;
+    /// One of apps' routes (`/v1/apps/…`) for stdio upstream `upstream`, as the operator once
+    /// [`narrow`] lets it through: the gate already decided who may register the upstream, in its
+    /// project.
+    fn route(&self, upstream: String, req: Request) -> BoxFuture<Response>;
     /// A request to a service's environment through apps' waking proxy (`public::serve`), which
     /// wakes it and reaches a closed instance through apps' ingress.
     fn serve(&self, service: String, env: String, req: Request) -> BoxFuture<Response>;
@@ -56,8 +58,15 @@ fn new_bridge_token() -> Secret {
     Secret::new(b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
-/// The environment a stdio server runs in.
-pub const ENV: &str = "production";
+/// The environment a stdio server runs in: its own, never production, so it shares no closed
+/// network with its project's own services (a closed environment's services share one, for their
+/// links); only `mcp-` services run in it.
+pub const ENV: &str = "mcp";
+
+/// A new stdio upstream's `url` until its service is made: names no service ([`service_of`]).
+pub(super) fn pending() -> String {
+    format!("{STDIO_SCHEME}/{ENV}")
+}
 /// The hosts it may reach, at most (apps' `egress.hosts`).
 const HOSTS_MAX: usize = 20;
 /// Variables a credential can't be named: the bridge's, the egress proxy's and roll's own.
@@ -153,8 +162,42 @@ pub(super) fn service_of(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix(STDIO_SCHEME)?.split_once('/').filter(|(s, e)| !s.is_empty() && !e.is_empty())
 }
 
-/// Whether the caller may also run code in `project`'s production, as a stdio server is. apps'
-/// routes are called as the operator, so a token (a scoped grant, a person's token within their
+/// What [`Apps::route`] lets through for stdio upstream `upstream` before it runs as the
+/// operator, so a mistake of the gateway's is never an operator's call elsewhere in `/v1/apps`:
+/// making its own service (`POST /v1/apps/services` in the upstream's project, named
+/// `mcp-<upstream>`, while it has none), and any route of the one service the registry keeps for
+/// it (`/v1/apps/services/<its id>/…`). Everything else is a 403.
+pub async fn narrow(access: Arc<roll_access::Access>, upstream: String, req: Request) -> Result<Request, Box<Response>> {
+    use axum::response::IntoResponse;
+    let refuse = |why: &str| Box::new((StatusCode::FORBIDDEN, axum::Json(json!({ "error": format!("the MCP gateway's call to roll apps: {why}") }))).into_response());
+    let up = tokio::task::spawn_blocking(move || access.upstream(&upstream)).await.ok().and_then(Result::ok).flatten();
+    let Some(up) = up.filter(|u| u.url.starts_with(STDIO_SCHEME)) else { return Err(refuse("not a stdio upstream's")) };
+    let path = req.uri().path().to_string();
+    if path.contains("..") || path.contains("//") {
+        return Err(refuse("not a path the gateway uses"));
+    }
+    if req.method() == axum::http::Method::POST && path == "/v1/apps/services" {
+        if service_of(&up.url).is_some() {
+            return Err(refuse("its service is made already"));
+        }
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = http_body_util::BodyExt::collect(http_body_util::Limited::new(body, 1 << 20)).await.map(|b| b.to_bytes()) else { return Err(refuse("a body over 1 MiB")) };
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let name = format!("mcp-{}", up.name);
+        if up.project.is_none() || v["project"].as_str() != up.project.as_deref() || v["name"].as_str() != Some(name.as_str()) {
+            return Err(refuse(&format!("only its own service, {name} in its project")));
+        }
+        return Ok(Request::from_parts(parts, Body::from(bytes)));
+    }
+    match (path.strip_prefix("/v1/apps/services/").and_then(|r| r.split('/').next()), service_of(&up.url)) {
+        (Some(id), Some((service, _))) if id == service => Ok(req),
+        _ => Err(refuse("only its own service's routes")),
+    }
+}
+
+/// Whether the caller may also run code in `project`, as a stdio server is: the bar is `deploy` on
+/// apps' production there (the strictest), though it runs in [`ENV`]. apps' routes are called as
+/// the operator, so a token (a scoped grant, a person's token within their
 /// session) registers or changes one only when it also allows `deploy` on apps there: managing
 /// upstreams is never a way into a project's production. A person in their own session is the
 /// project's admin, as the gate decided (apps isn't a member product: a role holds no apps rule);
@@ -162,7 +205,7 @@ pub(super) fn service_of(url: &str) -> Option<(&str, &str)> {
 pub(super) fn may_deploy(ext: &axum::http::Extensions, project: &str) -> Result<(), Error> {
     use roll_auth::scope::{Action, Outcome, Resource};
     let Some(token) = roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) else { return Ok(()) };
-    let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some(ENV.into()), protected: Some(true), ..Default::default() };
+    let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some("production".into()), protected: Some(true), ..Default::default() };
     if [Some(token), roll_auth::SessionGrant::on(ext)].into_iter().flatten().all(|g| g.allows(&there, Action::Deploy) == Outcome::Allow) {
         return Ok(());
     }
@@ -174,14 +217,15 @@ impl Gateway {
         self.settings.stdio.as_deref().ok_or_else(|| Error::BadRequest("stdio servers run on roll apps, which isn't on this server".into()))
     }
 
-    /// One of apps' routes, its JSON answer, and apps' own error as the gateway's.
-    async fn apps_call(&self, method: &str, path: &str, content_type: &str, body: Vec<u8>, message: Option<&str>) -> Result<Value, Error> {
+    /// One of apps' routes for stdio upstream `upstream` ([`narrow`] decides what it may be), its
+    /// JSON answer, and apps' own error as the gateway's.
+    async fn apps_call(&self, upstream: &str, method: &str, path: &str, content_type: &str, body: Vec<u8>, message: Option<&str>) -> Result<Value, Error> {
         let mut req = Request::builder().method(method).uri(path).header("content-type", content_type);
         if let Some(m) = message {
             req = req.header("x-roll-message", m);
         }
         let req = req.body(Body::from(body)).map_err(|e| Error::Internal(e.to_string()))?;
-        let resp = self.apps()?.route(req).await;
+        let resp = self.apps()?.route(upstream.to_string(), req).await;
         let status = resp.status();
         let bytes = http_body_util::BodyExt::collect(http_body_util::Limited::new(resp.into_body(), 1 << 20)).await.map(|b| b.to_bytes()).unwrap_or_default();
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -198,7 +242,6 @@ impl Gateway {
         })
     }
 
-    /// Its environment's egress (closed, the listed hosts), then a deploy of its tree.
     /// A new bridge bearer for upstream `id`, sealed to it: the bearer and its sealed form.
     fn bridge_token(&self, id: &str) -> Result<(Secret, String), Error> {
         let token = new_bridge_token();
@@ -207,70 +250,85 @@ impl Gateway {
         Ok((token, sealed))
     }
 
-    async fn stdio_deploy(&self, service: &str, server: &Server, upstream: &str) -> Result<(), Error> {
-        let egress = json!({ "egress": { "mode": "roll", "hosts": server.hosts } });
-        self.apps_call("PUT", &format!("/v1/apps/services/{service}/environments/{ENV}"), "application/json", egress.to_string().into_bytes(), None).await?;
-        let bundle = server.bundle().map_err(|e| Error::Internal(format!("its tree couldn't be packed: {e}")))?;
-        let message = format!("roll%20MCP%20gateway%3A%20{upstream}");
-        self.apps_call("POST", &format!("/v1/apps/services/{service}/environments/{ENV}/deploys"), "application/gzip", bundle, Some(&message)).await?;
+    /// Its environment's variables: the bridge's new bearer (and, when it's registered, its
+    /// credential under the name given), sealed, its instances' alone.
+    async fn stdio_variables(&self, upstream: &str, service: &str, bridge: Secret, credential: Option<(&str, Secret)>) -> Result<(), Error> {
+        let mut set = serde_json::Map::from_iter([(roll_mcp_bridge::TOKEN_VAR.to_string(), json!(bridge.0))]);
+        if let Some((env, value)) = credential {
+            set.insert(env.to_string(), json!(value.0));
+        }
+        let vars = json!({ "seal": set.keys().collect::<Vec<_>>(), "set": set });
+        self.apps_call(upstream, "PATCH", &format!("/v1/apps/services/{service}/environments/{ENV}/variables"), "application/json", vars.to_string().into_bytes(), None).await?;
         Ok(())
     }
 
-    /// A new stdio upstream (registered already, `up`): its service made, closed and deployed,
-    /// then kept on the upstream. Anything that fails removes what was made, the upstream too.
-    pub(super) async fn stdio_create(&self, up: Upstream, server: Server, credential: Option<Secret>) -> Result<Upstream, Error> {
-        let made = match self.bridge_token(&up.id) {
-            Ok((token, sealed)) => self.stdio_make(&up, &server, credential, token).await.map(|s| (s, sealed)),
-            Err(e) => Err(e),
-        };
-        let kept = match made {
-            Ok((service, sealed)) => {
-                let (a, id, url, view) = (self.access.clone(), up.id.clone(), format!("{STDIO_SCHEME}{service}/{ENV}"), server.view(&service));
-                match super::blocking(move || {
-                    a.set_upstream_bridge(&id, &sealed)?;
-                    a.set_upstream_stdio(&id, &url, &view)
-                })
-                .await
-                {
-                    Ok(up) => return Ok(up),
-                    Err(e) => {
-                        let _ = self.apps_call("DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await;
-                        Err(e)
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        };
-        let (a, id) = (self.access.clone(), up.id.clone());
-        let _ = super::blocking(move || a.delete_upstream(&id)).await;
-        kept
+    /// Its environment ([`ENV`], made by the first): closed, reaching the listed hosts alone.
+    async fn stdio_close(&self, upstream: &str, service: &str, server: &Server) -> Result<(), Error> {
+        let egress = json!({ "egress": { "mode": "roll", "hosts": server.hosts } });
+        self.apps_call(upstream, "PUT", &format!("/v1/apps/services/{service}/environments/{ENV}"), "application/json", egress.to_string().into_bytes(), None).await?;
+        Ok(())
     }
 
-    async fn stdio_make(&self, up: &Upstream, server: &Server, credential: Option<Secret>, bridge: Secret) -> Result<String, Error> {
+    /// A deploy of its tree.
+    async fn stdio_deploy(&self, upstream: &str, service: &str, server: &Server, name: &str) -> Result<(), Error> {
+        let bundle = server.bundle().map_err(|e| Error::Internal(format!("its tree couldn't be packed: {e}")))?;
+        let message = format!("roll%20MCP%20gateway%3A%20{name}");
+        self.apps_call(upstream, "POST", &format!("/v1/apps/services/{service}/environments/{ENV}/deploys"), "application/gzip", bundle, Some(&message)).await?;
+        Ok(())
+    }
+
+    /// A new stdio upstream (registered already, `up`, its `url` [`pending`]): its service made
+    /// and kept on the upstream at once (apps' routes for it pass [`narrow`] from then on), then
+    /// closed, given its variables and deployed. Anything that fails removes what was made, the
+    /// upstream too.
+    pub(super) async fn stdio_create(&self, up: Upstream, server: Server, credential: Option<Secret>) -> Result<Upstream, Error> {
+        let made = self.stdio_make(&up, &server, credential).await;
+        if made.is_err() {
+            let (a, id) = (self.access.clone(), up.id.clone());
+            let kept = super::blocking(move || a.upstream(&id)).await.ok().flatten();
+            if let Some((service, _)) = kept.as_ref().and_then(|k| service_of(&k.url)) {
+                let _ = self.apps_call(&up.id, "DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await;
+            }
+            let (a, id) = (self.access.clone(), up.id.clone());
+            let _ = super::blocking(move || a.delete_upstream(&id)).await;
+        }
+        made
+    }
+
+    async fn stdio_make(&self, up: &Upstream, server: &Server, credential: Option<Secret>) -> Result<Upstream, Error> {
         let project = up.project.clone().ok_or_else(|| Error::BadRequest("a stdio server runs on roll apps in its project: register it in one (project)".into()))?;
-        let mut new = json!({
+        let (bridge, sealed) = self.bridge_token(&up.id)?;
+        let new = json!({
             "project": project,
             "name": format!("mcp-{}", up.name),
             "source": { "kind": "upload" },
             "run": { "type": "web", "port": apps_build::mcp_stdio::PORT, "public": false, "min_instances": 0, "max_instances": 1 },
         });
-        // Its bridge's bearer, and its credential under the name given: sealed, its instances' alone.
-        let mut variables = serde_json::Map::from_iter([(roll_mcp_bridge::TOKEN_VAR.to_string(), json!(bridge.0))]);
-        if let (Some(env), Some(value)) = (&server.env, credential) {
-            variables.insert(env.clone(), json!(value.0));
-        }
-        new["sealed"] = json!(variables.keys().collect::<Vec<_>>());
-        new["variables"] = Value::Object(variables);
-        let svc = self.apps_call("POST", "/v1/apps/services", "application/json", new.to_string().into_bytes(), None).await?;
+        let svc = self.apps_call(&up.id, "POST", "/v1/apps/services", "application/json", new.to_string().into_bytes(), None).await?;
         let service = svc["id"].as_str().ok_or_else(|| Error::Internal("roll apps answered no service id".into()))?.to_string();
-        if let Err(e) = self.stdio_deploy(&service, server, &up.name).await {
-            let _ = self.apps_call("DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await;
-            return Err(e);
-        }
-        Ok(service)
+        let (a, id, url, view) = (self.access.clone(), up.id.clone(), format!("{STDIO_SCHEME}{service}/{ENV}"), server.view(&service));
+        let kept = super::blocking(move || {
+            a.set_upstream_bridge(&id, &sealed)?;
+            a.set_upstream_stdio(&id, &url, &view)
+        })
+        .await;
+        let kept = match kept {
+            Ok(k) => k,
+            Err(e) => {
+                // Not kept, so nothing may reach it through the gateway again: left for its project's people.
+                tracing::warn!(upstream = %up.id, service = %service, error = %e, "a stdio MCP server's roll apps service was made but couldn't be kept on its upstream: remove it by hand");
+                return Err(e);
+            }
+        };
+        let credential = server.env.as_deref().zip(credential);
+        self.stdio_close(&up.id, &service, server).await?;
+        self.stdio_variables(&up.id, &service, bridge, credential).await?;
+        self.stdio_deploy(&up.id, &service, server, &up.name).await?;
+        Ok(kept)
     }
 
-    /// What a stdio upstream runs, changed: deployed again (its credential stays its variable).
+    /// What a stdio upstream runs, changed: deployed again with a new bridge bearer (its
+    /// credential stays its variable).
     pub(super) async fn stdio_update(&self, up: &Upstream, server: Server) -> Result<Upstream, Error> {
         let (service, _) = service_of(&up.url).ok_or_else(|| Error::BadRequest(format!("{} isn't a stdio server", up.name)))?;
         let kept_env = up.stdio.as_ref().and_then(|s| s["env"].as_str()).map(str::to_string);
@@ -278,15 +336,14 @@ impl Gateway {
             return Err(Error::BadRequest("stdio.env stays as it was registered: register it again to move its credential".into()));
         }
         let service = service.to_string();
-        // A new bearer for what's deployed next: set on the service and kept (the old one stays
-        // the previous, for the instance still running) before the deploy starts, so a failed
-        // deploy leaves both working.
+        // The new bearer is set on the service and kept (the old one stays the previous, for the
+        // instance still running) before the deploy starts, so a failed deploy leaves both working.
         let (token, sealed) = self.bridge_token(&up.id)?;
-        let vars = json!({ "set": { roll_mcp_bridge::TOKEN_VAR: token.0 }, "seal": [roll_mcp_bridge::TOKEN_VAR] });
-        self.apps_call("PATCH", &format!("/v1/apps/services/{service}/environments/{ENV}/variables"), "application/json", vars.to_string().into_bytes(), None).await?;
+        self.stdio_close(&up.id, &service, &server).await?;
+        self.stdio_variables(&up.id, &service, token, None).await?;
         let (a, id) = (self.access.clone(), up.id.clone());
         super::blocking(move || a.set_upstream_bridge(&id, &sealed)).await?;
-        self.stdio_deploy(&service, &server, &up.name).await?;
+        self.stdio_deploy(&up.id, &service, &server, &up.name).await?;
         let (a, id, url, view) = (self.access.clone(), up.id.clone(), up.url.clone(), server.view(&service));
         let up = super::blocking(move || a.set_upstream_stdio(&id, &url, &view)).await?;
         self.forget(&up.id);
@@ -296,7 +353,7 @@ impl Gateway {
     /// A stdio upstream's service, removed with it. One already gone is done.
     pub(super) async fn stdio_remove(&self, up: &Upstream) -> Result<(), Error> {
         let Some((service, _)) = service_of(&up.url) else { return Ok(()) };
-        match self.apps_call("DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await {
+        match self.apps_call(&up.id, "DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await {
             Ok(_) | Err(Error::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }

@@ -165,20 +165,27 @@ struct TestApps {
     apps: Arc<apps_control::Apps>,
     api: Router,
     fake: Arc<apps_control::runtime::fake::Fake>,
+    access: Arc<Access>,
 }
 
 impl roll_mcp::gateway::stdio::Apps for TestApps {
-    fn route(&self, mut req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
-        req.extensions_mut().insert(roll_auth::Operator);
-        let api = self.api.clone();
-        Box::pin(async move { api.oneshot(req).await.unwrap() })
+    fn route(&self, upstream: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        let (api, access) = (self.api.clone(), self.access.clone());
+        Box::pin(async move {
+            let mut req = match roll_mcp::gateway::stdio::narrow(access, upstream, req).await {
+                Ok(r) => r,
+                Err(refused) => return *refused,
+            };
+            req.extensions_mut().insert(roll_auth::Operator);
+            api.oneshot(req).await.unwrap()
+        })
     }
     fn serve(&self, service: String, env: String, req: Request<Body>) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
         Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
     }
 }
 
-fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>) -> Arc<TestApps> {
+fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
     use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
     let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
@@ -189,7 +196,7 @@ fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>) -
     let deps = apps_control::Deps { runtime: fake.clone(), builder: fake.clone(), sources: None, secrets: Arc::new(NoSecrets), resources: Arc::new(NoResources), resolver: Arc::new(StaticDns::default()), tls: Arc::new(NoTls), objects: None, cluster, workspace: Some(workspace) };
     let apps = apps_control::Apps::new(cfg, store, deps);
     apps.start();
-    Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake })
+    Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake, access })
 }
 
 struct Daemon {
@@ -246,7 +253,7 @@ impl Daemon {
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
-        let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone()));
+        let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
         let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
         let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
@@ -1524,10 +1531,19 @@ impl Daemon {
         (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
     }
 
+    /// `POST` to one of roll apps' routes, as the operator.
+    async fn apps_post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let apps = self.apps.as_ref().unwrap();
+        let req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/json").extension(roll_auth::Operator).body(Body::from(body.to_string())).unwrap();
+        let resp = apps.api.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+
     /// Wait until a stdio upstream's service has a live deployment (its build done).
     async fn deployed(&self, service: &str, builds: usize) {
         for _ in 0..1000 {
-            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production/deploys")).await;
+            let (_, deps) = self.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
             let live = deps.as_array().into_iter().flatten().filter(|d| d["status"] == "active").count();
             if live == 1 && self.apps.as_ref().unwrap().fake.built.lock().len() >= builds {
                 return;
@@ -1552,16 +1568,40 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server, "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
     assert_eq!(s, StatusCode::CREATED, "{up}");
     let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
-    assert_eq!(up["origin"], format!("apps://{service}/production"), "{up}");
+    assert_eq!(up["origin"], format!("apps://{service}/mcp"), "{up}");
     assert_eq!(up["stdio"]["package"], "npm:@acme/tracker-mcp@1.4.2");
 
     // The service: its project's, named for the upstream, private, one instance, closed.
     let (_, svc) = d.apps(Method::GET, &format!("/v1/apps/services/{service}")).await;
     assert_eq!((svc["name"].as_str(), svc["project"].as_str()), (Some("mcp-tracker"), Some(project.as_str())), "{svc}");
     assert_eq!((&svc["run"]["public"], &svc["run"]["max_instances"]), (&json!(false), &json!(1)), "{svc}");
-    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production")).await;
+    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp")).await;
     assert_eq!(env["egress"], json!({ "mode": "roll", "hosts": ["api.tracker.example"] }), "{env}");
     d.deployed(&service, 1).await;
+    // Its own environment, with its variables; production has none of them and nothing deployed.
+    let (_, vars) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/variables")).await;
+    assert!(vars.to_string().contains("TRACKER_TOKEN") && vars.to_string().contains(roll_mcp_bridge::TOKEN_VAR), "{vars}");
+    let (_, prod) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production/variables")).await;
+    assert!(!prod.to_string().contains("TRACKER_TOKEN") && !prod.to_string().contains(roll_mcp_bridge::TOKEN_VAR), "{prod}");
+    // The gateway's way into apps reaches nothing but this service: another service, or a
+    // service made under another name, is a 403 before anything runs as the operator.
+    let (_, other) = d.apps_post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "upload" } })).await;
+    let other = other["id"].as_str().unwrap().to_string();
+    let apps = d.apps.as_ref().unwrap().clone();
+    let through = |method: Method, path: String, body: Value| {
+        let apps = apps.clone();
+        let id = id.clone();
+        async move {
+            let req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+            roll_mcp::gateway::stdio::Apps::route(&*apps, id, req).await.status()
+        }
+    };
+    assert_eq!(through(Method::DELETE, format!("/v1/apps/services/{other}"), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, format!("/v1/apps/services/{other}/environments/production/variables"), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::POST, "/v1/apps/services".into(), json!({ "project": project, "name": "web-2", "source": { "kind": "upload" } })).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, "/v1/apps/services".into(), Value::Null).await, StatusCode::FORBIDDEN);
+    assert_eq!(through(Method::GET, format!("/v1/apps/services/{service}"), Value::Null).await, StatusCode::OK);
+    assert_eq!(d.apps(Method::GET, &format!("/v1/apps/services/{other}")).await.0, StatusCode::OK, "the other service is untouched");
     {
         let fake = &d.apps.as_ref().unwrap().fake;
         let dockerfile = fake.built.lock()[0].1.clone();
@@ -1609,7 +1649,7 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(rotated, "a redeploy makes a new bearer");
-    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production")).await;
+    let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp")).await;
     assert_eq!(env["egress"], json!({ "mode": "roll", "hosts": [] }), "{env}");
 
     // Removed, its service goes with it.
