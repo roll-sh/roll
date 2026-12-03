@@ -51,7 +51,7 @@ impl Tuplestore {
     /// tuplestore_begin_heap(randomAccess = `backward`, work_mem) for rows of `types`.
     pub fn new(types: Vec<DataType>, backward: bool, ctx: &ExecCtx) -> Tuplestore {
         Tuplestore {
-            mem: StoreMem::new(work_mem(ctx), backward),
+            mem: StoreMem::new(work_mem(ctx), backward).reads_told(),
             types,
             cols: None,
             backward,
@@ -181,6 +181,7 @@ impl Tuplestore {
             p.row += 1;
             return Ok(Some(self.rows[p.row - 1].clone()));
         };
+        self.mem.read_back(p.pg_off as i64);
         loop {
             if let Some(rd) = p.rd.as_mut()
                 && let Some(r) = rd.read_row()?
@@ -200,6 +201,11 @@ impl Tuplestore {
             }
             p.rd = Some(file.reader(p.off, file.pos())?);
         }
+    }
+
+    /// A reader goes back to the store's first row (tuplestore_rescan and the read after it).
+    pub fn read_from_start(&mut self) {
+        self.mem.read_back(0);
     }
 
     /// tuplestore_get_stats: (on disk, maximum bytes).
