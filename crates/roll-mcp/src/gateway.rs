@@ -53,6 +53,7 @@ mod connect;
 mod ema;
 mod health;
 mod oauth;
+mod scan;
 pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
@@ -715,7 +716,8 @@ async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Jso
         Ok(lane) => g.list_live(&up, &lane).await,
         Err(f) => Err(f),
     };
-    let mut v = g.view(&up, &pins, &items, listed);
+    let others = g.others(&up).await?;
+    let mut v = g.view(&up, &pins, &items, listed, &others);
     // A failure's reason can be about anyone's call: the operator's to read, and a token's only
     // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
     if g.manages(&ext, &up) {
@@ -831,9 +833,25 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
         Ok(l) => l,
         Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
-    if let Some(k) = wanted.as_ref().and_then(Value::as_object).and_then(|w| w.keys().find(|k| !matches!(k.as_str(), "tools" | "prompts" | "resources"))) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: a review names tools, prompts and resources, each by name and the hash it was read with")));
+    if let Some(k) = wanted.as_ref().and_then(Value::as_object).and_then(|w| w.keys().find(|k| !matches!(k.as_str(), "tools" | "prompts" | "resources" | "acknowledge"))) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a review names tools, prompts and resources, each by name and the hash it was read with, and acknowledges tools' findings")));
     }
+    // A tool's findings acknowledged, by its name and the digest of the findings that were read.
+    let acknowledged: HashMap<String, String> = match wanted.as_ref().map(|w| &w["acknowledge"]) {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(Value::Object(named)) => {
+            let mut out = HashMap::new();
+            for (name, d) in named {
+                let d = d.as_str().ok_or_else(|| Error::BadRequest("acknowledge is an object of each tool's name and the findings_digest it was read with".into()))?;
+                if wanted.as_ref().is_some_and(|w| w["tools"].get(name).is_none()) {
+                    return Err(Error::BadRequest(format!("acknowledge names {:?}, which tools doesn't: acknowledge a tool you pin", clip(name, 128))));
+                }
+                out.insert(name.clone(), d.to_string());
+            }
+            out
+        }
+        Some(_) => return Err(Error::BadRequest("acknowledge is an object of each tool's name and the findings_digest it was read with".into())),
+    };
     // Each kind named with the hashes a read showed: what still hashes so, and what moved.
     let pick = |w: &Value, field: &str, now: &dyn Fn(&str) -> Option<(Value, String)>| -> Result<(Vec<Value>, Vec<String>), Error> {
         match &w[field] {
@@ -869,14 +887,59 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
             (tools, items)
         }
     };
+    // Each tool scanned (`scan.rs`): one with findings is pinned only unchanged since an earlier
+    // review or with its findings acknowledged, and one with hidden characters never.
+    let others = g.others(&up).await?;
+    let (_, before) = g.read(&up.id).await?;
+    let (mut keep, mut held_back, mut acked) = (Vec::new(), Vec::new(), Vec::new());
+    for d in chosen {
+        let findings = scan::scan(&d, &others);
+        let name = d["name"].as_str().unwrap_or_default().to_string();
+        let unchanged = before.iter().any(|p| p.name == name && p.hash == upstreams::definition_hash(&d));
+        let why = if findings.is_empty() {
+            None
+        } else if scan::refused(&findings) {
+            Some("hidden_characters")
+        } else if unchanged {
+            None
+        } else if acknowledged.get(&name) == Some(&scan::digest(&findings)) {
+            acked.push(name.clone());
+            None
+        } else {
+            Some("unacknowledged")
+        };
+        match why {
+            None => keep.push(d),
+            Some(why) => held_back.push((name, why, findings)),
+        }
+    }
+    let held_back: Vec<Value> = held_back
+        .iter()
+        .map(|(name, why, findings)| {
+            let mut e = json!({ "name": clip(name, 128), "reason": why });
+            scan::annotate(&mut e, findings);
+            e
+        })
+        .collect();
+    if wanted.is_some() && !held_back.is_empty() {
+        let body = if held_back.iter().any(|e| e["reason"] == "hidden_characters") {
+            json!({ "error": "a tool's definition holds characters a reviewer can't see, so it can't be pinned: the server's vendor fixes the definition. Nothing was pinned", "code": "hidden_characters", "tools": held_back })
+        } else {
+            json!({ "error": "these tools' definitions have findings: read them, then pin each with acknowledge {\"<name>\": \"<findings_digest>\"}. Nothing was pinned", "code": "unacknowledged", "tools": held_back })
+        };
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
     let protocol = g.session(&lane.key).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
-    blocking(move || a.pin(&uid, &protocol, &chosen, &items, &who)).await?;
+    blocking(move || a.pin(&uid, &protocol, &keep, &items, &who)).await?;
     g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
     let (up, pins) = g.read(&up.id).await?;
     let (_, items) = g.read_items(&up.id).await?;
-    tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), prompts_and_resources = items.len(), "an upstream MCP server's tools were reviewed");
-    Ok(Json(g.view(&up, &pins, &items, Ok(listed))).into_response())
+    tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), prompts_and_resources = items.len(), acknowledged = ?acked, not_pinned = held_back.len(), by = %by(&ext), "an upstream MCP server's tools were reviewed");
+    let mut v = g.view(&up, &pins, &items, Ok(listed), &others);
+    // Pinning everything it lists leaves out what has findings, and says so.
+    v["not_pinned"] = json!(held_back);
+    Ok(Json(v).into_response())
 }
 
 /// `POST /v1/mcp/upstreams/{id}/tools/{tool}/call {arguments}`: one call of a pinned tool. The
@@ -1766,7 +1829,7 @@ impl Gateway {
 
     /// An upstream with its pinned tools, prompts and resources, each offered or held, and what it
     /// lists that isn't pinned.
-    fn view(&self, up: &Upstream, pins: &[Pinned], items: &[PinnedItem], listed: Result<Listed, Failure>) -> Value {
+    fn view(&self, up: &Upstream, pins: &[Pinned], items: &[PinnedItem], listed: Result<Listed, Failure>, others: &scan::Others) -> Value {
         let mut v = json!(up);
         let (reachable, error) = match &listed {
             Ok(_) => (true, Value::Null),
@@ -1797,13 +1860,21 @@ impl Gateway {
                     t["now"] = n.clone();
                     t["now_hash"] = json!(upstreams::definition_hash(n));
                 }
+                // The findings of what pinning it now would pin: what it lists now when it changed.
+                let read = t.get("now").unwrap_or(&p.definition);
+                let findings = scan::scan(read, others);
+                scan::annotate(&mut t, &findings);
                 t
             })
             .collect();
         let unpinned: Vec<Value> = listed
             .as_ref()
             .map(|l| {
-                let new = l.tools.iter().filter(|t| !pins.iter().any(|p| t["name"] == p.name.as_str())).map(|t| json!({ "name": t["name"], "reason": "new", "now": t, "now_hash": upstreams::definition_hash(t), "action": upstreams::action_of(t) }));
+                let new = l.tools.iter().filter(|t| !pins.iter().any(|p| t["name"] == p.name.as_str())).map(|t| {
+                    let mut e = json!({ "name": t["name"], "reason": "new", "now": t, "now_hash": upstreams::definition_hash(t), "action": upstreams::action_of(t) });
+                    scan::annotate(&mut e, &scan::scan(t, others));
+                    e
+                });
                 new.chain(l.skipped.iter().map(|(n, why)| json!({ "name": n, "reason": why }))).collect()
             })
             .unwrap_or_default();
@@ -1849,6 +1920,31 @@ impl Gateway {
         v["tools"] = json!(tools);
         v["unpinned"] = json!(unpinned);
         v
+    }
+
+    /// The listed names an upstream's tools must not claim ([`scan::Others`]): roll's own, and the
+    /// tools of the upstreams an agent may be offered beside it that its reviewer may know of. For
+    /// one in a project, its project's and the deployment's `oauth` ones (every signed-in person
+    /// lists those), so a finding never tells a project's admin what another project has; for the
+    /// deployment's, every one.
+    async fn others(&self, up: &Upstream) -> Result<scan::Others, Error> {
+        let (a, me) = (self.access.clone(), up.clone());
+        let theirs = blocking(move || {
+            let mut out = Vec::new();
+            for u in a.upstreams()? {
+                let near = me.project.is_none() || u.project == me.project || (u.project.is_none() && u.auth == Auth::Oauth);
+                if u.id == me.id || !near {
+                    continue;
+                }
+                for p in a.pinned(&u.id)? {
+                    out.push(format!("{}{}{}", u.name, upstreams::SEPARATOR, p.name));
+                    out.push(listed_as(&u, &p));
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+        Ok(scan::Others::new(crate::tools::all().iter().map(|t| t.name.to_string()).chain(theirs)))
     }
 
     fn session(&self, id: &str) -> Option<Session> {

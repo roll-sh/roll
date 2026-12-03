@@ -5194,6 +5194,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "roll-auth",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7622,6 +7623,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
+ "regex",
  "reqwest",
  "roll-access",
  "roll-auth",
@@ -7795,6 +7797,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "urlencoding",
  "zeroize",
 ]
 

@@ -343,8 +343,11 @@ struct Inner {
     /// What this node read of a cluster after claiming it ([`follow::Tenure`]).
     tenures: Mutex<HashMap<String, follow::Tenure>>,
     gc: Mutex<gc::Memo>,
-    /// Clusters' own point-in-time windows (ms), where they differ from `manifest_retain_ms`.
+    /// Clusters' own point-in-time windows (ms).
     windows: Mutex<HashMap<String, u64>>,
+    /// The window of a cluster without one of its own, and the longest any may have (ms): the
+    /// configuration's, raised by [`Store::set_node_windows`] to what the fleet promised.
+    node_windows: Mutex<(u64, u64)>,
     /// What [`Store::kept_bytes`] read of immutable commit points: their segments and sizes.
     kept_memo: Mutex<HashMap<String, SegmentSizes>>,
     counters: StoreCounters,
@@ -420,6 +423,7 @@ impl Store {
         let cache = Cache::open(dir.join("seg"), dir.join("tmp"), cfg.cache_bytes, objects.clone(), cfg.verify.clone())?;
         cache.set_fetch_part(cfg.fetch_part_bytes);
         let wal = Wal::open(&cfg.node, wal_objects, dir.join("wal"), cfg.wal.clone()).await?;
+        let windows = (cfg.manifest_retain_ms, cfg.history_max_ms.max(cfg.manifest_retain_ms));
         Ok(Store {
             inner: Arc::new(Inner {
                 objects,
@@ -434,6 +438,7 @@ impl Store {
                 tenures: Mutex::new(HashMap::new()),
                 gc: Mutex::new(gc::Memo::default()),
                 windows: Mutex::new(HashMap::new()),
+                node_windows: Mutex::new(windows),
                 kept_memo: Mutex::new(HashMap::new()),
                 counters: StoreCounters::default(),
                 _lock: lock,
@@ -450,17 +455,27 @@ impl Store {
     /// branched or reset. Its owner sets it as it loads the cluster, and garbage collection's node
     /// before a pass, so every node that writes or collects the cluster's history keeps the same.
     pub fn set_history_window(&self, cluster: &str, ms: Option<u64>) {
-        let ms = ms.map(|ms| ms.min(self.inner.cfg.history_max_ms.max(self.inner.cfg.manifest_retain_ms)));
         let mut w = self.inner.windows.lock();
         match ms {
-            Some(ms) if ms != self.inner.cfg.manifest_retain_ms => drop(w.insert(cluster.to_string(), ms)),
-            _ => drop(w.remove(cluster)),
+            Some(ms) => drop(w.insert(cluster.to_string(), ms)),
+            None => drop(w.remove(cluster)),
         }
     }
 
-    /// `cluster`'s point-in-time window, ms ([`Store::set_history_window`]).
+    /// The node's own window and maximum from now on (ms), never below the configuration's: what
+    /// the fleet's catalog recorded, so a node still on a shorter configuration keeps what
+    /// another node promised.
+    pub fn set_node_windows(&self, default_ms: u64, max_ms: u64) {
+        let cfg = &self.inner.cfg;
+        let default = default_ms.max(cfg.manifest_retain_ms);
+        *self.inner.node_windows.lock() = (default, max_ms.max(cfg.history_max_ms).max(default));
+    }
+
+    /// `cluster`'s point-in-time window, ms: its own ([`Store::set_history_window`]) or the
+    /// node's, at most the node's maximum ([`Store::set_node_windows`]).
     pub fn history_window(&self, cluster: &str) -> u64 {
-        self.inner.windows.lock().get(cluster).copied().unwrap_or(self.inner.cfg.manifest_retain_ms)
+        let (default, max) = *self.inner.node_windows.lock();
+        self.inner.windows.lock().get(cluster).copied().unwrap_or(default).min(max)
     }
 
     pub fn objects(&self) -> &Objects {
@@ -1184,7 +1199,6 @@ impl Store {
         Ok(None)
     }
 
-    /// Every retained cluster state, oldest first.
     /// How far back `cluster`'s retained states reach (Unix ms): `None` while its first state is
     /// still retained (it can be branched or reset to any moment since it was made: before its
     /// first state it was empty), else when the oldest retained state was written (what was
@@ -1196,10 +1210,11 @@ impl Store {
         if oldest.generation <= 1 {
             return Ok(None);
         }
-        // Gone since the listing (retention moved on): the next one is newer still.
+        // Gone since the listing (retention moved on): `u64::MAX`, for the caller to read again.
         Ok(Some(self.get_state(cluster, oldest).await?.map_or(u64::MAX, |s| s.written_ms)))
     }
 
+    /// Every retained cluster state, oldest first.
     pub async fn read_cluster_history(&self, cluster: &str) -> anyhow::Result<Vec<ClusterState>> {
         keys::validate_cluster(cluster)?;
         let versions = self.list_versions(&keys::state_prefix(cluster), ".json.zst").await?;

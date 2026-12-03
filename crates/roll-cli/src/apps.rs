@@ -1345,7 +1345,9 @@ pub enum AppsCmd {
     },
     /// The service's events, newest first (Render's Events, the dashboard's Events tab): deploys,
     /// failures, crash loops, alerts, scaling, domains, and who changed what (`--changes` for
-    /// only that: settings, variables by name, domains, links).
+    /// only that: settings, variables by name, domains, links). With `--project` and no
+    /// `--service`, the project's audit log (Project settings → Audit log): its own changes
+    /// (drains, limits, notifications, signing) and every service's.
     #[command(alias = "activity")]
     Events {
         #[command(flatten)]
@@ -1356,6 +1358,13 @@ pub enum AppsCmd {
         /// Events before this one (its `seq`): the page after the last one shown.
         #[arg(long, value_name = "SEQ")]
         before: Option<i64>,
+        /// The project's audit log: only this person's or token's changes, as entries name them.
+        #[arg(long)]
+        actor: Option<String>,
+        /// The project's audit log: only this kind of change (`settings`, `variables`; `drain`
+        /// takes `drain.added` too).
+        #[arg(long)]
+        action: Option<String>,
     },
     /// The project as roll.toml (Fly's `fly config save`): its services, the settings that differ
     /// from a new one's, and the databases they link; variables by name only. Printed, or
@@ -2082,6 +2091,34 @@ async fn find_project(api: &Api, name: &str) -> anyhow::Result<Option<String>> {
 }
 
 /// The service a target names: `--service` (id or name), else this directory's link.
+/// Events as lines, newest first: when, who, what (with its service when `names` says whose, and
+/// its environment), then a setting's before → after, or the rest of what the entry says.
+fn print_events(v: &Value, names: Option<&std::collections::HashMap<String, String>>) {
+    for e in v.as_array().into_iter().flatten() {
+        let t = e["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        // roll's own events have no actor.
+        let who = e["data"]["actor"].as_str().unwrap_or(if s(&e["kind"]).starts_with("audit.") { "someone" } else { "roll" });
+        let what = s(&e["kind"]).trim_start_matches("audit.").to_string();
+        let whose = names.and_then(|n| e["service"].as_str().filter(|x| !x.is_empty()).map(|x| n.get(x).cloned().unwrap_or_else(|| x.to_string()))).map(|x| format!(" {x}")).unwrap_or_default();
+        let env = e["environment"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" ({x})")).unwrap_or_default();
+        let mut detail = e["data"].clone();
+        let changes = detail.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        if let Some(o) = detail.as_object_mut() {
+            for k in ["actor", "project", "changed", "changes"] {
+                o.remove(k);
+            }
+        }
+        let rest = if detail.as_object().is_some_and(|o| o.is_empty()) { String::new() } else { format!("  {detail}") };
+        println!("{t}  {who:<16} {what}{whose}{env}{rest}");
+        for c in &changes {
+            match c.get("before") {
+                Some(b) => println!("{:<36}{}: {b} → {}", "", s(&c["key"]), c["after"]),
+                None => println!("{:<36}{} (changed)", "", s(&c["key"])),
+            }
+        }
+    }
+}
+
 async fn service(api: &Api, t: &Target) -> anyhow::Result<Value> {
     let key = match &t.service {
         Some(k) => k.clone(),
@@ -6069,33 +6106,46 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Events { target, changes, before } => {
-            let svc = service(api, &target).await?;
+        AppsCmd::Events { target, changes, before, actor, action } => {
             let mut q = vec![];
-            if !changes {
-                q.push("all=1".to_string());
-            }
-            if let Some(b) = before {
-                q.push(format!("before={b}"));
-            }
-            let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
-            let v = api.get(&format!("/v1/apps/services/{}/activity{qs}", enc(&s(&svc["id"])))).await?;
-            if !json_out {
-                for e in v.as_array().into_iter().flatten() {
-                    let t = e["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-                    // roll's own events have no actor.
-                    let who = e["data"]["actor"].as_str().unwrap_or(if s(&e["kind"]).starts_with("audit.") { "someone" } else { "roll" });
-                    let what = s(&e["kind"]).trim_start_matches("audit.").to_string();
-                    let env = e["environment"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" ({x})")).unwrap_or_default();
-                    let mut detail = e["data"].clone();
-                    if let Some(o) = detail.as_object_mut() {
-                        o.remove("actor");
+            // The project's audit log: a project named and no service.
+            if let (Some(p), None) = (&target.project, &target.service) {
+                let project = project_id(api, p).await?;
+                let names: std::collections::HashMap<String, String> = all_services(api, &format!("/v1/apps/services?project={}", enc(&project))).await?.as_array().into_iter().flatten().map(|x| (s(&x["id"]), s(&x["name"]))).collect();
+                for (k, v) in [("actor", actor), ("action", action)] {
+                    if let Some(v) = v {
+                        q.push(format!("{k}={}", enc(&v)));
                     }
-                    println!("{t}  {who:<16} {what}{env}  {detail}");
                 }
-                return Ok(());
+                if let Some(b) = before {
+                    q.push(format!("before={b}"));
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let v = api.get(&format!("/v1/apps/projects/{}/activity{qs}", enc(&project))).await?;
+                if !json_out {
+                    print_events(&v, Some(&names));
+                    return Ok(());
+                }
+                v
+            } else {
+                if actor.is_some() || action.is_some() {
+                    bail!("--actor and --action go with --project and no --service (the project's audit log)");
+                }
+                let svc = service(api, &target).await?;
+                if !changes {
+                    q.push("all=1".to_string());
+                }
+                if let Some(b) = before {
+                    q.push(format!("before={b}"));
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let v = api.get(&format!("/v1/apps/services/{}/activity{qs}", enc(&s(&svc["id"])))).await?;
+                if !json_out {
+                    print_events(&v, None);
+                    return Ok(());
+                }
+                v
             }
-            v
         }
         AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, metrics, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
             let given = source.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || !header.is_empty();

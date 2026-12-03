@@ -656,9 +656,7 @@ impl Code {
         let settings = self.settings_cached(&r.id);
         c.blockers = self.blockers(&r, &c, &settings);
         c.notices = self.env_notices(&r, &c);
-        if settings.secrets.unstored_credentials == crate::settings::Unstored::Warn {
-            c.notices.extend(self.unstored_findings(&r, &c, &settings));
-        }
+        c.notices.extend(self.unstored_findings(&r, &c, &settings, false));
         c.review = self.review_summary(&r, &c);
         Ok(c)
     }

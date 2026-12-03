@@ -2,7 +2,8 @@
 //! and service keys, its auth providers, and rule presets for buckets.
 //!
 //! - `GET /v1/storage/api`: the view below.
-//! - `POST /v1/storage/api/keys/rotate`: new keys (the old ones stop working at once).
+//! - `POST /v1/storage/api/keys/rotate`: new keys (the old ones stop working at once). A grant
+//!   needs `admin` and `reveal`.
 //! - `PUT /v1/storage/api/auth`: `{jwt_secret, jwt_issuer, jwt_audience, oidc}` (omitted:
 //!   unchanged, `null`: removed). The secret is write-only.
 //! - `GET /v1/storage/buckets/{name}/rules/{preset}`: a preset's policy for the bucket.
@@ -57,7 +58,18 @@ async fn show(State(c): State<AppState>, Acct(a): Acct) -> Result<Json<Value>, C
     Ok(Json(view(&c, &p)))
 }
 
-async fn rotate(State(c): State<AppState>, Acct(a): Acct) -> Result<Json<Value>, ControlError> {
+/// New keys cut every app still using the old ones: the gate asks `admin` (the catalogue's row),
+/// and a grant needs `reveal` too for the answer, which the gate says through `Capable`. The
+/// operator carries no grant. Checked before anything changes.
+async fn rotate(
+    State(c): State<AppState>,
+    Acct(a): Acct,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+) -> Result<Json<Value>, ControlError> {
+    if grant.is_some() && !capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal)) {
+        return Err(ControlError::Forbidden("new API keys are credentials: rotating them needs reveal allowed as well as admin".into()));
+    }
     let p = c.store.rotate_api_keys(&a).await?;
     Ok(Json(view(&c, &p)))
 }

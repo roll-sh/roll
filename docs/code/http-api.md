@@ -221,7 +221,8 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "needs_approval"
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
                    | "secret_unstored" /* a notice, or a blocker with roll.toml's [secrets] unstored_credentials = "block": it adds a credential
-                                          roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest) */
+                                          roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest);
+                                          one its provider said is revoked or invalid (validity.result "invalid") stays a notice */
                    /* more may come: show unknown kinds by message */,
              message,
              key?: string, environments?: string[] /* secret_leak, secret_missing: the roll secrets key and where */,
