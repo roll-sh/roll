@@ -233,7 +233,8 @@ impl Apps {
                 let Some((place, pre_auth)) = limits.connect(ip, roll()) else { return };
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
-                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), pre_auth: Some(pre_auth), _place: place };
+                let gate_apps = apps.clone();
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), at_limit: false, lookup_failed: false, pre_auth: Some(pre_auth), _place: place };
                 let running = match tokio::time::timeout(BANNER, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -247,21 +248,25 @@ impl Apps {
                 };
                 // The key that signed in, looked up again: gone, the connection goes with it; two
                 // lookups in a row that fail (the accounts' database) count as gone too.
+                // The gate is asked again too, whether they may still open a shell there: an admin
+                // demoted meanwhile doesn't keep the sessions they have open.
                 let removed = async {
                     let mut failed = 0;
                     loop {
                         tokio::time::sleep(RECHECK).await;
                         let Some(s) = signed.lock().clone() else { continue };
                         let Some(keys) = &keys else { continue };
-                        match s.removed(keys.as_ref()).await {
+                        let checked = match s.removed(keys.as_ref()).await {
                             Some(true) => return "roll: this key was removed from your account",
-                            Some(false) => failed = 0,
-                            None => {
-                                failed += 1;
-                                if failed >= 2 {
-                                    return "roll: this key couldn't be checked again: connect again in a moment";
-                                }
-                            }
+                            Some(false) => match s.shut_out(&gate_apps, ip).await {
+                                Some(true) => return "roll: you can't open a shell here any more",
+                                other => other.is_some(),
+                            },
+                            None => false,
+                        };
+                        failed = if checked { 0 } else { failed + 1 };
+                        if failed >= 2 {
+                            return "roll: this key couldn't be checked again: connect again in a moment";
                         }
                     }
                 };
@@ -480,11 +485,12 @@ impl Drop for Place {
     }
 }
 
-/// Who a connection signed in as, and with which key (its fingerprint).
+/// Who a connection signed in as, with which key (its fingerprint), and where to.
 #[derive(Clone)]
 struct Signed {
     fingerprint: String,
     person: String,
+    dest: Dest,
 }
 
 impl Signed {
@@ -497,6 +503,26 @@ impl Signed {
                 tracing::warn!(error = %e, "apps ssh: a signed-in key's lookup failed");
                 None
             }
+        }
+    }
+
+    /// Whether the gate no longer lets this person open a shell where they signed in to (an admin
+    /// demoted, a person cut off from the project or its networks): the exec route asked again as
+    /// them, without an upgrade, so nothing opens. None when it couldn't tell.
+    async fn shut_out(&self, apps: &Arc<Apps>, ip: IpAddr) -> Option<bool> {
+        // No gated API here, no shell either (each session's exec says so).
+        let Some(api) = apps.gated() else { return Some(false) };
+        let Some((svc, env, _)) = resolve(apps, &self.dest).await else { return Some(true) };
+        let mut req = axum::http::Request::get(format!("/v1/apps/services/{svc}/environments/{env}/exec")).body(axum::body::Body::empty()).ok()?;
+        let who = roll_auth::ActAsPerson(self.person.as_str().into());
+        req.extensions_mut().insert(roll_cluster::Acting(who.hop()));
+        req.extensions_mut().insert(who);
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+        let res = tower::ServiceExt::oneshot(api, req).await.ok()?;
+        match res.status().as_u16() {
+            403 | 404 => Some(true),
+            s if s >= 500 => None,
+            _ => Some(false),
         }
     }
 }
@@ -529,6 +555,13 @@ struct Conn {
     /// The keys offered or tried so far, each once (past [`REFUSALS`] + 1 it ends: accepted
     /// offers say a key is someone's as surely as refused ones say it isn't).
     offered: Vec<String>,
+    /// It signed in (a good signature) and was refused only for the person's other connections
+    /// ([`PER_PERSON`]): no failed sign-in, whatever it offered first (the person's [`PROBES`]
+    /// counted those).
+    at_limit: bool,
+    /// A key's lookup failed (the accounts' database): keys offered and accepted don't count then,
+    /// only ones refused.
+    lookup_failed: bool,
     /// Its place among connections not signed in yet ([`PRE_AUTH`], [`PRE_AUTH_PER_SOURCE`]),
     /// until it signs in.
     pre_auth: Option<Place>,
@@ -537,8 +570,10 @@ struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        // Keys offered and accepted count too: each said a key is someone's.
-        if (self.refused > 0 || !self.offered.is_empty()) && self.person.is_none()
+        // Keys offered and accepted count too: each said a key is someone's. Never a refusal
+        // that wasn't a failed sign-in (the person's limit, a lookup that failed).
+        let failed = self.refused > 0 || (!self.offered.is_empty() && !self.lookup_failed);
+        if failed && self.person.is_none() && !self.at_limit
             && let Some(keys) = self.apps.ssh_keys()
         {
             let ip = self.ip;
@@ -565,6 +600,7 @@ impl Conn {
                 Ok(p) => p.map(|p| (p, d)),
                 Err(e) => {
                     tracing::warn!(error = %e, "apps ssh: a key's lookup failed");
+                    self.lookup_failed = true;
                     return Err(());
                 }
             },
@@ -584,11 +620,19 @@ impl Conn {
     }
 
     /// Start a session channel: `command` (none: a login shell) through the gated exec route,
-    /// on its own task.
-    fn start(&mut self, id: ChannelId, command: Option<String>, session: &mut Session) -> std::result::Result<(), russh::Error> {
+    /// on its own task. The key is looked up again first, as when a channel opens: a channel
+    /// opened before it was removed starts nothing.
+    async fn start(&mut self, id: ChannelId, command: Option<String>, session: &mut Session) -> std::result::Result<(), russh::Error> {
         let (Some(w), Some((person, _)), Some(dest)) = (self.waiting.remove(&id), self.person.as_ref(), self.dest.clone()) else {
             return session.channel_failure(id);
         };
+        let signed = self.signed.lock().clone();
+        if let (Some(signed), Some(keys)) = (signed, self.apps.ssh_keys())
+            && signed.removed(keys.as_ref()).await == Some(true)
+        {
+            session.channel_failure(id)?;
+            return session.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account", "en");
+        }
         session.channel_success(id)?;
         let (apps, spill, person, ip) = (self.apps.clone(), self.limits.spill_of(person), person.clone(), self.ip);
         tokio::spawn(async move { bridge(apps, person, spill, ip, dest, w, command).await });
@@ -633,8 +677,11 @@ impl russh::server::Handler for Conn {
             return self.refuse_or(false);
         }
         // Their other connections count here only: it isn't a failed sign-in.
-        let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
-        *self.signed.lock() = Some(Signed { fingerprint, person: person.clone() });
+        let Some(place) = self.limits.sign_in(&person) else {
+            self.at_limit = true;
+            return Ok(Auth::reject());
+        };
+        *self.signed.lock() = Some(Signed { fingerprint, person: person.clone(), dest: dest.clone() });
         self.person = Some((person, place));
         self.dest = Some(dest);
         self.pre_auth = None;
@@ -710,12 +757,12 @@ impl russh::server::Handler for Conn {
     }
 
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> std::result::Result<(), Self::Error> {
-        self.start(id, None, session)
+        self.start(id, None, session).await
     }
 
     async fn exec_request(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> std::result::Result<(), Self::Error> {
         match std::str::from_utf8(data) {
-            Ok(c) if !c.trim().is_empty() => self.start(id, Some(c.to_string()), session),
+            Ok(c) if !c.trim().is_empty() => self.start(id, Some(c.to_string()), session).await,
             _ => session.channel_failure(id),
         }
     }
@@ -728,7 +775,7 @@ impl russh::server::Handler for Conn {
         if let Some(w) = self.waiting.get_mut(&id) {
             w.pty = None;
         }
-        self.start(id, Some(SFTP.to_string()), session)
+        self.start(id, Some(SFTP.to_string()), session).await
     }
 }
 
