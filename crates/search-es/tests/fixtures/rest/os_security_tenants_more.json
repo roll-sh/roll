@@ -461,7 +461,7 @@
       ],
       "status": 200,
       "response": {
-        "_scroll_id": "FGluY2x1ZGVfY29udGV4dF91dWlkDXF1ZXJ5QW5kRmV0Y2gBFnBBbTJ1alUxU2tXWThSVDVMNWhZeFEAAAAAAAAAEhZYQXJrRmpVeFRTcXI0d29jaEpwdENBAQEZLmtpYmFuYV8tMTI5MzkyNDAyMV9lc210MQ==",
+        "_scroll_id": "FGluY2x1ZGVfY29udGV4dF91dWlkDXF1ZXJ5QW5kRmV0Y2gBFld1THN2aVVuVFFxWHluRTQtMi1UQkEAAAAAAAAAChZWYWttSU44cFF6LWRaTkRKclZXNEt3AQEZLmtpYmFuYV8tMTI5MzkyNDAyMV9lc210MQ==",
         "hits": {
           "total": {
             "value": 2,
@@ -479,7 +479,7 @@
       }
     },
     {
-      "req": "POST /_search/scroll?filter_path=hits.hits._index,error.type",
+      "req": "POST /_search/scroll?filter_path=error.type",
       "body": {
         "scroll": "1m",
         "scroll_id": "${sid}"
@@ -495,7 +495,7 @@
       }
     },
     {
-      "req": "POST /_search/scroll?filter_path=hits.hits._index,error.type",
+      "req": "POST /_search/scroll?filter_path=error.type",
       "body": {
         "scroll": "1m",
         "scroll_id": "${sid}"
@@ -505,6 +505,50 @@
       },
       "status": 200,
       "response": {},
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_search/scroll?filter_path=error.type",
+      "body": {
+        "scroll": "1m",
+        "scroll_id": "${sid}"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh"
+      },
+      "skip": "both refuse another user's scroll: OpenSearch with a 403 (\"Wrong user in reader context\"), roll as a missing context (404), as Elasticsearch does",
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "Wrong user in reader context"
+            }
+          ],
+          "type": "search_phase_execution_exception",
+          "reason": "all shards failed",
+          "phase": "query",
+          "grouped": true,
+          "failed_shards": [
+            {
+              "shard": -1,
+              "index": null,
+              "reason": {
+                "type": "security_exception",
+                "reason": "Wrong user in reader context"
+              }
+            }
+          ],
+          "caused_by": {
+            "type": "security_exception",
+            "reason": "Wrong user in reader context"
+          }
+        },
+        "status": 403
+      },
       "response_headers": {
         "content-type": "application/json; charset=UTF-8"
       }
@@ -689,6 +733,7 @@
         "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh",
         "securitytenant": "esm-t1"
       },
+      "skip": "both refuse the .kibana item of a user without the tenant; roll names the tenant's index in the refused item, OpenSearch .kibana",
       "status": 200,
       "response": {
         "docs": [

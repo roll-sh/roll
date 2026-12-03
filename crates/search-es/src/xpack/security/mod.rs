@@ -1067,6 +1067,15 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         return Err(denied(p, CHANGE, None));
     }
     if p.os().is_some() {
+        // A scroll's next page and its clearing are the plugin's cluster actions
+        // (`isClusterPerm`): a role's index permissions don't grant them.
+        if let Some(scroll) = match ctx.api.name() {
+            "scroll" => Some("indices:data/read/scroll"),
+            "clear_scroll" => Some("indices:data/read/scroll/clear"),
+            _ => None,
+        } {
+            return if eff.allows_cluster(scroll) { Ok(None) } else { Err(denied(p, scroll, None)) };
+        }
         // The plugin checks composite requests, scrolls and reindex as cluster actions (their
         // items are then checked on their indices), and expands no wildcards to the permitted
         // indices.

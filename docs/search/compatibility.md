@@ -1183,7 +1183,13 @@ escaped and date-math names, mixed multi-item requests, scroll continuation):
   the item usually fails with `security_exception`, as on OpenSearch. OpenSearch mishandles
   two of these, and roll doesn't copy them (both are skipped steps in
   `os_security_tenants_more.json`): a tenant user's `.kibana` item in a mixed bulk lands in the
-  global `.kibana`, and one in a mixed multi-get is read as a missing index.
+  global `.kibana`, and one in a mixed multi-get is read as a missing index. A refused item of a
+  user without the tenant names the tenant's index in roll, `.kibana` on OpenSearch.
+- A tenant's scroll continues as on OpenSearch: its user may continue it with or without the
+  tenant header, and continuing or clearing a scroll needs the cluster actions
+  `indices:data/read/scroll` and `indices:data/read/scroll/clear` (`cluster_composite_ops_ro`
+  grants the first). Another user's continuation is refused as a missing context (404, as
+  Elasticsearch does) where OpenSearch answers 403 `Wrong user in reader context`.
 - Without a tenant header, a `.kibana` written with a JSON escape in a bulk, multi-get or
   multi-search item isn't read as `.kibana`: the global tenant's check is skipped, and the
   user's own index privileges still apply.
