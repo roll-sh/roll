@@ -113,23 +113,45 @@ impl Mailer {
     }
 
     pub async fn send(&self, mail: &Mail) -> anyhow::Result<()> {
+        self.send_with(mail, &[]).await
+    }
+
+    /// `mail` with headers of its own besides the ones every mail has (`List-Unsubscribe`): an
+    /// outbox file has them as `headers`.
+    pub async fn send_with(&self, mail: &Mail, headers: &[(&str, &str)]) -> anyhow::Result<()> {
+        // A header is one line: a name of letters, digits and `-`, a value with no line break.
+        for (name, value) in headers {
+            anyhow::ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "a mail header's name is letters, digits and -");
+            anyhow::ensure!(!value.chars().any(char::is_control), "a mail header's value is one line");
+        }
         match self {
             Mailer::Off => Ok(()),
             Mailer::Outbox(dir) => {
+                #[derive(Serialize)]
+                struct Out<'a> {
+                    #[serde(flatten)]
+                    mail: &'a Mail,
+                    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+                    headers: std::collections::BTreeMap<&'a str, &'a str>,
+                }
                 let name = format!("{}-{}.json", code_sql::now_ms(), crate::new_id("mail"));
                 let tmp = dir.join(format!(".{name}"));
-                tokio::fs::write(&tmp, serde_json::to_vec(mail)?).await?;
+                tokio::fs::write(&tmp, serde_json::to_vec(&Out { mail, headers: headers.iter().copied().collect() })?).await?;
                 tokio::fs::rename(&tmp, dir.join(name)).await?;
                 Ok(())
             }
             Mailer::Ses { client, from } => {
-                use aws_sdk_sesv2::types::{Body, Content, Destination, EmailContent, Message};
+                use aws_sdk_sesv2::types::{Body, Content, Destination, EmailContent, Message, MessageHeader};
                 let content = |s: &str| Content::builder().data(s).charset("UTF-8").build();
                 let mut body = Body::builder().text(content(&mail.text)?);
                 if let Some(html) = &mail.html {
                     body = body.html(content(html)?);
                 }
-                let message = Message::builder().subject(content(&mail.subject)?).body(body.build()).build();
+                let mut message = Message::builder().subject(content(&mail.subject)?).body(body.build());
+                for (name, value) in headers {
+                    message = message.headers(MessageHeader::builder().name(*name).value(*value).build()?);
+                }
+                let message = message.build();
                 client
                     .send_email()
                     .from_email_address(from)
@@ -170,12 +192,18 @@ impl crate::Accounts {
     /// a project's owner). Never to an address a caller names: another product can only reach a
     /// person through their account, so no tenant can make roll mail a stranger.
     pub async fn mail_user(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
+        self.mail_user_with(user, subject, text, &[]).await
+    }
+
+    /// [`Accounts::mail_user`] with headers of the product's own (roll apps' `List-Unsubscribe`
+    /// and `List-Unsubscribe-Post`, RFC 8058).
+    pub async fn mail_user_with(&self, user: &str, subject: &str, text: &str, headers: &[(&str, &str)]) -> anyhow::Result<()> {
         anyhow::ensure!(self.mailer.on(), "email isn't set up");
         let u = self.user(user).map_err(|e| anyhow::anyhow!("{e}"))?;
         anyhow::ensure!(!u.disabled, "the account is disabled");
         anyhow::ensure!(!u.email.is_empty(), "the account has no email address");
         // One line, as a header must be (a service's or a domain's name is in it).
         let subject: String = subject.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
-        self.mailer.send(&Mail { html: None, to: u.email, subject, text: text.to_string() }).await
+        self.mailer.send_with(&Mail { html: None, to: u.email, subject, text: text.to_string() }, headers).await
     }
 }

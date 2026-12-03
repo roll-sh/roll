@@ -14,7 +14,7 @@
 //! the tenant's choice: they're sealed, fetched through `net::client` (public addresses, no
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
-use crate::model::{Alert, Delivery, EmailTo, Escalation, Event, NotifyTarget};
+use crate::model::{Alert, Delivery, EmailTo, Escalation, Event, MyNotifications, NotifyTarget};
 use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -109,6 +109,23 @@ const MAX_RECIPIENTS: usize = 50;
 /// How many people a project's email notifications go to in an hour, tests included: what's
 /// over it isn't mailed, and is logged.
 const MAIL_PER_HOUR: usize = 200;
+
+/// How long a mail's one-click unsubscribe link works.
+const UNSUBSCRIBE_DAYS: i64 = 90;
+/// What an unsubscribe link stops: all of a project's email to its person.
+const UNSUBSCRIBE_SCOPE: &str = "email";
+/// The longest unsubscribe token or form body read: nothing is looked up before its signature
+/// checks, so a request costs one HMAC at most.
+pub(crate) const UNSUBSCRIBE_MAX: usize = 1024;
+
+/// What a person's own settings call an event: a resolution by its alert, any audit entry `audit`.
+fn pref_kind(e: &Event) -> &str {
+    match e.kind.as_str() {
+        "alert.resolved" => e.data["alert"].as_str().unwrap_or("alert.resolved"),
+        k if k.starts_with("audit.") => "audit",
+        k => k,
+    }
+}
 
 /// One try: the status code, why it didn't work, and whether another try could.
 struct Tried {
@@ -379,6 +396,120 @@ impl Apps {
         let delivery = format!("test_{}", crate::model::random(12));
         let Tried { code, error, .. } = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps", false).await;
         Ok(json!({ "ok": error.is_none(), "code": code, "error": error }))
+    }
+
+    /// `GET …/notifications/me`: what `person` asked of the project's email, and its email
+    /// targets that reach them now (by their role; `author` ones when they start a deploy).
+    pub async fn my_notifications(self: &Arc<Self>, project: &str, person: &str) -> Result<Value> {
+        use roll_auth::roles::Role;
+        let (p, who) = (project.to_string(), person.to_string());
+        let mine = self.db(move |s| s.notify_pref(&p, &who)).await?.unwrap_or_default();
+        let role = match self.deps.workspace.clone() {
+            Some(ws) => {
+                let p = project.to_string();
+                let people = tokio::task::spawn_blocking(move || ws.roles_in(&p)).await.map_err(|e| Error::Internal(e.to_string()))?.map_err(|e| Error::Internal(e.to_string()))?;
+                people.into_iter().find(|(u, _)| u == person).map(|(_, r)| r)
+            }
+            None => None,
+        };
+        let reaching: Vec<NotifyTarget> = match role {
+            None => Vec::new(),
+            Some(role) => self
+                .targets(project)
+                .await?
+                .into_iter()
+                .filter(|t| {
+                    t.kind == "email"
+                        && match t.to.unwrap_or(EmailTo::Owner) {
+                            EmailTo::Owner => role == Role::Owner,
+                            EmailTo::Admins => role >= Role::Admin,
+                            EmailTo::Members | EmailTo::Author => true,
+                        }
+                })
+                .collect(),
+        };
+        let mut v = serde_json::to_value(&mine).expect("JSON");
+        v["member"] = json!(role.is_some());
+        v["targets"] = serde_json::to_value(&reaching).expect("JSON");
+        Ok(v)
+    }
+
+    /// `PUT …/notifications/me`: what `person` wants of the project's email: `none`, or only some
+    /// `events` and `environments` (empty: all). It narrows what the targets send them, never
+    /// widens it; `{}` is everything again.
+    pub async fn set_my_notifications(self: &Arc<Self>, project: &str, person: &str, body: Value) -> Result<Value> {
+        let o = body.as_object().cloned().ok_or_else(|| Error::BadRequest("the body is {none?, events?, environments?}".into()))?;
+        crate::only_fields(&o, &["none", "events", "environments"])?;
+        let list = |field: &str| -> Result<Vec<String>> {
+            match o.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(a)) if a.len() <= 50 => {
+                    let v: Vec<String> = a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).collect();
+                    if v.len() != a.len() || v.iter().any(|s| s.is_empty()) {
+                        return Err(Error::BadRequest(format!("{field} is a list of names")));
+                    }
+                    Ok(v)
+                }
+                Some(_) => Err(Error::BadRequest(format!("{field} is a list of at most 50 names"))),
+            }
+        };
+        let none = match o.get("none") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(Error::BadRequest("none is true or false".into())),
+        };
+        let (events, environments) = (list("events")?, list("environments")?);
+        if let Some(e) = events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
+            return Err(Error::BadRequest(format!("events: {e} isn't one; they're some of {}", EVENTS.join(", "))));
+        }
+        if let Some(e) = environments.iter().find(|e| e.len() > 63 || !e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
+            return Err(Error::BadRequest(format!("environments: {e} isn't an environment's name")));
+        }
+        if none && (!events.is_empty() || !environments.is_empty()) {
+            return Err(Error::BadRequest("none takes no events or environments: it's none of the project's email".into()));
+        }
+        let pref = MyNotifications { none, events, environments, updated_at: None };
+        let (p, who) = (project.to_string(), person.to_string());
+        self.db(move |s| s.set_notify_pref(&p, &who, &pref)).await?;
+        self.my_notifications(project, person).await
+    }
+
+    /// The one-click unsubscribe link (RFC 8058) in `person`'s mail from `project`: who, which
+    /// project, what it stops and until when, signed (HMAC-SHA256 under a key derived from the
+    /// sealing key), so it works without a session on any node. None without a public API URL.
+    pub(crate) fn unsubscribe_url(&self, person: &str, project: &str) -> Option<String> {
+        use base64::Engine;
+        let base = self.cfg.api_url.as_deref()?;
+        let until = (code_sql::now_ms() + UNSUBSCRIBE_DAYS * 86_400_000).to_string();
+        let parts = ["unsubscribe", person, project, UNSUBSCRIBE_SCOPE, until.as_str()];
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(parts[1..].join("\n"));
+        Some(format!("{base}/v1/apps/unsubscribe?t={body}.{}", crate::challenge::mac(self.store.unsubscribe_key(), &parts)))
+    }
+
+    /// Who and which project an unsubscribe link is for, if roll signed it and it hasn't expired.
+    /// Nothing is looked up first: a bad link says no more than that it's bad.
+    pub fn unsubscribe_token(&self, token: &str) -> Option<(String, String)> {
+        use base64::Engine;
+        if token.len() > UNSUBSCRIBE_MAX {
+            return None;
+        }
+        let (body, mac) = token.split_once('.')?;
+        let text = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
+        let [person, project, scope, until] = text.split('\n').collect::<Vec<_>>()[..] else { return None };
+        let parts = ["unsubscribe", person, project, scope, until];
+        if !crate::public::same(&crate::challenge::mac(self.store.unsubscribe_key(), &parts), mac) || scope != UNSUBSCRIBE_SCOPE {
+            return None;
+        }
+        until.parse::<i64>().is_ok_and(|u| u >= code_sql::now_ms()).then(|| (person.to_string(), project.to_string()))
+    }
+
+    /// `POST /v1/apps/unsubscribe?t=…` (`List-Unsubscribe=One-Click`): the link's person gets
+    /// none of its project's email from now on (their settings change it back).
+    pub async fn unsubscribe(self: &Arc<Self>, token: &str) -> Result<()> {
+        let (person, project) = self.unsubscribe_token(token).ok_or_else(|| Error::BadRequest("this unsubscribe link isn't one roll made, or it expired".into()))?;
+        let pref = MyNotifications { none: true, ..Default::default() };
+        self.db(move |s| s.set_notify_pref(&project, &person, &pref)).await?;
+        Ok(())
     }
 
     /// The notifier: queue a page of events' deliveries with the cursor, then try what's due.
@@ -962,6 +1093,22 @@ impl Apps {
             Ok(p) => p,
             Err(tried) => return tried,
         };
+        // Each person's own settings narrow what reaches them (a test asked for is sent).
+        let people = if test {
+            people
+        } else {
+            let p = t.project.clone();
+            let prefs = match self.db(move |s| s.notify_prefs(&p)).await {
+                Ok(p) => p,
+                Err(err) => return (None, Some(format!("reading people's own notification settings: {err}"))).into(),
+            };
+            let (kind, env) = (pref_kind(e), e.environment.as_str());
+            let kept: Vec<String> = people.into_iter().filter(|u| prefs.get(u).is_none_or(|p| p.wants(kind, env))).collect();
+            if kept.is_empty() {
+                return Tried::nothing("not sent: everyone it reaches turned this off in their own notification settings".into());
+            }
+            kept
+        };
         // The project's budget: what's over it isn't mailed (and isn't tried again).
         let (p, n, hour) = (t.project.clone(), people.len(), code_sql::now_ms() / 3_600_000);
         let allowed = match self.db(move |s| s.take_mail(&p, hour, n, MAIL_PER_HOUR)).await {
@@ -983,10 +1130,18 @@ impl Apps {
             EmailTo::Members => "you're a member of the project",
             EmailTo::Author => "you started this deploy",
         };
-        let text = format!("{text}\n\nYou get this because {why}. Its notification settings in roll say what's sent, or remove this email.");
-        let (mail, text) = (&mail, &text);
+        let text = format!("{text}\n\nYou get this because {why}. The project's notification settings in roll say what's sent; yours there say what reaches you.");
+        let (mail, text, project) = (&mail, &text, t.project.as_str());
         let failed: Vec<String> = futures::stream::iter(people.iter().cloned())
-            .map(|user: String| async move { mail.send(&user, subject, text).await.err().map(|e| without_addresses(&e.to_string())) })
+            .map(|user: String| async move {
+                // Each person's own one-click link (RFC 8058), in the headers and in the text.
+                let link = self.unsubscribe_url(&user, project);
+                let text = match &link {
+                    Some(l) => format!("{text}\nStop this project's email: {l}"),
+                    None => text.clone(),
+                };
+                mail.send(&user, subject, &text, link.as_deref()).await.err().map(|e| without_addresses(&e.to_string()))
+            })
             .buffer_unordered(8)
             .filter_map(|e| async move { e })
             .collect()

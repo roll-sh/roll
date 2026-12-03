@@ -1168,7 +1168,20 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   remembers it, so a removed one stays removed; `roll apps notifications --email` adds it back,
   `--to members` for the team's); an operator's project has no owner (`admins` or `members`
   mail its members), and a deployment without mail has no email targets
-  (`api.rs::a_failed_deploy_emails_the_projects_people_as_they_are_now`). One node (the singleton `apps:notify`) follows the event log after a
+  (`api.rs::a_failed_deploy_emails_the_projects_people_as_they_are_now`). Each person narrows
+  their own (Vercel's, Netlify's, Render's and Railway's per-person settings): `PUT
+  …/notifications/me` (Project settings → Notifications → Your notifications, `roll apps
+  notifications me`) takes `none`, or only some `events` and `environments`, and applies at each
+  send to every email target that reaches them; it never widens what a target sends, and `{}` is
+  everything again. "Me" is the signed-in person or the person whose own token it is: the operator
+  and a token that's no one's get a 400 (they get no project email to narrow). Every mail carries
+  its person's own one-click unsubscribe (RFC 8058: `List-Unsubscribe` with
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
+  for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any
+  node checks it) that a mail program POSTs with no session to `/v1/apps/unsubscribe`, which sets
+  their `none`. A GET of the link shows a button and never acts (mail scanners open links), and a
+  bad or expired token says only that, before anything is looked up
+  (`api.rs::each_person_narrows_their_own_email_and_unsubscribes_in_one_click`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
   an event is queued once and never skipped. A delivery is tried at once, then after 30 s, 2 min,
   10 min, 30 min and 1 h, then marked failed; each target keeps its delivery log, and Test sends

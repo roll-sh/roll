@@ -356,6 +356,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -414,6 +417,7 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,

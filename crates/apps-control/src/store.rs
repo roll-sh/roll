@@ -258,6 +258,15 @@ CREATE TABLE IF NOT EXISTS notify_mail (
     sent INTEGER NOT NULL,
     PRIMARY KEY (project, hour)
 ) WITHOUT ROWID;
+-- Each person's own email from a project (`…/notifications/me`): a `MyNotifications` as JSON,
+-- which only narrows what the project's email targets send them.
+CREATE TABLE IF NOT EXISTS notify_prefs (
+    project TEXT NOT NULL,
+    person TEXT NOT NULL,
+    pref TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, person)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -870,9 +879,10 @@ CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_pro
 
 /// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
 /// own key file), with the row's identity as associated data. Stored as base64 of
-/// `rav1 ‖ nonce ‖ ciphertext`.
+/// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
+/// derived from the same secret (so every node checks a link any node made).
 #[derive(Clone)]
-pub struct Sealer(Aes256Gcm);
+pub struct Sealer(Aes256Gcm, [u8; 32]);
 
 impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -884,7 +894,13 @@ impl Sealer {
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
-        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key")))
+        let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
+        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+    }
+
+    /// The key an email notification's one-click unsubscribe link is signed with.
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        &self.1
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
@@ -6243,6 +6259,37 @@ impl Store {
     }
 
     /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    /// The key mails' one-click unsubscribe links are signed with ([`Sealer`]).
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        self.sealer.unsubscribe_key()
+    }
+
+    /// What `person` asked of `project`'s email (`None`: everything its targets send them).
+    pub fn notify_pref(&self, project: &str, person: &str) -> Result<Option<MyNotifications>> {
+        let row: Option<(String, i64)> = self.db.query_row("SELECT pref, updated_at FROM notify_prefs WHERE project = ? AND person = ?", [project, person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(p, at)| serde_json::from_str::<MyNotifications>(&p).ok().map(|p| MyNotifications { updated_at: Some(at), ..p })))
+    }
+
+    /// Everyone's in `project` who asked for less: person → what they asked.
+    pub fn notify_prefs(&self, project: &str) -> Result<HashMap<String, MyNotifications>> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT person, pref FROM notify_prefs WHERE project = ?", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(person, p)| serde_json::from_str(&p).ok().map(|p| (person, p))).collect())
+    }
+
+    /// `person`'s ask of `project`'s email; everything again (the row gone) when it asks for no less.
+    pub fn set_notify_pref(&self, project: &str, person: &str, pref: &MyNotifications) -> Result<()> {
+        if !pref.narrows() {
+            self.db.execute("DELETE FROM notify_prefs WHERE project = ? AND person = ?", [project, person])?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(&MyNotifications { updated_at: None, ..pref.clone() }).expect("JSON");
+        self.db.execute(
+            "INSERT INTO notify_prefs (project, person, pref, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (project, person) DO UPDATE SET pref = excluded.pref, updated_at = excluded.updated_at",
+            params![project, person, json, code_sql::now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Takes up to `want` of `project`'s email recipients for `hour` (unix ms / 3,600,000), of
     /// `per_hour`: how many it may mail now. Hours before the last are forgotten.
     pub fn take_mail(&self, project: &str, hour: i64, want: usize, per_hour: usize) -> Result<usize> {

@@ -1540,8 +1540,19 @@ pub enum AppsCmd {
     },
     /// The project's notification targets: list them, `--add <url>` (`--kind slack|discord|teams|googlechat|webhook`,
     /// a webhook's secret printed once), `--chat <install> --channel <id>` (cards with buttons in
-    /// Slack or Discord, answered as the person who presses), or `--remove <id>`.
+    /// Slack or Discord, answered as the person who presses), or `--remove <id>`. `me`: your own
+    /// email from the project (with your own token): `--events`, `--only-env`, `--none` or
+    /// `--everything` set it (given ones replace the rest).
     Notifications {
+        /// `me`: what you asked of the project's email, and which of its email targets reach you.
+        #[arg(value_name = "me", value_parser = ["me"], conflicts_with_all = ["add", "remove", "edit", "test", "deliveries", "email", "chat"])]
+        me: Option<String>,
+        /// With `me`: none of the project's email.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env", "everything"])]
+        none: bool,
+        /// With `me`: everything its email targets send you again.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env"])]
+        everything: bool,
         #[command(flatten)]
         target: Target,
         /// One of roll code's chat installs (`chi_…`, the agents settings' Integrations) to post
@@ -6200,7 +6211,36 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate } => {
+        AppsCmd::Notifications { me: Some(_), none, everything, target, events, only_env, .. } => {
+            let svc = service(api, &target).await?;
+            let path = format!("/v1/apps/projects/{}/notifications/me", enc(&s(&svc["project"])));
+            let events: Option<Vec<String>> = events.map(|e| e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+            let v = if none || everything || events.is_some() || !only_env.is_empty() {
+                let body = if none { json!({ "none": true }) } else { json!({ "events": events.unwrap_or_default(), "environments": only_env }) };
+                api.call(reqwest::Method::PUT, &path, Some(body)).await?
+            } else {
+                api.get(&path).await?
+            };
+            if !json_out {
+                let all = |v: &Value, what: &str| v.as_array().filter(|a| !a.is_empty()).map_or(format!("every {what}"), |a| a.iter().map(s).collect::<Vec<_>>().join(", "));
+                if v["none"] == true {
+                    println!("none of the project's email");
+                } else {
+                    println!("events        {}", all(&v["events"], "one its targets send"));
+                    println!("environments  {}", all(&v["environments"], "environment"));
+                }
+                let targets = v["targets"].as_array().cloned().unwrap_or_default();
+                if targets.is_empty() {
+                    eprintln!("{}", if v["member"] == true { "no email target of the project reaches you" } else { "you have no role on the project: its email doesn't reach you" });
+                }
+                for t in targets {
+                    println!("{}  {}  events {}", s(&t["id"]), s(&t["host"]), t["events"]);
+                }
+                return Ok(());
+            }
+            v
+        }
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate, .. } => {
             if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
                 bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
             }

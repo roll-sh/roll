@@ -1646,6 +1646,22 @@ export interface NotifyTarget {
   secret?: string;
 }
 
+/** A person's own email from a project (`…/notifications/me`): it only narrows what the project's
+ *  email targets send them, never widens it. Nothing set: everything (`updated_at` absent). */
+export interface MyNotifications {
+  /** None of the project's email. */
+  none: boolean;
+  /** Only these of what its targets send; empty: all of it. */
+  events: NotifyEvent[];
+  /** Only these environments' events; empty: every one's (a project's own, spend, come anyway). */
+  environments: string[];
+  updated_at?: number;
+  /** Whether they have a role on the project (only then does its email reach them). */
+  member: boolean;
+  /** Its email targets that reach them now. */
+  targets: NotifyTarget[];
+}
+
 /** Who an email target mails: the project's owners, its admins (and owners), everyone with a
  *  role on it, or who started the deploy (when roll knows their account and they're a member). */
 export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
@@ -2061,6 +2077,11 @@ export const appsApi = {
   alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
+  /** The signed-in person's own email from the project (400 for the operator: no person). */
+  myNotifications: (project: string) => call<MyNotifications>("GET", `/v1/apps/projects/${enc(project)}/notifications/me`),
+  /** Replaces it: `{}` is everything again. */
+  setMyNotifications: (project: string, body: { none?: boolean; events?: NotifyEvent[]; environments?: string[] }) =>
+    call<MyNotifications>("PUT", `/v1/apps/projects/${enc(project)}/notifications/me`, body),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),

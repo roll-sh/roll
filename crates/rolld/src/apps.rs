@@ -1087,6 +1087,8 @@ pub async fn start(
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too).
+    cfg.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
     // Traces' address: `ROLL_APPS_OTLP_URL` (a fleet's public apps address), else the apps
     // listener on loopback, which the runtime makes reachable from instances. Never the API:
     // what an instance reaches through a relay is the node's, and the API's loopback is open.
@@ -1325,8 +1327,14 @@ impl apps_control::integrations::Mailbox for AccountsMail {
         self.0.mail_available()
     }
 
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
-        self.0.mail_user(user, subject, text).await
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()> {
+        match unsubscribe {
+            Some(url) => {
+                let list = format!("<{url}>");
+                self.0.mail_user_with(user, subject, text, &[("List-Unsubscribe", &list), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")]).await
+            }
+            None => self.0.mail_user(user, subject, text).await,
+        }
     }
 
     async fn github_account(&self, github_id: u64) -> Option<String> {
