@@ -29,7 +29,6 @@ futures.workspace = true
 humantime.workspace = true
 pg-storage.workspace = true
 roll-auth.workspace = true
-roll-net.workspace = true
 url.workspace = true
 tracing.workspace = true
 
