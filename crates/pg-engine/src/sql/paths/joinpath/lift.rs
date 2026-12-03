@@ -493,7 +493,7 @@ fn flatten_tree(p: &Plan, nulled: u32, anulled: u32, cx: &mut Cx, semi: bool) ->
     for x in nj.iter_mut() {
         x.0 |= nulled;
     }
-    let j2 = unplanned(j2);
+    let j2 = from_top(unplanned(j2));
     cx.lifted = true;
     // The outputs over the new row as computed where read (`direct`), and as the query
     // reads them (PlaceHolderVars as columns past the join's).
@@ -565,6 +565,25 @@ fn flatten_tree(p: &Plan, nulled: u32, anulled: u32, cx: &mut Cx, semi: bool) ->
 
 /// A join tree's scans as the group will plan them again (the subquery planned them for
 /// itself).
+/// A pulled-up subquery's join tree with its top join marked as its FROM list's
+/// (`JoinMeta::from_top`).
+fn from_top(mut p: Plan) -> Plan {
+    let mut cur = &mut p;
+    loop {
+        match cur {
+            Plan::Filter { input, .. } | Plan::Project { input, .. } if matches!(&**input, Plan::Join { .. } | Plan::Filter { .. }) => {
+                cur = Arc::make_mut(input);
+            }
+            Plan::Join { meta, .. } => {
+                meta.from_top = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
 pub(super) fn unplanned(p: Plan) -> Plan {
     match p {
         Plan::Scan(mut sp) if sp.mark.is_none() && sp.current_of.is_none() => {
@@ -2524,7 +2543,7 @@ fn copy_moved_subselects(plan: &mut Plan, map: &mut [Expr], moved: &[usize]) {
 
 /// The join tree at `p` with its subqueries' liftable outputs taken out of their scans;
 /// None when nothing moves.
-pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree]) -> Option<Lifted> {
+pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree], as_written: bool) -> Option<Lifted> {
     if !matches!(p, Plan::Join { .. }) {
         return None;
     }
@@ -2538,7 +2557,7 @@ pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree]) -> Op
         moved: Vec::new(),
         bound: bound.to_vec(),
         semi: false,
-        unbind: false,
+        unbind: as_written,
         frame: None,
     };
     let (mut plan, map, _) = lift(p, 0, 0, None, &mut cx);
