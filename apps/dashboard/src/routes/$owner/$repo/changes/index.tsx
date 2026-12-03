@@ -1,12 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { ChangeStateIcon, ChecksSummary, SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
 import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { sortChanges, type Change } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, serverCode } from "@/lib/code-server";
 import { reviewHeadline } from "@/lib/review";
 import { ago } from "@/lib/time";
 
@@ -17,13 +15,12 @@ const FILTERS = [
   { key: "all", label: "All", match: () => true },
 ] as const;
 
-const loadChanges = createServerFn({ method: "GET" })
-  .validator((repo: string) => repo)
-  .handler(async ({ data: repo }) => ({ changes: (await orNull(serverCode().changes(repo))) ?? [], now: nowSeconds() }));
-
 /** Changes (≈ pull requests): what agents and people have proposed, and what landed. */
 export const Route = createFileRoute("/$owner/$repo/changes/")({
-  loader: ({ context: { repo } }) => loadChanges({ data: repo.full_name }),
+  loader: async ({ context: { repo } }) => {
+    const { loadChanges } = await import("@/lib/repo-server");
+    return loadChanges({ data: repo.full_name });
+  },
   head: ({ match }) => repoHead(match.context.repo, "Changes"),
   component: Changes,
   pendingComponent: () => <TableSkeleton rows={8} />,

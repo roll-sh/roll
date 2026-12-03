@@ -10,7 +10,10 @@
 //!   `context` bound in (a row's id, say): the same ciphertext under another context won't open.
 //! - `datakey` hands out a fresh data key and its ciphertext, for encrypting large data locally.
 //! - Encrypting and rewrapping are `write`; decrypting and data keys are `reveal`, and audited.
-//! - A key can be brought from outside (`key`, 32 bytes, on making or rotating: admin). One from
+//! - A key can be brought from outside (`key`, 32 bytes, on making or rotating: admin and reveal,
+//!   since whoever knows a version computes everything encrypted, signed or HMACed under it), and
+//!   brought again only into a key every version of which was brought, as Vault and AWS KMS take
+//!   imported material only into imported keys. One from
 //!   Vault's transit (`aes256-gcm96`, exported) names its Vault version, and Vault's own
 //!   ciphertexts, `vault:v<n>:<base64>`, then decrypt under it (no context: Vault's AAD is empty)
 //!   and rewrap into roll's form, so data encrypted before roll moves over without its plaintext
@@ -352,6 +355,9 @@ impl Secrets {
 
     pub fn add_transit_key(&self, project: &str, name: &str, brought: Option<Brought>, caller: &Caller) -> Result<TransitKey> {
         caller.need(Action::Admin, &Scope::project(project))?;
+        if brought.is_some() {
+            caller.need_key(Action::Reveal, project, name)?;
+        }
         check_name(name)?;
         self.project(project)?;
         let id = names::new_id("tk", 16);
@@ -374,6 +380,9 @@ impl Secrets {
     /// A new version that encryptions use from now on.
     pub fn rotate_transit_key(&self, project: &str, name: &str, brought: Option<Brought>, caller: &Caller) -> Result<TransitKey> {
         caller.need_key(Action::Admin, project, name)?;
+        if brought.is_some() {
+            caller.need_key(Action::Reveal, project, name)?;
+        }
         let (id, latest, vault) = self.transit_open(project, name).map(|o| (o.id.clone(), o.latest().0, o.vault))?;
         if let Some(n) = brought.as_ref().and_then(|b| b.vault)
             && vault.iter().any(|(vv, _)| *vv == n)
@@ -388,6 +397,11 @@ impl Secrets {
             // Another rotation got there first: keep its version, not two of the same number.
             if stored.last().map(|s| s.v) != Some(latest) {
                 return Err(Error::Conflict("stale", format!("{name} was rotated meanwhile")));
+            }
+            // A version roll made is one nobody outside knows: bringing one in after it would let
+            // whoever brought it compute everything encrypted from then on.
+            if next.imported && !stored.iter().all(|s| s.imported) {
+                return Err(Error::Conflict("conflict", format!("{name} has a version roll made: bring a key as a new key, not into this one")));
             }
             stored.push(next.clone());
             c.execute("UPDATE transit_keys SET versions = ? WHERE id = ?", params![serde_json::to_string(&stored).expect("JSON"), id])?;

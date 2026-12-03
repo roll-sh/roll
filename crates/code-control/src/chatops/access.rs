@@ -169,12 +169,18 @@ pub(super) async fn in_guild(client: &code_chat::discord::Client, guild: &str, c
 }
 
 /// A press on an approval card in Discord (the interaction is acknowledged already; the card is
-/// edited once the decision is recorded).
-pub(super) async fn pressed_in_discord(code: &Arc<Code>, install: &Install, approval: &str, approve: bool, user: &str) -> super::Handled {
+/// edited once the decision is recorded). A refusal is told to whoever pressed, as a follow-up
+/// only they see (an approval that takes a fresh second factor: the dashboard's link).
+pub(super) async fn pressed_in_discord(code: &Arc<Code>, install: &Install, approval: &str, approve: bool, user: &str, token: &str) -> super::Handled {
     let Some(decide) = code.access_decider.get() else { return super::Handled::Retry("approvals aren't wired on this node".into()) };
     let d = AccessDecision { approval: approval.to_string(), approve, by: format!("discord:{user}"), install: install.id.clone() };
     if let Err(e) = decide(d).await {
         tracing::info!(approval, error = %e, "a Discord press decided nothing");
+        if let Some((config, client)) = code.discord()
+            && let Err(e) = client.follow_up(&config.application_id, token, &e).await
+        {
+            tracing::warn!(approval, error = %e, "chat: a Discord press's answer wasn't sent");
+        }
     }
     super::Handled::Done
 }

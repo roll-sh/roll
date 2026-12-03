@@ -92,6 +92,20 @@ export interface Group {
 export const GROUP_ROLES = ["viewer", "developer", "admin"] as const;
 export type GroupRoleName = (typeof GROUP_ROLES)[number];
 
+/** The lengths an elevation may be asked for (docs/members-v1-1.md). */
+export const ELEVATION_LENGTHS = ["15m", "1h", "4h", "8h", "1d"] as const;
+
+/** A project's time-boxed elevation policy (docs/workspace.md, "Groups"). */
+export interface ElevationPolicy {
+  enabled: boolean;
+  approvals: number;
+  protected_approvals: number;
+  /** `role:admin`, `role:owner`, `group:grp_…` or `usr_…`. */
+  approvers: string[];
+  max_for: (typeof ELEVATION_LENGTHS)[number];
+  roles: ("developer" | "admin")[];
+}
+
 /** A group's role on one project. */
 export interface GroupRole {
   project: string;
@@ -185,6 +199,9 @@ export const workspaceApi = {
   setGroupRole: (id: string, group: string, role: GroupRoleName, environments: string[] | null) =>
     call<GroupRole>("PUT", `${project(id)}/groups/${encodeURIComponent(group)}`, { role, environments }),
   removeGroupRole: (id: string, group: string) => call<null>("DELETE", `${project(id)}/groups/${encodeURIComponent(group)}`),
+  /** Whether the project's members may ask for time-boxed elevation, who approves, and how long. */
+  elevationPolicy: (id: string) => call<ElevationPolicy>("GET", `${project(id)}/elevation-policy`),
+  setElevationPolicy: (id: string, policy: ElevationPolicy) => call<ElevationPolicy>("PUT", `${project(id)}/elevation-policy`, policy),
   /** Every group for the operator; a person's own, and those with a role on a project they manage. */
   groups: () => call<Group[]>("GET", "/v1/workspace/groups"),
   /** The signed-in person's own pending invites. */

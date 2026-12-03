@@ -431,6 +431,12 @@ async fn every_control_plane_route_needs_the_operator_token() {
     .await;
     assert_eq!(s, 201, "{wide}");
     let wide = wide["token"].as_str().unwrap().to_string();
+    // Asking for a time-boxed elevation takes her session; her token never asks for her
+    // (docs/members-v1-1.md). A project's policy is off until its admin turns it on (D13).
+    let ask = serde_json::json!({ "project": hers, "role": "admin", "for": "1h", "reason": "incident" });
+    assert_eq!(http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().status().as_u16(), 403, "a token never asks");
+    let (s, off) = ada_does(reqwest::Method::POST, "/v1/access/elevations".into(), Some(ask), None).await;
+    assert_eq!((s, off["code"].as_str()), (403, Some("elevation_off")), "{off}");
     let create_in = |path: &'static str, project: String, body: serde_json::Value| {
         let (http, api, wide) = (http.clone(), api.clone(), wide.clone());
         async move {
@@ -552,6 +558,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/review-apps", "review apps: their own tokens"),
         ("/v1/apps/hooks", "apps' deploy hooks: the secret in the URL"),
         ("/v1/previews/hooks", "previews' deploy hooks: the secret in the URL"),
+        ("/v1/apps/unsubscribe", "a mail's one-click unsubscribe link: its signed token is the credential"),
         ("/v1/code/names", "public name lookups"),
         ("/v1/apps/hooks", "deploy hooks: the secret in the URL"),
         ("/v1/accounts", "people's accounts: sign-in, sessions and invites are a person's, never a token's"),
@@ -1349,6 +1356,8 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("ROLL_PRODUCTS", "search".to_string()),
         ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        // Seals Bob's authenticator app's seed.
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-cli-login-test".to_string()),
     ];
     let mut cmd = rolld(home.path(), &[], &env);
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
@@ -1439,12 +1448,37 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let id = pending.expect("production's reveal asks");
+    // Revealing in a protected environment takes a person's fresh second factor (docs/permissions.md,
+    // "A fresh second factor"): never the operator's token; Bob approves with his app's code.
     let r = http.post(format!("{api}/v1/access/approvals/{id}/approve")).bearer_auth(TOKEN).json(&serde_json::json!({})).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap_or_default());
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("fresh_factor_required"));
+    let (s, app) = does(bob, reqwest::Method::POST, "/v1/accounts/me/totp".into(), serde_json::Value::Null).await;
+    assert_eq!(s, 200, "{app}");
+    let seed = roll_auth::totp::base32_decode(app["secret"].as_str().unwrap()).unwrap();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let code = |s: i64| format!("{:06}", roll_auth::totp::totp(&seed, s));
+    assert_eq!(does(bob, reqwest::Method::POST, "/v1/accounts/me/totp/confirm".into(), serde_json::json!({ "code": code(step - 1) })).await.0, 200);
+    let (s, start) = does(bob, reqwest::Method::POST, format!("/v1/access/approvals/{id}/factor"), serde_json::Value::Null).await;
+    assert_eq!((s, start["factor"].as_str()), (200, Some("totp")), "{start}");
+    let (s, a) = does(bob, reqwest::Method::POST, format!("/v1/access/approvals/{id}/approve"), serde_json::json!({ "proof": { "totp": code(step) } })).await;
+    assert_eq!((s, a["fresh_factors"].as_object().map(|m| m.values().cloned().collect::<Vec<_>>())), (200, Some(vec![serde_json::json!("totp")])), "{a}");
     let r = held.await.unwrap().unwrap();
     let status = r.status();
     let text = r.text().await.unwrap();
     assert!(status == 200 && text.contains("fake-prod-value"), "{status} {text}");
+
+    // A share of a stored key is a reveal where the key is (the gate reads the body's `from`): a
+    // token limited to development shares from there, never from production.
+    let rules = serde_json::json!([{ "product": "secrets", "resources": [{ "project": project }], "environments": ["development"], "actions": { "reveal": "allow" } }]);
+    let (s, made) = does(ada, reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": "dev-only", "rules": rules })).await;
+    assert_eq!(s, 201, "{made}");
+    let dev_only = made["token"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    for (env, want) in [("production", 403), ("development", 201)] {
+        let share = serde_json::json!({ "ciphertext": "A".repeat(40), "note": "fake", "from": { "environment": env, "path": "/", "key": "APP_KEY" } });
+        let r = http.post(format!("{api}/v1/secrets/projects/{project}/shares")).bearer_auth(&dev_only).json(&share).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), want, "a share from {env}: {}", r.text().await.unwrap_or_default());
+    }
 }
 
 /// Open (no token, loopback): only a loopback name is answered, so a page can't reach the API by

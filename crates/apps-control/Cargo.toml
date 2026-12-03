@@ -52,6 +52,7 @@ code-git.workspace = true
 roll-cluster.workspace = true
 roll-auth.workspace = true
 roll-net.workspace = true
+roll-oidc.workspace = true
 roll-fetch.workspace = true
 roll-workspace.workspace = true
 rustls-native-certs.workspace = true

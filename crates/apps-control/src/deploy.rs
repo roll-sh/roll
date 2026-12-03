@@ -51,6 +51,14 @@ impl Apps {
     /// `image` to deploy another image), or of `upload` (a `roll up` tree).
     /// With `key` (an `Idempotency-Key`), a retry answers the deployment the first call queued.
     pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>) -> Result<Deployment> {
+        self.deploy_as(service, env, body, by, upload, key, false).await
+    }
+
+    /// [`Self::deploy`]; one that `follows` its branch's head (a landing, a new service's first
+    /// deploy) answers the environment's newest queued, building or live deployment when that
+    /// one already has the revision, instead of building it again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deploy_as(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>, follows: bool) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -197,7 +205,12 @@ impl Apps {
         if no_traffic && (svc.run.kind != RunType::Web || svc.run.one_writer()) {
             return Err(Error::BadRequest("no_traffic is for a web service without a volume (its deployment runs next to the live one)".into()));
         }
-        let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
+        let (dep, made) = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await?;
+        if !made && follows {
+            let sha = dep.revision.as_deref().map_or("", |r| &r[..r.len().min(12)]);
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{sha} not deployed again: {} has it", dep.id));
+            return Ok(dep);
+        }
         self.changed(service);
         if let Some(up) = ours {
             let id = dep.id.clone();
@@ -378,6 +391,13 @@ impl Apps {
         let old = self.deployment(service, env, dep).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         let needed = self.db(move |s| s.environment(&sid, &e)).await?.approvals;
+        // Waiting for its leader's release: putting it live now would run it before the leader's
+        // migration; it goes live on its own once that went live (or is canceled).
+        if old.status == DeployStatus::Ready
+            && let Some(r) = old.release.as_ref().filter(|r| r.state == ReleaseState::Waiting)
+        {
+            return Err(Error::Refused(Code::Stale, format!("{dep} waits for {}'s release ({}): it goes live once that has; cancel it to stop it", r.leader_name, r.leader)));
+        }
         if old.status == DeployStatus::Ready {
             // Only while it's still what's next: a held build someone finds later (an old card in
             // chat, a stale page) mustn't put an older build back over what went live since. An
@@ -587,6 +607,13 @@ impl Apps {
 
     pub async fn cancel(self: &Arc<Self>, service: &str, env: &str, dep: &str) -> Result<Deployment> {
         let d = self.deployment(service, env, dep).await?;
+        // Waiting at ready for its leader's release: it never goes live.
+        let id = dep.to_string();
+        if d.status == DeployStatus::Ready && self.db(move |s| s.end_release_wait(&id, DeployStatus::Canceled, "canceled")).await? {
+            self.deploy_log(dep).stream(Stream::System).line("canceled while it waited for its leader's release");
+            self.changed(service);
+            return self.deployment(service, env, dep).await;
+        }
         if !d.status.pending() {
             return Err(Error::Refused(Code::Stale, format!("{dep} is {}: only a queued or running deploy can be canceled", d.status.as_str())));
         }
@@ -625,7 +652,10 @@ impl Apps {
             })
             .await?;
         let mut deps = self.with_scans(service, deps).await?;
+        let sid = service.to_string();
+        let waits: HashMap<String, Release> = self.db(move |s| s.release_waits(&sid, 500)).await?.into_iter().collect();
         for d in &mut deps {
+            d.release = waits.get(&d.id).cloned();
             if let Some(row) = rows.iter().find(|r| r.name == d.environment) {
                 d.url = self.deployment_url(&svc, row, d);
             }
@@ -638,7 +668,8 @@ impl Apps {
         // The environment's own run settings (its overrides), as `deployment_template` reads them.
         let run = svc.for_env(row).map_or_else(|_| svc.run.clone(), |s| s.run);
         let serves = run.public && !run.tcp && !run.udp && d.image.is_some() && d.pruned_at.is_none() && d.status != DeployStatus::Removed && d.run.kind == RunType::Web && !d.run.one_writer();
-        let waiting = row.approvals > 0 && d.status == DeployStatus::Ready;
+        // (Nothing of a build waiting for its approvals or its leader's release runs before.)
+        let waiting = d.status == DeployStatus::Ready && (row.approvals > 0 || d.release.as_ref().is_some_and(|r| r.state == ReleaseState::Waiting));
         (serves && !waiting).then(|| self.url(&format!("{}--{}", d.id.trim_start_matches("dep_"), row.slug)))
     }
 
@@ -726,6 +757,8 @@ impl Apps {
         d.approved_by = self.db(move |s| s.approvals_of(&id)).await?;
         let id = dep.to_string();
         d.git = self.db(move |s| s.upload_git(&id)).await?;
+        let id = dep.to_string();
+        d.release = self.db(move |s| s.release_wait(&id)).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         d.url = self.deployment_url(&svc, &row, &d);
@@ -891,6 +924,8 @@ impl Apps {
             if self.stop.is_cancelled() {
                 break;
             }
+            // Deploys waiting at `ready` for a leader's release: what the store says now.
+            let waiting = self.owns(&service) && self.settle_releases(&service, &env).await;
             let (s, e) = (service.clone(), env.clone());
             let next = self.db(move |st| Ok(st.pending_deployments(&s)?.into_iter().find(|d| d.environment == e))).await;
             match next {
@@ -901,12 +936,119 @@ impl Apps {
                 Ok(_) => {}
                 Err(e) => warn!(service, env, error = %e, "apps: reading the deploy queue failed"),
             }
+            // A leader on another node says nothing here: its deployment is read again soon.
+            let idle = if waiting { self.cfg.supersede_every } else { Duration::from_secs(30) };
             tokio::select! {
                 _ = notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = tokio::time::sleep(idle) => {}
                 _ = self.stop.cancelled() => break,
             }
         }
+    }
+
+    /// An environment's deploys waiting at `ready` for their leaders' releases
+    /// (`run.release_after`), each leader's deployment read from the store every node shares:
+    /// queued again once it went live, failed as `held_by_release` once it can't (failed,
+    /// canceled, replaced, or past the wait), passed over when something newer went live
+    /// meanwhile. Whether any still waits.
+    async fn settle_releases(self: &Arc<Self>, service: &str, env: &str) -> bool {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let Ok(waits) = self.db(move |s| s.waiting_releases(&sid, Some(&e))).await else { return true };
+        let mut still = false;
+        for (id, r) in waits {
+            let (leader, did, sid, e) = (r.leader.clone(), id.clone(), service.to_string(), env.to_string());
+            let read = self.db(move |s| Ok((s.leader_state(&leader)?, s.now()?, s.deployment(&did)?, s.environment(&sid, &e)?))).await;
+            let Ok((state, now, d, row)) = read else {
+                still = true;
+                continue;
+            };
+            let log = self.deploy_log(&id).stream(Stream::System);
+            let why = match state {
+                crate::store::LeaderState::Pending if now < r.until => {
+                    still = true;
+                    continue;
+                }
+                crate::store::LeaderState::Pending => format!("the leader never went live: {}'s deployment {} within {} minutes", r.leader_name, r.leader, d.run.release_wait_s.unwrap_or(RELEASE_WAIT_S) / 60),
+                crate::store::LeaderState::Ended(st) => format!(
+                    "{}'s deployment {} {}",
+                    r.leader_name,
+                    r.leader,
+                    match st {
+                        DeployStatus::Failed => "failed",
+                        DeployStatus::Canceled => "was canceled",
+                        DeployStatus::Superseded => "was replaced by a newer push",
+                        _ => "was removed",
+                    }
+                ),
+                crate::store::LeaderState::Live => {
+                    // Putting it live now would put an older build back over what went live since.
+                    if let Ok(Some(newer)) = self.newer_live(&d, &row).await {
+                        let did = id.clone();
+                        if self.db(move |s| s.end_release_wait(&did, DeployStatus::Superseded, "a newer deployment went live while it waited")).await.unwrap_or(false) {
+                            log.line(format!("passed over: a newer deployment ({newer}) went live while it waited for {}'s release", r.leader_name));
+                            self.changed(service);
+                        }
+                        continue;
+                    }
+                    let did = id.clone();
+                    if self.db(move |s| s.release(&did)).await.unwrap_or(false) {
+                        log.line(format!("{}'s deployment {} is live: going live", r.leader_name, r.leader));
+                        self.changed(service);
+                    }
+                    continue;
+                }
+            };
+            let error = format!("held_by_release: {why}, so this one wasn't put live");
+            let (did, err) = (id.clone(), error.clone());
+            if self.db(move |s| s.hold_release(&did, &err)).await.unwrap_or(false) {
+                log.line(format!("failed: {error}"));
+                self.step(service, &id, "failed").await;
+                self.report(&d, "failure", &error).await;
+                warn!(service, env, deployment = %id, leader = %r.leader, "apps: a deploy held by its leader's release failed");
+            }
+        }
+        still
+    }
+
+    /// The leader's deployment a push's deploy goes live after (`run.release_after`): one made
+    /// for the same push (its revision, a push too) in the same environment, which it waits for
+    /// at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
+    /// (a deploy of its own, a rollback): it goes live as it would.
+    async fn leader_of(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, run: &Run, log: &LogSink) -> anyhow::Result<Option<Release>> {
+        let Some(name) = run.release_after.clone() else { return Ok(None) };
+        let (Trigger::Push, Some(rev)) = (d.trigger, d.revision.clone()) else { return Ok(None) };
+        let (project, sid, env, did) = (svc.project.clone(), svc.id.clone(), d.environment.clone(), d.id.clone());
+        let (n, me) = (name.clone(), svc.name.clone());
+        let found = self
+            .db(move |s| {
+                // A try-out at its own URL puts nothing live: nothing to wait for.
+                if s.no_traffic(&did)? {
+                    return Ok(None);
+                }
+                let Some(leader) = s.services(Some(&project))?.into_iter().find(|x| x.name == n && x.id != sid) else { return Ok(Some(Err(()))) };
+                Ok(Some(Ok((leader.clone(), s.push_deployment(&leader.id, &env, &rev)?, s.now()?))))
+            })
+            .await?;
+        let sys = log.stream(Stream::System);
+        let (leader, dep, now) = match found {
+            None => return Ok(None),
+            Some(Err(())) => {
+                sys.line(format!("release_after names {name}, which isn't a service of this project: not waiting"));
+                return Ok(None);
+            }
+            Some(Ok(x)) => x,
+        };
+        let Some(dep) = dep else {
+            sys.line(format!("{name} has no deploy for this push: not waiting for its release"));
+            return Ok(None);
+        };
+        // Each after the other is a cycle (refused in settings; a roll.toml can still say it).
+        if dep.run.release_after.as_deref() == Some(me.as_str()) {
+            sys.line(format!("{name} goes live after this service too: not waiting for its release"));
+            return Ok(None);
+        }
+        let until = now + i64::from(run.release_wait_s.unwrap_or(RELEASE_WAIT_S)) * 1000;
+        Ok(Some(Release { leader: dep.id, leader_service: leader.id, leader_name: leader.name, state: ReleaseState::Waiting, until }))
     }
 
     /// A deployment's step began (for its summary; a failed write only loses the summary).
@@ -927,11 +1069,20 @@ impl Apps {
         let id = d.id.clone();
         match result {
             Ok(()) => {
-                log.stream(Stream::System).line(format!("deployed in {:.1} s", began.elapsed().as_secs_f64()));
-                info!(service = %d.service, env = %d.environment, deployment = %d.id, "apps: deployed");
                 let did = d.id.clone();
-                let ready = self.db(move |s| s.deployment(&did)).await.is_ok_and(|x| x.status == DeployStatus::Ready);
-                self.report(&d, "success", if ready { "ready, not live (no traffic)" } else { "live" }).await;
+                let now = self.db(move |s| Ok((s.deployment(&did)?.status, s.release_wait(&did)?))).await;
+                match now {
+                    // Built, waiting for its leader's release: not live yet.
+                    Ok((DeployStatus::Ready, Some(r))) if r.state == ReleaseState::Waiting => {
+                        self.report(&d, "pending", &format!("waiting for {}'s release", r.leader_name)).await;
+                    }
+                    now => {
+                        log.stream(Stream::System).line(format!("deployed in {:.1} s", began.elapsed().as_secs_f64()));
+                        info!(service = %d.service, env = %d.environment, deployment = %d.id, "apps: deployed");
+                        let ready = now.is_ok_and(|(st, _)| st == DeployStatus::Ready);
+                        self.report(&d, "success", if ready { "ready, not live (no traffic)" } else { "live" }).await;
+                    }
+                }
             }
             Err(e) if cancel.is_cancelled() => {
                 let _ = e;
@@ -1073,13 +1224,19 @@ impl Apps {
         // The environment's own size and scale over the service's, before roll.toml.
         let svc = svc.for_env(&env)?;
         let id = d.id.clone();
+        // A follower whose leader's release went live: queued again with the build it made.
+        let did = d.id.clone();
+        let released = self.db(move |s| s.release_wait(&did)).await?.filter(|r| r.state == ReleaseState::Released);
         self.step(&d.service, &d.id, "build").await;
         let (image, run) = match &d.image {
             // A rollback, a redeploy or a promotion: an image roll already has, nothing to build
             // or pull.
-            Some(img) if matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote) => {
+            Some(img) if released.is_some() || matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote) => {
                 self.db(move |s| s.set_status(&id, &[DeployStatus::Queued, DeployStatus::Building], DeployStatus::Deploying, None)).await?;
-                log.line(format!("using the image of {}", d.rollback_of.as_deref().unwrap_or("the deployment it redeploys")));
+                match &released {
+                    Some(r) => log.line(format!("{}'s release is live ({}): going live with the build made before", r.leader_name, r.leader)),
+                    None => log.line(format!("using the image of {}", d.rollback_of.as_deref().unwrap_or("the deployment it redeploys"))),
+                }
                 // An image service's image meets the signing rule as it stands now (it may have
                 // been turned on since that image went live).
                 if matches!(svc.source, Source::Image { .. }) {
@@ -1162,6 +1319,22 @@ impl Apps {
         if !self.db(move |s| s.set_status(&id, &[DeployStatus::Building, DeployStatus::Deploying], DeployStatus::Deploying, None)).await? {
             cancel.cancel();
             anyhow::bail!("canceled");
+        }
+        // A follower of another service's release (`run.release_after`): built, it waits at
+        // `ready` for the leader's deployment of the same push, in the store (any node, a
+        // restart, a takeover: the owner's worker reads it again), then goes live.
+        if released.is_none()
+            && let Some(wait) = self.leader_of(&svc, d, &run, log).await?
+        {
+            let (did, sid, en, w) = (d.id.clone(), svc.id.clone(), env.name.clone(), wait.clone());
+            if !self.db(move |s| s.wait_for_release(&did, &sid, &en, &w)).await? {
+                cancel.cancel();
+                anyhow::bail!("canceled");
+            }
+            let mins = run.release_wait_s.unwrap_or(RELEASE_WAIT_S) / 60;
+            log.stream(Stream::System).line(format!("built; waiting for {}'s release ({}): it goes live once that has passed its pre-deploy and gone live (at most {mins} minutes)", wait.leader_name, wait.leader));
+            self.step(&d.service, &d.id, "release_wait").await;
+            return Ok(());
         }
         let mut dep = d.clone();
         // Its sidecars' images pinned with it (a rollback or a redeploy runs the same ones).
@@ -1254,9 +1427,22 @@ impl Apps {
         anyhow::ensure!(!no_traffic || (tpl.run.kind == RunType::Web && !tpl.run.one_writer()), "no_traffic is for a web service whose volume (if any) is shared, and this build isn't one");
         // A try-out never migrates the shared database: its pre-deploy command runs when it's put
         // live.
+        // One its leader's release ran already (the same command) isn't run again.
+        let shared = match (&released, &tpl.run.pre_deploy) {
+            (Some(r), Some(cmd)) => {
+                let l = r.leader.clone();
+                self.db(move |s| s.deployment(&l)).await.ok().filter(|ld| ld.run.pre_deploy.as_ref() == Some(cmd)).map(|_| r.clone())
+            }
+            _ => None,
+        };
         if let Some(cmd) = tpl.run.pre_deploy.clone().filter(|_| !no_traffic) {
-            self.step(&d.service, &d.id, "pre_deploy").await;
-            self.pre_deploy(&tpl, &cmd, log, &cancel).await?;
+            match &shared {
+                Some(r) => log.stream(Stream::System).line(format!("pre-deploy: {}'s release ran the same command ({}): not run again", r.leader_name, r.leader)),
+                None => {
+                    self.step(&d.service, &d.id, "pre_deploy").await;
+                    self.pre_deploy(&tpl, &cmd, log, &cancel).await?;
+                }
+            }
         }
         self.step(&d.service, &d.id, "rollout").await;
         // The project's secrets as the instances read them (a digest, no value): what "secrets
@@ -2538,7 +2724,10 @@ impl Apps {
                         let _ = self.db(move |s| s.set_status(&id, &[DeployStatus::Building, DeployStatus::Deploying], DeployStatus::Queued, None)).await;
                     }
                 }
-                if !pending.is_empty() {
+                // Deploys waiting for a leader's release are read again here too.
+                let (sid, en) = (service.to_string(), e.name.clone());
+                let waits = self.db(move |s| s.waiting_releases(&sid, Some(&en))).await.map(|w| !w.is_empty()).unwrap_or(true);
+                if !pending.is_empty() || waits {
                     self.kick(service, &e.name);
                 }
             }
@@ -3281,7 +3470,7 @@ impl Apps {
                     let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
-                    match self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await {
+                    match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
                         Ok(d) => {
                             // Who pushed it, as a deploy made in the webhook's call notes.
                             if let Some(id) = w.pusher {
@@ -3366,7 +3555,10 @@ impl Apps {
         let all = self.db(|s| Ok((s.services(None)?, s.all_environments()?))).await?;
         let (services, envs) = all;
         let mut failed = None;
-        for svc in services.iter().filter(|s| matches!(&s.source, Source::Repo { repo, .. } if *repo == l.repo)) {
+        // Leaders' deploys queued first, so a follower's build finds its leader's for the push.
+        let mut services: Vec<&ServiceRow> = services.iter().filter(|s| matches!(&s.source, Source::Repo { repo, .. } if *repo == l.repo)).collect();
+        services.sort_by_key(|s| s.run.release_after.is_some());
+        for svc in services {
             if self.capped(&svc.id) {
                 // Paused by its project's spend limit: not a failure to retry.
                 self.logs.sink(format!("env:{}/production", svc.id), Stream::System).line(format!("push {} not deployed: the project reached its spending limit", &l.revision.sha[..l.revision.sha.len().min(12)]));
@@ -3426,7 +3618,7 @@ impl Apps {
                 let body = hold.body(serde_json::json!({ "revision": l.revision.sha, "message": l.revision.message.lines().next().unwrap_or("") }));
                 // The owner queues it (it may be another node: the queue is in the store).
                 let key = format!("landing:{}", l.seq);
-                match self.deploy(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key)).await {
+                match self.deploy_as(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key), true).await {
                     Ok(_) => info!(service = %svc.id, env = %e.name, revision = %l.revision.sha, "apps: deploying a push"),
                     Err(err) => {
                         warn!(service = %svc.id, env = %e.name, error = %err, "apps: a push's deploy didn't queue");

@@ -258,6 +258,15 @@ CREATE TABLE IF NOT EXISTS notify_mail (
     sent INTEGER NOT NULL,
     PRIMARY KEY (project, hour)
 ) WITHOUT ROWID;
+-- Each person's own email from a project (`…/notifications/me`): a `MyNotifications` as JSON,
+-- which only narrows what the project's email targets send them.
+CREATE TABLE IF NOT EXISTS notify_prefs (
+    project TEXT NOT NULL,
+    person TEXT NOT NULL,
+    pref TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, person)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -336,6 +345,20 @@ CREATE TABLE IF NOT EXISTS apps_sites (
 CREATE TABLE IF NOT EXISTS deploy_no_traffic (
     deployment TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+-- A follower's deploy and the leader's deployment it goes live after (`run.release_after`):
+-- `state` is waiting (at ready), released (queued again), held_by_release (failed) or ended.
+CREATE TABLE IF NOT EXISTS release_waits (
+    deployment TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    leader TEXT NOT NULL,
+    leader_service TEXT NOT NULL,
+    leader_name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    until_ms INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS release_waits_env ON release_waits (service, env, state);
 CREATE TABLE IF NOT EXISTS deploy_secrets (
     deployment TEXT PRIMARY KEY,
     digest TEXT NOT NULL
@@ -856,9 +879,10 @@ CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_pro
 
 /// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
 /// own key file), with the row's identity as associated data. Stored as base64 of
-/// `rav1 ‖ nonce ‖ ciphertext`.
+/// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
+/// derived from the same secret (so every node checks a link any node made).
 #[derive(Clone)]
-pub struct Sealer(Aes256Gcm);
+pub struct Sealer(Aes256Gcm, [u8; 32]);
 
 impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -870,7 +894,13 @@ impl Sealer {
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
-        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key")))
+        let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
+        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+    }
+
+    /// The key an email notification's one-click unsubscribe link is signed with.
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        &self.1
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
@@ -1491,7 +1521,23 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         approved_by: Vec::new(),
         git: None,
         url: None,
+        release: None,
     })
+}
+
+const RELEASE_COLS: &str = "deployment, leader, leader_service, leader_name, state, until_ms";
+
+fn release_row(r: &code_sql::Row<'_>) -> code_sql::Result<(String, Release)> {
+    Ok((r.get(0)?, Release { leader: r.get(1)?, leader_service: r.get(2)?, leader_name: r.get(3)?, state: ReleaseState::parse(&r.get::<_, String>(4)?), until: r.get(5)? }))
+}
+
+/// Where a leader's deployment is for the followers waiting on it ([`Store::leader_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderState {
+    Live,
+    Pending,
+    /// Failed, canceled, superseded or removed without going live.
+    Ended(DeployStatus),
 }
 
 const DOMAIN_COLS: &str = "hostname, service, env, kind, status, token, error, created_at, tls, tls_error, redirect_to, port";
@@ -1592,6 +1638,32 @@ impl Store {
         db.add_column("chat_cards", "share", "INTEGER")?;
         db.add_column("chat_cards", "claim", "TEXT")?;
         db.add_column("chat_cards", "claimed_at", "INTEGER")?;
+        // Whose an event is (its service's project when it was written, or the project's own
+        // change) and who made it (an audit entry's actor): a project's audit log
+        // (`GET …/projects/{project}/activity`) pages by them, and outlives a service that moved
+        // or was deleted for good.
+        db.add_column("events", "project", "TEXT")?;
+        db.add_column("events", "actor", "TEXT")?;
+        db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
+        db.migrate("apps:events_project", |c| {
+            c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
+            // Project-level entries written before named their project in their data only.
+            let rows: Vec<(i64, String)> = c.query("SELECT seq, data FROM events WHERE project IS NULL AND service = '' AND kind LIKE 'audit.%'", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (seq, data) in rows {
+                let v: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                if let Some(p) = v["project"].as_str() {
+                    c.execute("UPDATE events SET project = ? WHERE seq = ?", params![p, seq])?;
+                }
+            }
+            let rows: Vec<(i64, String)> = c.query("SELECT seq, data FROM events WHERE actor IS NULL AND kind LIKE 'audit.%'", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (seq, data) in rows {
+                let v: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                if let Some(a) = v["actor"].as_str() {
+                    c.execute("UPDATE events SET actor = ? WHERE seq = ?", params![a, seq])?;
+                }
+            }
+            Ok(())
+        })?;
         // An event is delivered to a target once, and once more escalated (its "Escalated:" copy
         // to a target that also got it first-hand).
         db.migrate("apps:notify_once_escalated", |c| {
@@ -1695,6 +1767,8 @@ impl Store {
         // the repo (`access.untrusted`).
         db.add_column("env_access", "key_hash", "TEXT")?;
         db.add_column("env_access", "untrusted", "INTEGER NOT NULL DEFAULT 0")?;
+        // The issuers whose CI tokens open a preview (`access.bypass_issuers`), as JSON.
+        db.add_column("env_access", "bypass_issuers", "TEXT")?;
         // A ticket that hands a session on to a preview's other host: when the session it came
         // from ends (unix ms), which the one it opens never outlives.
         db.add_column("visit_tickets", "session_until", "INTEGER")?;
@@ -2145,13 +2219,13 @@ impl Store {
                 both(format!("its {e} protection bypass token"));
             }
             let ways: Vec<String> = c.query(
-                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL OR key_hash IS NOT NULL) ORDER BY env",
+                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL OR key_hash IS NOT NULL OR bypass_issuers IS NOT NULL) ORDER BY env",
                 [service],
                 |r| r.get(0),
             )?;
-            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL, key_hash = NULL WHERE service = ?", [service])?;
+            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL, key_hash = NULL, bypass_issuers = NULL WHERE service = ?", [service])?;
             for e in ways {
-                both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider and webhook URLs): it stays private until it's given new ones"));
+                both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider, webhook URLs and CI's issuers): it stays private until it's given new ones"));
             }
             let sessions = c.execute("DELETE FROM visit_sessions WHERE service = ?", [service])?;
             c.execute("DELETE FROM visit_tickets WHERE service = ?", [service])?;
@@ -2296,7 +2370,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2514,6 +2588,105 @@ impl Store {
             let (service, env, revision): (String, String, Option<String>) = c.query_row("SELECT service, env, revision FROM deployments WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             insert_event(c, now, "deploy.failed", &service, &env, Some(id), &serde_json::json!({ "revision": revision, "error": error }))?;
             Ok(true)
+        })
+    }
+
+    // ── releases across services (`run.release_after`) ──
+
+    /// A follower's deploy waits for its leader's release: `deploying` → `ready` with its wait,
+    /// in one transaction. False when it wasn't deploying (canceled meanwhile).
+    pub fn wait_for_release(&self, id: &str, service: &str, env: &str, r: &Release) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            if c.execute("UPDATE deployments SET status = 'ready' WHERE id = ? AND status = 'deploying'", [id])? == 0 {
+                return Ok(false);
+            }
+            c.execute(
+                "INSERT INTO release_waits (deployment, service, env, leader, leader_service, leader_name, state, until_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?) \
+                 ON CONFLICT (deployment) DO UPDATE SET leader = excluded.leader, leader_service = excluded.leader_service, leader_name = excluded.leader_name, state = 'waiting', until_ms = excluded.until_ms",
+                params![id, service, env, r.leader, r.leader_service, r.leader_name, r.until, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// A deployment's wait for its leader, if it had one.
+    pub fn release_wait(&self, id: &str) -> Result<Option<Release>> {
+        Ok(self.db.query_row(&format!("SELECT {RELEASE_COLS} FROM release_waits WHERE deployment = ?"), [id], release_row).optional()?.map(|(_, r)| r))
+    }
+
+    /// Every wait of a service's deployments (newest first, at most `limit`), for its lists.
+    pub fn release_waits(&self, service: &str, limit: usize) -> Result<Vec<(String, Release)>> {
+        Ok(self.db.query(&format!("SELECT {RELEASE_COLS} FROM release_waits WHERE service = ? ORDER BY created_at DESC LIMIT {limit}"), [service], release_row)?)
+    }
+
+    /// The deploys still waiting at `ready` for their leaders, in `env` or every environment.
+    pub fn waiting_releases(&self, service: &str, env: Option<&str>) -> Result<Vec<(String, Release)>> {
+        let sql = format!("SELECT {RELEASE_COLS} FROM release_waits WHERE service = ? AND state = 'waiting' AND deployment IN (SELECT id FROM deployments WHERE status = 'ready')");
+        Ok(match env {
+            Some(e) => self.db.query(&format!("{sql} AND env = ? ORDER BY created_at"), [service, e], release_row)?,
+            None => self.db.query(&format!("{sql} ORDER BY created_at"), [service], release_row)?,
+        })
+    }
+
+    /// Where a leader's deployment is for its followers: live (it, or a rollback to it, went
+    /// live), still on its way, or ended without going live.
+    pub fn leader_state(&self, leader: &str) -> Result<LeaderState> {
+        let status: Option<String> = self.db.query_row("SELECT status FROM deployments WHERE id = ?", [leader], |r| r.get(0)).optional()?;
+        let Some(status) = status.as_deref().and_then(DeployStatus::parse) else { return Ok(LeaderState::Ended(DeployStatus::Removed)) };
+        if matches!(status, DeployStatus::Active | DeployStatus::Inactive) {
+            return Ok(LeaderState::Live);
+        }
+        // Held at ready (approvals, a person's hold) and put live by a rollback to it.
+        let put_live = self.db.query_row("SELECT 1 FROM deployments WHERE rollback_of = ? AND status IN ('active', 'inactive')", [leader], |_| Ok(())).optional()?.is_some();
+        Ok(match status {
+            _ if put_live => LeaderState::Live,
+            s if s.pending() || s == DeployStatus::Ready => LeaderState::Pending,
+            s => LeaderState::Ended(s),
+        })
+    }
+
+    /// The leader went live: the waiting follower is queued again (its build kept). False when it
+    /// no longer waited at `ready` (its wait ends).
+    pub fn release(&self, id: &str) -> Result<bool> {
+        self.db.write(|c| {
+            if c.execute("UPDATE deployments SET status = 'queued' WHERE id = ? AND status = 'ready'", [id])? == 0 {
+                c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ? AND state = 'waiting'", [id])?;
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'released' WHERE deployment = ? AND state = 'waiting'", [id])?;
+            Ok(true)
+        })
+    }
+
+    /// The leader never went live: the waiting follower fails as `held_by_release`, with its
+    /// `deploy.failed` event naming the leader's deployment, in one transaction.
+    pub fn hold_release(&self, id: &str, error: &str) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let waiting = c.query_row("SELECT leader FROM release_waits WHERE deployment = ? AND state = 'waiting'", [id], |r| r.get::<_, String>(0)).optional()?;
+            let Some(leader) = waiting else { return Ok(false) };
+            if c.execute("UPDATE deployments SET status = 'failed', error = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'ready'", params![error, now, id])? == 0 {
+                c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ?", [id])?;
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'held_by_release' WHERE deployment = ?", [id])?;
+            let (service, env, revision): (String, String, Option<String>) = c.query_row("SELECT service, env, revision FROM deployments WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            insert_event(c, now, "deploy.failed", &service, &env, Some(id), &serde_json::json!({ "revision": revision, "error": error, "reason": "held_by_release", "leader": leader }))?;
+            Ok(true)
+        })
+    }
+
+    /// A waiting follower canceled, or passed over by something newer that went live: `to`
+    /// (`canceled`, `superseded`) and its wait ended. False when it no longer waited.
+    pub fn end_release_wait(&self, id: &str, to: DeployStatus, error: &str) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            if c.query_row("SELECT 1 FROM release_waits WHERE deployment = ? AND state = 'waiting'", [id], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ?", [id])?;
+            Ok(c.execute("UPDATE deployments SET status = ?, error = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'ready'", params![to.as_str(), error, now, id])? > 0)
         })
     }
 
@@ -2930,6 +3103,39 @@ impl Store {
         )?)
     }
 
+    /// A project's audit log: its own changes and every service's it had when each was made
+    /// (`audit.*`), newest first, older than `before` (an event's `seq`: the next page back).
+    /// `action` is a kind without `audit.` (`drain` also takes `drain.added`).
+    pub fn project_activity(&self, project: &str, q: &ActivityFilter, limit: usize) -> Result<Vec<Event>> {
+        let mut sql = String::from("SELECT seq, at, kind, service, env, deployment, data FROM events WHERE project = ? AND kind LIKE 'audit.%' AND seq < ?");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(project.into()), code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
+        if let Some(s) = &q.service {
+            sql.push_str(" AND service = ?");
+            args.push(code_sql::Value::Text(s.clone()));
+        }
+        if let Some(a) = &q.actor {
+            sql.push_str(" AND actor = ?");
+            args.push(code_sql::Value::Text(a.clone()));
+        }
+        if let Some(a) = &q.action {
+            let like = format!("audit.{}.%", a.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            sql.push_str(" AND (kind = ? OR kind LIKE ? ESCAPE '\\')");
+            args.extend([code_sql::Value::Text(format!("audit.{a}")), code_sql::Value::Text(like)]);
+        }
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        args.push(code_sql::Value::Int(limit.clamp(1, 200) as i64));
+        Ok(self.db.query(&sql, args, |r| {
+            let data: String = r.get(6)?;
+            Ok(Event { seq: r.get(0)?, at: r.get(1)?, kind: r.get(2)?, service: r.get(3)?, environment: r.get(4)?, deployment: r.get(5)?, data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null) })
+        })?)
+    }
+
+    /// An audit entry for a project's own change (no service: signing, drains, limits, targets).
+    pub fn add_project_event(&self, kind: &str, project: &str, data: &serde_json::Value) -> Result<()> {
+        let now = self.now()?;
+        Ok(self.db.write(|c| insert_event_of(c, now, kind, Some(project), "", "", None, data))?)
+    }
+
     /// An event no state change carries (a crash loop the reaper noticed).
     pub fn add_event(&self, kind: &str, service: &str, env: &str, deployment: Option<&str>, data: &serde_json::Value) -> Result<()> {
         let now = self.now()?;
@@ -2989,6 +3195,14 @@ impl Store {
     /// Queue a deployment (superseding queued ones). With `key`, a second call with the same
     /// key answers the first one's deployment instead.
     pub fn create_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>) -> Result<Deployment> {
+        self.queue_deployment(service, env, d, vars_hash, key, false).map(|(d, _)| d)
+    }
+
+    /// [`Self::create_deployment`], and whether it made one. One that `follows` its branch's head
+    /// (a landing, a new service's first deploy) of the revision the environment's newest queued,
+    /// building or live deployment already has makes none: that one is answered (a landing read
+    /// again, or one that landed just before its service was made).
+    pub fn queue_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>, follows: bool) -> Result<(Deployment, bool)> {
         let id = new_id("dep");
         let now = self.now()?;
         self.db.write(|c| {
@@ -3002,8 +3216,24 @@ impl Store {
             if let Some(k) = key {
                 let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
                 if let Some(had) = had {
-                    return Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?);
+                    return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                 }
+            }
+            // Its key isn't kept for the one answered: that one's message may differ, and a
+            // landing read again asks this again.
+            if follows && d.revision.is_some() {
+                let newest = c
+                    .query_row(
+                        &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                        params![service, env],
+                        deploy_row,
+                    )
+                    .optional()?;
+                if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                    return Ok((have, false));
+                }
+            }
+            if let Some(k) = key {
                 c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
             }
             // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
@@ -3049,7 +3279,7 @@ impl Store {
                 Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
                 None => 0,
             };
-            Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?)
+            Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
         })
     }
 
@@ -3172,6 +3402,15 @@ impl Store {
         sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
         args.push(code_sql::Value::Int(limit as i64));
         Ok(self.db.query(&sql, args, deploy_row)?)
+    }
+
+    /// The newest deployment a push made of `revision` in a service's environment: a leader's
+    /// for a follower's deploy of the same push (`run.release_after`).
+    pub fn push_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
+        Ok(self
+            .db
+            .query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND cause = 'push' ORDER BY created_at DESC, id DESC LIMIT 1"), [service, env, revision], deploy_row)
+            .optional()?)
     }
 
     /// A service's deployments past what's kept, marked pruned in one transaction: what's kept
@@ -5173,14 +5412,15 @@ impl Store {
     pub fn access(&self, service: &str, env: &str) -> Result<Option<Access>> {
         Ok(self
             .db
-            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
+            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted, bypass_issuers FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
                 // No token: an empty one (the column was made required), which no digest matches.
                 let token: String = r.get(0)?;
                 let sso = r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str(&s).ok());
                 let preflight = r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let callers = r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let webhooks = r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0 })
+                let bypass_issuers = r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0, bypass_issuers })
             })
             .optional()?)
     }
@@ -5188,8 +5428,8 @@ impl Store {
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
         match access {
             Some(a) => self.db.execute(
-                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks, key_hash = excluded.key_hash, untrusted = excluded.untrusted",
-                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default()), a.key_hash, a.untrusted as i64],
+                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted, bypass_issuers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks, key_hash = excluded.key_hash, untrusted = excluded.untrusted, bypass_issuers = excluded.bypass_issuers",
+                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default()), a.key_hash, a.untrusted as i64, (!a.bypass_issuers.is_empty()).then(|| serde_json::to_string(&a.bypass_issuers).unwrap_or_default())],
             )?,
             None => self.db.execute("DELETE FROM env_access WHERE service = ? AND env = ?", params![service, env])?,
         };
@@ -6102,6 +6342,37 @@ impl Store {
     }
 
     /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    /// The key mails' one-click unsubscribe links are signed with ([`Sealer`]).
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        self.sealer.unsubscribe_key()
+    }
+
+    /// What `person` asked of `project`'s email (`None`: everything its targets send them).
+    pub fn notify_pref(&self, project: &str, person: &str) -> Result<Option<MyNotifications>> {
+        let row: Option<(String, i64)> = self.db.query_row("SELECT pref, updated_at FROM notify_prefs WHERE project = ? AND person = ?", [project, person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(p, at)| serde_json::from_str::<MyNotifications>(&p).ok().map(|p| MyNotifications { updated_at: Some(at), ..p })))
+    }
+
+    /// Everyone's in `project` who asked for less: person → what they asked.
+    pub fn notify_prefs(&self, project: &str) -> Result<HashMap<String, MyNotifications>> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT person, pref FROM notify_prefs WHERE project = ?", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(person, p)| serde_json::from_str(&p).ok().map(|p| (person, p))).collect())
+    }
+
+    /// `person`'s ask of `project`'s email; everything again (the row gone) when it asks for no less.
+    pub fn set_notify_pref(&self, project: &str, person: &str, pref: &MyNotifications) -> Result<()> {
+        if !pref.narrows() {
+            self.db.execute("DELETE FROM notify_prefs WHERE project = ? AND person = ?", [project, person])?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(&MyNotifications { updated_at: None, ..pref.clone() }).expect("JSON");
+        self.db.execute(
+            "INSERT INTO notify_prefs (project, person, pref, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (project, person) DO UPDATE SET pref = excluded.pref, updated_at = excluded.updated_at",
+            params![project, person, json, code_sql::now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Takes up to `want` of `project`'s email recipients for `hour` (unix ms / 3,600,000), of
     /// `per_hour`: how many it may mail now. Hours before the last are forgotten.
     pub fn take_mail(&self, project: &str, hour: i64, want: usize, per_hour: usize) -> Result<usize> {
@@ -6907,7 +7178,30 @@ fn retire_drain_key(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str,
 /// `state` updated in the same transaction, not an identity: an identity is taken before commit,
 /// so on Postgres a slow transaction could commit an older number after a reader moved past it.
 /// The counter row serializes the transactions that write events, so numbers commit in order.
+/// What a project's audit log is narrowed to (`GET …/projects/{project}/activity`).
+#[derive(Debug, Default)]
+pub struct ActivityFilter {
+    pub service: Option<String>,
+    pub actor: Option<String>,
+    /// A kind without `audit.`: exactly, or as the start of one (`drain`: `drain.added`).
+    pub action: Option<String>,
+    pub before: Option<i64>,
+}
+
 fn insert_event(c: &code_sql::Conn<'_>, now: i64, kind: &str, service: &str, env: &str, deployment: Option<&str>, data: &serde_json::Value) -> code_sql::Result<()> {
+    insert_event_of(c, now, kind, None, service, env, deployment, data)
+}
+
+/// [`insert_event`] with its project: `None` is its service's (a deleted one's too), `Some` a
+/// project's own change (no service).
+#[allow(clippy::too_many_arguments)]
+fn insert_event_of(c: &code_sql::Conn<'_>, now: i64, kind: &str, project: Option<&str>, service: &str, env: &str, deployment: Option<&str>, data: &serde_json::Value) -> code_sql::Result<()> {
+    let project = match project {
+        Some(p) => Some(p.to_string()),
+        None if service.is_empty() => None,
+        None => c.query_row("SELECT project FROM services WHERE id = ?", [service], |r| r.get::<_, String>(0)).optional()?,
+    };
+    let actor = data.get("actor").and_then(serde_json::Value::as_str);
     let at: Option<String> = c.query_row("SELECT value FROM state WHERE key = 'events_seq'", (), |r| r.get(0)).optional()?;
     let seq = match at.and_then(|v| v.parse::<i64>().ok()) {
         Some(n) => n + 1,
@@ -6915,7 +7209,7 @@ fn insert_event(c: &code_sql::Conn<'_>, now: i64, kind: &str, service: &str, env
     };
     c.execute("DELETE FROM state WHERE key = 'events_seq'", ())?;
     c.execute("INSERT INTO state (key, value) VALUES ('events_seq', ?)", [seq.to_string()])?;
-    c.execute("INSERT INTO events (seq, at, kind, service, env, deployment, data) VALUES (?, ?, ?, ?, ?, ?, ?)", params![seq, now, kind, service, env, deployment, data.to_string()])?;
+    c.execute("INSERT INTO events (seq, at, kind, service, env, deployment, data, project, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params![seq, now, kind, service, env, deployment, data.to_string(), project, actor])?;
     Ok(())
 }
 

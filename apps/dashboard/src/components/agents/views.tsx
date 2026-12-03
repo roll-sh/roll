@@ -339,7 +339,10 @@ export function ViewsBar({
 
   return (
     <div ref={bar} className="@container/views chrome-in relative z-10 flex h-11 shrink-0 items-center gap-2 border-b border-line px-2" data-nodrag>
-      <div ref={tabs} role="tablist" aria-label="Canvas views" className="relative flex min-w-36 flex-[1_1_auto] items-center @max-[520px]/views:min-w-0 gap-0.5 overflow-x-auto [scrollbar-width:none]">
+      {/* The tabs alone are the tablist (a tablist holds only tabs); the other-views menu and New view
+          sit just after it, so they stay in reach however many views scroll. */}
+      <div className="relative flex min-w-36 flex-[1_1_auto] items-center gap-0.5 @max-[520px]/views:min-w-0">
+      <div ref={tabs} role="tablist" aria-label="Canvas views" className="relative flex min-w-0 shrink items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
         {/* The selected tab's raised look slides from tab to tab (it scrolls with them). */}
         <SlidingThumb selector="[data-tab][data-selected]" className="rounded-md border border-line-2 bg-panel-2 shadow-card inset-shadow-highlight" />
         {views.map((view, i) => {
@@ -427,6 +430,7 @@ export function ViewsBar({
             </div>
           );
         })}
+      </div>
         {/* Short of room (a phone, a conversation open beside a narrow canvas), only the shown view's
             tab stays, with a waiting view that has threads (what a check-in is for); the others are
             one menu away: tabs cut mid-word read as broken. */}
@@ -445,7 +449,7 @@ export function ViewsBar({
         </span>
         {/* Stuck at the strip's end, so it stays in reach however many views scroll under it. */}
         {saved.length < MAX_VIEWS && (
-          <button onClick={() => setEditor({ mode: "new" })} title="New view (⌥S)" aria-label="New view" className="sticky right-0 grid size-7 shrink-0 place-items-center rounded-md bg-canvas text-subtle transition-colors duration-150 hover:bg-panel-2 hover:text-fg">
+          <button onClick={() => setEditor({ mode: "new" })} title="New view (⌥S)" aria-label="New view" className="grid size-7 shrink-0 place-items-center rounded-md bg-canvas text-subtle transition-colors duration-150 hover:bg-panel-2 hover:text-fg">
             <Plus className="size-3.5" strokeWidth={1.75} />
           </button>
         )}

@@ -110,7 +110,7 @@ function Headline({ stats, usage, go }: { stats: Stats | null; usage: UsageRepor
           <p className={`mt-2 text-2xl font-semibold tracking-[-0.03em] tabular-nums ${s.warn ? "text-danger" : ""}`}>
             {s.value}
           </p>
-          <p className="mt-1 truncate text-[12px] text-muted">{s.hint}</p>
+          <p title={typeof s.hint === "string" ? s.hint : undefined} className="mt-1 text-[12px] text-pretty text-muted sm:truncate">{s.hint}</p>
         </button>
       ))}
     </div>

@@ -60,6 +60,15 @@ pub enum EnvFrom {
     None,
     Param(&'static str),
     Fixed(&'static str),
+    /// A string field of the JSON body ([`body_field`]: `from.environment`), for a route whose path
+    /// names no environment (secrets' shares' `from`). Without it the request is about every
+    /// environment, as [`EnvFrom::None`]'s are.
+    Body(&'static str),
+}
+
+/// A field of a JSON body: dots name a field of an object in it (`from.path`).
+pub fn body_field<'a>(body: &'a Value, field: &str) -> Option<&'a Value> {
+    field.split('.').try_fold(body, |v, name| v.get(name))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +91,9 @@ pub struct Row {
     /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`). An upstream MCP server's `{tool}`
     /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
+    /// What goes before [`Row::index`]'s value to make the index's name (search's judgment
+    /// lists: `{name}` is index `roll-judgments-<name>`).
+    pub index_prefix: &'static str,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
     pub filters_itself: bool,
@@ -110,8 +122,9 @@ pub struct Row {
     /// `X-Roll-Project`: the gate decides it by that project, and refuses a body and a header
     /// that name two (previews' `project`).
     pub project_in_body: Option<&'static str>,
-    /// A secrets folder its JSON body names (this top-level field; absent is `/`), as
-    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads.
+    /// A secrets folder its JSON body names (this field, [`body_field`]; absent is `/`), as
+    /// [`path_query`](Row::path_query) is one its query names: the folder the product reads. On a
+    /// row whose environment is the body's ([`EnvFrom::Body`]), only beside that environment.
     pub path_body: Option<&'static str>,
     /// Its body is a JSON array (secrets' imports), not the object every other row decided from its
     /// body reads by field name.
@@ -119,6 +132,9 @@ pub struct Row {
     /// More actions its body needs beside the row's (a `.env` import that replaces: delete, and the
     /// write it also does).
     pub needs_too: Option<fn(&Value) -> Vec<Action>>,
+    /// Decided by a person's standing rules only (docs/members-v1-1.md, D16): a time-boxed
+    /// elevation does the work, and never decides for others (a review, an accept, a fork's run).
+    pub standing: bool,
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
@@ -325,7 +341,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -333,6 +349,12 @@ impl Row {
     /// where the gate's reads by name find nothing: a `links` or `replace` the gate never saw.
     pub fn body_shape_ok(&self, body: Option<&Value>) -> bool {
         !self.needs_body() || matches!(self.act, Act::Raw(_) | Act::GitPush) || body.is_none_or(|b| b.is_object() || (self.array_body && b.is_array()))
+    }
+
+    /// The environment its JSON body names ([`EnvFrom::Body`]), as the product reads it: a string.
+    pub fn env_in_body(&self, body: Option<&Value>) -> Option<String> {
+        let EnvFrom::Body(field) = self.env else { return None };
+        body.and_then(|b| body_field(b, field)).and_then(Value::as_str).map(str::to_string)
     }
 
     pub fn action(&self, method: &str, params: &[(String, String)], body: Option<&Value>) -> Action {
@@ -358,7 +380,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -464,8 +486,18 @@ impl Row {
         self.index = Some(param);
         self
     }
+    /// [`Row::index`] for a route whose parameter names the index under a prefix.
+    const fn index_named(mut self, param: &'static str, prefix: &'static str) -> Row {
+        self.index = Some(param);
+        self.index_prefix = prefix;
+        self
+    }
     const fn copies_from(mut self, from: CopyFrom) -> Row {
         self.copies_from = Some(from);
+        self
+    }
+    const fn standing(mut self) -> Row {
+        self.standing = true;
         self
     }
 }
@@ -494,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
     ("/v1/access/notify", "where approvals go is the operator's choice"),
@@ -1257,6 +1290,8 @@ const SEARCH_SECRETS: &[&str] = &["password"];
 const PREVIEW: &[&str] = &["share_url"];
 
 const PG: &[&str] = &["id"];
+/// A judgment list's index is `roll-judgments-<name>` (search-control's `judgments::index_name`).
+const JUDGMENTS: &str = "roll-judgments-";
 const REPO: &[&str] = &["owner", "repo"];
 
 static ROWS: &[Row] = &[
@@ -1292,6 +1327,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access/approvals/decided", "access", R, Tgt::AnyGrant),
     // A grant waits on its own approvals (the handler checks it's its own, or access read).
     row("GET", "/v1/access/approvals/{id}", "access", R, Tgt::AnyGrant),
+    // A person's elevations (docs/members-v1-1.md): a token of theirs lists, reads and ends them
+    // (ending only narrows); the handler keeps it to its person's own.
+    row("GET", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
+    row("GET", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
+    row("DELETE", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
     // The audit chain's head, digest keys and digests: hashes and public keys, never a row.
     row("GET", "/v1/access/audit/digests", "access", R, Tgt::Product),
@@ -1356,6 +1396,8 @@ static ROWS: &[Row] = &[
     // member's own. A home changes which project stands for a resource: admin on the project, and
     // admin outright on the resource ([`placement`]).
     row("GET", "/v1/workspace/projects/{id}/members", "workspace", R, one(&["id"], "project")),
+    row("GET", "/v1/workspace/projects/{id}/elevation-policy", "workspace", R, one(&["id"], "project")),
+    row("PUT", "/v1/workspace/projects/{id}/elevation-policy", "workspace", ADMIN, one(&["id"], "project")).standing(),
     // The project's events feed (member, group role and invite changes), for whoever sees its
     // members; an invite's address only for its admins. roll MCP's `workspace.event`.
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
@@ -1510,7 +1552,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/tasks/runs/{id}/cancel", "tasks", D, Tgt::Product),
     row("POST", "/v1/tasks/runs/{id}/rerun", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/keys", "tasks", REVEAL, Tgt::Product),
-    row("POST", "/v1/tasks/keys/rotate", "tasks", REVEAL, Tgt::Product),
+    // New signing keys for every receiver: admin, with reveal for the answer (`capable`; roll
+    // tasks checks it on the node the request came in on, where the gate's mark is).
+    row("POST", "/v1/tasks/keys/rotate", "tasks", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("GET", "/v1/tasks/api-keys", "tasks", R, Tgt::Product),
     row("POST", "/v1/tasks/api-keys", "tasks", REVEAL, Tgt::Product),
     row("DELETE", "/v1/tasks/api-keys/{id}", "tasks", ADMIN, Tgt::Product),
@@ -1524,7 +1568,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
-    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")),
+    // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A
+    // named user, or a new password for one that exists, re-passwords it and widens it to the whole
+    // vhost (roll secrets' queue links' users too), as `PUT /v1/queues/users/{name}` does: admin.
+    // Only roll queues knows whether the vhost's own user exists yet, so it asks both (`capable`).
+    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")).admin_if_field(&["user"]).capable(&[Action::Admin, Action::Reveal]),
     row("POST", "/v1/queues/vhosts/{vhost}/suspend", "queues", W, one(&["vhost"], "vhost")),
     row("POST", "/v1/queues/vhosts/{vhost}/wake", "queues", W, one(&["vhost"], "vhost")),
     row("*", "/v1/queues/vhosts/{vhost}/", "queues", M, one(&["vhost"], "vhost")),
@@ -1583,7 +1631,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/iam", "storage", Act::Body(iam_action), Tgt::Product),
     row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
-    row("POST", "/v1/storage/api/keys/rotate", "storage", REVEAL, Tgt::Product),
+    // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
+    // answer (`capable`), as a new Redis password.
+    row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -1645,7 +1695,9 @@ static ROWS: &[Row] = &[
     // A browser key's usage: counts and reasons, top users and origins (never a body or address).
     row("GET", "/v1/search/clusters/{id}/browser-keys/{key}/usage", "search", R, one(PG, "cluster")),
     // A derivable browser key's new signing secret: a credential, in the answer.
-    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", REVEAL, one(PG, "cluster")),
+    // A new signing secret: keys derived under the old one stop working at once. Admin, with reveal
+    // for the answer (`capable`).
+    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]),
     // A branch's own browser keys after its parent's (roll previews): it revokes the ones it made
     // before (admin, as a revoke is), and the keys and secrets are in the answer (search asks
     // reveal too, the row's `capable`).
@@ -1740,14 +1792,16 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
     row("DELETE", "/v1/search/clusters/{id}/synonyms/{set}/{rule}", "search", W, one(PG, "cluster")),
-    // Judgment lists are indices of the cluster (`roll-judgments-<name>`); their routes name no
-    // index, so they're for a grant on the whole cluster.
-    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")),
-    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")),
-    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")),
-    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")),
-    // Reads the index's click analytics and writes the list.
-    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")),
+    // Judgment lists are indices of the cluster (`roll-judgments-<name>`): a list's routes are
+    // about its index, so a rule can grant some of a cluster's lists (`"index":
+    // "roll-judgments-shop-*"`); the list of lists answers those the grant reaches.
+    row("GET", "/v1/search/clusters/{id}/judgments", "search", R, one(PG, "cluster")).filters_index(),
+    row("GET", "/v1/search/clusters/{id}/judgments/{name}", "search", R, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("PUT", "/v1/search/clusters/{id}/judgments/{name}", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    row("DELETE", "/v1/search/clusters/{id}/judgments/{name}", "search", D, one(PG, "cluster")).index_named("name", JUDGMENTS),
+    // Writes the list; reading the body's `index`'s click analytics needs read there too, which
+    // the product asks (`roll_auth::OtherIndex`).
+    row("POST", "/v1/search/clusters/{id}/judgments/{name}/_from_clicks", "search", W, one(PG, "cluster")).index_named("name", JUDGMENTS),
     row("GET", "/v1/search/clusters/{id}/query_rules", "search", R, one(PG, "cluster")),
     row("GET", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/query_rules/{ruleset}", "search", W, one(PG, "cluster")),
@@ -1790,7 +1844,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/secrets/projects/{project}/environments/{env}", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/order", "secrets", ADMIN, one(&["project"], "project")),
     // A decoy key (docs/secrets.md, "Decoys"): an admin's, and it answers the key, never its value.
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/decoys", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/decoys", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     // Imports: write, reveal on each in-project source, admin for another project's folder.
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/imports", "secrets", Act::Body(secrets_imports_action), one(&["project"], "project"))
         .array_body()
@@ -1807,6 +1861,11 @@ static ROWS: &[Row] = &[
     // `filters_itself`: secrets asks the caller's `Grant` for each finding, so a token limited to
     // some environments or folders gets theirs and nothing else.
     row("GET", "/v1/secrets/projects/{project}/health", "secrets", R, one(&["project"], "project")).filters_itself(),
+    // A finding isn't to fix, with a reason, and taking that back: write where the finding is (the
+    // project's admin for one with no environment), which secrets checks against the body's
+    // environment and folder (`filters_itself`).
+    row("POST", "/v1/secrets/projects/{project}/health/dismiss", "secrets", W, one(&["project"], "project")).filters_itself(),
+    row("POST", "/v1/secrets/projects/{project}/health/reopen", "secrets", W, one(&["project"], "project")).filters_itself(),
     // Which candidates are this project's stored values (`roll secrets scan`): read on the
     // project. Secrets keeps only matches in folders the caller may reveal, so it's no oracle.
     row("POST", "/v1/secrets/projects/{project}/leaks", "secrets", R, one(&["project"], "project")).filters_itself(),
@@ -1939,7 +1998,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -1980,7 +2039,8 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/secrets/projects/{project}/identities/{id}/jwks", "secrets", ADMIN, one(&["project"], "project")),
     // A machine identity's bootstrap token: the identity's admin, and the answer is a credential.
     row("POST", "/v1/secrets/projects/{project}/identities/{id}/bootstrap", "secrets", ADMIN, one(&["project"], "project")).reveals(&["secret"]),
-    // Renewing a lease extends a credential whoever could read it holds.
+    // Renewing a lease extends a credential whoever could read it holds. Its environment is the
+    // lease's, which only roll secrets knows: decided about the project, and asked again there.
     row("POST", "/v1/secrets/projects/{project}/leases/{id}/renew", "secrets", REVEAL, one(&["project"], "project")),
     // Ending a credential only takes access away: whoever could reveal it may.
     row("DELETE", "/v1/secrets/projects/{project}/leases/{id}", "secrets", REVEAL, one(&["project"], "project")),
@@ -1992,7 +2052,8 @@ static ROWS: &[Row] = &[
     // locks readers out until an admin lifts it: both the project admin's, as reach is.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/reach/cut-off", "secrets", ADMIN, one(&["project"], "project")),
-    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")),
+    // A share of a stored key (`from`) is a reveal there; one of a value from elsewhere, of the project.
+    row("POST", "/v1/secrets/projects/{project}/shares", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Body("from.environment")).path_body("from.path"),
     // A secret request asks someone outside roll for a folder's values: its answer is written as
     // the asker, so asking is a write there; the list shows names only; cancelling is the asker's
     // (or the folder admin's: the product checks).
@@ -2030,6 +2091,8 @@ static ROWS: &[Row] = &[
     // secret comes back once, so making one is reveal (Slack and Discord ones are write).
     // A project's spend limits: at the hard limit the whole project pauses, so setting one is admin.
     row("GET", "/v1/apps/projects/{project}/limits", "apps", R, one(&["project"], "project")),
+    // A project's audit log: who changed what, never a value (variables by name).
+    row("GET", "/v1/apps/projects/{project}/activity", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/usage", "apps", R, one(&["project"], "project")),
     row("PUT", "/v1/apps/projects/{project}/limits", "apps", ADMIN, one(&["project"], "project")),
     // Which images may run (signed ones): a supply-chain policy, an admin's call; reading it is read.
@@ -2039,6 +2102,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
+    // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
+    // read the project may narrow what its email targets send them, never widen it; roll apps
+    // answers 400 to a caller that isn't a person (the operator, a token that's no one's).
+    row("GET", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
+    row("PUT", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     // Making one or changing it to mail the project's admins or members is admin.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
@@ -2337,12 +2405,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/previews/{id}/mail/{mail}", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Accepting a visual change is a person's call (with `visual_review = "required"` previews
     // refuses tokens anyway): admin, so a write token can't wave its own diff through.
-    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
-    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
-    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     // ── roll code ──
     row("GET", "/v1/code", "code", R, Tgt::AnyGrant),
     row("GET", "/v1/code/health", "code", R, Tgt::AnyGrant),
@@ -2562,10 +2630,17 @@ mod tests {
         assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         assert_eq!(f.row.capable, &[Action::Reveal][..], "a rotated app role's answer asks reveal too");
         // So is a new Redis or NoSQL password, and the product asks reveal too for its answer.
-        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password"] {
+        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password", "/v1/storage/api/keys/rotate", "/v1/tasks/keys/rotate", "/v1/search/clusters/{id}/browser-keys/{key}/rotate"] {
             let f = find("POST", p, "x").unwrap();
             assert_eq!((f.row.action("POST", &[], None), f.row.capable), (Action::Admin, &[Action::Reveal][..]), "{p}");
         }
+        // A queue vhost's credentials re-password a named user: admin. Without one it's reveal, and
+        // roll queues asks admin itself when the vhost's own user exists (`capable`).
+        let f = find("POST", "/v1/queues/vhosts/{vhost}/credentials", "x").unwrap();
+        let none = axum::http::HeaderMap::new();
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({})), &none), Action::Reveal);
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({ "user": "fake-user" })), &none), Action::Admin);
+        assert_eq!(f.row.capable, &[Action::Admin, Action::Reveal][..]);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();

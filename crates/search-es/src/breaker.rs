@@ -206,7 +206,7 @@ impl Breakers {
     }
 
     /// A node's budget for what requests hold: `limit` bytes, the operator's memory budget
-    /// for search, or else half of the host's memory.
+    /// for search, or else half of the host's memory (its cgroup's `memory.max` when lower).
     pub fn node_budget(limit: Option<u64>) -> Arc<MemoryBudget> {
         let host = crate::api::nodes::NodeMetrics::host_memory();
         MemoryBudget::new(limit.unwrap_or(if host > 0 { host as u64 / 2 } else { u64::MAX }))

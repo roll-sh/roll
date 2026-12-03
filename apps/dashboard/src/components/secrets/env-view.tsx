@@ -1,4 +1,4 @@
-import { Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, Trash2, Upload, User, Users } from "lucide-react";
+import { Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, SlidersHorizontal, Trash2, Upload, User, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
@@ -675,6 +675,12 @@ function SecretRow({
     onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
   const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${credential.length > 1 ? credential.join(", ") : s.key}`).then(() => setRotating(false));
   const grace = Number(s.link?.options?.grace_minutes ?? 60);
+  // Config, not a secret (the `plain` tag): never exposed or weak on Health, never a leak.
+  const togglePlain = () => {
+    const plain = s.tags.includes("plain");
+    const tags = plain ? s.tags.filter((t) => t !== "plain") : [...s.tags, "plain"];
+    return onWrite(() => api.set(env.slug, s.key, { tags, if_version: s.version }, path), { path, ops: [{ op: "set", key: s.key, tags, if_version: s.version }], message: `${s.key} marked ${plain ? "secret" : "config (plain)"}` }, plain ? `${s.key} is a secret again` : `${s.key} is config (plain): not a secret`);
+  };
 
   return (
     <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row ${sub ? "" : "border-t border-line first:border-t-0"} ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
@@ -707,6 +713,15 @@ function SecretRow({
           )}
           {personal && !sub && <PersonalMark title="Your personal value: only you see it" />}
           {s.decoy && <DecoyMark decoy={s.decoy} />}
+          {insight?.leak && own && (
+            <Link
+              href={secretsHref(project.id, { view: "health" })}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-danger/40 px-1 font-mono text-[10px] text-danger"
+              title={`Leaked: found in ${insight.leak.found}, ${ago(insight.leak.first_at)}. ${insight.leak.rotatable ? "Rotate it (More → Rotate)" : "Revoke it where it was issued and set a new value"}; it clears once the value changes. Open Health to dismiss it.`}
+            >
+              <ShieldAlert className="size-3.5" /> leaked
+            </Link>
+          )}
           {s.overridden && !personal && (
             <span className="shrink-0 text-[10.5px] text-subtle" title="Your personal value below replaces this one when you read the environment; everyone else reads this one">
               shared · overridden for you
@@ -842,6 +857,11 @@ function SecretRow({
                   {s.link && canRotate(s.link) && own && (
                     <MenuItem onClick={() => setRotating(true)}>
                       <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}…
+                    </MenuItem>
+                  )}
+                  {own && !personal && !s.link && !s.tags.includes("sensitive") && (
+                    <MenuItem onClick={() => void togglePlain()}>
+                      <SlidersHorizontal className="size-3.5" /> {s.tags.includes("plain") ? "Mark as secret" : "Mark as config (plain)"}
                     </MenuItem>
                   )}
                   {own && (
