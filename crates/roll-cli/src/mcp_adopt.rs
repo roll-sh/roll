@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-/// One server in a client's file.
-#[derive(Clone, Debug)]
+/// One server in a client's file. No `Debug`: its headers and environment hold credentials.
+#[derive(Clone)]
 pub struct Entry {
     pub client: Client,
     pub file: PathBuf,
@@ -24,7 +24,7 @@ pub struct Entry {
     pub server: Server,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Server {
     /// A URL, with the headers sent to it (a value may be a `${…}` the client resolves).
     Remote { url: String, sse: bool, headers: Vec<(String, String)>, from_env: Vec<String> },
@@ -33,8 +33,9 @@ pub enum Server {
     Other,
 }
 
-/// A credential found in a server's entry: where it is, and its value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A credential found in a server's entry: where it is, and its value (no `Debug`: shown only
+/// through [`Credential::shown`], masked).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     /// The environment variable a stdio server reads it from.
     pub env: Option<String>,
@@ -67,7 +68,7 @@ pub enum Kind {
     No(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Proposal {
     pub entry: Entry,
     /// The upstream's name.
