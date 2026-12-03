@@ -71,7 +71,12 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
         }
     }
     if let Some(d) = t.get("dictionary") {
-        let dict_error = |cause: EsError| wrap(EsError::x_content_parse(loc.0, loc.1, "[search_template] failed to parse field [dictionary]").caused_by(cause));
+        // The dictionary is checked once it is read: the parser is at its closing brace.
+        use crate::json::locate::Seg;
+        let end = ctx.raw_json().and_then(|src| crate::json::locate::value_end(src, &[Seg::Key("template"), Seg::Key("dictionary")])).unwrap_or(loc);
+        let dict_error = |cause: EsError| {
+            EsError::x_content_parse(end.0, end.1, "[search_application] failed to parse field [template]").caused_by(EsError::x_content_parse(end.0, end.1, "[search_template] failed to parse field [dictionary]").caused_by(cause))
+        };
         let mut errors = Vec::new();
         meta_schema_errors(d, "$", &mut errors);
         if !errors.is_empty() {
@@ -81,7 +86,7 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
         // it can't run (an unsupported one fails closed here, not open there).
         if let Some((pat, why)) = bad_pattern(d) {
             let reason = format!("{why}\n{pat}");
-            return Err(dict_error(EsError::new(400, "json_schema_exception", format!("java.util.regex.PatternSyntaxException: {reason}")).caused_by(EsError::new(400, "pattern_syntax_exception", reason))));
+            return Err(dict_error(EsError::java(400, "json_schema_exception", format!("java.util.regex.PatternSyntaxException: {reason}")).caused_by(EsError::java(400, "pattern_syntax_exception", reason))));
         }
     }
     if !t.contains_key("script") {
@@ -90,13 +95,14 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
     Ok(())
 }
 
-/// Elasticsearch's `ValidationException` (`validation_exception`, numbered errors).
+/// Elasticsearch's `ValidationException` (`validation_exception`, numbered errors): an
+/// `IllegalArgumentException`, so a root cause stops above it.
 fn validation_exception(errors: &[String]) -> EsError {
     let mut reason = String::from("Validation Failed: ");
     for (i, e) in errors.iter().enumerate() {
         reason.push_str(&format!("{}: {e};", i + 1));
     }
-    EsError::new(400, "validation_exception", reason)
+    EsError::java(400, "validation_exception", reason)
 }
 
 /// What the JSON Schema draft 7 meta-schema reports for a dictionary: `type` must name JSON
