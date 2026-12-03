@@ -90,59 +90,61 @@ export function Remotes({ cluster }: { cluster: SearchCluster }) {
         </p>
 
         {rows && rows.length > 0 && (
-          <div className="overflow-x-auto rounded-lg border border-line">
-            <table className="w-full text-[13px]">
-              <thead className="text-left text-[11px] text-subtle">
-                <tr className="border-b border-line">
-                  <th className="px-3 py-2 font-normal">Alias</th>
-                  <th className="px-3 py-2 font-normal">Cluster</th>
-                  <th className="px-3 py-2 font-normal">If unavailable</th>
-                  <th className="px-3 py-2 font-normal">State</th>
-                  <th className="px-3 py-2" />
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.alias} className="border-b border-line last:border-0">
-                    <td className="px-3 py-2 font-mono text-[12.5px]">{r.alias}</td>
-                    <td className="max-w-56 truncate px-3 py-2">{r.target}</td>
-                    <td className="px-3 py-2 text-muted">{r.skipUnavailable === null ? "—" : r.skipUnavailable ? "skipped" : "fails the search"}</td>
-                    <td className="whitespace-nowrap px-3 py-2">
-                      <span className="inline-flex items-center gap-2 text-muted">
-                        <StateDot state={r.state} /> {stateLabel(r.state)}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 text-right">
-                      {!r.linked ? (
-                        <span className="text-[12px] text-subtle">set in settings</span>
-                      ) : unlinking === r.alias ? (
-                        <span className="inline-flex items-center gap-2">
-                          <span className="text-[12px] text-muted">{r.minted ? (os ? "Its user is removed." : "Its key is revoked.") : "Searches of it fail."}</span>
-                          <button
-                            disabled={busy !== null}
-                            onClick={async () => {
-                              const ok = await act("unlink", () => searchApi.unlinkRemote(cluster.id, r.alias));
-                              setUnlinking(null);
-                              if (ok) await act("load", () => load(awake || info !== null));
-                            }}
-                            className={`${btn} hover:border-danger/50 hover:text-danger`}
-                          >
-                            {busy === "unlink" ? <span className="shimmer">Unlinking…</span> : "Unlink"}
-                          </button>
-                          <button onClick={() => setUnlinking(null)} className={btn}>
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
-                        <button onClick={() => setUnlinking(r.alias)} className={btn}>
-                          Unlink
-                        </button>
-                      )}
-                    </td>
+          <div className="overflow-hidden rounded-lg border border-line">
+            <div className="scroll-fade-x overflow-x-auto">
+              <table className="w-full text-[13px]">
+                <thead className="text-left text-[11px] text-subtle">
+                  <tr className="border-b border-line">
+                    <th className="px-3 py-2 font-normal">Alias</th>
+                    <th className="px-3 py-2 font-normal">Cluster</th>
+                    <th className="px-3 py-2 font-normal">If unavailable</th>
+                    <th className="px-3 py-2 font-normal">State</th>
+                    <th className="px-3 py-2" />
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={r.alias} className="border-b border-line last:border-0">
+                      <td className="px-3 py-2 font-mono text-[12.5px]">{r.alias}</td>
+                      <td className="max-w-56 truncate px-3 py-2">{r.target}</td>
+                      <td className="px-3 py-2 text-muted">{r.skipUnavailable === null ? "—" : r.skipUnavailable ? "skipped" : "fails the search"}</td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <span className="inline-flex items-center gap-2 text-muted">
+                          <StateDot state={r.state} /> {stateLabel(r.state)}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right">
+                        {!r.linked ? (
+                          <span className="text-[12px] text-subtle">set in settings</span>
+                        ) : unlinking === r.alias ? (
+                          <span className="inline-flex items-center gap-2">
+                            <span className="text-[12px] text-muted">{r.minted ? (os ? "Its user is removed." : "Its key is revoked.") : "Searches of it fail."}</span>
+                            <button
+                              disabled={busy !== null}
+                              onClick={async () => {
+                                const ok = await act("unlink", () => searchApi.unlinkRemote(cluster.id, r.alias));
+                                setUnlinking(null);
+                                if (ok) await act("load", () => load(awake || info !== null));
+                              }}
+                              className={`${btn} hover:border-danger/50 hover:text-danger`}
+                            >
+                              {busy === "unlink" ? <span className="shimmer">Unlinking…</span> : "Unlink"}
+                            </button>
+                            <button onClick={() => setUnlinking(null)} className={btn}>
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <button onClick={() => setUnlinking(r.alias)} className={btn}>
+                            Unlink
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
         {rows && rows.length === 0 && !adding && <p className="text-[13px] text-subtle">No remote clusters.</p>}

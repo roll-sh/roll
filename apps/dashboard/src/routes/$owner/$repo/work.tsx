@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { Bot } from "lucide-react";
 import { SourceBadge } from "@/components/code/shared";
 import { Link } from "@/components/link";
@@ -7,7 +6,6 @@ import { changeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { WorkItem } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, serverCode } from "@/lib/code-server";
 import { ago } from "@/lib/time";
 
 const FILTERS = [
@@ -25,13 +23,12 @@ const stateLabel: Record<WorkItem["state"], string> = {
   closed: "closed",
 };
 
-const loadWork = createServerFn({ method: "GET" })
-  .validator((repo: string) => repo)
-  .handler(async ({ data: repo }) => ({ items: (await orNull(serverCode().work(repo))) ?? [], now: nowSeconds() }));
-
 /** Work items (≈ issues): what agents pull, who holds what, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work")({
-  loader: ({ context: { repo } }) => loadWork({ data: repo.full_name }),
+  loader: async ({ context: { repo } }) => {
+    const { loadWork } = await import("@/lib/repo-server");
+    return loadWork({ data: repo.full_name });
+  },
   head: ({ match }) => repoHead(match.context.repo, "Work"),
   component: Work,
   pendingComponent: () => <TableSkeleton rows={8} />,

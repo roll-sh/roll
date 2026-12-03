@@ -1,6 +1,7 @@
 //! `roll agent automation …`: the owner's automations (docs/code/automations.md) through
 //! `/v1/code/agents/{owner}/automations…`, with an owner token (`--token` or ROLL_CODE_TOKEN).
 
+use crate::login::RollAuth as _;
 use anyhow::{Context, bail};
 use clap::Subcommand;
 use reqwest::Method;
@@ -99,7 +100,7 @@ impl Client {
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
+            req = req.roll_auth(t);
         }
         if let Some(b) = body {
             req = req.json(&b);

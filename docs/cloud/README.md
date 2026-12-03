@@ -380,11 +380,38 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   replicas share it (they already share data); nothing else is on it. It's made at a compute's first
   start, labelled `roll.home` and `roll.project`, and removed when its last compute is (a deleted
   endpoint, branch or project), once no container, stopped ones included, is on it. A daemon only
-  ever removes networks labelled with its own home. On Docker before 28 the network is `--internal`
-  only and the host's gateway address stays on it (a warning says so).
+  ever removes networks labelled with its own home, and at start removes those of its home with
+  nothing on them (a daemon stopped mid-way leaves them). On Docker before 28 the network is
+  `--internal` only and the host's gateway address stays on it (a warning says so).
+- **Its addresses are roll's.** Each project network is a /26 (62 addresses: a compute and its front
+  per endpoint) of `ROLL_PG_COMPUTE_NETWORKS`, by default `10.251.0.0/16`, room for 1,024 projects
+  on a node. Docker's default pools are shared by every network on the host and hold about 30 (a /16
+  or /20 each): on 2026-12-02, 25 projects' networks (most left by test daemons stopped mid-way)
+  took them all, and every network Docker made after that, roll's or anyone's, failed with "all
+  predefined address pools have been fully subnetted". A project's search for a free /26 starts at
+  its id's hash and skips every subnet a network on the host holds; the range must be one the host
+  doesn't route (the default is clear of Docker's pools and of this stack's VPC, `10.42.0.0/16`).
 - **No way out.** Computes reach no address outside their project: no host, no other project, no
   internet. `postgres_fdw`, `dblink` and logical replication subscriptions to servers outside roll
-  don't connect (a change from before).
+  don't connect (a change from before), except through a relay roll made (below).
+- **A relay out per subscription roll makes**, `roll-pgout-<id>` (roll apps' `data copy
+  --follow`; `Control::open_egress`, `close_egress`): the fronts' pinned `socat`, as the home's
+  owner, read-only, every capability dropped, 32 processes and 64 MiB at most, labelled
+  `roll.home`, `roll.project` and `roll.egress=<id>`. It's on the project's network under its own
+  name, at a fixed address from the top of the project's /26 (Docker keeps it across restarts, so
+  the subscription's connection, which names it, still reaches it), and on `roll-pgout`, the one network with a route out (inter-container traffic off, like
+  `roll-edge`, which it isn't: the fronts publish there). It listens on 5432 and forwards to one IP
+  literal and port, the address the caller's SSRF guard checked, checked again with `roll_net`
+  (a private one only where the operator allows them, this host's loopback never), so nothing in
+  it resolves a name. The subscription dials `host=roll-pgout-<id>`, or, for a source named by a
+  host name over TLS, that name at the relay's address (`hostaddr`), so the certificate is checked
+  and SNI names the real server. It goes with its subscription (a cancel, a cutover's end, a
+  refused or failed subscribe, the minute's pass ending an abandoned follow), with its project's
+  last compute (`drop_network` counts it as nothing left), and at rolld's start if no follow holds
+  its id (`sweep_egress`). Removing one finds it by its labels (this home's, `roll.egress=<id>`),
+  never by name: `roll-egress-…` is roll apps' egress proxies' prefix, and a container named like a
+  relay that isn't this daemon's is never touched (opening the relay fails instead). One project's computes can't reach another's relay, and relays can't
+  reach each other.
 - **A front per compute**, `roll-front-<endpoint>` (`socat`, pinned; roll's own code, never a
   tenant's): it runs as the home's owner, read-only, with every capability dropped. It's on the
   project's network, under the name `roll-wal` too, and on `roll-edge`, where Docker publishes its
@@ -409,6 +436,12 @@ So a compute needs its project's other computes and the WAL route, and nothing e
 - **Tests**: `computes_reach_only_their_own_project` in `crates/pg-control/tests/e2e.rs` (another
   project's compute and front, the host at every gateway, the project's own branch, the network's
   removal); restores and replicas go through the WAL route in the same file.
+  `a_compute_reaches_out_only_through_its_relay_to_one_address` there: through a relay the
+  compute reaches its one address and nothing else (not that address directly, another port, the
+  relay's other side, the gateway), another project can't use it, relays don't reach each other,
+  private and loopback addresses are refused, and it goes on close, with the project and with the
+  sweep. rolld's `a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot`
+  follows a real source through one.
 
 ## GitHub resilience
 
@@ -519,6 +552,8 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_DASHBOARD_ORIGIN` | `https://roll.sh` | the only origin CORS allows |
 | `ROLL_EDGE` | `1` | public listeners with TLS, SNI routing and PROXY protocol |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
+| `ROLL_PG_COMPUTE_NETWORKS` | `10.251.0.0/16` | the range Postgres projects' networks take a /26 each from; one the nodes don't route ("Postgres computes' networks") |
+| `ROLL_PREVIEWS_NETWORKS` | `10.253.0.0/16` | the range each preview's own network (a project that limits egress) takes a /26 from; one the nodes don't route, clear of Postgres' and apps' (docs/previews.md, "Egress") |
 | `ROLL_EDGE_DOMAIN`, `ROLL_EDGE_SITE_DOMAIN`, `ROLL_EDGE_REGION` | `roll.sh`, `roll.site`, `us-east-1` | hostnames are built from these |
 | `ROLL_EDGE_PROXY_PROTOCOL` | `1` | expect PROXY protocol v2 from the NLB |
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |

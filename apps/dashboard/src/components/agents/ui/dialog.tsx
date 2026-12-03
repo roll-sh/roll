@@ -13,9 +13,10 @@
 
 import { Dialog as Primitive } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
-import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Suspense, useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { cn } from "./cn";
-import { SlidePages, useContentGlide } from "../slide-pages";
+import { useContentGlide } from "../glide";
+import { onDemand } from "../../on-demand";
 import { useLayer } from "./layer";
 
 // Where the last press was: a dialog opened by it grows from there (Safari doesn't focus a
@@ -224,14 +225,21 @@ function DialogLayout({ title, lead, footer, busy, children }: { title: ReactNod
   );
 }
 
+/** The crossfade's code (the motion library) arrives with the first dialog that opens: the app
+ *  shell mounts dialogs on every page, and a page's first load shouldn't carry it. */
+const SlidePages = onDemand(() => import("../slide-pages").then((m) => m.SlidePages));
+
 /** Text that crossfades when it changes or goes (a title, a lead); anything else shows as it is. */
 function Crossfade({ children }: { children: ReactNode }) {
   const text = children === undefined || children === null || children === false ? "" : children;
   if (typeof text !== "string") return children;
   return (
-    <SlidePages as="span" page={text} direction={0} className="block">
-      {text}
-    </SlidePages>
+    // Until the crossfade's code is here (the first dialog opened), the text as it is.
+    <Suspense fallback={<span className="block">{text}</span>}>
+      <SlidePages as="span" page={text} direction={0} className="block">
+        {text}
+      </SlidePages>
+    </Suspense>
   );
 }
 

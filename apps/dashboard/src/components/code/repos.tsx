@@ -10,7 +10,7 @@ import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy, useDismiss, walkArrows } from "../ui";
 import { useShownOwner } from "../agents/use-connection";
 import { KindTile } from "../workspace/kind";
-import { openNewProject } from "../workspace/new-project";
+import { openNewProject } from "../workspace/new-project-open";
 import { ProjectIcon } from "../workspace/project-icon";
 import { RepoMark } from "../workspace/repo-picker";
 import { POLL_MS } from "./shared";

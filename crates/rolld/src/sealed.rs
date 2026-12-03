@@ -16,8 +16,10 @@ use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 /// What may not be set beside `ROLL_SECRET_KEY_SEALED`: the key would then be in the environment
-/// after all (finish a rotation before starting sealed).
-const OTHER_SOURCES: [&str; 4] = ["ROLL_SECRET_KEY", "ROLL_SECRET_KEY_PREVIOUS", "ROLL_SECRET_KEY_KMS", "ROLL_SECRET_KEY_KMS_PREVIOUS"];
+/// after all (finish a rotation before starting sealed), or wrapped by a KMS.
+fn other_sources() -> impl Iterator<Item = &'static str> {
+    ["ROLL_SECRET_KEY", "ROLL_SECRET_KEY_PREVIOUS"].into_iter().chain(roll_secrets_wrap::Kind::settings())
+}
 
 /// The API's listener, shared with the sealed server so it outlives it.
 struct Shared(Arc<TcpListener>);
@@ -45,7 +47,7 @@ impl axum::serve::Listener for Shared {
 /// listener (connections wait in its backlog while the products start). `None`: stopped while
 /// sealed.
 pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'static str, std::net::SocketAddr)]) -> anyhow::Result<Option<(TcpListener, Zeroizing<String>)>> {
-    for var in OTHER_SOURCES {
+    for var in other_sources() {
         anyhow::ensure!(std::env::var(var).ok().is_none_or(|v| v.trim().is_empty()), "ROLL_SECRET_KEY_SEALED and {var} can't both be set: a sealed node's key comes only from its shares (finish a key rotation before starting sealed)");
     }
     let (target, pg) = crate::secrets::store(args, home)?;

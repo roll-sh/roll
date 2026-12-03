@@ -1,10 +1,15 @@
 //! `roll login` and `roll logout`: a person signs the CLI in through the browser, as `gh auth
-//! login` does (docs/permissions.md, "Signing the CLI in"). The CLI registers itself as a public
-//! OAuth client (RFC 7591) with a loopback redirect on a port it holds (RFC 8252), opens roll's
-//! consent screen with PKCE, and keeps what the exchange answers in `~/.config/roll/logins.json`
+//! login` does (docs/permissions.md, "Signing the CLI in"). The CLI signs in as roll's own public
+//! OAuth client (the server's `roll_cli_client_id`; registering as one, RFC 7591, on an older roll)
+//! with a loopback redirect on a port it holds (RFC 8252), opens roll's consent screen with PKCE,
+//! and keeps what the exchange answers in `~/.config/roll/logins.json`
 //! (0600), one entry per API URL. Commands use it only when no other credential is set
 //! (`ROLL_TOKEN`, `ROLL_IDENTITY`, `ROLL_ADMIN_TOKEN`), refreshing it as it ends; `roll logout`
 //! revokes it and forgets it.
+//!
+//! Each login makes a DPoP key of its own (RFC 9449), kept with its tokens in the same 0600 file:
+//! roll binds the tokens to it, so a copy of them alone opens nothing. Every request with the
+//! login's token carries a fresh proof by the key ([`RollAuth::roll_auth`]).
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -20,9 +25,10 @@ pub struct Login {
     /// The roll to sign in to (default: `ROLL_API_URL`, else your last login's). Commands then go
     /// to it when `ROLL_API_URL` isn't set.
     pub url: Option<String>,
-    /// The preset the consent screen starts from (you choose what it may do there): read-only,
+    /// The preset the consent screen starts from (you choose what it may do there): developer
+    /// (`roll run` reveals in environments that aren't protected; protected ones ask), read-only,
     /// agent, project, development, previews.
-    #[arg(long, default_value = "development")]
+    #[arg(long, default_value = "developer")]
     scope: String,
     /// Don't open a browser here: show a code to enter on roll in any browser (over SSH, in a
     /// container). Over SSH it's the default.
@@ -45,6 +51,96 @@ struct Saved {
     /// commands go to the newest.
     #[serde(default)]
     used_at: i64,
+    /// The login's DPoP key (base64url PKCS#8), when roll bound its tokens to it (an older roll
+    /// answers bearer tokens, and none is kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpop_key: Option<String>,
+}
+
+/// This run's login token and the key it's bound to, once [`token`] handed it out: a request
+/// that carries that token goes with a proof by the key.
+static BOUND: std::sync::Mutex<Option<(String, std::sync::Arc<roll_auth::dpop::Key>)>> = std::sync::Mutex::new(None);
+
+fn remember(token: &str, key: Option<&str>) -> anyhow::Result<()> {
+    let key = match key {
+        Some(k) => Some(std::sync::Arc::new(roll_auth::dpop::Key::from_pkcs8(k).map_err(anyhow::Error::msg).context("your roll login's DPoP key: run `roll login`")?)),
+        None => None,
+    };
+    *BOUND.lock().unwrap_or_else(|e| e.into_inner()) = key.map(|k| (token.to_string(), k));
+    Ok(())
+}
+
+fn bound_key(token: &str) -> Option<std::sync::Arc<roll_auth::dpop::Key>> {
+    BOUND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(t, _)| t == token).map(|(_, k)| k.clone())
+}
+
+/// The `Authorization` (and `DPoP`) headers for one request to `url` carrying `token`: `DPoP`
+/// with a fresh proof for this login's own bound token, `Bearer` for any other.
+pub(crate) fn authorization(method: &str, url: &str, token: &str) -> Vec<(String, String)> {
+    match bound_key(token) {
+        Some(key) => vec![("authorization".into(), format!("DPoP {token}")), ("dpop".into(), key.proof(method, url, Some(token)))],
+        None => vec![("authorization".into(), format!("Bearer {token}"))],
+    }
+}
+
+/// `headers` for one request to `url` (a WebSocket's, built by hand): a `Bearer` token among them
+/// that's this login's bound one goes as `DPoP`, with a fresh proof for this request.
+pub(crate) fn with_proof(method: &str, url: &str, headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .flat_map(|(k, v)| match v.strip_prefix("Bearer ").filter(|_| k.eq_ignore_ascii_case("authorization")) {
+            Some(t) => authorization(method, url, t),
+            None => vec![(k.clone(), v.clone())],
+        })
+        .collect()
+}
+
+/// A credential for git (which sends one header on every request, so no proof): `token` itself,
+/// unless it's this login's bound one, which is exchanged (RFC 8693, with a proof by its key) for
+/// a bearer child of the same rules that ends in 15 minutes.
+pub(crate) async fn for_git(api: &str, token: &str) -> anyhow::Result<String> {
+    let Some(key) = bound_key(token) else { return Ok(token.to_string()) };
+    let endpoint = format!("{api}/v1/access/oauth/token");
+    let fields = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("subject_token", token),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ("expires_in", "900"),
+        ("name", "roll CLI (git push)"),
+        ("dpop_bound", "false"),
+    ];
+    let res = proven(form(oauth_client().post(&endpoint), &fields), Some(&key), &endpoint).send().await.with_context(|| format!("can't reach {api}"))?;
+    let ok = res.status().is_success();
+    let v: Value = res.json().await.unwrap_or(Value::Null);
+    if !ok {
+        bail!("a credential for git: {}", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("refused"));
+    }
+    str_of(&v, "access_token")
+}
+
+/// [`authorization`] on a request being built: what every request to roll with a token uses in
+/// place of `bearer_auth`.
+pub(crate) trait RollAuth {
+    fn roll_auth<T: std::fmt::Display>(self, token: T) -> Self;
+}
+
+impl RollAuth for reqwest::RequestBuilder {
+    fn roll_auth<T: std::fmt::Display>(self, token: T) -> Self {
+        let token = token.to_string();
+        if bound_key(&token).is_none() {
+            return self.bearer_auth(token);
+        }
+        let (client, req) = self.build_split();
+        // A request that doesn't build (a bad URL or header) fails to send either way.
+        let Ok(mut req) = req else { return reqwest::RequestBuilder::from_parts(client, reqwest::Request::new(reqwest::Method::GET, url::Url::parse("http://request.invalid/").expect("a URL"))) };
+        for (k, v) in authorization(req.method().as_str(), req.url().as_str(), &token) {
+            if let (Ok(k), Ok(mut v)) = (reqwest::header::HeaderName::from_bytes(k.as_bytes()), reqwest::header::HeaderValue::from_str(&v)) {
+                v.set_sensitive(true);
+                req.headers_mut().insert(k, v);
+            }
+        }
+        reqwest::RequestBuilder::from_parts(client, req)
+    }
 }
 
 fn logins_path() -> anyhow::Result<PathBuf> {
@@ -198,9 +294,16 @@ fn oauth_client() -> reqwest::Client {
 pub async fn token(api: &str) -> Option<String> {
     let http = &oauth_client();
     let fresh = |s: &Saved| s.expires_at - now_ms() > 60_000;
+    let kept = |s: &Saved, token: String| match remember(&token, s.dpop_key.as_deref()) {
+        Ok(()) => Some(token),
+        Err(e) => {
+            eprintln!("note: {e:#}");
+            None
+        }
+    };
     match load() {
         Ok(all) => match all.get(api) {
-            Some(s) if fresh(s) => return Some(s.access_token.clone()),
+            Some(s) if fresh(s) => return kept(s, s.access_token.clone()),
             Some(_) => {}
             None => return None,
         },
@@ -215,10 +318,11 @@ pub async fn token(api: &str) -> Option<String> {
         let mut all = load()?;
         let Some(s) = all.get(api).cloned() else { return Ok(None) };
         if fresh(&s) {
-            return Ok(Some(s.access_token));
+            return Ok(Some((s.access_token.clone(), s)));
         }
         let fields = [("grant_type", "refresh_token"), ("refresh_token", s.refresh_token.as_str()), ("client_id", s.client_id.as_str())];
-        let res = form(http.post(&s.token_endpoint), &fields).send().await.with_context(|| format!("can't reach {api} to refresh your login"))?;
+        let key = s.dpop_key.as_deref().map(roll_auth::dpop::Key::from_pkcs8).transpose().map_err(anyhow::Error::msg).context("your roll login's DPoP key: run `roll login`")?;
+        let res = proven(form(http.post(&s.token_endpoint), &fields), key.as_ref(), &s.token_endpoint).send().await.with_context(|| format!("can't reach {api} to refresh your login"))?;
         let ok = res.status().is_success();
         let v: Value = res.json().await.unwrap_or(Value::Null);
         if !ok {
@@ -226,16 +330,25 @@ pub async fn token(api: &str) -> Option<String> {
         }
         let next = Saved { access_token: str_of(&v, "access_token")?, refresh_token: str_of(&v, "refresh_token")?, expires_at: now_ms() + v["expires_in"].as_i64().unwrap_or(3600) * 1000, ..s };
         let access = next.access_token.clone();
-        all.insert(api.to_string(), next);
+        all.insert(api.to_string(), next.clone());
         save(&all)?;
-        Ok::<_, anyhow::Error>(Some(access))
+        Ok::<_, anyhow::Error>(Some((access, next)))
     };
     match refreshed.await {
-        Ok(t) => t,
+        Ok(Some((t, s))) => kept(&s, t),
+        Ok(None) => None,
         Err(e) => {
             eprintln!("note: {e:#}");
             None
         }
+    }
+}
+
+/// A token request with a DPoP proof by `key` for `endpoint`, when there is one.
+fn proven(req: reqwest::RequestBuilder, key: Option<&roll_auth::dpop::Key>, endpoint: &str) -> reqwest::RequestBuilder {
+    match key {
+        Some(k) => req.header("dpop", k.proof("POST", endpoint, None)),
+        None => req,
     }
 }
 
@@ -331,11 +444,18 @@ struct Server {
     revocation: String,
     /// RFC 8628's, when the server signs devices in.
     device: Option<String>,
+    /// roll's own client id for its CLI (`roll_cli_client_id`): used rather than registering, so the
+    /// consent screen knows it's roll's CLI and offers its `developer` preset. An older roll has
+    /// none: the CLI registers then, as any client does.
+    cli_client: Option<String>,
 }
 
-/// Register the CLI as a public client: with a loopback redirect, or (`None`) for the device
-/// flow only.
+/// The CLI's client id: roll's own when the server has one, else registered as a public client
+/// with a loopback redirect, or (`None`) for the device flow only.
 async fn register(http: &reqwest::Client, server: &Server, redirect: Option<&str>) -> anyhow::Result<String> {
+    if let Some(id) = &server.cli_client {
+        return Ok(id.clone());
+    }
     let name = format!("roll CLI on {}", hostname());
     let body = match redirect {
         Some(r) => json!({ "client_name": name, "redirect_uris": [r], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code", "refresh_token"] }),
@@ -352,9 +472,12 @@ async fn register(http: &reqwest::Client, server: &Server, redirect: Option<&str
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
-/// What the token endpoint answered, kept as this API's login.
-fn saved(v: &Value, client_id: String, server: &Server) -> anyhow::Result<Saved> {
+/// What the token endpoint answered, kept as this API's login: with its DPoP key when roll bound
+/// the tokens to it.
+fn saved(v: &Value, client_id: String, server: &Server, key: &roll_auth::dpop::Key) -> anyhow::Result<Saved> {
+    let bound = v["token_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("dpop"));
     Ok(Saved {
+        dpop_key: bound.then(|| key.pkcs8()),
         client_id,
         grant_id: str_of(v, "grant_id")?,
         access_token: str_of(v, "access_token")?,
@@ -405,25 +528,28 @@ pub async fn login(api: &str, json_out: bool, l: Login) -> anyhow::Result<()> {
         register: str_of(&meta, "registration_endpoint")?,
         revocation: str_of(&meta, "revocation_endpoint")?,
         device: meta["device_authorization_endpoint"].as_str().map(str::to_string),
+        cli_client: meta["roll_cli_client_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64).map(str::to_string),
     };
     trusted(api, &server)?;
     // Over SSH the browser is on another machine: a code to enter there beats a redirect to a
     // port it can't reach (as `gh auth login` does).
     let remote = std::env::var_os("SSH_CONNECTION").is_some() && std::env::var_os("BROWSER").is_none();
+    // This login's own key: its tokens are bound to it.
+    let key = roll_auth::dpop::Key::generate().map_err(anyhow::Error::msg)?;
     let saved = match &server.device {
-        Some(device) if l.no_browser || remote => device_flow(http, &server, device, &l.scope).await?,
+        Some(device) if l.no_browser || remote => device_flow(http, &server, device, &l.scope, &key).await?,
         // No browser opens here: a code instead.
-        Some(device) => match browser_flow(http, &server, &l.scope, false, true).await? {
+        Some(device) => match browser_flow(http, &server, &l.scope, false, true, &key).await? {
             Some(s) => s,
-            None => device_flow(http, &server, device, &l.scope).await?,
+            None => device_flow(http, &server, device, &l.scope, &key).await?,
         },
-        None => browser_flow(http, &server, &l.scope, l.no_browser, false).await?.context("no browser opened")?,
+        None => browser_flow(http, &server, &l.scope, l.no_browser, false, &key).await?.context("no browser opened")?,
     };
     finish(api, http, json_out, saved).await
 }
 
 /// RFC 8628: show a code to enter on roll in any browser, and poll until its person decides.
-async fn device_flow(http: &reqwest::Client, server: &Server, endpoint: &str, scope: &str) -> anyhow::Result<Saved> {
+async fn device_flow(http: &reqwest::Client, server: &Server, endpoint: &str, scope: &str, key: &roll_auth::dpop::Key) -> anyhow::Result<Saved> {
     let client_id = register(http, server, None).await?;
     let res = form(http.post(endpoint), &[("client_id", client_id.as_str()), ("scope", scope)]).send().await.with_context(|| format!("can't reach {endpoint}"))?;
     let ok = res.status().is_success();
@@ -444,11 +570,11 @@ async fn device_flow(http: &reqwest::Client, server: &Server, endpoint: &str, sc
             bail!("no one entered the code in time: run `roll login` again");
         }
         let fields = [("grant_type", DEVICE_GRANT), ("device_code", device_code.as_str()), ("client_id", client_id.as_str())];
-        let res = form(http.post(&server.token), &fields).send().await.with_context(|| format!("can't reach {}", server.token))?;
+        let res = proven(form(http.post(&server.token), &fields), Some(key), &server.token).send().await.with_context(|| format!("can't reach {}", server.token))?;
         let ok = res.status().is_success();
         let v: Value = res.json().await.unwrap_or(Value::Null);
         if ok {
-            return saved(&v, client_id, server);
+            return saved(&v, client_id, server, key);
         }
         match v["error"].as_str() {
             Some("authorization_pending") => {}
@@ -463,7 +589,7 @@ async fn device_flow(http: &reqwest::Client, server: &Server, endpoint: &str, sc
 /// The browser on this machine, back through a loopback port (RFC 8252). `None` when no browser
 /// opened and `else_device` (the server signs devices in instead); otherwise the address the
 /// browser ends on can be pasted back.
-async fn browser_flow(http: &reqwest::Client, server: &Server, scope: &str, no_browser: bool, else_device: bool) -> anyhow::Result<Option<Saved>> {
+async fn browser_flow(http: &reqwest::Client, server: &Server, scope: &str, no_browser: bool, else_device: bool, key: &roll_auth::dpop::Key) -> anyhow::Result<Option<Saved>> {
     // A port of our own on loopback, registered exactly (the consent screen matches it exactly).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("opening a port on 127.0.0.1 for the browser to come back to")?;
     let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
@@ -526,18 +652,19 @@ async fn browser_flow(http: &reqwest::Client, server: &Server, scope: &str, no_b
     }
     let code = cb.code.context("the answer has no code")?;
     let fields = [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()), ("client_id", client_id.as_str()), ("code_verifier", verifier.as_str())];
-    let res = form(http.post(&server.token), &fields).send().await.with_context(|| format!("can't reach {}", server.token))?;
+    let res = proven(form(http.post(&server.token), &fields), Some(key), &server.token).send().await.with_context(|| format!("can't reach {}", server.token))?;
     let ok = res.status().is_success();
     let v: Value = res.json().await.unwrap_or(Value::Null);
     if !ok {
         bail!("exchanging the code: {}", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("refused"));
     }
-    Ok(Some(saved(&v, client_id, server)?))
+    Ok(Some(saved(&v, client_id, server, key)?))
 }
 
 /// Keep the login, end the one it replaces, and say who it is.
 async fn finish(api: &str, http: &reqwest::Client, json_out: bool, saved: Saved) -> anyhow::Result<()> {
     let access = saved.access_token.clone();
+    remember(&access, saved.dpop_key.as_deref())?;
     let replaced = {
         let _lock = Lock::take()?;
         let mut all = load()?;
@@ -550,7 +677,7 @@ async fn finish(api: &str, http: &reqwest::Client, json_out: bool, saved: Saved)
         let _ = form(http.post(&old.revocation_endpoint), &[("token", old.refresh_token.as_str())]).send().await;
     }
 
-    let me = http.get(format!("{api}/v1/access")).bearer_auth(&access).send().await?.json::<Value>().await.unwrap_or(Value::Null);
+    let me = http.get(format!("{api}/v1/access")).roll_auth(&access).send().await?.json::<Value>().await.unwrap_or(Value::Null);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&json!({ "api": api, "grant": me["grant"] }))?);
         return Ok(());

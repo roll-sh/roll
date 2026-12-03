@@ -272,6 +272,44 @@ pub trait LinkProvider: Send + Sync {
         let _ = link;
         Ok(())
     }
+    /// What linking `link` in environment `env` asks of the writer, beyond writing the key: a CA's
+    /// link mints logins or names that reach every environment's servers, so it asks what signing
+    /// with the CA directly does. `None`: nothing more. An environment the resource doesn't link
+    /// in is a 400. Asked when the link is written (and of any change that keeps it: the row's
+    /// writer vouches for it), and of that writer again at every dynamic issue
+    /// (`Secrets::maker_reaches`).
+    fn link_needs(&self, link: &Link, env: &str) -> Result<Option<LinkNeeds>> {
+        let _ = (link, env);
+        Ok(None)
+    }
+}
+
+/// What [`LinkProvider::link_needs`] answers: these actions on the whole project, or only on the
+/// link's environment (one its admin named on the resource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkNeeds {
+    pub actions: &'static [crate::access::Action],
+    pub in_env: bool,
+}
+
+/// [`LinkProvider::link_needs`] for a resource with its own `environments` list (an SSH or a TLS
+/// CA): none, the whole project; else only those, each by its own writers. `what` names it.
+pub(crate) fn needs_in(environments: &[String], env: &str, actions: &'static [crate::access::Action], what: &str) -> Result<Option<LinkNeeds>> {
+    if environments.is_empty() {
+        return Ok(Some(LinkNeeds { actions, in_env: false }));
+    }
+    if !environments.iter().any(|e| e == env) {
+        return Err(Error::BadRequest(format!("{what} links only in {}: its admin adds {env} to its environments", environments.join(", "))));
+    }
+    Ok(Some(LinkNeeds { actions, in_env: true }))
+}
+
+/// A resource's `environments` list checked: environment slugs, 50 at most.
+pub(crate) fn check_environments(environments: &[String]) -> Result<()> {
+    if environments.len() > 50 {
+        return Err(Error::BadRequest("environments names 50 at most".into()));
+    }
+    environments.iter().try_for_each(|e| crate::names::slug(e))
 }
 
 /// The providers rolld registered, by kind.
@@ -322,7 +360,7 @@ impl Links {
             return Err(Error::BadRequest(format!("{} {} is {}, not {}", l.kind, l.field, f.modes.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(" or "), l.mode.as_str())));
         }
         for k in l.options.keys() {
-            if !["ttl_minutes", "grace_minutes", "rotate_days", "rotate_window", "branch", "permission", "names", "principals", "roles", "cluster", "repositories", "permissions", "namespace", "service_account", "audiences", "role_rules", "cluster_wide"].contains(&k.as_str()) {
+            if !["ttl_minutes", "grace_minutes", "rotate_days", "rotate_window", "branch", "permission", "names", "principals", "source_address", "force_command", "roles", "cluster", "repositories", "permissions", "namespace", "service_account", "audiences", "role_rules", "cluster_wide"].contains(&k.as_str()) {
                 return Err(Error::BadRequest(format!("unknown link option {k}")));
             }
         }

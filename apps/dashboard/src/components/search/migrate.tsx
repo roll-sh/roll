@@ -400,7 +400,7 @@ export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluste
               {saas && " Its settings, synonyms and rules are mapped onto roll's, and you see what didn't map before the copy starts."}
             </p>
             <Field label="Source">
-              <div className="overflow-x-auto">
+              <div className="scroll-fade-x overflow-x-auto">
                 <Segmented value={kind} options={SOURCES.map((x) => ({ label: x.label, value: x.value }))} onChange={(k) => set({ kind: k, auth: isSaas(k) ? "api_key" : form.auth })} />
               </div>
             </Field>
@@ -496,75 +496,77 @@ export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluste
             {remote.indices.length === 0 ? (
               <p className="text-[13px] text-muted">{saas ? "The source has no indices to copy." : "The remote cluster has no open indices to copy."}</p>
             ) : (
-              <div className="overflow-x-auto rounded-lg border border-line">
-                <table className="w-full text-[12px]">
-                  <thead className="text-left text-[11px] text-subtle">
-                    <tr className="border-b border-line">
-                      <th className="w-8 px-3 py-2 font-normal">
-                        <input
-                          type="checkbox"
-                          aria-label="Pick every index"
-                          checked={chosen.length === remote.indices.length}
-                          onChange={(e) => setPicks((p) => Object.fromEntries(Object.entries(p).map(([k, v]) => [k, { ...v, on: e.target.checked }])))}
-                          className="accent-accent"
-                        />
-                      </th>
-                      <th className="px-3 py-2 font-normal">Index</th>
-                      <th className="px-3 py-2 text-right font-normal">Docs</th>
-                      <th className="px-3 py-2 text-right font-normal">Size</th>
-                      <th className="hidden px-3 py-2 font-normal sm:table-cell">Aliases</th>
-                      <th className="px-3 py-2 font-normal">Copy as</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {remote.indices.map((i) => {
-                      const p = picks[i.index];
-                      const why = problems[i.index];
-                      return (
-                        <tr key={i.index} className={`border-b border-line transition last:border-0 ${p?.on ? "bg-panel-2/60" : ""}`}>
-                          <td className="px-3 py-1.5">
-                            <input
-                              type="checkbox"
-                              aria-label={`Pick ${i.index}`}
-                              checked={!!p?.on}
-                              onChange={(e) => setPicks((x) => ({ ...x, [i.index]: { ...x[i.index], on: e.target.checked } }))}
-                              className="accent-accent"
-                            />
-                          </td>
-                          <td className="max-w-56 truncate px-3 py-1.5 font-mono" title={i.index}>
-                            {i.index}
-                          </td>
-                          <td className="px-3 py-1.5 text-right font-mono tabular-nums">{formatCount(i.docs)}</td>
-                          <td className="px-3 py-1.5 text-right font-mono tabular-nums">{formatBytes(i.size_bytes)}</td>
-                          <td className="hidden max-w-48 truncate px-3 py-1.5 font-mono text-subtle sm:table-cell" title={i.aliases_on_roll.length ? "Aliases roll has already aren't copied" : undefined}>
-                            {i.aliases.length === 0
-                              ? i.replica_of
-                                ? `replica of ${i.replica_of}`
-                                : "—"
-                              : i.aliases.map((a, n) => (
-                                  <span key={a}>
-                                    {n > 0 && ", "}
-                                    {i.aliases_on_roll.includes(a) ? <span className="line-through">{a}</span> : a}
-                                  </span>
-                                ))}
-                            {(i.aliases_more ?? 0) > 0 && <span> +{formatCount(i.aliases_more ?? 0)}</span>}
-                          </td>
-                          <td className="px-3 py-1.5">
-                            <input
-                              value={p?.dest ?? ""}
-                              onChange={(e) => setPicks((x) => ({ ...x, [i.index]: { ...x[i.index], dest: e.target.value } }))}
-                              aria-label={`Name of ${i.index}'s copy on roll`}
-                              aria-invalid={!!why}
-                              className={`${input} w-full min-w-28 py-1 font-mono text-[12px] ${why ? "border-danger" : ""}`}
-                              spellCheck={false}
-                            />
-                            {why && <span className="mt-1 block text-[11px] text-danger">{why}</span>}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div className="overflow-hidden rounded-lg border border-line">
+                <div className="scroll-fade-x overflow-x-auto">
+                  <table className="w-full text-[12px]">
+                    <thead className="text-left text-[11px] text-subtle">
+                      <tr className="border-b border-line">
+                        <th className="w-8 px-3 py-2 font-normal">
+                          <input
+                            type="checkbox"
+                            aria-label="Pick every index"
+                            checked={chosen.length === remote.indices.length}
+                            onChange={(e) => setPicks((p) => Object.fromEntries(Object.entries(p).map(([k, v]) => [k, { ...v, on: e.target.checked }])))}
+                            className="accent-accent"
+                          />
+                        </th>
+                        <th className="px-3 py-2 font-normal">Index</th>
+                        <th className="px-3 py-2 text-right font-normal">Docs</th>
+                        <th className="px-3 py-2 text-right font-normal">Size</th>
+                        <th className="hidden px-3 py-2 font-normal sm:table-cell">Aliases</th>
+                        <th className="px-3 py-2 font-normal">Copy as</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {remote.indices.map((i) => {
+                        const p = picks[i.index];
+                        const why = problems[i.index];
+                        return (
+                          <tr key={i.index} className={`border-b border-line transition last:border-0 ${p?.on ? "bg-panel-2/60" : ""}`}>
+                            <td className="px-3 py-1.5">
+                              <input
+                                type="checkbox"
+                                aria-label={`Pick ${i.index}`}
+                                checked={!!p?.on}
+                                onChange={(e) => setPicks((x) => ({ ...x, [i.index]: { ...x[i.index], on: e.target.checked } }))}
+                                className="accent-accent"
+                              />
+                            </td>
+                            <td className="max-w-56 truncate px-3 py-1.5 font-mono" title={i.index}>
+                              {i.index}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums">{formatCount(i.docs)}</td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums">{formatBytes(i.size_bytes)}</td>
+                            <td className="hidden max-w-48 truncate px-3 py-1.5 font-mono text-subtle sm:table-cell" title={i.aliases_on_roll.length ? "Aliases roll has already aren't copied" : undefined}>
+                              {i.aliases.length === 0
+                                ? i.replica_of
+                                  ? `replica of ${i.replica_of}`
+                                  : "—"
+                                : i.aliases.map((a, n) => (
+                                    <span key={a}>
+                                      {n > 0 && ", "}
+                                      {i.aliases_on_roll.includes(a) ? <span className="line-through">{a}</span> : a}
+                                    </span>
+                                  ))}
+                              {(i.aliases_more ?? 0) > 0 && <span> +{formatCount(i.aliases_more ?? 0)}</span>}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              <input
+                                value={p?.dest ?? ""}
+                                onChange={(e) => setPicks((x) => ({ ...x, [i.index]: { ...x[i.index], dest: e.target.value } }))}
+                                aria-label={`Name of ${i.index}'s copy on roll`}
+                                aria-invalid={!!why}
+                                className={`${input} w-full min-w-28 py-1 font-mono text-[12px] ${why ? "border-danger" : ""}`}
+                                spellCheck={false}
+                              />
+                              {why && <span className="mt-1 block text-[11px] text-danger">{why}</span>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
             {chosen.some((i) => i.aliases_on_roll.length > 0) && (

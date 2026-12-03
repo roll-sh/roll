@@ -135,7 +135,7 @@ export function AnalyzeTab({ cluster }: { cluster: SearchCluster }) {
         </button>
         {error && <p className="text-[13px] text-danger">{error}</p>}
         {tokens && (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             {tokens.length === 0 ? (
               <p className="text-[13px] text-muted">No tokens: the analyzer drops all of this text.</p>
             ) : (

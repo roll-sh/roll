@@ -27,6 +27,9 @@ pub struct NoteEvent {
     pub outside: bool,
     /// The note's or the reply's words, at most [`EVENT_EXCERPT`] characters, on one line.
     pub excerpt: String,
+    /// The people it mentions: handles that name someone who can open the project's previews
+    /// (`crate::Engine::mentions`), never one that names nobody.
+    pub mentions: Vec<String>,
 }
 
 impl NoteEvent {
@@ -38,7 +41,7 @@ impl NoteEvent {
             (None, None) => return None,
         };
         let outside = outside || !r.trusted || by.starts_with("guest:");
-        Some(NoteEvent { reply_to, path, branch: r.branch.clone(), head: r.head.clone(), by: by.to_string(), outside, excerpt: excerpt(&words) })
+        Some(NoteEvent { reply_to, path, branch: r.branch.clone(), head: r.head.clone(), by: by.to_string(), outside, excerpt: excerpt(&words), mentions: Vec::new() })
     }
 
     /// Its data with the note's (or the reply's) id.
@@ -52,8 +55,39 @@ impl NoteEvent {
             "by": self.by,
             "outside": self.outside,
             "note": self.excerpt,
+            "mentions": self.mentions,
         })
     }
+}
+
+/// How many people one note or reply may mention: its first ten `@handle`s; the rest stay text.
+pub const MENTIONS_MAX: usize = 10;
+
+/// The handles a note's or a reply's `words` name with `@`, the first [`MENTIONS_MAX`] different
+/// ones in order: a roll handle's shape (letters, digits and `-`, at most 39), lowercased. An `@`
+/// inside a word (`ada@example.com`) names nobody. Who they are isn't known here: a handle
+/// counts only once roll's accounts say it's someone on the project (`crate::Engine::mentions`).
+pub fn mentioned(words: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut prev: Option<char> = None;
+    for (i, c) in words.char_indices() {
+        let starts = c == '@' && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '-' | '.' | '@' | '/'));
+        prev = Some(c);
+        if !starts {
+            continue;
+        }
+        let rest = &words[i + 1..];
+        let len = rest.find(|x: char| !(x.is_ascii_alphanumeric() || x == '-')).unwrap_or(rest.len());
+        let handle = rest[..len].trim_end_matches('-').to_ascii_lowercase();
+        if handle.is_empty() || handle.starts_with('-') || len > 39 || out.contains(&handle) {
+            continue;
+        }
+        out.push(handle);
+        if out.len() == MENTIONS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 /// `words` on one line, cut to [`EVENT_EXCERPT`] characters (an ellipsis said where it was cut).
@@ -527,4 +561,15 @@ pub fn thread(comments: impl IntoIterator<Item = Comment>) -> Vec<Note> {
         n.replies.drain(..over);
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mentions_are_handles_after_an_at_the_first_ten_once_each() {
+        assert_eq!(super::mentioned("@Ada, can you and @bob-2- look? Not ada@example.com nor @ alone, @ada again"), ["ada", "bob-2"]);
+        assert!(super::mentioned(&format!("@{}", "a".repeat(40))).is_empty(), "longer than any handle");
+        let many: String = (0..12).map(|i| format!("@p{i} ")).collect();
+        assert_eq!(super::mentioned(&many).len(), super::MENTIONS_MAX);
+    }
 }

@@ -400,7 +400,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
             {!filter && <p className="text-[12px] text-subtle">Drop files or folders here, or use Upload.</p>}
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-left text-[11px] text-subtle">
@@ -632,7 +632,7 @@ function VersionsList({ bucket, prefix, onChanged }: { bucket: Bucket; prefix: s
           )}
         </p>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[13px]">
             <thead>
               <tr className="border-b border-line text-left text-[11px] text-subtle">

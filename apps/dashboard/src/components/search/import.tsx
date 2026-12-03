@@ -265,32 +265,34 @@ export function ImportPanel({ cluster, existing, onClose, onImported }: { cluste
 
         {picked && (
           <>
-            <div className="overflow-x-auto rounded-lg border border-line">
-              <table className="w-full text-[12px]">
-                <thead className="text-left text-[11px] text-subtle">
-                  <tr className="border-b border-line">
-                    {picked.columns.slice(0, 8).map((c, i) => (
-                      <th key={c} className="px-3 py-2 font-normal">
-                        <span className="font-mono text-fg/80">{c}</span>
-                        {picked.csv && <span className="ml-1.5 font-mono">{picked.csv.types[i]}</span>}
-                      </th>
-                    ))}
-                    {picked.columns.length > 8 && <th className="px-3 py-2 font-normal">+{picked.columns.length - 8} more</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {picked.preview.map((d, i) => (
-                    <tr key={i} className="border-b border-line last:border-0">
-                      {picked.columns.slice(0, 8).map((c) => (
-                        <td key={c} className="max-w-56 truncate px-3 py-1.5 font-mono text-muted">
-                          {cell(d[c])}
-                        </td>
+            <div className="overflow-hidden rounded-lg border border-line">
+              <div className="scroll-fade-x overflow-x-auto">
+                <table className="w-full text-[12px]">
+                  <thead className="text-left text-[11px] text-subtle">
+                    <tr className="border-b border-line">
+                      {picked.columns.slice(0, 8).map((c, i) => (
+                        <th key={c} className="px-3 py-2 font-normal">
+                          <span className="font-mono text-fg/80">{c}</span>
+                          {picked.csv && <span className="ml-1.5 font-mono">{picked.csv.types[i]}</span>}
+                        </th>
                       ))}
-                      {picked.columns.length > 8 && <td />}
+                      {picked.columns.length > 8 && <th className="px-3 py-2 font-normal">+{picked.columns.length - 8} more</th>}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {picked.preview.map((d, i) => (
+                      <tr key={i} className="border-b border-line last:border-0">
+                        {picked.columns.slice(0, 8).map((c) => (
+                          <td key={c} className="max-w-56 truncate px-3 py-1.5 font-mono text-muted">
+                            {cell(d[c])}
+                          </td>
+                        ))}
+                        {picked.columns.length > 8 && <td />}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
             <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,14rem)_auto]">
               <Field label="Index">

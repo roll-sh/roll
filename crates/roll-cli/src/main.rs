@@ -1,6 +1,7 @@
 mod access;
 mod token_test;
 mod mcp_install;
+mod mcp_adopt;
 mod mcp_catalogue;
 mod mcp_upstream;
 mod agent;
@@ -10,6 +11,7 @@ mod gateway;
 mod stream;
 mod tasks;
 
+use crate::login::RollAuth as _;
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use serde_json::{Value, json};
@@ -150,6 +152,10 @@ enum Cmd {
     /// Invites to projects waiting for you (accepting one takes signing in, in the dashboard).
     #[command(subcommand, alias = "invite")]
     Invites(members::Invites),
+    /// Time-boxed elevation: ask for more on a project for a while, see and end your elevations
+    /// (docs/members-v1-1.md). Your sessions and `roll login` use one; your other tokens don't.
+    #[command(subcommand)]
+    Access(members::Access),
     /// Scoped tokens: what an agent, a CI job or a script may do (`create`, `list`, `revoke`, …).
     #[command(subcommand, alias = "tokens")]
     Token(access::Token),
@@ -348,7 +354,7 @@ impl Api {
     async fn open_stream(&self, path: &str) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.get(format!("{}{path}", self.base));
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -371,7 +377,7 @@ impl Api {
     async fn open_post_stream(&self, path: &str, body: &Value) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.post(format!("{}{path}", self.base)).json(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -394,7 +400,7 @@ impl Api {
     async fn put_bytes(&self, path: &str, content_type: &str, body: Vec<u8>) -> anyhow::Result<Value> {
         let mut req = self.http.put(format!("{}{path}", self.base)).header("content-type", content_type).body(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -492,7 +498,7 @@ impl Api {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         let used = self.bearer().await?;
         if let Some(k) = &used {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -552,7 +558,7 @@ impl Api {
     async fn get_text(&self, p: &str) -> anyhow::Result<String> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -570,7 +576,7 @@ impl Api {
     async fn get_bytes(&self, p: &str) -> anyhow::Result<Vec<u8>> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -832,6 +838,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Preview(cmd) => return preview::run(&api, cli.json, cmd).await,
         Cmd::Projects(cmd) => return members::projects(&api, cli.json, cmd).await,
         Cmd::Invites(cmd) => return members::invites(&api, cli.json, cmd).await,
+        Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,
         Cmd::Login(l) => return login::login(&api.base, cli.json, l).await,

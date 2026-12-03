@@ -447,9 +447,22 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Today's new pieces on a phone** (390 px): search's restore dialog, the token builder's hours,
-   access's guardrails line, apps' Redis copy.
-2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+1. **Search's cost that follows use** (#1604) once it lands, against Vercel's usage pages. Then, in
+   the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
+   and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
+   `scrollable-region-focusable`).
+2. **A full Content-Security-Policy for the dashboard.** Framing is refused now (#1752); the rest
+   of a CSP is defence in depth against a script that gets in: `script-src` with a nonce for the
+   server-rendered pages' inline scripts (TanStack Start's hydration), `connect-src` naming the API
+   origins (`VITE_ROLL_API`, rolld's product endpoints), `img-src` for avatars and previews' shots,
+   `object-src 'none'`, `base-uri 'self'`. Start with `Content-Security-Policy-Report-Only` and the
+   pages' own reports (`dashboard/client-errors.ts` takes reports) before enforcing.
+3. **What else every page carries**, now that motion is gone: by source over Home's first load,
+   React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
+   framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
+   call or two each, the agents client's automations, Linear and integrations clients (12), and
+   `search-api`'s relevance tooling (`search-analytics` → `search-relevance`, 5; waits on #1683 and
+   #1604, which edit those files). Measure with `tools/srctop.cjs` and `tools/srcdiff.cjs`.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -487,6 +500,100 @@ Looked at and fixed on 2026-12-02:
 - Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
   when a route's loader, head or skeleton imports a module outside a short list (it names the
   file, the line and the module).
+- Today's pieces on a phone (390 px). The restore dialog, the token builder's hours and access's
+  guardrails fit. An apps service's header cut "Deploy a folder" off its right edge; on a phone
+  its other actions (Sleep, Restart, Pause, Wake, Resume, Run now) are their icons, each still
+  named. The header's action strip, the token builder's rules table and apps' settings list fade
+  where they run off. Four lines of apps' copy printed backticks round `roll up`; they're code.
+- Every table and strip that scrolls sideways fades where it runs off: 54 more, and the 9 with a
+  border scroll inside it, so the fade doesn't eat the frame. The fade shows only while
+  something's cut, so wide screens are unchanged. Left plain: secrets' grid (its sticky Key
+  column), code and diffs, and the agents and marketing surfaces. `conventions.test.ts` fails on a
+  new unfaded one (#1661).
+- Other threads' pages since the morning look. Access's daily quotas read well, and so does the
+  MCP gateway's "Start from" catalogue. Previews' Subset field (#1623) dropped a line it couldn't
+  read when the field lost focus ("public.users all" vanished, "* = ten" was taken in as NaN%). It
+  keeps the text and says which lines aren't rules until every line reads (#1667).
+- Secrets' Kubernetes clusters (#1654) take an allowlist of namespaces; one the pattern refuses
+  (`Team-A`, `team_b`) left Add and Save greyed out with nothing to say why. The field names the
+  ones it can't take and what a namespace is. The consent page's "can read values without asking
+  you" caution (#1637) was in the accent, which reads as a status here; it's red, like the page's
+  other "only if you meant to" line.
+- Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
+  not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
+  a line of its own on a phone. A protected environment's empty state said "Writes here apply at
+  once" under "Protected: writes open a change request", and "(1 approvals)" read for an
+  environment saved with 0 (#1672).
+- An empty state's commands (secrets' `Teach`: an environment with no secrets) ran off a phone's
+  edge: `roll secrets set … KEY=valu`, and the install line's `| sh`. They wrap now, a wrapped
+  command's rest indented under it so it never reads as the next command; copying still gives one
+  command a line.
+- A sweep of every main page at 390 and 1440 px (`review-1203/sweep.mjs`: page overflow, anything
+  past the right edge, text cut with no tooltip, page errors) found no overflow. Text cut with no
+  way to read it on a phone, where there's no hover: Home's "No computer connected yet: run roll
+  agen…", the stat hints in queues, streams, Postgres and tasks, and a bucket's id line. They wrap
+  on a phone and keep a tooltip above it (#1689).
+- What each page downloads had crept back up as other threads' features landed: Home 424 → 433
+  KiB, search 462 → 480. Two builds with source maps, compared by source over the chunks a page
+  loads, put nearly all of it on one dialog: New project, which the shell mounts on every page,
+  had gained a repository picker (about 28 KiB minified of picker, roll code's names and the
+  queue client). It loads when it first opens or once the page is idle now
+  (`workspace/new-project-open.tsx`), and `conventions.test.ts` fails on a static import of it.
+  Home 420, secrets 531, search 461, apps 461, access 409 KiB: under the morning's (#1692).
+- Light mode for this week's pieces (the scroll fades, the restore dialog, the namespace line,
+  `Teach`'s wrapped commands, the token rules on a phone) reads as dark does.
+- axe again, every page plus this week's (secrets' views, previews, members, a search cluster, an
+  apps service and its settings), dark and light. The solid red buttons (Delete, Purge, a confirm's
+  red verb) put white on `#ff3b30`, 3.5:1 in dark mode; they're on `--danger-fill` (light mode's
+  red, 5:1) in both, and `conventions.test.ts` fails on white text on `bg-danger`. In light mode
+  the sidebar's shaded project row (the one you're in, or under the pointer) drew its second lines
+  at 4.4:1; they take the muted grey there.
+- The agents canvas's "Canvas views" tablist held its "Other views" menu and New view button among
+  the tabs (axe `aria-required-children`); the tablist is the tabs alone, the two sit just after it
+  (#1699).
+- The agents canvas's cards were `role="button"` round their own controls (axe
+  `nested-interactive`): a screen reader read one button and might never reach the ones inside. A
+  card that opens is a frame with a real button over it that opens it (`data-card-open`: the
+  canvas's tab stop, arrows, Enter and its ring) and lets the pointer through to what's inside; one
+  that doesn't is a labelled group (#1702).
+- The keyboard on this week's new forms: all submit on Enter. Escape did nothing in secrets'
+  Kubernetes add and edit forms or the access page's add-a-server form, where secrets' other inline
+  forms close on it; now it closes them (#1703).
+- Other threads' open pull requests, read for what they undo, is a check now:
+  `node scripts/pr-reverts.mjs <number>` fails when a branch leaves a file as an older main had it
+  or deletes a file someone just added, and lists the lines it deletes that others landed lately.
+  #1690's broken head trips it on 79 files; every open pull request that day passed. AGENTS.md
+  asks for it before a land (#1708).
+- Secrets' leak alerts (#1658): Rotate on a leaked key, in Health, ran on one click, where a
+  secret's own Rotate asks (the old value stops working); it asks now. Dismissed findings were drawn
+  at 60% opacity, under AA; they keep full text, sorted last and marked by their dismissal (#1712).
+- Every page downloaded the server-function client: the public repo pages defined their server
+  functions in their route files, and a route module outside its component is in the entry. They
+  live in `lib/repo-server.ts` now and loaders import them with `await import()`; a test fails on
+  `createServerFn` in a route. 4 KiB a page (Home 416 KiB); seroval stays, the router's hydration
+  needs it (#1717).
+- The agents client every page needs built the model gateway's relay API from `agents-gateway.ts`,
+  whose other 650 lines (settings presets, checks, usage maths) serve only the gateway's screens:
+  the 19-line factory has a module of its own now (`agents-gateway-api.ts`). Home 418 KiB (#1722).
+- The motion library rode on every page (126 KiB minified, second only to React): the agents
+  popup's frame lived in the header button, and the shared Dialog, which the shell mounts, imported
+  its title crossfade and its height glides from one module. The frame loads with the surface, the
+  crossfade with the first dialog that opens, and the glides never needed motion (the browser's
+  own animations). 41 KiB less on every page: Home 425 → 383 KiB, storage 412 → 370. A test walks
+  the shell's static imports and names the path if motion comes back (#1733).
+- Other threads' pages since the morning look (apps' audit log, SSH keys and notifications,
+  secrets' time-boxed elevation, access's step-up on approvals, the MCP gateway's hooks,
+  constraints and poisoning scan), on a rolld built from them: the sweep at 390 and 1440 px and axe
+  in both themes found nothing new. A project's notification targets offered 44 events as one
+  run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
+  uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
+  and an event no group lists yet shows under Other (#1747).
+- What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
+  refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
+  reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
+  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
+  a page's path from the sites it links to (#1752).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

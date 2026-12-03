@@ -568,7 +568,7 @@ function Csp({ r }: { r: CspReports }) {
           CSP reports <span className="text-subtle">· what visitors' browsers blocked, the most frequent first</span>
         </p>
       </div>
-      <div className="overflow-x-auto">
+      <div className="scroll-fade-x overflow-x-auto">
         <table className="w-full text-[12px]">
           <thead>
             <tr className="text-left text-[11px] text-subtle">
@@ -621,7 +621,7 @@ function Speed({ v }: { v: Vitals }) {
         })}
       </div>
       {v.routes.length > 0 && (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[12px]">
             <thead>
               <tr className="text-left text-[11px] text-subtle">
@@ -686,7 +686,7 @@ function Routes({ stats }: { stats: RouteStats }) {
       {rows.length === 0 ? (
         <p className="px-4 py-3 text-[12.5px] text-subtle">{stats.requests ? (sort === "errors" ? "No route answered a 5xx." : "No route had 5 requests yet.") : "No requests in the last hour."}</p>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full font-mono text-[11.5px] tabular-nums">
             <thead className="text-left text-subtle">
               <tr>

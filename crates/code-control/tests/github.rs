@@ -827,6 +827,7 @@ async fn connect_import_webhooks_and_mirror() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            open_notes: None,
             visual_change: None,
             page_speed: None,
             page_health: None,
@@ -1998,6 +1999,8 @@ async fn pull_request_issue_and_installation_actions() {
     // Made private or public on GitHub with no push: the link says so at once (roll secrets'
     // Health reads it).
     assert_eq!(gh().await["private"], false);
+    // GitHub's ids for it, kept when it was connected (previews' CI tokens are pinned to them).
+    assert_eq!((gh().await["repository_id"].as_u64(), gh().await["repository_owner_id"].as_u64()), (Some(1), Some(1)));
     let mut private_repo = repo.clone();
     private_repo["private"] = json!(true);
     let visibility = |action: Option<&str>, r: &Value| json!({ "action": action, "repository": r, "sender": { "login": "human", "id": 5 }, "installation": inst });

@@ -56,6 +56,9 @@ pub struct Config {
     /// as the branch's own role ([`crate::SqlAs::AppOwner`]), and the proxy refuses the
     /// superuser's logins. roll's own SQL ([`crate::SqlAs::Internal`]) is unchanged.
     pub tenant_superuser: bool,
+    /// Where projects' networks take their addresses, a /26 each (rolld:
+    /// `ROLL_PG_COMPUTE_NETWORKS`; [`crate::compute::NetworkPool`]).
+    pub compute_networks: crate::compute::NetworkPool,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +106,7 @@ impl Config {
             },
             pricing: Pricing { usd_per_cu_hour: 0.0408, usd_per_gb_month: 0.08, usd_per_gb_month_s3: 0.023 },
             tenant_superuser: true,
+            compute_networks: crate::compute::NETWORKS,
         }
     }
 

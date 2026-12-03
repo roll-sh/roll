@@ -18,6 +18,7 @@ pub mod fargate;
 pub mod links;
 pub mod netns;
 pub mod scan;
+pub mod subnets;
 
 use crate::logs::LogSink;
 use async_trait::async_trait;
@@ -382,8 +383,9 @@ pub trait Runtime: Send + Sync {
     /// Build networks nothing runs on any more (a process that stopped without deleting its
     /// projects left them, its proxy since stopped): gone with their builders, so they don't use
     /// up the host's address pools. A rolld still building has its proxy running on its
-    /// network; one that builds again makes it again. Never one of `projects` (the projects
-    /// with a service: a build may be setting it up).
+    /// network; one that builds again makes it again. And the builders on the node's build
+    /// network of projects with no service (one moved away, or purged on another node). Never
+    /// one of `projects` (the projects with a service: a build may be setting it up).
     async fn sweep_build_networks(&self, _projects: &std::collections::HashSet<String>) {}
     /// The hosts closed `network`'s egress proxy for `hosts` refused lately (none: it hasn't, or
     /// isn't here).
@@ -456,6 +458,83 @@ pub trait Runtime: Send + Sync {
     async fn resize_shell(&self, _shell: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         Ok(())
     }
+    /// `sh -c <command>` in instance `name` without a terminal, streamed: what's written is its
+    /// stdin (shut down: its end of input), its stdout and stderr come apart. What `ssh host cmd`,
+    /// `scp` and `rsync -e ssh` run (roll apps' SSH listener).
+    async fn exec(&self, _name: &str, _command: &str) -> anyhow::Result<Exec> {
+        anyhow::bail!("this runtime can't run a command in a container")
+    }
+    /// The exit code of a [`Runtime::shell`]'s or an [`Runtime::exec`]'s command (its `id`),
+    /// once it has exited.
+    async fn exec_exit(&self, _id: &str) -> Option<i32> {
+        None
+    }
+    /// Send `signal` to what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`): the
+    /// command and what it started. Closing its streams doesn't end it.
+    async fn exec_signal(&self, _id: &str, _signal: ExecSignal) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// End what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`) once its session
+    /// ended before it: SIGHUP, then after `grace` SIGKILL to the command and whatever it started,
+    /// whether or not the command itself has exited by then (a child may ignore SIGHUP).
+    async fn exec_hang_up(&self, id: &str, grace: std::time::Duration) -> anyhow::Result<()> {
+        if let Err(e) = self.exec_signal(id, ExecSignal::Hup).await {
+            tracing::debug!(error = %e, "apps: hanging up an exec");
+        }
+        tokio::time::sleep(grace).await;
+        self.exec_signal(id, ExecSignal::Kill).await
+    }
+}
+
+/// A signal for an exec's processes ([`Runtime::exec_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecSignal {
+    Hup,
+    Int,
+    Term,
+    Kill,
+}
+
+impl ExecSignal {
+    /// One a client may send (SSH's `signal` request, `…/exec`'s `{"signal"}`): `HUP`, `INT` or
+    /// `TERM`, without the `SIG`.
+    pub fn from_client(name: &str) -> Option<Self> {
+        match name {
+            "HUP" => Some(Self::Hup),
+            "INT" => Some(Self::Int),
+            "TERM" => Some(Self::Term),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "HUP",
+            Self::Int => "INT",
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+        }
+    }
+
+    /// Its number on Linux (and in POSIX for these four).
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Hup => 1,
+            Self::Int => 2,
+            Self::Term => 15,
+            Self::Kill => 9,
+        }
+    }
+}
+
+/// A command running in an instance without a terminal ([`Runtime::exec`]).
+pub struct Exec {
+    /// What [`Runtime::exec_exit`] takes.
+    pub id: String,
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    /// What it writes, in order, as (1: stdout, 2: stderr; the bytes); it ends when the command
+    /// does.
+    pub output: tokio::sync::mpsc::Receiver<(u8, bytes::Bytes)>,
 }
 
 /// A shell's terminal stream.

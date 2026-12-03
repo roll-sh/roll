@@ -156,7 +156,7 @@ export function AuditView() {
             Every reveal, export, resolve and write is recorded here with who did it, from where and to which keys. Values never are. Rows are kept for 400 days.
           </Teach>
         ) : (
-          <div className="mt-3 overflow-x-auto">
+          <div className="mt-3 scroll-fade-x overflow-x-auto">
             <table className="w-full text-[12px] sm:min-w-[720px]">
               <thead>
                 <tr className="text-left text-[11px] text-subtle">

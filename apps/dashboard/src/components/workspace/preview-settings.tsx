@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { isProduction, parseRouteBudgets, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch } from "@/lib/previews-api";
+import { isProduction, parseRouteBudgets, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch, type SubsetRule } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -297,21 +297,15 @@ function Form({
                   </div>
                   {mode === "subset" && (
                     <div className="px-2.5 pb-2">
-                      <textarea
-                        aria-label={`Subset of ${names.get(id) ?? r.ref}`}
-                        key={subsetLines(s.subset?.[id])}
-                        defaultValue={subsetLines(s.subset?.[id])}
-                        placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders"}
-                        rows={Math.max(2, subsetLines(s.subset?.[id]).split("\n").length)}
-                        onBlur={(e) => {
-                          const rule = parseSubset(e.target.value);
+                      <SubsetField
+                        label={`Subset of ${names.get(id) ?? r.ref}`}
+                        rule={s.subset?.[id]}
+                        onChange={(rule) => {
                           const map = { ...(s.subset ?? {}) };
                           if (rule) map[id] = rule;
                           else delete map[id];
                           set("subset", map);
                         }}
-                        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
-                        spellCheck={false}
                       />
                       <p className="mt-1 text-[11px] text-subtle">
                         Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
@@ -625,6 +619,13 @@ function Form({
         >
           <Choice value={s.browser_checks ?? "report"} options={["report", "check", "required"]} onChange={(v) => set("browser_checks", v)} labels={{ report: "Shown", check: "A check", required: "Required to land" }} />
         </Field>
+        <Field
+          group
+          label="Open notes"
+          note="Notes left on a change's preview, the team's and guests' alike. A check posts the roll/notes status, pending while any is open; required also keeps the change from landing in roll until every one is resolved."
+        >
+          <Choice value={s.notes ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("notes", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
+        </Field>
         {s.github.screenshot && (
           <Field label="Other pages" note="Taken with / at each push and compared the same way (up to 10: /pricing, or another service's, admin:/users).">
             <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
@@ -741,8 +742,9 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
       <ul className="mt-0.5">
         {shown.map((x) => (
           <li key={x.path} className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-[11px] text-subtle" title={`${x.path}: ${x.why}`}>
+            <span className="min-w-0 flex-1 truncate text-[11px] text-subtle" title={`${x.path}: ${x.why}${x.carries?.length ? `, carried to ${x.carries.join(", ")}` : ""}`}>
               <span className="font-mono text-soft">{x.path}</span> · {x.why} · <span className="font-mono">{x.rule}</span>
+              {x.carries?.length ? <> · carried to <span className="font-mono">{x.carries.join(", ")}</span></> : null}
             </span>
             <button type="button" aria-label={`Add mask ${x.path} = ${x.rule}`} onClick={() => onAdd([x])} className={add}>
               <Plus className="size-3.5" strokeWidth={1.5} /> Add mask
@@ -991,5 +993,36 @@ function Choice<T extends string>({ value, options, labels, onChange }: { value:
         </button>
       ))}
     </span>
+  );
+}
+
+/** A resource's subset rules, one per line. A line that isn't a rule is said back and the text
+ *  kept as typed: nothing is taken in until every line reads. */
+function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRule | undefined; onChange: (rule: SubsetRule | null) => void }) {
+  const [bad, setBad] = useState<string[]>([]);
+  const lines = subsetLines(rule);
+  return (
+    <>
+      <textarea
+        aria-label={label}
+        aria-invalid={bad.length > 0 || undefined}
+        key={lines}
+        defaultValue={lines}
+        placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders"}
+        rows={Math.max(2, lines.split("\n").length)}
+        onBlur={(e) => {
+          const read = parseSubset(e.target.value);
+          setBad(read.bad);
+          if (!read.bad.length) onChange(read.rule);
+        }}
+        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+        spellCheck={false}
+      />
+      {bad.length > 0 && (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          Not taken in: a line is schema.table = all, none, a share (5%), where &lt;condition&gt; or with &lt;parent&gt;; not {bad.map((l) => `"${l}"`).join(", ")}.
+        </p>
+      )}
+    </>
   );
 }

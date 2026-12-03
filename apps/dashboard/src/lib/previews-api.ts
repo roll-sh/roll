@@ -65,6 +65,9 @@ export interface MaskSuggestion {
   path: string;
   rule: string;
   why: string;
+  /** Postgres: the columns the rule is carried to (`schema.table.column`), those of the foreign
+   * keys that reference this key, so they keep matching it. */
+  carries?: string[];
 }
 
 export interface MaskSuggestions {
@@ -264,22 +267,24 @@ export function subsetLines(rule: SubsetRule | undefined): string {
   ].join("\n");
 }
 
-/** [`subsetLines`] back to the rules (`null`: none written); the server checks each rule. */
-export function parseSubset(text: string): SubsetRule | null {
+/** [`subsetLines`] back to the rules (`rule` null: none written), and the lines that aren't one
+ *  (`bad`, said back rather than dropped); the server checks each rule. */
+export function parseSubset(text: string): { rule: SubsetRule | null; bad: string[] } {
   const rule: SubsetRule = {};
-  for (const line of text.split("\n")) {
+  const bad: string[] = [];
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
     const at = line.indexOf("=");
-    if (at < 0) continue;
-    const [table, value] = [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-    if (!table || !value) continue;
-    if (table === "*") rule.percent = Number(value.replace(/%$/, ""));
+    const [table, value] = at < 0 ? ["", ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+    const percent = table === "*" ? Number(value.replace(/\s*%$/, "")) : 0;
+    if (!table || !value || !Number.isFinite(percent)) bad.push(line);
+    else if (table === "*") rule.percent = percent;
     else if (value.startsWith("with ")) {
       const parents = value.slice(5).split(",").map((p) => p.trim()).filter(Boolean);
       rule.children = { ...rule.children, [table]: [...(rule.children?.[table] ?? []), ...parents] };
     }
     else rule.tables = { ...rule.tables, [table]: value };
   }
-  return Object.keys(rule).length ? rule : null;
+  return { rule: Object.keys(rule).length ? rule : null, bad };
 }
 
 /** A command on the change's tree: the seed, or the release. */
@@ -579,6 +584,8 @@ export interface PreviewSettings {
   /** `check` posts `roll/regressions`, failing while a change has routes slower than main's preview or errors main's doesn't have. */
   regressions?: "off" | "check" | "required";
   browser_checks?: "report" | "check" | "required";
+  /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
+  notes?: "off" | "check" | "required";
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
@@ -935,8 +942,8 @@ export type ErrorGroup = { service: string; fingerprint: string; kind: string; t
 /** A running service's use right now: cores of CPU, resident bytes (an instance's, on roll apps), and the MB it runs with. */
 /** Something that happened to a preview (`GET /v1/previews/events`). */
 export type PreviewEvent = { seq: number; at: number; kind: "created" | "ready" | "failed" | "visual_change" | "browser_checks_passed" | "browser_checks_failed" | "note" | "deleted"; project: string; preview: string; change: string | null; data: { head?: string } & Partial<PreviewNoteEventData> };
-/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters). */
-export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string };
+/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters; `mentions`: the handles it mentions of people who can open the project's previews). */
+export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string; mentions: string[] };
 export type ServiceMetrics = { service: string; cpu: number; memory_bytes: number; memory_mb: number };
 
 /** One of a preview's recent traces: its root span's name and service, when (ms), how long, how many spans, whether any failed. */

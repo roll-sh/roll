@@ -13,10 +13,17 @@
 //! network and on [`EDGE_NETWORK`], where Docker publishes its port on the host's loopback for the
 //! proxy and roll's own sessions; and, under the name [`WAL_HOST`], the one way out a compute has,
 //! to this daemon's WAL route ([`WalRoute`]) for `restore_command`.
+//!
+//! A compute that has to dial something outside (a subscription following a source, roll apps'
+//! `data copy --follow`) gets a relay of its own for it, never a route ([`egress_name`],
+//! [`DockerDriver::open_egress`]): `socat` on the project's network and on [`EGRESS_NETWORK`],
+//! forwarding its one port to the one address roll checked, an IP literal, so nothing inside
+//! resolves a name.
 
 use anyhow::{Context, bail};
 use pg_storage::{Lsn, Objects};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -31,6 +38,12 @@ pub const WAL_HOST: &str = "roll-wal";
 pub const WAL_PORT: u16 = 8080;
 /// Fronts: `socat` on Alpine, pinned (the same relay roll apps' links run).
 const FRONT_IMAGE: &str = "alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
+/// Where relays reach out from: a route out, and no relay reaches another (`enable_icc=false`).
+/// Not [`EDGE_NETWORK`], where the fronts publish. `roll-pgout`, like the relays: `roll-egress…`
+/// is roll apps' egress proxies' and roll previews'.
+pub const EGRESS_NETWORK: &str = "roll-pgout";
+/// A relay forwards its port to `$ROLL_TO` (an IP literal and a port), a few connections at once.
+const EGRESS_SCRIPT: &str = r#"exec socat TCP-LISTEN:5432,fork,reuseaddr,max-children=8 "$ROLL_TO,connect-timeout=10""#;
 /// A front forwards Postgres to its compute and `roll-wal` to this daemon's WAL route.
 const FRONT_SCRIPT: &str = r#"socat TCP-LISTEN:5432,fork,reuseaddr "TCP:$ROLL_COMPUTE:5432" & exec socat TCP-LISTEN:8080,fork,reuseaddr "$ROLL_WAL""#;
 /// Same on every compute: standbys require these to be >= the primary's.
@@ -52,9 +65,41 @@ pub fn front_name(endpoint_id: &str) -> String {
     format!("roll-front-{endpoint_id}")
 }
 
+/// The relay `id` (a subscription's name) dials out through, and the name its project's
+/// computes dial it by: a host name (`_` isn't one's). Not `roll-egress-…`, roll apps' egress
+/// proxies' prefix. Only ever found and removed by its labels ([`DockerDriver::close_egress`]).
+pub fn egress_name(id: &str) -> String {
+    format!("roll-pgout-{}", id.replace('_', "-"))
+}
+
 /// A project's network: its computes, their fronts and roll's helpers for it, nothing else.
 pub fn project_network(project_id: &str) -> String {
     format!("roll-p-{project_id}")
+}
+
+/// The size of a project's network: 62 addresses, a compute and its front for each endpoint.
+pub const PROJECT_PREFIX: u8 = roll_net::subnets::PREFIX;
+
+/// Where projects' networks take their addresses (`ROLL_PG_COMPUTE_NETWORKS`): a /26 each from a
+/// range of roll's own ([`roll_net::subnets`]). The range must be one the host doesn't route: the
+/// default, [`NETWORKS`], holds 1,024 projects and is clear of Docker's pools and roll's AWS VPC
+/// (`10.42.0.0/16`).
+pub type NetworkPool = roll_net::subnets::Pool;
+
+/// Postgres' range by default: `10.251.0.0/16` (apps take `10.252.0.0/16`, previews
+/// `10.253.0.0/16`).
+pub const NETWORKS: NetworkPool = NetworkPool::of([10, 251, 0, 0], 16);
+
+fn mask(len: u8) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len) }
+}
+
+/// The addresses of `subnet` (its first address and length) none of `taken` holds, from the top
+/// down: not its broadcast address, its network address or its gateway (the first after it).
+fn top_free(subnet: (u32, u8), taken: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let (start, len) = (subnet.0 & mask(subnet.1), subnet.1);
+    let last = start | !mask(len);
+    (start.saturating_add(2)..last).rev().filter(move |a| !taken.contains(a))
 }
 
 /// Whether Postgres answers on `port` (a front's): it accepts a connection whether or not its
@@ -176,6 +221,7 @@ pub struct DockerDriver {
     /// `roll.home=<dir>` on every container and project network, so one daemon's can be found
     /// (and cleaned up).
     home_label: String,
+    networks: NetworkPool,
     home: String,
     pub wal: WalRoute,
     /// `uid:gid` that owns the home directory. Computes and helpers run as this user so data
@@ -198,12 +244,56 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// What daemons stopped mid-way left (a test's, killed before it removed its computes): each
+/// Docker network a pg-control made (`roll-p-*`) with nothing on it, of this home or of a home
+/// that's gone from this host; and before that, the stopped containers of a gone home (a compute,
+/// a front, a decoy learner), which would otherwise hold their networks. A gone home's daemon
+/// can't come back for them, and Docker refuses to remove a network something is on, so a live
+/// daemon's never goes: a running front is always on its project's network, and a stopped
+/// compute is made again over its data directory when it wakes. Without this they held Docker's
+/// shared address pools until nothing else could make a network (2026-12-02: 305 containers and
+/// 33 networks of gone test homes).
+async fn sweep_orphans(home_label: &str) {
+    let gone = |home: &str| !home.is_empty() && !Path::new(home).is_dir();
+    let stopped = docker(&["ps", "-aq", "--filter", "label=roll.home", "--filter", "status=exited", "--filter", "status=dead"]).await.unwrap_or_default();
+    for id in stopped.split_whitespace() {
+        if docker(&["inspect", "-f", "{{index .Config.Labels \"roll.home\"}}", id]).await.is_ok_and(|home| gone(&home)) {
+            let _ = docker(&["rm", id]).await;
+        }
+    }
+    let mine = home_label.strip_prefix("roll.home=").unwrap_or_default();
+    let networks = docker(&["network", "ls", "--filter", "label=roll.home", "--format", "{{.Name}} {{.Label \"roll.home\"}}"]).await.unwrap_or_default();
+    for (name, home) in networks.lines().filter_map(|l| l.split_once(' ')) {
+        let on = format!("network={name}");
+        if name.starts_with("roll-p-") && (home == mine || gone(home)) && docker(&["ps", "-aq", "--filter", &on]).await.is_ok_and(|ids| ids.is_empty()) {
+            let _ = docker(&["network", "rm", name]).await;
+        }
+    }
+}
+
+/// Every IPv4 subnet a Docker network on this host holds.
+async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A network removed since the listing (another daemon's, a test's) is "not found" and holds
+    // no subnet: the others' answers still count.
+    let out = Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).output().await.context("running docker")?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
 fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.split_once(label).map(|(_, v)| v.trim()))
 }
 
 impl DockerDriver {
-    pub async fn new(home: &Path, wal: WalRoute) -> anyhow::Result<Self> {
+    pub async fn new(home: &Path, wal: WalRoute, networks: NetworkPool) -> anyhow::Result<Self> {
         let init_dir = home.join("initdb.d");
         std::fs::create_dir_all(&init_dir)?;
         let script = init_dir.join("10-roll-replication.sh");
@@ -223,21 +313,23 @@ impl DockerDriver {
         if let WalRoute::Socket(dir) = &wal {
             std::fs::create_dir_all(dir)?;
         }
+        let home_label = format!("roll.home={}", home.display());
+        sweep_orphans(&home_label).await;
         let host_cpus = docker(&["info", "--format", "{{.NCPU}}"]).await?.parse().unwrap_or(1.0);
         let user = {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(home)?;
             format!("{}:{}", meta.uid(), meta.gid())
         };
-        Ok(Self { init_dir, home_label: format!("roll.home={}", home.display()), home: home.display().to_string(), user, host_cpus, wal })
+        Ok(Self { init_dir, home_label, networks, home: home.display().to_string(), user, host_cpus, wal })
     }
 
     fn cpus(&self, cu: f64) -> String {
         format!("{:.2}", cu.clamp(0.1, self.host_cpus))
     }
 
-    /// The project's network, made if it isn't there: internal, and on Docker 28 or later with no
-    /// address of the host's on it (an isolated gateway).
+    /// The project's network, made if it isn't there: internal, a /26 of [`NetworkPool`], and on
+    /// Docker 28 or later with no address of the host's on it (an isolated gateway).
     async fn ensure_network(&self, project_id: &str) -> anyhow::Result<String> {
         let name = project_network(project_id);
         if let Ok(internal) = docker(&["network", "inspect", "-f", "{{.Internal}}", &name]).await {
@@ -246,19 +338,28 @@ impl DockerDriver {
             }
             return Ok(name);
         }
+        // Another network (another daemon's) can take the subnet between the look and the create.
+        for _ in 0..3 {
+            let subnet = self.networks.free_for(project_id, &used_subnets().await?).with_context(|| format!("no /{PROJECT_PREFIX} left in the Postgres computes' range {} (ROLL_PG_COMPUTE_NETWORKS)", self.networks))?;
+            match self.create_network(&name, project_id, &subnet).await {
+                Err(e) if e.to_string().contains("overlaps") => debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
+                Err(e) if !e.to_string().contains("already exists") => return Err(e),
+                _ => return Ok(name),
+            }
+        }
+        bail!("couldn't find a free subnet for {name} in {}", self.networks)
+    }
+
+    async fn create_network(&self, name: &str, project_id: &str, subnet: &str) -> anyhow::Result<String> {
         let project = format!("roll.project={project_id}");
-        let base = ["network", "create", "--internal", "--label", &self.home_label, "--label", &project];
+        let base = ["network", "create", "--internal", "--subnet", subnet, "--label", &self.home_label, "--label", &project];
         let isolated = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"];
-        let made = match docker(&[&base[..], &isolated[..], &[&name]].concat()).await {
+        match docker(&[&base[..], &isolated[..], &[name]].concat()).await {
             Err(e) if e.to_string().contains("gateway mode") || e.to_string().contains("gateway_mode") => {
                 warn!(network = %name, error = %e, "Docker can't leave the host off a network (needs 28 or later): the host's gateway address stays on it");
-                docker(&[&base[..], &[&name]].concat()).await
+                docker(&[&base[..], &[name]].concat()).await
             }
             r => r,
-        };
-        match made {
-            Err(e) if !e.to_string().contains("already exists") => Err(e),
-            _ => Ok(name),
         }
     }
 
@@ -293,15 +394,119 @@ impl DockerDriver {
         docker(&args).await.context("starting the compute's front").map(drop)
     }
 
+    /// A relay for `project_id`'s computes to `to` and nothing else ([`egress_name`]`(id)`,
+    /// port 5432), running; its address on the project's network. One already running for the
+    /// same project and address is kept. `to` is checked by [`crate::Control::open_egress`].
+    pub async fn open_egress(&self, project_id: &str, id: &str, to: SocketAddr) -> anyhow::Result<std::net::IpAddr> {
+        let name = egress_name(id);
+        let network = self.ensure_network(project_id).await?;
+        let target = match to {
+            SocketAddr::V4(a) => format!("TCP4:{}:{}", a.ip(), a.port()),
+            SocketAddr::V6(a) => format!("TCP6:[{}]:{}", a.ip(), a.port()),
+        };
+        let want = format!("true {project_id} {target}");
+        let ours = self.egress_ids(id).await?;
+        let state = match ours.as_slice() {
+            [one] => docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"roll.project\"}} {{index .Config.Labels \"roll.egress.to\"}}", one]).await.ok(),
+            _ => None,
+        };
+        if state.is_none_or(|s| s != want) {
+            // Ours only, by label: a container of that name that isn't stops the run below.
+            self.close_egress(id).await?;
+            if docker(&["network", "inspect", EGRESS_NETWORK]).await.is_err()
+                && let Err(e) = docker(&["network", "create", "--label", "roll.network=egress", "-o", "com.docker.network.bridge.enable_icc=false", EGRESS_NETWORK]).await
+                && !e.to_string().contains("already exists")
+            {
+                return Err(e);
+            }
+            let (project, egress, to) = (format!("roll.project={project_id}"), format!("roll.egress={id}"), format!("ROLL_TO={target}"));
+            let labelled = format!("roll.egress.to={target}");
+            // A fixed address, which Docker keeps across restarts: the subscription dials it.
+            // Another container can take it between the look and the run: the next one down.
+            let mut started = Err(anyhow::anyhow!("no address left for a relay on {network}"));
+            for ip in self.relay_addresses(&network, project_id).await? {
+                let inner = format!("name={network},alias={name},ip={ip}");
+                let args = [
+                    "run", "-d", "--name", &name, "--user", &self.user, "--label", &egress, "--label", &labelled, "--label", &project, "--label", &self.home_label,
+                    "--network", EGRESS_NETWORK, "--network", &inner, "--restart", "unless-stopped",
+                    "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "32", "--memory", "64m",
+                    "-e", &to, "--entrypoint", "sh", FRONT_IMAGE, "-c", EGRESS_SCRIPT,
+                ];
+                started = docker(&args).await;
+                match &started {
+                    // The container was made but couldn't start: ours, by label, gone first.
+                    Err(e) if e.to_string().to_lowercase().contains("address already in use") => self.close_egress(id).await?,
+                    _ => break,
+                }
+            }
+            started.context("starting the relay out")?;
+        }
+        let [relay] = self.egress_ids(id).await?.try_into().map_err(|_| anyhow::anyhow!("the relay out {name} isn't there, or is there twice"))?;
+        let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &relay]).await?;
+        ip.parse().with_context(|| format!("the relay out has no address on {network}"))
+    }
+
+    /// Addresses a relay may take on its project's `network`, best first: from the top of the
+    /// subnet down (Docker hands computes and fronts theirs from the bottom), none a running
+    /// container holds or one of the project's relays has fixed, stopped or not. A few.
+    async fn relay_addresses(&self, network: &str, project_id: &str) -> anyhow::Result<Vec<std::net::Ipv4Addr>> {
+        let subnet = docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network]).await?;
+        let subnet = subnet.split_whitespace().find_map(roll_net::subnets::cidr).with_context(|| format!("network {network} has no IPv4 subnet"))?;
+        let mut taken: Vec<u32> = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.IPv4Address}} {{end}}", network]).await?.split_whitespace().filter_map(roll_net::subnets::cidr).map(|(a, _)| a).collect();
+        let (home, project) = (format!("label={}", self.home_label), format!("label=roll.project={project_id}"));
+        let relays = docker(&["ps", "-aq", "--filter", &home, "--filter", &project, "--filter", "label=roll.egress"]).await?;
+        let relays: Vec<&str> = relays.split_whitespace().collect();
+        if !relays.is_empty() {
+            let fixed = format!("{{{{with index .NetworkSettings.Networks \"{network}\"}}}}{{{{with .IPAMConfig}}}}{{{{.IPv4Address}}}}{{{{end}}}}{{{{end}}}}");
+            let out = docker(&[&["inspect", "-f", fixed.as_str()][..], &relays[..]].concat()).await?;
+            taken.extend(out.split_whitespace().filter_map(|a| a.parse::<std::net::Ipv4Addr>().ok()).map(u32::from));
+        }
+        Ok(top_free(subnet, &taken).take(3).map(std::net::Ipv4Addr::from).collect())
+    }
+
+    /// The containers of the relay `id`: this home's, labelled `roll.egress=<id>`, never by name.
+    async fn egress_ids(&self, id: &str) -> anyhow::Result<Vec<String>> {
+        let (home, egress) = (format!("label={}", self.home_label), format!("label=roll.egress={id}"));
+        let out = docker(&["ps", "-aq", "--filter", &home, "--filter", &egress]).await?;
+        Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    /// The relay `id` dialed out through, removed (none is fine): only this home's containers
+    /// labelled `roll.egress=<id>`.
+    pub async fn close_egress(&self, id: &str) -> anyhow::Result<()> {
+        for relay in self.egress_ids(id).await? {
+            match docker(&["rm", "-f", &relay]).await {
+                Err(e) if !e.to_string().contains("No such container") => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// This daemon's relays out: each one's id.
+    pub async fn egresses(&self) -> anyhow::Result<Vec<String>> {
+        let home = format!("label={}", self.home_label);
+        let out = docker(&["ps", "-a", "--filter", &home, "--filter", "label=roll.egress", "--format", "{{.Label \"roll.egress\"}}"]).await?;
+        Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
     /// Remove a project's network once nothing is on it, stopped containers included (one's
-    /// start would fail without it). Only ever this daemon's.
+    /// start would fail without it), but relays out, which serve only its computes and go with
+    /// the last of them. Only ever this daemon's.
     pub async fn drop_network(&self, project_id: &str) {
         let name = project_network(project_id);
         match docker(&["network", "inspect", "-f", "{{index .Labels \"roll.home\"}}", &name]).await {
             Ok(home) if home == self.home => {}
             _ => return,
         }
-        let filter = format!("network={name}");
+        let (filter, home) = (format!("network={name}"), format!("label={}", self.home_label));
+        let (Ok(on), Ok(relays)) = (docker(&["ps", "-aq", "--filter", &filter]).await, docker(&["ps", "-aq", "--filter", &filter, "--filter", &home, "--filter", "label=roll.egress"]).await) else { return };
+        if on.lines().count() != relays.lines().count() {
+            return;
+        }
+        for relay in relays.lines().filter(|r| !r.trim().is_empty()) {
+            let _ = docker(&["rm", "-f", relay.trim()]).await;
+        }
         if docker(&["ps", "-aq", "--filter", &filter]).await.is_ok_and(|on| on.is_empty())
             && let Err(e) = docker(&["network", "rm", &name]).await
         {
@@ -878,5 +1083,13 @@ mod tests {
         assert_eq!(host_pgdata(&dir, 16), dir);
         assert!(has_cluster(&dir, 16));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod network_pool {
+    #[test]
+    fn postgres_takes_its_own_range() {
+        assert_eq!("10.251.0.0/16".parse::<super::NetworkPool>().unwrap(), super::NETWORKS);
     }
 }

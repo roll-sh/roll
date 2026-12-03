@@ -108,7 +108,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 /** What the agents are doing right now, or why there are none to say it about. */
 function AgentsLine({ agents, problem }: { agents: AgentsData | null; problem: string | null }) {
-  if (!agents) return <span className={`min-w-0 truncate ${problem ? "" : "shimmer"}`}>{problem ?? "Connecting to your agents…"}</span>;
+  if (!agents) return <span className={`min-w-0 text-pretty ${problem ? "" : "shimmer"}`}>{problem ?? "Connecting to your agents…"}</span>;
   const threads = threadsOf(agents);
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const working = threads.filter((t) => t.status === "running" || t.status === "starting").length;
@@ -116,8 +116,8 @@ function AgentsLine({ agents, problem }: { agents: AgentsData | null; problem: s
   const online = machines.filter((m) => m.online).length;
   if (!machines.length)
     return (
-      <span className="min-w-0 truncate">
-        No computer connected yet: run <code className="font-mono text-[11px] text-muted">roll agent up</code> on one.
+      <span className="min-w-0 text-pretty">
+        No computer connected yet: run <code className="font-mono text-[11px] whitespace-nowrap text-muted">roll agent up</code> on one.
       </span>
     );
   return (

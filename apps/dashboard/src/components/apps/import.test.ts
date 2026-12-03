@@ -31,7 +31,7 @@ describe("importing a project's file", () => {
       "= service web (image ghcr.io/acme/web:1)",
       "~ settings web (min_instances)",
       "↑ deploy web",
-      "+ service jobs (from jobs): `roll up --all` uploads its code",
+      "+ service jobs (from jobs): roll up --all uploads its code",
       "~ link jobs to cache",
       "! api has an image source; the file makes it a repo one: rename one of them",
     ]);

@@ -190,7 +190,7 @@ export function Migrate() {
         {list.length === 0 ? (
           <Empty>No shovels yet. They appear here once a migration moves messages.</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>

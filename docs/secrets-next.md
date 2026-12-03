@@ -4,6 +4,84 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-03 13:30.** The fifty-eighth review is done. It found four live security bugs on main, all in roll secrets and roll access: three are fixed and landed, and the fourth (#1746's items) is landing. The root of trust beyond AWS KMS is built. Landed since 06:15, each with main's CI green:
+- #1709: the gate decides a share in the environment and folder its `from` names (the 56th review's item 6).
+- #1715: the 57th review's items 4 and 5. Queue credentials, storage, tasks and search key rotations need `admin` plus `reveal`, and roll code stops blocking on a credential its provider confirmed invalid.
+- #1727: a live rotation's product call waits at most 5 minutes (20 through roll apps). After that it's recorded as one that may have changed.
+- The root of trust, one wrapper at a time in `roll-secrets-wrap`:
+  - #1723: Azure Key Vault and Managed HSM (`ROLL_SECRET_KEY_AZURE_KV`).
+  - #1726: Vault or OpenBao Transit (`ROLL_SECRET_KEY_VAULT_TRANSIT`).
+  - #1741: PKCS#11 HSMs (`ROLL_SECRET_KEY_PKCS11`), tested on SoftHSM in `--docker`.
+- The fifty-eighth review's fixes:
+  - #1736 (item 1): linking an SSH or TLS CA asks what signing with it asks. That's `reveal` and `write` on the whole project, or one environment's writers when the CA lists `environments`, re-checked at every issue.
+  - #1744 (items 2, 3, 4, 5 and 9's groups):
+    - An approval rule with no approvers counts only roll's admin accounts and operator-linked chat approvers who can still sign in (`Access::rule_counts`, one function for approvals and elevations).
+    - Leases end by an elevation's `until` in each key's own environment.
+    - The elevation outbox marks a row only after its hooks succeed.
+    - Counting and starting are one write.
+    - Other tenants' groups can't be named as approvers.
+  - #1734 and #1745: docs. members-v1-1.md names the real standing-rules API, and permissions.md says who counts under an approver-less rule.
+- #1742: `test:secrets` lints rolld when its secrets code changes. Nothing did before, so #1727's test lint reached main (fixed by #1735).
+- From the other threads:
+  - roll MCP's #1720: approving a risky request takes a fresh passkey or TOTP.
+  - roll MCP's #1739: `roll mcp adopt`.
+  - roll MCP's #1749: DPoP sender-constrained tokens, used by `roll login`.
+
+In flight (each a PR or a branch):
+- #1746: the 58th review's items 7, 8 and 9.
+  - roll queues refuses to re-password a link's user (409).
+  - Cloud KMS takes Google's `external_account` credentials and checks CRC32C.
+  - SSH certificates take `source_address` and `force_command`.
+- #1753: elevation part 4. It adds the `access_request`, `access_elevations` and `access_end` MCP tools, and "Request access" on a member's 403. It waits on roll MCP's yes to `TOKENS_ASK_FOR_ELEVATION` (a person's token may ask; the elevation still never reaches it, D19).
+- FIPS step 1: a `fips` build of rolld and `roll` on aws-lc-rs's FIPS module, which refuses to start when FIPS mode is off. Four decisions wait on the user: MD5 and SHA-1 for non-security uses, argon2 or PBKDF2, Ed25519 or P-256, and the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The work in flight above.
+2. The fifty-ninth review (cold, read only), once #1746 and #1753 have landed.
+3. FIPS past step 1, once the user has decided the four questions.
+4. `roll secrets ssh-cas sign-user --source-address/--force-command`: the API takes them (#1746), the CLI doesn't yet.
+
+**State, 2026-12-03 06:15.** The fifty-seventh review is done. It found four live security bugs on main: three in roll secrets, all fixed, and one in other products' routes, which is in flight. It also found a UX gap, now in flight. The fifty-sixth review's live bugs are all fixed. Landed since 14:15, each with main's CI green:
+- #1637: `roll login` → `roll run` works for a person. The `developer` preset belongs to roll's own CLI only (the fixed `roll-cli` client: loopback redirects and the device flow). PKCE S256 is required for every client.
+- #1643: the UX review's items 5, 7, 8 and 9–17: overrides as their own rows, people by name, phone widths, the Add form, Paste .env, the clipboard clear and the CLI fixes.
+- #1654: the 55th review's items 5 and 6: Kubernetes namespace allowlists, and the scrub catching JSON-escaped echoes.
+- #1658: the UX review's items 2 and 3. Leaks stay on Health until the key's value changes. `plain` keys aren't flagged. Findings can be dismissed, and each has a severity. `roll secrets health --fail-on`.
+- #1663: the mount test waits for its stderr reader; it was flaky under load.
+- #1666: a workload identity re-checks roll-oidc's shared-issuer rule at every login, and Health lists the identities that now fail (`identity_refused`).
+- #1669 and #1714: time-boxed elevation, built.
+  - #1669 is the API and enforcement.
+  - #1714 is the dashboard, the CLI, mail to approvers, chain rows, and leases and shares ending by `until`.
+  - D19: an elevation reaches only the person's sessions and `roll login`, never their other tokens (`ELEVATION_REACHES_OTHER_TOKENS = false`).
+- #1680: a new Redis, NoSQL or app-role password needs `admin` plus `reveal` for its answer (the 55th review's item 3).
+- #1681: docs for the project list's filter, and for an approval on a route with no environment in its path.
+- #1686: the 56th review's items 1, 2, 3, 5 and 7.
+  - Leak rotations need the reporter's rights.
+  - The sweeper is fair: 4 at a time per node, one per project.
+  - It checks that the key still holds the leaked credential.
+  - Lapsed claims are retried.
+  - A gateway link needs a rule that names the gateway.
+- #1701: the deployment key's wrapper interface, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`). It's step 1 of the root of trust beyond AWS KMS.
+- #1707: the 57th review's items 1, 2, 3, 6 and 7.
+  - A brought key version needs `reveal` and is refused on a key roll made.
+  - A relinked leak is `failed`, not `rotated`.
+  - The heartbeat stops at 45 minutes.
+  - The scrub catches .NET's and Python's JSON escapes and escaped base64.
+- From the other threads:
+  - roll MCP's #1660: roll-access's trusted machine clients re-check the shared-issuer rule, and GitHub Enterprise's issuer is shared.
+  - roll MCP's #1687: docs/mcp.md names `developer` as #354's only exception.
+
+In flight (each a PR or a branch):
+- #1709: the gate decides a share in the environment and folder its `from` names (the 56th review's item 6). roll MCP approved it, and it's landing.
+- #1715: the 57th review's item 4: queue credentials, storage, tasks and search key rotations need `admin` plus `reveal`. roll MCP asked for the tasks and search rows, and roll search agreed. Also item 5: roll code stops blocking on a credential its provider confirmed invalid.
+- Azure Key Vault: step 2 of the root of trust.
+
+Ranked next:
+1. The work in flight above.
+2. The rest of the root of trust: PKCS#11 and Vault Transit, then a FIPS build on aws-lc-rs.
+3. Elevation's part 4: MCP tools, "Request access" on every 403, and tool-list-changed notifications.
+4. A request timeout on rolld's in-process product calls for rotations, reported as "may have changed". #1707 left this out.
+5. The fifty-eighth review (cold, read only), once #1715 has landed.
+
 **State, 2026-12-02 14:15.** The fifty-sixth review is done. On main it found three live bugs, all in leak rotation, plus one gap in an open PR (#1637). Landed since 05:00, each with main's CI green:
 - #1631: a leaked live link rotates in the background, an interrupted rotation is recorded, and the 55th review's items 1, 4 and 7 are done.
 - #1598: the `rust (secrets)` merge-gate job is about 12–15 s faster.

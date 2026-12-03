@@ -868,7 +868,7 @@ function Documents({
   const tf = state.timeField;
   const span = (tf ? 1 : 0) + Math.max(1, columns.length);
   return (
-    <div className={`overflow-x-auto ${loading ? "opacity-60 transition-opacity" : "transition-opacity"}`}>
+    <div className={`scroll-fade-x overflow-x-auto ${loading ? "opacity-60 transition-opacity" : "transition-opacity"}`}>
       <table className="w-full border-collapse font-mono text-[11px]">
         <thead>
           <tr className="border-b border-line text-left text-subtle">
@@ -962,7 +962,7 @@ function Documents({
 function PipedTable({ result }: { result: { columns: string[]; rows: unknown[][] } }) {
   if (result.rows.length === 0) return <p className="px-5 py-6 text-[13px] text-muted">No rows.</p>;
   return (
-    <div className="overflow-x-auto">
+    <div className="scroll-fade-x overflow-x-auto">
       <table className="w-full border-collapse font-mono text-[11px]">
         <thead>
           <tr className="border-b border-line text-left text-subtle">

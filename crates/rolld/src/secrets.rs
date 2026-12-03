@@ -18,6 +18,7 @@ use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tower::ServiceExt;
 mod acme;
 mod clouds;
@@ -48,10 +49,22 @@ fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
-/// The router of every product's routes (no gate), set once rolld has built it; and the same
-/// routes behind rolld's gate, for a call made as someone ([`Api::call_acting`]).
+/// The router of every product's routes (no gate), set once rolld has built it; the same routes
+/// behind rolld's gate, for a call made as someone ([`Api::rotate_as`]); and a test's own wait for
+/// every rotation's product call, in place of [`ROTATE_PASSWORD_WAIT`] and
+/// [`ROTATE_THROUGH_APPS_WAIT`].
 #[derive(Clone, Default)]
-pub struct Api(Arc<OnceLock<axum::Router>>, Arc<OnceLock<axum::Router>>);
+pub struct Api(Arc<OnceLock<axum::Router>>, Arc<OnceLock<axum::Router>>, Option<Duration>);
+
+/// How long a product may take to give a resource a new password of its own (a Redis or NoSQL
+/// database's, a Postgres branch's role) before roll stops waiting. The call is then dropped, and
+/// the rotation is recorded as one that may have changed the credential. Well under roll secrets'
+/// 45-minute heartbeat ceiling, so the claim is let go as the call ends, never by lapsing.
+const ROTATE_PASSWORD_WAIT: Duration = Duration::from_secs(5 * 60);
+/// [`ROTATE_PASSWORD_WAIT`] for a Postgres credential rotated through roll apps, which redeploys the
+/// service first and follows its redeploys for 15 minutes (`apps_control::rotate`'s `FOLLOW`).
+/// roll apps' rotation runs on a task of its own and ends by itself: only roll secrets' wait ends.
+const ROTATE_THROUGH_APPS_WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// Who a call to another product's route is made as, for a roll secrets caller.
 enum Acting {
@@ -103,6 +116,32 @@ fn rotation_answer((status, v): (axum::http::StatusCode, Json), what: &str, swap
     Err(SourceFailed { error, changed: swapped(status.as_u16()) })
 }
 
+/// A request to `router` (one of [`Api`]'s), carrying whoever `who` puts on it.
+fn request(router: &OnceLock<axum::Router>, method: Method, path: &str, content_type: &str, body: Body, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::Router, Request<Body>)> {
+    let router = router.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
+    let mut req = Request::builder().method(method).uri(path).header("content-type", content_type);
+    req.extensions_mut().map(who);
+    let req = req.body(body).map_err(|e| Error::Internal(e.to_string()))?;
+    Ok((router, req))
+}
+
+/// `req`'s status and JSON answer, whatever the status. In process, so dropping this future drops
+/// the product's handler with it (and on a fleet, the hop to another node).
+async fn answer(router: axum::Router, req: Request<Body>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+    let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
+    Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
+}
+
+/// What rolld puts on a call it makes in process for roll's own work: the operator (products
+/// answer it as theirs), marked as roll's own (roll search names it `roll` in a cluster's audit
+/// log, and no cluster's IP allowlist asks it).
+fn roll_own(e: &mut axum::http::Extensions) {
+    e.insert(roll_auth::Operator);
+    e.insert(search_control::audit::InProcess);
+}
+
 impl Api {
     pub fn set(&self, router: axum::Router) {
         let _ = self.0.set(router);
@@ -113,31 +152,54 @@ impl Api {
         let _ = self.1.set(router);
     }
 
-    /// Call a product's route as `who`, whatever the status. The operator goes as
-    /// [`Api::call_status`]; a person or a grant through rolld's gate, as roll's own work for them
+    /// Ask a product to rotate a resource's own credential (`POST path`) as `who`, waiting `limit`
+    /// at most: [`rotation_answer`] of its answer. The operator goes as [`Api::call_status`]; a
+    /// person or a grant through rolld's gate, as roll's own work for them
     /// (`roll_auth::ActAsPerson`, `roll_auth::ActAs`): roll-access decides it as it would their
     /// own request, the product audits it as them, and on a fleet the hop to the resource's owner
-    /// carries them.
-    fn call_acting(&self, method: Method, path: &str, body: Option<Json>, who: &Acting) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        match who {
-            Acting::Operator => self.call_status(method, path, body),
-            Acting::Person(user) => self.call_on(&self.1, method, path, body, |e| {
+    /// carries them. Past `limit` the call is dropped, and with it the hop to another node. The
+    /// product may have swapped the credential before then, so that's a failure that may have
+    /// changed it.
+    fn rotate_as(&self, path: &str, body: Json, who: &Acting, what: &str, limit: Duration, swapped: impl Fn(u16) -> bool) -> Result<Json, SourceFailed> {
+        let limit = self.2.unwrap_or(limit);
+        let asked = match who {
+            Acting::Operator => self.call_within(&self.0, path, body, roll_own, limit),
+            Acting::Person(user) => self.call_within(&self.1, path, body, |e| {
                 let person = roll_auth::ActAsPerson(user.as_str().into());
                 e.insert(roll_cluster::Acting(person.hop()));
                 e.insert(person);
-            }),
-            Acting::Grant(id) => self.call_on(&self.1, method, path, body, |e| {
+            }, limit),
+            Acting::Grant(id) => self.call_within(&self.1, path, body, |e| {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
-            }),
-        }
+            }, limit),
+        }?;
+        let Some(answer) = asked else {
+            let waited = match limit.as_secs() {
+                s if s >= 60 => format!("{} minutes", s / 60),
+                _ => format!("{limit:?}"),
+            };
+            return Err(SourceFailed { error: Error::Link(format!("{what}: its product didn't answer within {waited}, so the credential may or may not have changed")), changed: true });
+        };
+        rotation_answer(answer, what, swapped)
+    }
+
+    /// `POST path` as [`Api::call_on`] does, waiting `limit` at most: `None` once it passed, the
+    /// call dropped (whatever the product did by then stays done).
+    fn call_within(&self, router: &OnceLock<axum::Router>, path: &str, body: Json, who: impl FnOnce(&mut axum::http::Extensions), limit: Duration) -> roll_secrets::Result<Option<(axum::http::StatusCode, Json)>> {
+        let (router, req) = request(router, Method::POST, path, "application/json", Body::from(body.to_string()), who)?;
+        tokio::runtime::Handle::current().block_on(async move {
+            match tokio::time::timeout(limit, answer(router, req)).await {
+                Ok(answered) => answered.map(Some),
+                Err(_) => Ok(None),
+            }
+        })
     }
 
     /// Call a product's route as the operator: its status and JSON answer, whatever the status.
-    /// Runs on the store's blocking threads.
+    /// Runs on the store's blocking threads. roll's own work: roll search records it as `roll`
+    /// (`search_control::audit::InProcess`), not as the operator's token.
     pub(crate) fn call_status(&self, method: Method, path: &str, body: Option<Json>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        self.call_status_as(method, path, body, |e| {
-            e.insert(roll_auth::Operator);
-        })
+        self.call_status_as(method, path, body, roll_own)
     }
 
     /// [`Api::call_status`] as whoever `who` puts on the request (`Operator`, `SignedIn`), so the
@@ -147,31 +209,15 @@ impl Api {
     }
 
     fn call_on(&self, router: &OnceLock<axum::Router>, method: Method, path: &str, body: Option<Json>, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        let router = router.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
-        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json");
-        req.extensions_mut().map(who);
-        let req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| Error::Internal(e.to_string()))?;
-        tokio::runtime::Handle::current().block_on(async move {
-            let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
-            Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
-        })
+        let (router, req) = request(router, method, path, "application/json", body.map_or(Body::empty(), |b| Body::from(b.to_string())), who)?;
+        tokio::runtime::Handle::current().block_on(answer(router, req))
     }
 
     /// POST `body` as is (`content_type`) to a product's route as the operator: its status and JSON
     /// answer (roll search's bulk takes NDJSON).
     fn post_raw(&self, path: &str, content_type: &str, body: Vec<u8>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
-        let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", content_type);
-        req.extensions_mut().map(|e| e.insert(roll_auth::Operator));
-        let req = req.body(Body::from(body)).map_err(|e| Error::Internal(e.to_string()))?;
-        tokio::runtime::Handle::current().block_on(async move {
-            let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
-            Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
-        })
+        let (router, req) = request(&self.0, Method::POST, path, content_type, Body::from(body), roll_own)?;
+        tokio::runtime::Handle::current().block_on(answer(router, req))
     }
 
     /// Call a product's route as the operator; a status other than 2xx is an error naming it.
@@ -190,7 +236,9 @@ impl Api {
     pub(crate) fn get_bounded(&self, path: &str, limit: usize) -> roll_secrets::Result<Json> {
         let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
         let mut req = Request::builder().method(Method::GET).uri(path);
-        req.extensions_mut().map(|e| e.insert(roll_auth::Operator));
+        if let Some(e) = req.extensions_mut() {
+            roll_own(e);
+        }
         let req = req.body(Body::empty()).map_err(|e| Error::Internal(e.to_string()))?;
         let route = path.split('?').next().unwrap_or(path).to_string();
         tokio::runtime::Handle::current().block_on(async move {
@@ -212,26 +260,41 @@ impl Api {
     }
 }
 
-/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`),
-/// `ROLL_SECRET_KEY_KMS` (a KMS ciphertext, decrypted at startup), `ROLL_SECRET_KEY`, else (one
-/// node) a generated key file.
+/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
+/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`, `_AZURE_KV`, `_VAULT_TRANSIT`, `_PKCS11`: a ciphertext,
+/// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
+    use roll_secrets_wrap::{Chosen, Kind};
     if let Some(k) = &args.unsealed_key {
         return (Keyring::new(k, None).map_err(|e| e.to_string()), KeySource::Shares);
     }
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let Some(ct) = env("ROLL_SECRET_KEY_KMS") {
-        let run = async {
-            let conf = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
-            let key = kms_decrypt(&conf, &ct).await?;
-            let previous = match env("ROLL_SECRET_KEY_KMS_PREVIOUS") {
-                Some(p) => Some(kms_decrypt(&conf, &p).await?),
-                None => None,
+    match Chosen::from_env(env) {
+        // rolld refused to start with two (`check_wrappers`); this is for completeness.
+        Err(e) => return (Err(e), KeySource::Missing),
+        Ok(Some(chosen)) => {
+            let run = async {
+                let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match chosen.kind {
+                    Kind::AwsKms => Box::new(AwsKms(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)),
+                    Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
+                    Kind::AzureKeyVault => Box::new(roll_secrets_wrap::azure::AzureKeyVault::from_env()?),
+                    Kind::VaultTransit => Box::new(roll_secrets_wrap::vault::VaultTransit::from_env()?),
+                    Kind::Pkcs11 => Box::new(roll_secrets_wrap::pkcs11::Pkcs11::from_env()?),
+                };
+                let (key, previous) = chosen.unwrap(&*wrapper).await?;
+                Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
             };
-            Keyring::new(key.expose(), previous.as_ref().map(Value::expose)).map_err(|e| e.to_string())
-        };
-        let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
-        return (keyring, KeySource::Kms);
+            let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
+            let source = match chosen.kind {
+                Kind::AwsKms => KeySource::Kms,
+                Kind::GcpKms => KeySource::GcpKms,
+                Kind::AzureKeyVault => KeySource::AzureKv,
+                Kind::VaultTransit => KeySource::VaultTransit,
+                Kind::Pkcs11 => KeySource::Pkcs11,
+            };
+            return (keyring, source);
+        }
+        Ok(None) => {}
     }
     if let Some(k) = args.secret_key() {
         return (Keyring::new(&k, env("ROLL_SECRET_KEY_PREVIOUS").as_deref()).map_err(|e| e.to_string()), KeySource::Env);
@@ -254,21 +317,55 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
     (Keyring::new(&key, None).map_err(|e| e.to_string()), KeySource::File)
 }
 
-/// The deployment key from its KMS ciphertext (base64, made with `aws kms encrypt
-/// --encryption-context roll=secrets`): the context binds it to roll secrets, and the plaintext
-/// lives only in memory (zeroized). Errors name KMS's code, never key material.
-async fn kms_decrypt(conf: &aws_config::SdkConfig, ciphertext: &str) -> Result<Value, String> {
-    use base64::Engine as _;
-    let blob = base64::engine::general_purpose::STANDARD.decode(ciphertext.trim()).map_err(|_| "ROLL_SECRET_KEY_KMS isn't base64 (the CiphertextBlob of aws kms encrypt)".to_string())?;
-    let out = aws_sdk_kms::Client::new(conf)
-        .decrypt()
-        .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob))
-        .encryption_context("roll", "secrets")
-        .send()
-        .await
-        .map_err(|e| format!("KMS couldn't decrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
-    let plain = out.plaintext.ok_or("KMS answered without a plaintext")?.into_inner();
-    String::from_utf8(plain).map(Value::new).map_err(|_| "the KMS-decrypted deployment key isn't text".to_string())
+/// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+pub fn check_wrappers() -> anyhow::Result<()> {
+    roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
+}
+
+/// AWS KMS holding the deployment key (`ROLL_SECRET_KEY_KMS`: the base64 `CiphertextBlob` of `aws
+/// kms encrypt --encryption-context roll=secrets`), with the standard AWS credentials. The context
+/// binds it to roll secrets, and the plaintext lives only in memory (zeroized). Errors name KMS's
+/// code, never key material.
+struct AwsKms(aws_config::SdkConfig);
+
+impl AwsKms {
+    fn context(ctx: roll_secrets_wrap::Context<'_>) -> std::collections::HashMap<String, String> {
+        ctx.0.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl roll_secrets_wrap::Wrapper for AwsKms {
+    fn kind(&self) -> roll_secrets_wrap::Kind {
+        roll_secrets_wrap::Kind::AwsKms
+    }
+
+    async fn unwrap(&self, setting: &str, ctx: roll_secrets_wrap::Context<'_>) -> Result<zeroize::Zeroizing<String>, String> {
+        use base64::Engine as _;
+        let blob = base64::engine::general_purpose::STANDARD.decode(setting.trim()).map_err(|_| "ROLL_SECRET_KEY_KMS isn't base64 (the CiphertextBlob of aws kms encrypt)".to_string())?;
+        let out = aws_sdk_kms::Client::new(&self.0)
+            .decrypt()
+            .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob))
+            .set_encryption_context(Some(AwsKms::context(ctx)))
+            .send()
+            .await
+            .map_err(|e| format!("KMS couldn't decrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
+        let plain = zeroize::Zeroizing::new(out.plaintext.ok_or("KMS answered without a plaintext")?.into_inner());
+        String::from_utf8(plain.to_vec()).map(zeroize::Zeroizing::new).map_err(|_| "the KMS-decrypted deployment key isn't text".to_string())
+    }
+
+    async fn wrap(&self, target: &str, key: &str, ctx: roll_secrets_wrap::Context<'_>) -> Result<String, String> {
+        use base64::Engine as _;
+        let out = aws_sdk_kms::Client::new(&self.0)
+            .encrypt()
+            .key_id(target)
+            .plaintext(aws_sdk_kms::primitives::Blob::new(key.as_bytes()))
+            .set_encryption_context(Some(AwsKms::context(ctx)))
+            .send()
+            .await
+            .map_err(|e| format!("KMS couldn't encrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(out.ciphertext_blob.ok_or("KMS answered without a ciphertext")?.into_inner()))
+    }
 }
 
 /// Customers' own KMS keys for their projects' data keys (docs/secrets.md, "Customer-managed
@@ -565,6 +662,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     let canaries = roll_secrets::validity::Canaries::parse(&std::env::var("ROLL_SECRETS_VALIDITY_CANARIES").unwrap_or_default()).map_err(|e| anyhow::anyhow!("ROLL_SECRETS_VALIDITY_CANARIES: {e}"))?;
     secrets.set_validity_settings(roll_secrets::validity::Settings { aws_live, canaries });
     tell_decoys(&access, secrets.clone());
+    tell_elevations(&access, secrets.clone());
     cap_token_lifetimes(&access, secrets.clone());
     // ACME's http-01 and dns-01 checks: public addresses only, as webhooks.
     secrets.set_acme_checks(Arc::new(acme::Checks::new(allow_private)));
@@ -597,9 +695,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes), and live ones whose node stopped midway: a task of their own, so neither of the
-    // others waits for them, and often, so a leak's rotation starts within seconds.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_rotations, 5);
+    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
+    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
+    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
+    // each project at most one at a time, so one slow project holds up no other.
+    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
+    for _ in 0..LEAK_ROTATIONS_PER_NODE {
+        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
+    }
     // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
     // new one or a renewal asked for starts within seconds.
     sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
@@ -660,6 +763,27 @@ fn reaches_secrets(rules: &roll_auth::scope::Scope) -> bool {
     rules.0.iter().any(|r| r.product == "secrets" || r.product == "*")
 }
 
+/// A time-boxed elevation started or ended (roll-access's outbox, docs/members-v1-1.md "Audit"):
+/// roll secrets writes it in the project's chain, and an end re-checks what the person made. An
+/// error has roll-access tell it again on its next round.
+fn tell_elevations(access: &roll_access::Access, secrets: Arc<Secrets>) {
+    access.on_elevation(move |row, end| {
+        let ended = row.ended_at.map(|_| roll_secrets::Ended { by: row.ended_by.as_deref(), why: row.ended_why.as_deref() }).or_else(|| end.then_some(roll_secrets::Ended { by: None, why: None }));
+        let e = roll_secrets::ElevationChange {
+            id: &row.id,
+            user: &row.user_id,
+            project: &row.project_id,
+            role: &row.role,
+            environment: row.environment.as_deref(),
+            reason: &row.reason,
+            approved_by: &row.approved_by,
+            until: row.until,
+            ended: if end { ended } else { None },
+        };
+        secrets.elevation_changed(&e).map_err(|e| e.to_string())
+    });
+}
+
 /// A decoy key's token was used: roll-access tells roll secrets, which raises `decoy_used` on its
 /// project (off the request's task: it writes).
 fn tell_decoys(access: &roll_access::Access, secrets: Arc<Secrets>) {
@@ -699,6 +823,9 @@ fn issuer_url(args: &crate::Args) -> String {
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     format!("{}/v1/secrets/oidc", api.trim_end_matches('/'))
 }
+
+/// How many leaked live links' rotations one node runs at once (each waits on its product).
+const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
 fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     sweeper_every(s, what, pass, 30)
@@ -1233,14 +1360,14 @@ impl LinkProvider for Postgres {
             let what = format!("rotating postgres {ref}'s branch {name}'s role");
             // A branch that has no role of its own yet gets one first (nobody holds its password).
             if b["app_connection_uri"].as_str().is_none() {
-                rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({})), &who)?, &what, |_| false)?;
+                self.0.rotate_as(&path, json!({}), &who, &what, ROTATE_PASSWORD_WAIT, |_| false)?;
             }
-            rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({ "rotate": true })), &who)?, &what, |s| s >= 500)?;
+            self.0.rotate_as(&path, json!({ "rotate": true }), &who, &what, ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
             return Ok(Some(vec![format!("postgres {ref}'s branch {name} has a new password for its own role, and no roll apps service links it: anything else {RECONNECT}; sessions open with the old one stay until they disconnect")]));
         };
         // roll apps answers a 409 for a redeploy that failed, which may keep the new password.
         let through = format!("rotating postgres {ref}'s credential through roll apps' service {service}");
-        let v = rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?, &through, |s| s == 409 || s >= 500)?;
+        let v = self.0.rotate_as(&format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), json!({}), &who, &through, ROTATE_THROUGH_APPS_WAIT, |s| s == 409 || s >= 500)?;
         Ok(Some(rotated_through_apps(service, &v)))
     }
 }
@@ -1320,7 +1447,7 @@ impl LinkProvider for Redis {
     /// A new password, asked as the caller (reveal on the database).
     fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
         let who = Acting::rotating(caller, &format!("redis {ref}"))?;
-        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating redis {ref}'s password"), |s| s >= 500)?;
+        self.0.rotate_as(&format!("/v1/redis/databases/{}/password", enc(r#ref)), json!({}), &who, &format!("rotating redis {ref}'s password"), ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
         Ok(Some(vec![]))
     }
 }
@@ -1448,7 +1575,7 @@ impl LinkProvider for Nosql {
     /// A new password, asked as the caller (reveal on the database).
     fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
         let who = Acting::rotating(caller, &format!("nosql {ref}"))?;
-        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating nosql {ref}'s password"), |s| s >= 500)?;
+        self.0.rotate_as(&format!("/v1/nosql/databases/{}/password", enc(r#ref)), json!({}), &who, &format!("rotating nosql {ref}'s password"), ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
         Ok(Some(vec![]))
     }
 }
@@ -3438,6 +3565,8 @@ mod tests {
     /// project `shop` with it on the canvas.
     struct Queues {
         broker: Arc<mq_core::Broker>,
+        /// roll queues' own API, as the operator.
+        queues: axum::Router,
         secrets: Arc<roll_secrets::Secrets>,
         ws: Arc<roll_workspace::Workspace>,
         project: String,
@@ -3459,37 +3588,9 @@ mod tests {
             let router = mq_control::api::router(control);
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
-            api.set(router);
-            let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
-            let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
-            if let Some(p) = &people {
-                ws.set_owners(Arc::new(p.clone()));
-            }
-            let project = ws.create("", "shop", "", None).unwrap().id;
-            ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
-            let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
-            let opts = roll_secrets::Options {
-                keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
-                key_source: roll_secrets::KeySource::Env,
-                links: super::links(api, None, None),
-                syncs: Default::default(),
-                open: true,
-                trust_forwarded_for: false,
-                web_url: None,
-                deliver: None,
-                grants: None,
-                people: people.map(|p| Arc::new(p) as Arc<dyn roll_secrets::People>),
-                kms: None,
-                sts: None,
-                outside: None,
-                directory: None,
-                github: None,
-                clouds: None,
-                workloads: None,
-                gateways: None,
-            };
-            let secrets = Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap());
-            Queues { broker, secrets, ws, project, _dir: dir }
+            api.set(router.clone());
+            let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
+            Queues { broker, queues: router, secrets, ws, project, _dir: dir }
         }
 
         /// A request to the project's routes (`/environments/…`) as the operator.
@@ -3514,6 +3615,40 @@ mod tests {
             out.sort();
             out
         }
+    }
+
+    /// roll secrets in `dir` with rolld's providers on `api`, and the operator's project `shop` with
+    /// `kind` `r#ref` on its canvas.
+    fn secrets_on(dir: &std::path::Path, api: super::Api, kind: roll_workspace::Kind, r#ref: &str, people: Option<super::People>) -> (Arc<roll_secrets::Secrets>, Arc<roll_workspace::Workspace>, String) {
+        let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("workspace.db")), "workspace").unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+        if let Some(p) = &people {
+            ws.set_owners(Arc::new(p.clone()));
+        }
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(roll_workspace::Scope::All, &project, kind, r#ref, 0.0, 0.0).unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("secrets.db")), "secrets").unwrap();
+        let opts = roll_secrets::Options {
+            keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
+            key_source: roll_secrets::KeySource::Env,
+            links: super::links(api, None, None),
+            syncs: Default::default(),
+            open: true,
+            trust_forwarded_for: false,
+            web_url: None,
+            deliver: None,
+            grants: None,
+            people: people.map(|p| Arc::new(p) as Arc<dyn roll_secrets::People>),
+            kms: None,
+            sts: None,
+            outside: None,
+            directory: None,
+            github: None,
+            clouds: None,
+            workloads: None,
+            gateways: None,
+        };
+        (Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap()), ws, project)
     }
 
     async fn send(router: &axum::Router, method: &str, path: &str, body: Option<Json>) -> (u16, Json) {
@@ -3560,6 +3695,8 @@ mod tests {
         assert_eq!(users[0].1.as_deref(), Some(".* .* .*"), "configure by default, on its vhost only");
         let first = users[0].0.clone();
         assert!(v["AMQP_URL"].as_str().unwrap().starts_with(&format!("amqp://{first}:")), "{v}");
+        // roll queues won't re-password the link's user (nor widen it to `.*`): the link rotates it.
+        assert_eq!(send(&q.queues, "POST", "/v1/queues/vhosts/orders/credentials", Some(json!({ "user": first }))).await.0, 409);
 
         // Rotating makes a new user; the old one is a retired lease until its grace ends, then goes.
         q.ok("POST", "/environments/production/secrets/AMQP_URL/rotate", None).await;
@@ -3622,6 +3759,65 @@ mod tests {
     }
 
 
+    /// A product that never answers a rotation: rolld stops waiting (5 minutes, here 300 ms) and
+    /// drops the call, and it's recorded as a rotation that may have changed the credential. A
+    /// leak's frees its sweeper slot and the resource's claim, and health lists the key as failing;
+    /// the next rotation is asked of the product again, not answered "pending".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotation_whose_product_never_answers_is_dropped_and_may_have_changed() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// Rotations asked of the fake, and those whose handler was dropped.
+        #[derive(Clone, Default)]
+        struct Calls(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let calls = Calls::default();
+        let url = "redis://default:first-password-0001@cache.internal:6379";
+        let router = axum::Router::new()
+            .route("/v1/redis/databases/{id}", axum::routing::get(move || async move { axum::Json(json!({ "name": "cache", "redis_url": url, "host": "cache.internal", "port": 6379 })) }))
+            .route(
+                "/v1/redis/databases/{id}/password",
+                axum::routing::post(|axum::extract::State(c): axum::extract::State<Calls>| async move {
+                    c.0.fetch_add(1, SeqCst);
+                    let _dropped = Dropped(c.1.clone());
+                    std::future::pending::<axum::Json<Json>>().await
+                }),
+            )
+            .with_state(calls.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let api = super::Api { 2: Some(std::time::Duration::from_millis(300)), ..Default::default() };
+        api.set(router);
+        let (secrets, _ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Redis, "cache", None);
+        let call = |method: &'static str, path: &str, body: Option<Json>| {
+            let (secrets, path) = (secrets.clone(), format!("/v1/secrets/projects/{project}{path}"));
+            async move { send(&roll_secrets::router(secrets), method, &path, body).await }
+        };
+        let link = json!({ "link": { "kind": "redis", "ref": "cache", "field": "url", "mode": "live" } });
+        assert_eq!(call("PUT", "/environments/production/secrets/REDIS_URL", Some(link)).await.0, 200);
+        assert_eq!(call("GET", "/environments/production/digest", None).await.0, 200);
+        assert_eq!(call("PATCH", "", Some(json!({ "leaks": { "rotate": "managed" } }))).await.0, 200);
+
+        // Leaked: one sweeper slot's pass takes it, and is free again once rolld stops waiting.
+        let (s, p) = (secrets.clone(), project.clone());
+        tokio::task::spawn_blocking(move || s.leaks_in_code(&p, &[url.to_string()], "acme/web").unwrap()).await.unwrap();
+        let s = secrets.clone();
+        let swept = tokio::time::timeout(std::time::Duration::from_secs(30), tokio::task::spawn_blocking(move || s.sweep_leak_rotations().unwrap())).await.expect("the slot is let go").unwrap();
+        assert_eq!((swept.rotated, swept.failed), (0, 1), "{swept:?}");
+        assert_eq!((calls.0.load(SeqCst), calls.1.load(SeqCst)), (1, 1), "asked once, and the call dropped");
+        let health = call("GET", "/health", None).await.1;
+        let failing = health.as_array().unwrap().iter().find(|f| f["issue"] == "rotation_failing" && f["key"] == "REDIS_URL");
+        assert!(failing.is_some_and(|f| f["detail"].as_str().unwrap().contains("may or may not have changed")), "{health}");
+
+        // The claim was let go: a person's rotation asks the product again, and fails the same way.
+        let (s, e) = call("POST", "/environments/production/secrets/REDIS_URL/rotate", None).await;
+        assert!(s == 502 && e["error"].as_str().unwrap().contains("may or may not have changed"), "{s} {e}");
+        assert_eq!((calls.0.load(SeqCst), calls.1.load(SeqCst)), (2, 2));
+    }
+
     /// A service's deploy gets its project's environment as `app:<svc>`; where roll secrets has no
     /// such project or environment it gets nothing (a service needn't use secrets), never a failure.
     #[tokio::test(flavor = "multi_thread")]
@@ -3675,7 +3871,7 @@ mod tests {
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
-        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
@@ -3912,7 +4108,7 @@ mod tests {
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
-            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
             roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
@@ -4108,10 +4304,12 @@ mod tests {
             .endpoint_url(&base)
             .credentials_provider(aws_sdk_kms::config::SharedCredentialsProvider::new(aws_sdk_kms::config::Credentials::new("AKIATEST", "secret", None, None, "test")))
             .build();
-        let key = super::kms_decrypt(&conf, &b64(b"sealed")).await.unwrap();
-        assert_eq!(key.expose(), "a-deployment-key-of-32-characters!!");
-        assert!(roll_secrets::Keyring::new(key.expose(), None).is_ok());
-        let wrong = super::kms_decrypt(&conf, &b64(b"other")).await.unwrap_err();
+        use roll_secrets_wrap::Wrapper as _;
+        let kms = super::AwsKms(conf);
+        let key = kms.unwrap(&b64(b"sealed"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap();
+        assert_eq!(key.as_str(), "a-deployment-key-of-32-characters!!");
+        assert!(roll_secrets::Keyring::new(&key, None).is_ok());
+        let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
     }
 }

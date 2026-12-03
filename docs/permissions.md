@@ -42,7 +42,7 @@ approves it, the request then running as sent) and one evaluator shared by the A
 | --- | --- | --- |
 | operator token | (any) | `ROLL_ADMIN_TOKEN`: everything. The person who runs roll. |
 | scoped token | `rlt_` | created by the operator (or a token allowed to manage access) with the builder |
-| OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour |
+| OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour; bound to the client's key when it sent a DPoP proof ("DPoP: tokens bound to a key") |
 | exchanged child | `rlt_` | a token's own narrower child for a sub-agent (RFC 8693 token exchange): at most an hour, revoked with its parent ("Narrowing a token for a sub-agent") |
 | OAuth refresh token | `rlf_` | rotates on every use; 30 days since its last use; a spent one used again revokes the connection |
 | product credentials | `rlc_`, `rla_`, keys… | roll code owner tokens, storage IAM, stream and tasks keys: unchanged, checked by their product |
@@ -81,11 +81,16 @@ machine client made them.
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
 Infisical's and 1Password's CLIs do, rather than a token pasted into a shell profile:
 
-- It registers itself as a public client (RFC 7591, named "roll CLI on <host>") with a loopback
-  redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC 8252), and opens the consent
-  screen with PKCE (S256), a fresh `state`, and `--scope` (default `development`) as the preset the
-  screen starts from. The person chooses what it may do there, as for any MCP client; a person's
-  login waits for an admin the same way (`approve_people`).
+- It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
+  `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
+  can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
+  8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
+  (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
+  from. The person chooses what it may do there, as for any MCP client; a person's login waits for
+  an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
+  Against a roll that names no such client it registers itself as before (RFC 7591).
+- The consent screen loads the person's session itself (`GET /v1/accounts/session`, for the CSRF
+  token Allow sends): it opens outside the app's shell, from the CLI's or a client's link.
 - **The server is the API it was pointed at** (RFC 8414 3.3): its metadata's `issuer` must be the
   CLI's API URL, and the token, registration, revocation and device endpoints must be on that
   origin; otherwise it refuses, saying the address the server gives. So a link that sets
@@ -139,6 +144,13 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
   of a scoped or signed-in token still unanswered after 5 seconds says it may be held for a person.
 - Logging in again revokes the login it replaces; `roll logout` revokes the connection (its refresh
   token) and forgets it.
+- **Its tokens are bound to a key of its own** (DPoP, below): each login makes an ES256 key, kept in
+  `logins.json` beside its tokens (the same 0600 file), and roll binds the tokens to it. Every
+  request with the login's token goes as `Authorization: DPoP` with a fresh proof (a tunnel or
+  shell's WebSocket, and each connection a tunnel carries, too), so a copy of the file's tokens
+  without its key opens nothing. git can't send a proof, so `roll preview` pushes with a bearer
+  child of the login that ends in 15 minutes (`dpop_bound=false` on the exchange, which itself
+  takes a proof by the key). A roll that answers bearer tokens (older) keeps no key.
 
 Grants are made by the operator: the operator's token, or a signed-in admin (docs/accounts.md:
 an admin's session acts as the operator). The grant records who made it (`created_by`: the admin's
@@ -150,6 +162,68 @@ they can reach). A grant never uses a session cookie, and a cookie never carries
 Data planes keep their own credentials (Postgres passwords, Redis users, S3 keys, SASL). A scoped
 token never opens a data plane. It can be allowed to **reveal** those credentials, which is then
 an explicit action of its own.
+
+### DPoP: tokens bound to a key
+
+A client that sends a DPoP proof (RFC 9449; MCP's SEP-1932) with its token request gets tokens
+bound to its key: a copy of them, leaked from a log, a config or a proxy, is useless without the
+private key. roll's own CLI always does (`roll login`, above).
+
+- **At the token endpoint** (`POST /v1/access/oauth/token`): a `DPoP` header holding a JWT with
+  `typ: dpop+jwt`, an `ES256`, `EdDSA` or `RS256` signature (RSA of 2048 bits at least), the public
+  key as `jwk` in its header (a private member is refused), `htm: POST`, `htu` the token endpoint,
+  an `iat` within a minute of roll's clock and a `jti`. Tokens it makes, of every grant (a code, a
+  refresh, a device code, a machine client's, an ID-JAG's, an exchange; not Claude's express
+  setup's five-minute token, "Enterprise identity providers"), are bound to the key's
+  SHA-256 JWK thumbprint (RFC 7638; RFC 9449's `cnf.jkt`, kept with each token as `jkt`), and the
+  answer says `token_type: DPoP`. A refresh token is bound with its access token. A proof that
+  doesn't check out is `400 invalid_dpop_proof`; two `DPoP` headers are too.
+- **On every route** (rolld's gate, `/v1/mcp` included; `roll_access::evaluate`): a bound token
+  works only as `Authorization: DPoP <token>` with a `DPoP` proof by that key whose `htm` and `htu`
+  are this request's (`htu` is roll's public API URL and the path, `ROLL_CODE_PUBLIC_URL` or
+  `http://ROLL_PUBLIC_HOST:<port>`, the issuer; its query isn't compared), whose `ath` is the
+  token's SHA-256, whose `iat` is within a minute either way, and whose `jti` this node hasn't seen
+  for this token. Otherwise it's `401` with `WWW-Authenticate: DPoP error="invalid_dpop_proof",
+  algs="ES256 EdDSA RS256"`; a bound token sent as `Bearer` (or git's `Basic`) is `401` with
+  `DPoP error="invalid_token"`, and an unbound one sent as `DPoP` is `401 invalid_token` saying to
+  send it as Bearer. The calls roll's MCP server makes for a tool, and a hop another node already
+  decided, were checked where the request came in and aren't checked again. roll code's own
+  `/v1/code/mcp` takes bearer tokens only (docs/code/mcp.md): a bound connection reaches roll
+  code's tools through `/v1/mcp?toolsets=code`.
+- **A refresh** with a bound refresh token needs a proof by its key (`invalid_dpop_proof`
+  otherwise), checked before anything is spent, so a copy without the key can't burn the
+  connection (a spent token used again revokes it, "Principals"). The new pair is bound to the
+  same key. An unbound connection refreshed with a proof is bound from then on.
+- **Narrowing** a bound token (RFC 8693, "Narrowing a token for a sub-agent") takes a proof by its
+  key, and its child is bound to it, unless the request says `dpop_bound=false`: then a bearer
+  child, which only the key's holder can ask for (git can't send a proof; `roll preview` pushes so).
+- **Metadata**: the authorization server's says `dpop_signing_alg_values_supported`; the protected
+  resource's says it too, with `dpop_bound_access_tokens_required: false`.
+
+Decided (2026-12-03, the safest of each; docs/mcp.md has them too):
+
+- **Binding is offered, not required.** A client that sends a proof gets bound tokens; one that
+  doesn't gets bearer tokens exactly as before. Why: most MCP clients don't send proofs yet, and
+  refusing them would cut them off. A deployment policy that requires DPoP is a later item
+  (docs/mcp.md, "Next").
+- **Once bound, always bound.** A bound token never works as a bearer token, its refresh keeps the
+  binding, and nothing turns it back. Why: a fallback is exactly what a thief with a copy would use.
+  (A bearer child for git is a new token, asked for with the key.)
+- **The replay cache is per node** (`jti`s per token, each kept until its proof would be stale
+  anyway: a minute after its `iat`; at most 5,000 a token and 200,000 in all, a full one refusing
+  rather than forgetting). Accepted risk: a proof replayed to another node inside its minute is
+  taken there once. It's narrow (seconds, the same method and URL, the proof taken off the wire
+  with its token), and the token is still bound to the key: nothing new can be signed. The token
+  endpoint keeps no `jti`s: a replay there gets only tokens bound to the same key.
+- **Only the algorithms listed** verify a proof: never `none`, never an HS* shared secret.
+- **Proofs are checked in the gate before the evaluator** decides anything, and a failure is a
+  `401`, never another decision (no audit row, no ask).
+- **No server nonces** (`DPoP-Nonce`, optional in RFC 9449 8 and 9). Why: they'd make every client
+  retry its first request, and the minute's window with the `jti` cache already bounds a replay;
+  a nonce would mainly cover a client whose clock is far off, which a proof refused for its `iat`
+  says to check.
+- **No `dpop_jkt` at the authorization endpoint** (RFC 9449 10, binding the code): the code is
+  PKCE-bound already, and the key is bound when the code is traded.
 
 ### Machine clients
 
@@ -381,6 +455,7 @@ type Rule = {
   paths?: string[];                 // only resources under these paths (secrets' folders)
   keys?: string[];                  // secrets only: only these keys of those folders (exact names)
   hours?: Hours;                    // only during this window ("Time windows")
+  within?: string;                  // mcp only: only calls whose arguments meet the tool's constraint set of this name
   actions: Partial<Record<Action, "allow" | "ask">>;
 };
 
@@ -413,9 +488,9 @@ the usual combinations, so this stays explicit without being tedious.
 | `read` | see metadata and data | list projects, read a file, `SELECT` in a read-only transaction, peek messages, search, read logs and metrics |
 | `write` | create and change | create a branch, run SQL that writes, set a Redis key, upload an object, publish, open a change |
 | `delete` | destroy or make irreversible | drop a database or branch, delete a bucket or object, purge a queue, delete a topic, restore over a branch, delete a secret or a service |
-| `reveal` | see a credential or a secret value | connection strings with passwords, reset a password, API keys, storage access keys, secret values |
+| `reveal` | see a credential or a secret value | connection strings with passwords, API keys, storage access keys, secret values |
 | `deploy` | change production | land a change on a default branch, deploy, roll back or promote to production, bypass a merge queue |
-| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`) |
+| `admin` | manage access and settings | IAM users and policies, API keys, stream ACLs, owner settings, webhooks, tokens (product `access`), a new password or new keys that cut the clients holding the old ones (Postgres' app role, Redis, NoSQL, search's admin password and a browser key's secret, a queue user that exists, storage's API keys, tasks' signing keys: the answer is the new one, so the product asks `reveal` too) |
 | `scan` | ask whether text holds a stored value, never see one | roll secrets' `POST …/scan` (a git server's pre-receive hook, docs/secrets.md): whole candidates of 16 characters or more only |
 
 A call of an upstream MCP server's tool through roll's gateway
@@ -676,7 +751,7 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 - A roll secret another product writes or reads once as the caller is lent the same way:
   - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare or DigitalOcean token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, or `digitalocean_token` with `provider: "digitalocean"`: `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's; `route53` and `clouddns` read no secret).
   - **What's checked:** `write` (or `reveal`) on that folder as roll secrets decides it, protected environments included. The environment and path are checked as roll secrets names them, so a pattern like `prod*` is refused rather than remembered as a wildcard.
-  - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
+  - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), a share's `from.path` beside its `from.environment` (the share's environment too, as a path names others'), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
   - **A remembered approval** keeps to what it named. When the route's own action asked too (admin on the cluster), the card names both ("write secrets prj_… in production:/ai, and admin search cl_…"), and remembering keeps both. What the approval covers is recorded when the gate asks (the approval's `also`), never worked out again from the token at approval time, so a later approval never remembers more than it asked. That route's own rule is skipped when the token's rules, temporary ones included, allow it already, and remembering is refused when roll's policy asks again for it. A route whose action its body decides records none.
   - **A secret a product keeps following needs `reveal` allowed outright.** That covers an inference endpoint keyed by a secret (its sync) and a bound `roll://` reference: either is checked again as its maker at every use, so an approval can't stand in for it.
@@ -804,6 +879,14 @@ them all, and sees only that one's credentials (the others' are replaced). A pre
 (`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they
 are credentials too, as its QR code is.
 
+The workspace's project list is judged by reach: a project is listed to a grant that reaches any
+part of it (a rule limited to its `development` environment, or to one folder), because its name
+is how a person names it (`roll run -p shop`). Environments, `unprotected` and folders aren't
+asked of the list item; its project is. The same goes for a `deny`, or a guardrail
+(`policy.never`), that is limited to an environment: it matches the item as well, so a token
+that may read `development` but is denied `production` doesn't see the project in the list.
+It can still use the project by name.
+
 ### Storage accounts
 
 Storage acts in the account a request names (`X-Roll-Account` or `?account=`), and bucket names
@@ -843,6 +926,11 @@ A rule can grant some indices of a search cluster: `{id: "cl_1", index: "logs-*,
   cluster). The query runs as a principal scoped to them, and every
   index it reads (`FROM` and `METADATA`, `LOOKUP JOIN`, an `ENRICH` policy's sources) is checked
   there; remote clusters are refused. `…/indices/{index}/esql` runs it as `{index}`'s reader.
+- Judgment lists are indices (`roll-judgments-<name>`): `…/judgments/{name}` and its
+  `_from_clicks` are about that index (the catalogue's `index_named`), so
+  `{id: "cl_1", index: "roll-judgments-shop-*"}` manages the shop's lists; `…/judgments` filters by
+  index and answers the lists the decision reaches. `_from_clicks` also needs an allowed read of
+  its body's `index` (`roll_auth::OtherIndex`), as `evaluate` does of a stored list's.
 - Search checks the rest at query time as the caller: a query's reads of other indices (terms
   lookups, `more_like_this`, lookup runtime fields, `indexed_shape`, templates after rendering, and
   the bodies of reindex, ES|QL, SQL and the other query-bearing APIs) and a body's `_index` values
@@ -918,6 +1006,24 @@ more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site
 - **Listing.** A tool is listed to a grant that reaches any value of it: `reaches_tool` asks
   with the tool as `index` and `filters_index`, which on a tool's name means "value by value".
   `Scope::values_reaching` is what the grant is then told.
+
+A tool the operator gave argument constraint sets (docs/mcp.md, "Argument constraints") is
+narrowed by its arguments: a rule `"within": "small"` reaches only calls whose arguments meet the
+tool's set `small`, and a call outside it is decided as if that rule didn't match.
+
+- **Why a rule field, as `unprotected` and `hours` are, and not `index`.** A set narrows by what a
+  call sends, not by what it's about, so it isn't a name under the resource: a field leaves
+  `index`, its covering, approvals and widening as they are, and `Rule::matches` decides it with
+  the rest of the rule. It only narrows: a rule within a set covers only rules within the same
+  set, so tightening and an exchanged child keep it, and the builder shows such rules as they are
+  rather than editing them without it.
+- **What it reads.** The gate checks the call's `arguments` (parsed once, as for a resource
+  argument) against the tool's sets (`upstreams::Pinned::met`) and hands the evaluator which held
+  (`roll_auth::scope::Args::Checked`). Listing hands it `Args::Any` (a rule within a set lists the
+  tool), anything else `Args::None` (it reaches nothing that isn't a call). An argument that's
+  missing or of the wrong type isn't within a set that names it.
+- **Not remembered.** An approval of a call of a tool with constraints is approved once: a rule
+  remembered from it would name the tool, and so reach every argument.
 
 - It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
   `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
@@ -1090,8 +1196,26 @@ them; `project` means the workspace project the user picks).
 | Agent, asks before destructive (the consent screen's default) | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
 | This project only | every product, the project: `read` `write`; `delete` `reveal` `deploy` ask |
 | Dev environment only | every product, the project, environments `development`: `read` `write` `delete`; `reveal` ask |
+| Developer's CLI (`roll login`'s only) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
+
+Presets ask before they reveal (#354), with one exception: `developer`, roll's CLI's only. It's
+offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supported`, and a
+consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
+for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
+CLI" with any redirect, or a device code started under any other client, never gets it. A device
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4), and approved
+with `developer` it reveals their unprotected environments without asking, as `gh auth login`'s
+device codes give whatever they ask. Its page says when it was asked from another network than the
+browser's, which signing in over SSH also does, so the page, not the network, is what to read
+before approving. A person's own
+CLI acts within their session, so it reveals without asking only where their role already does
+(docs/members.md, D3). Protected environments, production included, still ask, as do delete and
+deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
+screen says above **Allow** that the rules reveal without asking. Asking per reveal would make
+`roll run` ask again for every environment and key, as Doppler's and Infisical's CLIs don't.
+Decided 2026-12-02 with roll MCP (#1637).
 
 ## Evaluation
 
@@ -1238,12 +1362,18 @@ was to audit every grant.
 ```
 
 - **An entry is a rule's shape with no effect:** `{product, resources?, actions, environments?,
-  paths?, keys?, agents_only?, reason?}`. `resources` is a rule's (`"*"` when left out; an `index`
+  paths?, keys?, agents_only?, outside?, reason?}`. `resources` is a rule's (`"*"` when left out; an `index`
   goes on an `{id}` selector, as in a rule), and it's matched by the rule's own matching
   (`Rule::matches`), checked by the rule's own checks (a shape a rule can't have, an entry can't
   either), so what an entry names is exactly what a rule naming the same would reach. Up to 50.
   `agents_only` limits it to requests made through roll's MCP server, as `agents_ask` is.
-  `reason` is the operator's words, in the refusal.
+  `reason` is the operator's words, in the refusal. `outside` (mcp only) names a tool's argument
+  constraint set (docs/mcp.md, "Argument constraints"): the entry refuses only calls whose
+  arguments don't meet it, so "never refund more than 10,000" is
+  `{"product": "mcp", "resources": [{"id": "mcpu_x", "index": "create_refund"}], "actions":
+  ["write"], "outside": "cap"}`. A call whose argument is missing or of the wrong type isn't within
+  the set, so it's refused; anything that isn't a call isn't about it. The refusal names the set's
+  constraint the call missed (`guardrail.unmet`), never the value.
 - **Checked last, by the one evaluator,** after the grant's outcome: an entry matching the
   request's resource and action (any of them, for a request that needs several: a push's ref
   updates), a copy's source or a link's lent credentials refuses it with 403 `policy_never`,
@@ -1309,6 +1439,8 @@ type Approval = {
   created_at: number; decided_at: number | null; decided_by: string | null;
   expires_at: number;    // pending: created_at + the policy's wait (10 minutes by default); decided: 10 minutes after
   flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
+  fresh_factor_required?: true;               // pending: approving takes a fresh passkey or code ("A fresh second factor")
+  fresh_factors?: Record<string, "passkey" | "totp">; // the factor each approver proved, never a code
 };
 ```
 
@@ -1333,7 +1465,17 @@ type Approval = {
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
-  cover it). Once approved, it runs within 10 minutes, once.
+  cover it). Once approved, it runs within 10 minutes, once. The product sees that one request
+  allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
+  a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
+  remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
+  rules go already). A share of a stored key (roll secrets' `POST …/shares` with `from`) is
+  decided where its body says the key is (`from.environment`, `from.path`), so it asks, or is
+  refused, as any reveal there would be, and the approved rule names that environment and folder.
+  One without `from` is the project's. A lease's renewal (`…/leases/{id}/renew`) names no
+  environment the gate can read (the lease's is roll secrets'), so its approved rule names none
+  either: for that one request it reaches the project in every environment, and roll secrets asks
+  the grant again in the lease's own.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
@@ -1395,8 +1537,10 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   Left-out `actions` or `environments` mean all; a request about no one environment is covered
   (the stricter reading). The names match roll secrets' protected environments, whose change
   requests count approvals the same way.
-- Who counts: with `approvers` left out, signed-in people (`usr_…`: admins, and a person for their
-  own tokens' requests, except as below). With no accounts, a rule must name its approvers
+- Who counts: with `approvers` left out, the people the operator chose: roll's admin accounts, and
+  the accounts the operator linked to chat approvers ("Approvals in chat"), while they can sign in;
+  never any other signed-in person, who may be another tenant's. One function decides it for a
+  token's approval and a person's elevation alike (`Access::rule_counts`). With no accounts, a rule must name its approvers
   (`operator`): the policy refuses one that doesn't. The operator's token (`operator`) and chat approvers
   (`slack:U…`) count only where a rule names them: anyone may hold the token, and a chat id isn't
   tied to an account, so one human could otherwise count twice, or approve their own token's
@@ -1415,6 +1559,55 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   again too. Gates are about what asks: a token's own rules that allow outright don't ask.
 - The approvals page and chat cards say who has approved and how many more are needed, and the
   product hears everyone who approved (`Approved.by`).
+
+### A fresh second factor
+
+Approving what matters most takes a fresh proof from the person approving, bound to that one
+approval, as Teleport's per-session MFA does for its access requests: a stolen session cookie or
+chat account alone can't approve it.
+
+- **Which:** an `ask` (or an access request) for `delete`, `deploy`, `reveal` or `admin` in a
+  protected environment. Protected is what the product says now (roll secrets' environments,
+  search's protected clusters): an environment it can't say about, or a request naming no resource
+  or environment (it reaches every one), counts as protected; a product with no protected
+  environments has none. The approval says so while it's pending (`fresh_factor_required: true`).
+  Elevations are decided by their own policy ("Time-boxed elevation for people").
+- **How:** `POST /v1/access/approvals/{id}/factor` (whoever may decide it) answers
+  `{"factor": "passkey", "passkey": {id, publicKey}}`, a WebAuthn challenge derived from the
+  approval's id and the hash of the request it decides (SHA-256 of both and a random nonce), or
+  `{"factor": "totp"}` for a person with no passkey, or 403 `no_second_factor` for one with neither
+  ("add one on your account's security page"). Then `POST …/approve {"proof": {"passkey": {id,
+  credential}}}` or `{"proof": {"totp": "123456"}}` (with `remember` as ever). Without one it's 403
+  `fresh_factor_required`, naming the approvals page; a proof that doesn't hold is 403
+  `fresh_factor_refused` and decides nothing. Under two-person rules each approver proves their own.
+- The approval keeps which factor each approver proved (`fresh_factors: {"usr_…": "passkey" |
+  "totp"}`), and the audit row of the approve says `fresh_factor: passkey|totp`, never a code.
+- The approvals page asks for the passkey (or the code) when Approve is pressed; the header's list
+  sends such a request to that page.
+
+Decided 2026-12-03, each the safest option (`roll_auth::roles::decisions::FRESH_FACTOR_*`):
+
+- **Exactly those four actions, in protected environments** (`FRESH_FACTOR_ACTIONS`): they
+  destroy, ship, expose a credential or change who may do what, where it counts; asking for the
+  rest would train people to approve without reading.
+- **The operator's token never approves one:** a token has no person to prove a factor. Its 403
+  names the dashboard's page. `roll mcp approve` uses a token (a person's own token never decides
+  a request), so it can't either: it prints that refusal. It doesn't take a code on stdin, since
+  the token it runs with isn't a person's.
+- **Admins too:** roll's admin accounts prove one; being the operator doesn't skip it.
+- **A passkey when they have one, else TOTP:** a passkey can't be phished, a code can, so someone
+  with a passkey uses it. A recovery code never approves (it's for getting back in), and an email
+  code doesn't either (a stolen mailbox is what it would stand against).
+- **Proof lifetime:** a passkey challenge is good for its one approval, used once, for 5 minutes
+  (`FRESH_FACTOR_TTL_MS`); a TOTP code is checked when approving, its step used once (accounts'
+  last step, on every node), counting against accounts' limit of wrong codes.
+- **Bound to its own approval:** a proof for one approval never decides another. A remembered
+  rule (`remember`) applies, set by the approval that had the proof: the requests it lets through
+  later ask nobody, so remembering stays the approver's informed choice.
+- **Not from chat** (`FRESH_FACTOR_FROM_CHAT`): a Slack or Discord button for such an approval
+  decides nothing and answers, to the person who pressed it only, with the approvals page's link
+  ("Approvals in chat"). Other approvals are decided there as before. GitHub carries no access
+  approvals.
 
 ### Access requests
 
@@ -1444,6 +1637,70 @@ database asks once, rather than being refused or asking at every call.
   make it ask again. A read-only token's rules for a while that a gate covers just don't apply.
 - Nothing runs when it's approved: the agent waits with `access_wait_approval`, then goes on.
 
+### Time-boxed elevation for people
+
+A person asks for a role on one of their projects, or one environment of it, for a while, with a
+reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)). It's an approval,
+not a second system:
+
+- `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
+  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
+  the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
+  403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
+  past 5 pending or active; the same ask again is the one waiting. Its approval has method
+  `ELEVATE`, grant `session:<usr_…>` (the person, not one session), and waits 24 hours.
+- Its gates: the project's policy (`approvals`, or `protected_approvals` when the environment is
+  protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
+  `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
+  plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  Such an entry that names no approvers counts the accounts the operator linked to chat approvers
+  too ("Who counts" above), in every project it covers: linking one who isn't roll's admin lets them
+  approve those elevations everywhere, which is the operator's choice to make.
+  The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
+  nor a token (403). Each approval is counted again when the next one lands: an approver demoted
+  meanwhile stops counting. It can't be remembered (400).
+- Approved, an `elevations` row is written in the same write, and every request after builds the
+  session grant with its rules (the role's product rules in that environment or all of them, never
+  a workspace rule) until `until` (`for` from the approval): read on every request, never cached,
+  lapsing on every node with nothing to revoke. A request only it allowed carries
+  `Approved {id, by, until}`, and its audit row names it (`rule.kind: "elevation"`, `approval`).
+  A guardrail refuses it as any rule.
+- **Who it reaches (D19):** the person's sessions and `roll login`'s connection (OAuth client
+  `roll-cli`), within its rules. Any other token of theirs (`rlt_…`, another `rlo_…` client, an
+  agent's) acts within their standing rules: `/v1/access/check`, roll MCP's tool listing and roll
+  secrets' `Within` (`Grants::try_within`) all read the same. An agent that needs more asks with
+  its own access request.
+- Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
+  button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
+  under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
+  renewal never goes past it. That's decided per check: a credential reached through a reference
+  into another environment (`${production.KEY}` read from development) is clamped by the
+  elevation that environment needed, and a `lease.issue` row names it. Each start and end leaves an
+  `elevation.start` / `elevation.end` row in the project's roll secrets chain, from a durable
+  outbox (`Access::on_elevation`): a node claims a row, and marks it told only after its hooks
+  succeed; a claim older than 5 minutes is retaken, and the chain skips a row it already has. An
+  end also re-checks what the person made.
+- Who sees and decides one: its requester, the people who count for one of its gates while it's
+  pending (a roll rule naming no approvers: admin accounts, above), those who approved it, and the
+  project's standing admins. Anyone else, another tenant included, gets 404 on its list, read,
+  approve, deny and end. A live one is ended by its requester, a standing admin or the operator.
+  Approvals are counted and the elevation started in one write over the approvals as they were
+  read: one landing in between has the count taken again. A `group:grp_…` approver is accepted only
+  for a group the project gives a role, or one the admin naming it is in (D11's rule).
+- **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
+  (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
+  policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
+  approvers and decoys ask `Grants::try_standing`; members, invites and groups are workspace rules,
+  which an elevation never has.
+- `GET /v1/access/elevations?project=&state=&mine=1` (their own, plus what they may decide; the
+  operator every one), `GET …/{id}`, and `DELETE …/{id} {why?}` to end it early (its requester,
+  with their session or a token: ending only narrows; anyone who may decide it; a standing admin of
+  the project; the operator). Pending, `DELETE` withdraws it. 409 `ended` once it's over.
+- roll's audit log has `elevation.ask`, `.approve` (each approver), `.deny`, `.start`, `.end` (with
+  why) and `.expire` (a sweep every minute; one whose person left the project is ended there too,
+  though the grant dropped it at once).
+
 ### What a product is told about an approval
 
 A request that runs because of an approval carries `roll_auth::Approved {id, by, until}` beside its
@@ -1468,7 +1725,9 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
   `code-control/src/chatops/access.rs`). roll-access decides it only when it came from the install
   approvals go to and from one of the approvers: not whoever else can see the channel (a Slack
   Connect guest, an install open to anyone), and not the install's member list, which the roll
-  code owner manages rather than the operator. Anyone else is told so. `decided_by` is the
+  code owner manages rather than the operator. Anyone else is told so. An approval that takes a
+  fresh second factor ("A fresh second factor") is never approved from chat: the press is answered,
+  to whoever pressed, with the approvals page's link (denying still works). `decided_by` is the
   person (`slack:U123`, `discord:123…`), or the roll account the operator linked them to
   (`"people": {"U123": "usr_…"}`, `--approver U123=usr_…`, `U123=usr_…` on the approvals page):
   a linked approver decides as that person, so they count toward the policy's approval rules
@@ -1506,6 +1765,8 @@ type AuditEvent = {
   user?: string;                       // the person who did it (usr_…), when a person did
   connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
   rule?: Decided;                      // the rule that allowed or asked a request ("Which rule decided")
+  seq?: number; hash?: string;         // its place in the chain and its hash ("Tamper evidence")
+  digest?: string;                     // a digest row's signed digest (JWS)
 };
 ```
 
@@ -1524,12 +1785,22 @@ type AuditEvent = {
                                                                  // project `text` names, or what they own
     | { kind: "ask_otherwise" }                                  // no rule: the token asks for the rest
     | { kind: "over_quota"; action: Action; quota: number;       // the rule's daily quota was spent, so it
-        used: number; grant?: string; rule: Decided };           // asked ("Quotas"; grant: an ancestor's)
+        used: number; grant?: string; rule: Decided }            // asked ("Quotas"; grant: an ancestor's)
+    | { kind: "unmet"; unmet: Unmet[]; rule?: Decided };         // a rule `within` a constraint set would
+                                                                 // have decided, but the call's arguments
+                                                                 // missed the set: `rule` is what decided
+                                                                 // instead (none for a denial)
+  type Unmet = { tool: string; set: string; argument?: string;  // the set's first failed constraint, as
+    constraint?: object; failed: "missing" | "wrong_type"        // the operator wrote it; never the value
+      | "given" | "outside" | "no_such_set" };
   ```
 
   - **How it's found:** the evaluator finds it as it decides (`Scope::decide`: the first rule
     whose effect is the outcome), never by deciding again; a denial has none, because no rule
-    refuses. A request that needs several actions names the rule of the action its row is about
+    refuses, unless a call's arguments missed the constraint set of a rule that would have allowed
+    or asked (`unmet` with no `rule`: docs/mcp.md, "Argument constraints"). `unmet` lists only the
+    rules within a set that would have decided more permissively, each set once; a guardrail's
+    refusal (`never`) names the set an entry `outside` one found unmet as its own `unmet`. A request that needs several actions names the rule of the action its row is about
     (the weakest), and each second check (a copy's or a link's `reveal`) names its own.
   - **Its rule, as it was:** `text` is the rule itself, so a row still says what allowed it after
     the token changes; a `hash` other than the one its rules have now says they've changed since.
@@ -1650,7 +1921,8 @@ type AuditEvent = {
   primary key, and roll queues' AMQP `routing_key`); a `routing_key` anywhere else is a credential
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
-  so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
+  so a large prune never holds the database's write lock; a chained log is cut only at a signed
+  digest, "Tamper evidence" below) and read through `/v1/access/audit`,
   filtered by grant, person, connection, product, decision, source and time. A person reading it sees their
   own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
@@ -1669,6 +1941,91 @@ callers), every row kept.
 - At shutdown, rolld waits (up to 5 seconds) for the queue to be written. As before, these writes
   aren't synced: a crash can lose the last moment's rows.
 
+### Tamper evidence
+
+The audit log sits in the same database as the grants it records, so someone who can write that
+database could edit or delete its rows. As CloudTrail's log file validation does, and as roll
+secrets' audit log does (docs/secrets.md, "Tamper evidence"), the log is a hash chain with signed
+digests, so such a change shows. It reuses `crates/roll-secrets-chain` (the hash construction, the
+digests, the keys and the walk that checks them); roll-access's rows have a canonical form of
+their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key nothing is chained
+(a chain without a key proves nothing to a database writer) and rows go by age as before.
+
+- **The chain.** Every row gets a `seq` (1, 2, 3… for the whole deployment) and `hash =
+  sha256(previous hash, row)`, written in the row's own transaction. The row's bytes are every field
+  above, length-prefixed, under the label `roll-access:audit:v1` (so a row of roll secrets' chain
+  never passes as one of these, or the other way round); `args` and `rule` are hashed as JSON with
+  their keys sorted, so they hash the same from the writer, the database and an export. A NUL is
+  dropped before hashing, as before storing.
+- **One chain, many nodes**, ordered as roll secrets orders a project's chain: a sequence taken in
+  the transaction. The writer's batch (up to 512 rows) first claims the chain (`Conn::claim`, an
+  advisory lock on Postgres), then takes the head (`audit_head`: `UPDATE … SET seq = seq + n
+  RETURNING`) and numbers and hashes its rows in order from it, reading committed, so batches from
+  several nodes queue on the claim instead of forking the chain or re-running; SQLite has one
+  writer. The chain is computed inside the write from the head as the database has it then, so a
+  write that re-runs computes it again. A unique index on `seq` refuses a second row at one place
+  anyway. The cost: the writer's batches go one at a time across the fleet.
+- **The head's MAC.** The head carries an HMAC-SHA256 of `{seq, hash, start}` under a key derived
+  from `ROLL_SECRET_KEY` (its own label), checked before it moves and remade after. A database
+  writer can recompute every hash but can't move the head to match: not back over rows they cut
+  from the end, not forward over rows they rewrote, not where the log starts. A head that fails is
+  never MACed or signed again: it stays broken (`head`) until someone looks.
+- **Digests.** Every hour (every node looks every five minutes; the digest's write is the claim, so
+  one signs) a digest row joins the chain: `source: "audit"`, `decision: "digest"`, `args:
+  {through}`, and `digest`, a JWS (EdDSA, `typ` `roll-audit-digest`) of `{project: "access", seq,
+  hash, last_at, at, start}`: the row before it and where the log starts. Gaps are recorded as roll
+  secrets records them (a digest after more than two hours unsigned carries `gap`). Sinks get
+  digests like any other row, with every row's `seq` and `hash`, so a SIEM holds roll's signatures
+  outside the database.
+- **The digest key** is roll-access's own Ed25519 key, never roll secrets' (docs/secrets.md says
+  each signer has a key of its own: a leak of one forges nothing the other signs). Its private half
+  is sealed (AES-256-GCM) under a key derived from `ROLL_SECRET_KEY`, bound to its kid and public
+  half; a key row is roll's only when that opens and matches, so a key a database writer adds
+  neither signs nor checks. It rotates on roll secrets' schedule, every 90 days
+  (`ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS`): the new key signs at once and the old one retires but
+  stays published, since its digests stay in the log.
+- **`GET /v1/access/audit/digests`** (access read; a signed-in person who isn't an admin gets a 404)
+  answers `{chain, chained, head: {seq, hash, at, start, signed_at, intact}, jwks: {keys, pulled},
+  digests: [{seq, at, hash, digest}]}`: the head, the digest keys, the newest digests. Save it
+  (`roll --json mcp audit digests > keys.json`) somewhere roll can't write, and again after a key
+  rotates.
+- **Retention** cuts the chain only at a digest older than the log's days, which is then where the
+  log starts: the digest written in the cut's transaction signs the new start, and the rows before
+  it go afterwards, 5,000 at a time (an export never includes them). Rows removed from the start
+  any other way are a `cut`. Rows from before the chain began have no `seq` and go by age.
+- **Verifying.** `roll mcp audit verify` reads the head and keys, then the chain from where the log
+  starts (`GET /v1/access/audit?format=jsonl&after=<seq>&limit=10000`, page after page: `after`
+  answers the chain in its order, with `seq`, `hash` and `digest` on each row), and walks it on the
+  machine it runs on with roll secrets' walk: every row's hash, every digest's signature and what
+  it signed, gaps, and the head (`truncated`, `rewritten`, `head` when the server says its MAC
+  fails). `--since TIME` walks from the digest before then; `--save FILE` keeps what it read;
+  `--file FILE --jwks keys.json` checks a saved export offline against keys saved earlier, with no
+  server. Without `--jwks` the server's own keys are used and the answer says so: keys fetched
+  from the server being checked vouch for themselves. A break is `{seq, reason, detail}` with
+  roll secrets' reasons (`edited`, `missing`, `rewritten`, `signature`, `truncated`, `cut`, `gap`,
+  `head`, `stale`) and the command exits non-zero. An admin's export is the one that verifies: a
+  person's own rows have gaps, and the address on another person's change is left out.
+- **What it proves:** a row edited, deleted, added or reordered after it was written, from either
+  end or the middle, shows, because the chain no longer matches the head's MAC or a digest roll
+  signed. A database admin who rewrites every row and recomputes every hash still needs the head's
+  MAC key and the digest key to sign again, and both are sealed under `ROLL_SECRET_KEY`, which the
+  database doesn't hold.
+- **What it doesn't prove:** someone holding both the database and `ROLL_SECRET_KEY` can rewrite
+  anything and sign it again. Someone who can write only the database can put back a copy of the
+  rows and head from earlier: once that copy's newest digest is over two hours old, the next digest
+  records the gap, but rows from the last two hours can go unseen; only a copy outside the
+  database catches that (a sink that already received the digests the copy lacks, or a saved
+  `keys.json`). The log never held what was never written: a crash can still lose the last
+  moment's unsynced rows. It says the log is the one roll wrote, not that every request was logged.
+- **Its cost** is on the writer's one thread: each row's canonical bytes and SHA-256, and one head
+  update a batch. Measured 2026-12-02 on a shared 36-core host at load 45-70 (noisy): a loop of
+  50,000 rows through `queue_audit` on SQLite, debug build, three alternating rounds, wrote 29-35k
+  rows a second unchained and 13-15k chained (debug leaves `sha2` unoptimised, which overstates
+  it); in release, chaining alone costs 4.8-7.8 µs a row on one core (130-200k rows a second).
+  Release end to end and Postgres weren't measured. A request doesn't wait for its row while the
+  queue has room, so the cost shows as a longer queue, and past 4,096 queued rows as requests
+  writing their own.
+
 ### Audit sinks
 
 The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda): the audit page's "Stream to
@@ -1684,6 +2041,9 @@ a SIEM", `roll mcp sinks add https://…`, or `POST /v1/access/audit/sinks {url,
 - The signing secret (`whsec_…`) is shown once and kept sealed with `ROLL_SECRET_KEY`, bound to
   its sink; without the key, streaming is off. `ROLL_ACCESS_SINK_ALLOW_PRIVATE` allows plain http
   on a private address (local development only).
+- Rows carry their place in the audit chain (`seq`, `hash`), and the hourly digests arrive as rows
+  too (`source: "audit"`, `digest`): a receiver keeps roll's signatures outside its database
+  ("Tamper evidence").
 - Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
   sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
   batch to one node, and only rows 30 seconds old go (a row is written
@@ -2005,7 +2365,8 @@ curl -s https://api.roll.sh/v1/access/oauth/token \
 SUB=$(roll token narrow --rules rules.json --minutes 20)   # the same, with ROLL_TOKEN or `roll login`
 ```
 
-- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token. `rules` is the
+- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token (a DPoP-bound one
+  with a proof by its key, which binds the child too; "DPoP: tokens bound to a key"). `rules` is the
   child's rules as JSON (a token's own rules when left out); `scope=read-only` keeps only their
   reads, and any other scope is `invalid_scope`. `expires_in` is 1 to 3600 seconds (3600 when left
   out). `resource` (or `audience`) is roll's API or its MCP server; the MCP server's makes the
@@ -2268,7 +2629,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas") |
@@ -2289,8 +2650,9 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&since=&after=&limit=`; `since` is rows at or after a time (unix ms); `after` answers the chain from after that `seq` on, in its order, from where the log starts, up to 10,000 rows (`limit`), rows without a place left out; a `jsonl` export's rows carry `seq`, `hash` and a digest row's `digest` ("Tamper evidence"); `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
+| `GET /v1/access/audit/digests` | access read (a person who isn't an admin: 404) | `?limit=` (default 100): `{chain, chained, head, jwks, digests}`, what `roll mcp audit verify` checks with ("Tamper evidence") |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |
 | `POST /v1/access/audit/sinks/{id}/retry` | operator | a failed sink's batch at the next sweep → 204 |
@@ -2377,6 +2739,7 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
+| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

@@ -75,6 +75,8 @@ roll-dns-update.workspace = true
 instant-acme.workspace = true
 roll-workspace.workspace = true
 roll-secrets.workspace = true
+# The deployment key wrapped by a cloud KMS: the interface, its settings and Google Cloud KMS.
+roll-secrets-wrap.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -110,7 +112,8 @@ urlencoding.workspace = true
 # roll secrets' ACME: tls-alpn-01's challenge certificate.
 x509-parser.workspace = true
 zeroize.workspace = true
-# The deployment key of roll secrets as a KMS ciphertext (ROLL_SECRET_KEY_KMS).
+# The deployment key of roll secrets as an AWS KMS ciphertext (ROLL_SECRET_KEY_KMS), and customers'
+# own KMS keys.
 aws-config.workspace = true
 aws-sdk-kms.workspace = true
 aws-sdk-sts.workspace = true
