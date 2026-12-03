@@ -89,7 +89,7 @@ pub async fn smtp() -> Smtp {
     let issuer = rcgen::Issuer::new(rcgen::CertificateParams::new(Vec::<String>::new()).unwrap(), &ca_key);
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap().signed_by(&key, &issuer).unwrap();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let server = rustls::ServerConfig::builder_with_provider(roll_tls::provider(rustls::crypto::ring::default_provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
