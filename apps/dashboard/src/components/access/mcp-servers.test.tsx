@@ -29,6 +29,8 @@ const fake = vi.hoisted(() => ({
   review: vi.fn(),
   curate: vi.fn(),
   limit: vi.fn(),
+  setHook: vi.fn(),
+  removeHook: vi.fn(),
   connect: vi.fn(),
   disconnect: vi.fn(),
   leave: vi.fn(),
@@ -268,5 +270,29 @@ describe("the MCP servers panel", () => {
     await userEvent.click(screen.getByRole("checkbox", { name: "I've read the findings for tracker__add" }));
     await userEvent.click(screen.getByRole("button", { name: "Pin 3 tools" }));
     await waitFor(() => expect(fake.review).toHaveBeenCalledWith("mcpu_tracker", { tools: { add: "h-add", search: "h-search", list: "h-list" }, prompts: {}, resources: {}, acknowledge: { add: "d-add" } }));
+  });
+
+  it("sets a server's hook and shows its secret once, and takes it off", async () => {
+    const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], unpinned: [], hook: null };
+    fake.upstream.mockResolvedValue(detail);
+    const hook = { origin: "https://hooks.example", set_at: Date.now(), set_by: "operator" };
+    fake.setHook.mockResolvedValue({ upstream: "mcpu_github", name: "github", hook, secret: "whsec_c2VjcmV0LXNpZ25pbmcta2V5LTAxMjM0NTY3" });
+    fake.removeHook.mockResolvedValue(null);
+    render(<UpstreamReview upstream={upstream("github", connected)} refresh={async () => {}} onGone={() => {}} />);
+    const panel = within(await screen.findByRole("region", { name: "github's hook" }));
+    expect(panel.getByText(/No hook/)).toBeInTheDocument();
+    // Anything but https isn't sent.
+    await userEvent.type(panel.getByLabelText("Hook URL for github"), "http://hooks.example/roll");
+    expect(panel.getByRole("button", { name: "Set hook" })).toBeDisabled();
+    await userEvent.clear(panel.getByLabelText("Hook URL for github"));
+    await userEvent.type(panel.getByLabelText("Hook URL for github"), "https://hooks.example/roll");
+    await userEvent.click(panel.getByRole("button", { name: "Set hook" }));
+    await waitFor(() => expect(fake.setHook).toHaveBeenCalledWith("mcpu_github", "https://hooks.example/roll"));
+    expect(await panel.findByRole("status")).toHaveTextContent("whsec_c2VjcmV0LXNpZ25pbmcta2V5LTAxMjM0NTY3");
+    expect(panel.getByText("https://hooks.example")).toBeInTheDocument();
+    await userEvent.click(panel.getByRole("button", { name: "Take it off" }));
+    await waitFor(() => expect(fake.removeHook).toHaveBeenCalledWith("mcpu_github"));
+    expect(await panel.findByText(/No hook/)).toBeInTheDocument();
+    expect(panel.queryByRole("status")).toBeNull();
   });
 });
