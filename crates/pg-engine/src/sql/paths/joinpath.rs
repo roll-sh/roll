@@ -541,31 +541,119 @@ fn add_jpath(list: &mut Vec<JP>, new: JP, startup: bool) {
     add_jpath_rows(list, new, startup, true)
 }
 
+/// compare_path_costs_fuzzily over (startup, total, disabled nodes).
+#[inline]
+fn fuzzy_costs(a: (f64, f64, u32), b: (f64, f64, u32), fuzz: f64, startup: bool) -> CostCmp {
+    if a.2 != b.2 {
+        return if a.2 < b.2 { CostCmp::Better1 } else { CostCmp::Better2 };
+    }
+    if a.1 > b.1 * fuzz {
+        if startup && b.0 > a.0 * fuzz {
+            return CostCmp::Different;
+        }
+        return CostCmp::Better2;
+    }
+    if b.1 > a.1 * fuzz {
+        if startup && a.0 > b.0 * fuzz {
+            return CostCmp::Different;
+        }
+        return CostCmp::Better1;
+    }
+    if a.0 > b.0 * fuzz {
+        return CostCmp::Better2;
+    }
+    if b.0 > a.0 * fuzz {
+        return CostCmp::Better1;
+    }
+    CostCmp::Equal
+}
+
+/// compare_pathkeys of two group paths' keys.
+#[inline]
+fn cmp_gkeys(a: &[GKey], b: &[GKey]) -> KeysCmp {
+    let n = a.len().min(b.len());
+    if a[..n] != b[..n] {
+        return KeysCmp::Different;
+    }
+    match a.len().cmp(&b.len()) {
+        Ordering::Equal => KeysCmp::Equal,
+        Ordering::Greater => KeysCmp::Better1,
+        Ordering::Less => KeysCmp::Better2,
+    }
+}
+
+/// What add_path makes of a new path against one in the list.
+#[derive(PartialEq, Clone, Copy)]
+enum Verdict {
+    Both,
+    RemoveOld,
+    Reject,
+}
+
+/// A path as add_path compares it: its costs, rows and keys.
+#[derive(Clone, Copy)]
+struct Cand<'k> {
+    startup: f64,
+    total: f64,
+    disabled: u32,
+    rows: f64,
+    keys: &'k [GKey],
+}
+
+/// add_path's comparison of a new path with an old one of its parameterization.
+#[inline]
+fn jpath_verdict(new: &Cand, old: &JP, startup: bool, by_rows: bool) -> Verdict {
+    let (nr, or) = if by_rows { (new.rows, old.rows) } else { (0.0, 0.0) };
+    let (nc, oc) = ((new.startup, new.total, new.disabled), (old.startup, old.total, old.disabled));
+    let cc = fuzzy_costs(nc, oc, FUZZ, startup);
+    if cc == CostCmp::Different {
+        return Verdict::Both;
+    }
+    let kc = cmp_gkeys(new.keys, &old.keys);
+    if kc == KeysCmp::Different {
+        return Verdict::Both;
+    }
+    match cc {
+        CostCmp::Equal => match kc {
+            KeysCmp::Better1 if nr <= or => Verdict::RemoveOld,
+            KeysCmp::Better1 => Verdict::Both,
+            KeysCmp::Better2 if nr < or => Verdict::Both,
+            KeysCmp::Better2 => Verdict::Reject,
+            _ => {
+                if nr < or {
+                    Verdict::RemoveOld
+                } else if nr > or {
+                    Verdict::Reject
+                } else if fuzzy_costs(nc, oc, 1.0000000001, startup) == CostCmp::Better1 {
+                    Verdict::RemoveOld
+                } else {
+                    Verdict::Reject
+                }
+            }
+        },
+        CostCmp::Better1 if kc != KeysCmp::Better2 && nr <= or => Verdict::RemoveOld,
+        CostCmp::Better2 if kc != KeysCmp::Better1 && nr >= or => Verdict::Reject,
+        _ => Verdict::Both,
+    }
+}
+
+/// Whether add_path of a path like `new`, parameterized by `req`, would change `list`: false
+/// only when a path in it rejects the new one before the new one has removed any (then
+/// add_path leaves the list as it is, and the path needn't be made).
+fn would_add(list: &[JP], new: &Cand, req: u32, startup: bool, by_rows: bool) -> bool {
+    for old in list.iter().filter(|o| o.req == req) {
+        match jpath_verdict(new, old, startup, by_rows) {
+            Verdict::Reject => return false,
+            Verdict::RemoveOld => return true,
+            Verdict::Both => {}
+        }
+    }
+    true
+}
+
 /// add_path, comparing the paths' rows or not (parameterized join paths: Postgres's of
 /// one parameterization have their ParamPathInfo's rows, all the same).
 fn add_jpath_rows(list: &mut Vec<JP>, new: JP, startup: bool, by_rows: bool) {
-    let rows_of = |p: &JP| if by_rows { p.rows } else { 0.0 };
-    let as_path = |p: &JP| Path {
-        kind: PathKind::Seq,
-        startup: p.startup,
-        total: p.total,
-        rows: p.rows,
-        keys: p
-            .keys
-            .iter()
-            .map(|k| PathKey {
-                expr: Expr::Col(k.ec, DataType::Int4),
-                desc: k.desc,
-                nulls_first: k.nulls_first,
-                cmp: 0,
-                coll: 0,
-                ident: None,
-            })
-            .collect(),
-        disabled: p.disabled,
-    };
-    let np = as_path(&new);
-    let mut accept = true;
     let mut insert_at = 0;
     let mut i = 0;
     while i < list.len() {
@@ -574,55 +662,26 @@ fn add_jpath_rows(list: &mut Vec<JP>, new: JP, startup: bool, by_rows: bool) {
             i += 1;
             continue;
         }
-        let op = as_path(old);
-        let mut remove_old = false;
-        let cc = fuzzy_cmp(&np, &op, FUZZ, startup);
-        if cc != CostCmp::Different {
-            let kc = cmp_keys(&np.keys, &op.keys);
-            if kc != KeysCmp::Different {
-                match cc {
-                    CostCmp::Equal => match kc {
-                        KeysCmp::Better1 => remove_old = rows_of(&new) <= rows_of(old),
-                        KeysCmp::Better2 => accept = rows_of(&new) < rows_of(old),
-                        _ => {
-                            if rows_of(&new) < rows_of(old) {
-                                remove_old = true
-                            } else if rows_of(&new) > rows_of(old) {
-                                accept = false
-                            } else if fuzzy_cmp(&np, &op, 1.0000000001, startup) == CostCmp::Better1
-                            {
-                                remove_old = true
-                            } else {
-                                accept = false
-                            }
-                        }
-                    },
-                    CostCmp::Better1 => {
-                        if kc != KeysCmp::Better2 && rows_of(&new) <= rows_of(old) {
-                            remove_old = true
-                        }
-                    }
-                    CostCmp::Better2 => {
-                        if kc != KeysCmp::Better1 && rows_of(&new) >= rows_of(old) {
-                            accept = false
-                        }
-                    }
-                    CostCmp::Different => {}
+        let cand = Cand {
+            startup: new.startup,
+            total: new.total,
+            disabled: new.disabled,
+            rows: new.rows,
+            keys: &new.keys,
+        };
+        match jpath_verdict(&cand, old, startup, by_rows) {
+            Verdict::RemoveOld => {
+                list.remove(i);
+            }
+            v => {
+                if new.disabled > old.disabled || (new.disabled == old.disabled && new.total >= old.total) {
+                    insert_at = i + 1;
+                }
+                i += 1;
+                if v == Verdict::Reject {
+                    return;
                 }
             }
-        }
-        if remove_old {
-            list.remove(i);
-        } else {
-            if new.disabled > old.disabled
-                || (new.disabled == old.disabled && new.total >= old.total)
-            {
-                insert_at = i + 1;
-            }
-            i += 1;
-        }
-        if !accept {
-            return;
         }
     }
     list.insert(insert_at.min(list.len()), new);
@@ -728,6 +787,12 @@ struct Search<'s, 'c, 'a> {
     /// table's size: a clause first costed hashing a big table keeps that table's
     /// answer for a small join hashed later).
     buckets: std::cell::RefCell<std::collections::HashMap<(usize, bool), (f64, f64)>>,
+    /// What the join search asks again and again of the group as it stands while `run`
+    /// searches (nothing it reads changes then): the classes' members in order
+    /// (`ec_members`), the clauses joining two relation sets (`crossing`), a clause's
+    /// selectivity as an inner join's (`clause_sel`; RestrictInfo's norm_selec). Empty
+    /// outside `run`.
+    memo: SearchMemo,
     /// The genetic optimizer is making the join relations (`geqo`): a class's clause is
     /// first made by whichever tour joins its relations first, either way round.
     in_geqo: bool,
@@ -762,6 +827,25 @@ struct Search<'s, 'c, 'a> {
     par: Option<partial::Par>,
     /// The join pairs whose partial paths `partial_pass` makes, in the order made.
     partial_jobs: Vec<partial::Job>,
+}
+
+/// `Search::memo`.
+#[derive(Default)]
+struct SearchMemo {
+    on: std::cell::Cell<bool>,
+    members: std::cell::RefCell<Option<Rc<Vec<usize>>>>,
+    crossing: std::cell::RefCell<hashbrown::HashMap<(u32, u32), Rc<Vec<usize>>>>,
+    /// Per clause (NaN: not asked yet).
+    sel: std::cell::RefCell<Vec<f64>>,
+}
+
+impl SearchMemo {
+    fn set(&self, on: bool) {
+        self.on.set(on);
+        *self.members.borrow_mut() = None;
+        self.crossing.borrow_mut().clear();
+        self.sel.borrow_mut().clear();
+    }
 }
 
 /// An equivalence class member that is an expression of one FROM item's columns, not a
@@ -1165,6 +1249,32 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
 
     /// clause_selectivity of a join clause (JOIN_INNER semantics, or the semi one).
     fn clause_sel(&self, c: &Clause, semi_inner: Option<(u32, f64)>) -> f64 {
+        // (While the search runs, a clause of the group's as an inner join's: asked once.)
+        let at = (semi_inner.is_none() && self.memo.on.get())
+            .then(|| {
+                let (base, p) = (self.clauses.as_ptr() as usize, c as *const Clause as usize);
+                let i = p.wrapping_sub(base) / std::mem::size_of::<Clause>();
+                (p >= base && i < self.clauses.len()).then_some(i)
+            })
+            .flatten();
+        if let Some(i) = at {
+            let mut sel = self.memo.sel.borrow_mut();
+            if sel.len() != self.clauses.len() {
+                sel.clear();
+                sel.resize(self.clauses.len(), f64::NAN);
+            }
+            if !sel[i].is_nan() {
+                return sel[i];
+            }
+        }
+        let s = self.clause_sel_now(c, semi_inner);
+        if let Some(i) = at {
+            self.memo.sel.borrow_mut()[i] = s;
+        }
+        s
+    }
+
+    fn clause_sel_now(&self, c: &Clause, semi_inner: Option<(u32, f64)>) -> f64 {
         // (clause_selectivity_ext: a pseudoconstant clause, an outer query's value
         // compared, gates the join and filters no rows.)
         if crate::sql::binder::optimize::pseudo_gate(&c.expr) {
@@ -1459,7 +1569,19 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         (pairs, exprs)
     }
 
-    fn ec_members(&self) -> Vec<usize> {
+    fn ec_members(&self) -> Rc<Vec<usize>> {
+        if !self.memo.on.get() {
+            return Rc::new(self.ec_members_now());
+        }
+        if let Some(m) = &*self.memo.members.borrow() {
+            return m.clone();
+        }
+        let m = Rc::new(self.ec_members_now());
+        *self.memo.members.borrow_mut() = Some(m.clone());
+        m
+    }
+
+    fn ec_members_now(&self) -> Vec<usize> {
         // process_equivalence over the equalities as written, in deconstruct_jointree's
         // order (`ec_written`), then the clauses the group has beyond them (a semi join's,
         // made after the FROM list's): a clause's left member first; two classes merged
@@ -1678,7 +1800,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 continue;
             }
             let mut ecs: Vec<usize> = Vec::new();
-            for &g in &members {
+            for &g in members.iter() {
                 if self.m_leaf(g) == l && !ecs.contains(&self.m_ec(g)) {
                     ecs.push(self.m_ec(g));
                 }
@@ -1720,7 +1842,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 }
             }
             for g in keyed {
-                for &h in &members {
+                for &h in members.iter() {
                     if self.m_ec(h) == self.m_ec(g) && self.m_leaf(h) != l && !known(&oriented, g, h) {
                         oriented.push((g, h));
                     }
@@ -1784,8 +1906,26 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// one) belong to the last join. Of an equivalence class's equalities just one joins
     /// them: its first member of `a` with its first of `b`.
     fn crossing(&self, a: u32, b: u32) -> Vec<usize> {
+        (*self.crossing_rc(a, b)).clone()
+    }
+
+    /// Whether any clause joins `a` and `b` (`crossing` not empty).
+    fn crosses(&self, a: u32, b: u32) -> bool {
+        !self.crossing_rc(a, b).is_empty()
+    }
+
+    fn crossing_rc(&self, a: u32, b: u32) -> Rc<Vec<usize>> {
+        if self.memo.on.get()
+            && let Some(v) = self.memo.crossing.borrow().get(&(a, b))
+        {
+            return v.clone();
+        }
         let mut out = self.crossing_all(a, b);
         out.retain(|&ci| !self.oj_const_redundant(ci, a, b));
+        let out = Rc::new(out);
+        if self.memo.on.get() {
+            self.memo.crossing.borrow_mut().insert((a, b), out.clone());
+        }
         out
     }
 
@@ -5681,7 +5821,7 @@ impl Search<'_, '_, '_> {
             let members = self.ec_members();
             let in_set = |g: usize, s: u32| (1u32 << self.m_leaf(g)) & s != 0;
             let mut ecs: Vec<usize> = Vec::new();
-            for &g in &members {
+            for &g in members.iter() {
                 if !ecs.contains(&self.m_ec(g)) {
                     ecs.push(self.m_ec(g));
                 }
@@ -5891,6 +6031,12 @@ impl Search<'_, '_, '_> {
             },
             &self.g,
         );
+        // (add_path would turn it away: not made.)
+        let nkeys: &[GKey] = if param_join { &[] } else { &keys };
+        let nrows = if param_join { rows } else { ex.rows };
+        if part.is_none() && !self.would_add_join(ri, if param_join { req_all } else { 0 }, &c, nrows, nkeys) {
+            return;
+        }
         if param_join {
             let req = req_all;
             let jp = JP {
@@ -6106,6 +6252,9 @@ impl Search<'_, '_, '_> {
             &info,
             &self.g,
         );
+        if part.is_none() && !self.would_add_join(ri, req, &c, prows, &[]) {
+            return;
+        }
         let jp = JP {
             node: JNode::Join {
                 method: JoinMethod::Hash,
@@ -6218,6 +6367,23 @@ impl Search<'_, '_, '_> {
             }
         }
         self.precheck(ri, &joins::Cost { startup: c.total, ..*c }, 0)
+    }
+
+    /// Whether `add_join_path` of a join path with these costs, rows and keys would change
+    /// the relation's paths (`would_add`): else the path isn't made at all.
+    fn would_add_join(&self, ri: usize, req: u32, c: &joins::Cost, rows: f64, keys: &[GKey]) -> bool {
+        let cand = Cand {
+            startup: c.startup,
+            total: c.total,
+            disabled: c.disabled,
+            rows,
+            keys,
+        };
+        if req != 0 {
+            would_add(&self.rels[ri].param, &cand, req, self.startup, false)
+        } else {
+            would_add(&self.rels[ri].paths, &cand, 0, self.startup, true)
+        }
     }
 
     fn add_join_path(&mut self, ri: usize, jp: JP) {
@@ -6384,6 +6550,9 @@ impl Search<'_, '_, '_> {
         };
         let (c, material, _, _) =
             joins::mergejoin(ex.jt, &op.input(), &ip.input(), ex.inner_unique, &info, &self.g);
+        if !self.would_add_join(ri, req, &c, prows, &keys) {
+            return;
+        }
         let jp = JP {
             node: JNode::Join {
                 method: JoinMethod::Merge,
@@ -6428,6 +6597,13 @@ impl Search<'_, '_, '_> {
 
     /// standard_join_search's levels (join_search_one_level).
     fn run(&mut self) -> Option<(JP, bool)> {
+        self.memo.set(true);
+        let r = self.search();
+        self.memo.set(false);
+        r
+    }
+
+    fn search(&mut self) -> Option<(JP, bool)> {
         let n = self.leaves.len();
         for l in 0..n {
             self.base_rel(l);
@@ -6474,7 +6650,7 @@ impl Search<'_, '_, '_> {
         } else {
             // have_relevant_joinclause: a clause over both, even one that needs more
             // items before it can be checked (a parameterized path's).
-            !self.crossing(a, b).is_empty()
+            self.crosses(a, b)
                 || self.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
                 || self.const_ec_relevant(a, b)
         }
@@ -7630,7 +7806,7 @@ impl Search<'_, '_, '_> {
                             .fold(0u32, |m, &g| m | (1u32 << self.m_leaf(g)))
                             | phv_eqs.iter().filter(|(c, _)| *c == e).fold(0u32, |m, (_, at)| m | at)
                     };
-                    for &g in &members {
+                    for &g in members.iter() {
                         for side in [outer.set, inner.set] {
                             let lg = 1u32 << self.m_leaf(g);
                             if lg & side != 0 && ec_leaves(self.m_ec(g)) & !side != 0 {
@@ -9445,6 +9621,7 @@ impl Planner<'_, '_> {
             post: self.post_cost.take(),
             cur_sj: None,
             reduced_semi_classes: false,
+            memo: SearchMemo::default(),
             in_geqo: false,
             param_stack: Default::default(),
             lateral_supplied: Default::default(),
@@ -9825,7 +10002,7 @@ impl Planner<'_, '_> {
             let saved = std::mem::replace(&mut s.ec_written, pairs);
             let members = s.ec_members();
             s.ec_written = saved;
-            for g in members {
+            for &g in members.iter() {
                 let (l, e) = (s.m_leaf(g), s.m_ec(g));
                 let Some(slot) = prev.iter().position(|(pe, pl, _)| *pe == e && *pl == l) else {
                     prev.push((e, l, g));
