@@ -849,6 +849,24 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, every route
   answers 503 with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material), and
   health reports `"key": "azure-kv"`.
+- **The deployment key from Vault Transit.** The same with a Transit key in HashiCorp Vault or
+  OpenBao: `ROLL_SECRET_KEY_VAULT_TRANSIT` holds the key's API URL and Transit's ciphertext,
+  `https://vault.internal:8200/v1/transit/keys/roll-deployment#vault:v1:…`, as
+  `roll secrets key wrap --vault https://vault.internal:8200/v1/transit/keys/roll-deployment --file
+  key` prints it (no vault CLI needed; any mount, nested too). rolld calls `<mount>/decrypt/<name>`
+  once at startup. `roll=secrets` goes as `associated_data` (AEAD keys, Vault 1.15 on) and
+  `context` (derived keys), and it's also sealed in front of the key and checked on decrypt, so
+  it binds on a server that ignores `associated_data` too. The address is the operator's, and
+  Vault usually runs on a private network, so private addresses are fine; plain http only to a
+  loopback address. `VAULT_CACERT` adds a private CA and `VAULT_NAMESPACE` sets the namespace.
+  Credentials: `VAULT_TOKEN`; else AppRole (`VAULT_ROLE_ID` and `VAULT_SECRET_ID`, the mount
+  `VAULT_APPROLE_PATH`, default `approle`); else Kubernetes auth with the pod's service account
+  token (`VAULT_KUBERNETES_ROLE`, the mount `VAULT_KUBERNETES_PATH`, default `kubernetes`). rolld's
+  policy needs `update` on `<mount>/decrypt/<name>`, and whoever wraps it on `<mount>/encrypt/<name>`.
+  Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
+  itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
+  route answers 503 with Vault's status and error (`403 permission denied`, never key material),
+  and health reports `"key": "vault-transit"`.
 - **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
   and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
   new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
@@ -902,7 +920,8 @@ roll secrets key combine --out key                                 # shares on s
 - **Recovering.** Any threshold of the holders run `combine` on one machine, each typing or pasting
   their share when asked (nothing echoes; a bad share is refused and asked for again). The key goes
   to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or wrapped for
-  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS` or `ROLL_SECRET_KEY_AZURE_KV`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV` or
+  `ROLL_SECRET_KEY_VAULT_TRANSIT`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
   rolld starts sealed and holders give it their shares themselves (next section).
 - **Rotating.** Shares follow the key: after a rotation (see "Encryption"), split the new key and
   have holders destroy the old shares once health reports `"resealed": all` and the previous key is
@@ -930,7 +949,8 @@ roll secrets unseal                                   # each holder: their share
   `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
   split means only its shares count, and naming the key means only its shares unseal, whoever
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
-  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV` or their
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
+  `ROLL_SECRET_KEY_VAULT_TRANSIT` or their
   `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
@@ -986,17 +1006,17 @@ roll secrets unseal                                   # each holder: their share
 - **A restart starts sealed again.** Nothing of the key or the shares outlives the process, so
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, a KMS (`ROLL_SECRET_KEY_KMS`,
-  `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`) is the unattended choice, with the shares
+  `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`, `ROLL_SECRET_KEY_VAULT_TRANSIT`) is the unattended choice, with the shares
   kept for recovery.
-- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the first two steps built).** AWS KMS, Google
-  Cloud KMS and Azure Key Vault are the outside roots of trust today. These come next, in this
-  order:
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the clouds and Vault Transit built).** AWS KMS,
+  Google Cloud KMS, Azure Key Vault and Vault Transit are the outside roots of trust today. These
+  come next, in this order:
   - **One wrapper interface for the deployment key** (built: `crates/roll-secrets-wrap`). AWS KMS
     is one implementation of it, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`, built) another.
     Then Azure Key Vault (built: `ROLL_SECRET_KEY_AZURE_KV`, Managed HSM where the customer has
     it), so a deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
     YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware. Then Vault/OpenBao
-    Transit, for teams moving from Vault.
+    Transit, for teams moving from Vault (built ahead of PKCS#11: `ROLL_SECRET_KEY_VAULT_TRANSIT`).
   - **One wrapper at a time,** with `_PREVIOUS` for rotation (built: rolld refuses to start with
     two). The key shares stay the recovery path whatever wraps the key.
   - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
@@ -7981,7 +8001,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |

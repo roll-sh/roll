@@ -1,6 +1,6 @@
 [package]
 name = "roll-secrets-wrap"
-description = "roll secrets' deployment key wrapped by an outside key service: one interface (unwrap, and wrap for `roll secrets key wrap`, with a context), the settings that choose one, and Google Cloud KMS and Azure Key Vault over raw HTTPS. AWS KMS's implementation is rolld's, which holds the AWS SDK"
+description = "roll secrets' deployment key wrapped by an outside key service: one interface (unwrap, and wrap for `roll secrets key wrap`, with a context), the settings that choose one, and Google Cloud KMS, Azure Key Vault and Vault Transit over raw HTTPS. AWS KMS's implementation is rolld's, which holds the AWS SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
