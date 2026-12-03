@@ -1969,6 +1969,12 @@ export function refused(e: unknown, code: AppsErrorCode): boolean {
   return e instanceof ApiError && e.code === code;
 }
 
+/** Whether rolld's gate refused `e` because roll apps is for roll's admins for now (a signed-in
+ *  person who isn't one): its `code`, never its words. */
+export function isOperatorOnly(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 403 && e.code === "operator_only";
+}
+
 /** A call made with `fetch` here (a body that isn't JSON) refuses as `call` does. */
 function refusal(res: Response, data: { error?: string; code?: unknown } | null): ApiError {
   return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
