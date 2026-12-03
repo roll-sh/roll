@@ -488,6 +488,15 @@ pub struct StoreMem {
     used_disk: bool,
     /// A trailing length word per tuple (EXEC_FLAG_BACKWARD).
     backward: bool,
+    /// The file as it is on disk (BufFileSize, what tuplestore_updatemax reads): the bytes
+    /// written out, and where the BufFile's buffer of bytes not yet written out starts. A
+    /// buffer goes out when it is full (a block), or when the store is read at a place
+    /// before it (`read_back`).
+    phys: i64,
+    buf_start: i64,
+    /// Its reads are told (`read_back`: a `Tuplestore`'s); else the file's size is every
+    /// byte put (a store whose user reads it back whole).
+    reads_told: bool,
 }
 
 impl StoreMem {
@@ -504,6 +513,37 @@ impl StoreMem {
             max_space: 0,
             used_disk: false,
             backward,
+            phys: 0,
+            buf_start: 0,
+            reads_told: false,
+        }
+    }
+
+    /// A store whose reads `read_back` is told of.
+    pub fn reads_told(mut self) -> StoreMem {
+        self.reads_told = true;
+        self
+    }
+
+    /// The file grew to `d` bytes: full buffers written out.
+    fn written(&mut self, d: i64) {
+        if d - self.buf_start >= BLCKSZ {
+            self.buf_start += (d - self.buf_start) / BLCKSZ * BLCKSZ;
+            self.phys = self.buf_start;
+        }
+    }
+
+    /// The store is read at byte `off` of its file (tuplestore_gettuple's BufFileSeek): a
+    /// place before the buffer being written flushes it, the writes after it start a new one.
+    /// (A place inside the buffer is read from it, nothing written out.)
+    #[inline]
+    pub fn read_back(&mut self, off: i64) {
+        if let Some(d) = self.disk
+            && d > self.phys
+            && off < self.buf_start
+        {
+            self.phys = d;
+            self.buf_start = d;
         }
     }
 
@@ -512,6 +552,8 @@ impl StoreMem {
     pub fn put(&mut self, tlen: i64) -> bool {
         if let Some(d) = &mut self.disk {
             *d += tlen - MINIMAL_TUPLE_DATA_OFFSET + 4 + if self.backward { 4 } else { 0 };
+            let d = *d;
+            self.written(d);
             return false;
         }
         // (A generation context's chunk: MAXALIGNed with its header.)
@@ -532,6 +574,8 @@ impl StoreMem {
     pub fn dumped(&mut self, tlen: i64) {
         if let Some(d) = &mut self.disk {
             *d += tlen - MINIMAL_TUPLE_DATA_OFFSET + 4 + if self.backward { 4 } else { 0 };
+            let d = *d;
+            self.written(d);
         }
     }
 
@@ -565,7 +609,7 @@ impl StoreMem {
     fn update_max(&mut self) {
         match self.disk {
             Some(d) => {
-                self.max_space = self.max_space.max(d);
+                self.max_space = self.max_space.max(if self.reads_told { self.phys } else { d });
                 self.used_disk = true;
             }
             None => self.max_space = self.max_space.max(self.allowed - self.avail),
@@ -593,6 +637,7 @@ impl StoreMem {
     pub fn clear(&mut self) {
         self.update_max();
         self.disk = None;
+        (self.phys, self.buf_start) = (0, 0);
         self.count = 0;
         self.avail = self.allowed - aset_chunk(self.memtupsize as i64 * 8);
     }

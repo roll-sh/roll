@@ -19431,9 +19431,12 @@ impl Render<'_> {
         saved
     }
 
-    fn removed(&self, n: &ExNode, list: &[Removed]) -> f64 {
+    /// A node's rows removed by a qual, per loop (rounded), and whether any were at all:
+    /// show_instrumentation_count prints the line for a count above zero, though it rounds
+    /// to 0 a loop.
+    fn removed(&self, n: &ExNode, list: &[Removed]) -> (f64, bool) {
         let Some(st) = self.stats(n.key) else {
-            return 0.0;
+            return (0.0, false);
         };
         let total: u64 = list
             .iter()
@@ -19448,7 +19451,7 @@ impl Render<'_> {
                     .map_or(0, |s| s.rows.saturating_sub(st.rows)),
             })
             .sum();
-        (total as f64 / st.loops as f64).round()
+        ((total as f64 / st.loops as f64).round(), total > 0)
     }
 
     /// Memory a node's rows take, in kB, with Postgres's small-set minimums.
@@ -19648,8 +19651,8 @@ impl Render<'_> {
                 Detail::List(k, v) => self.w.list(k, v),
                 Detail::Removed(k, list) => {
                     if executed {
-                        let r = self.removed(n, list);
-                        if r > 0.0 || !text {
+                        let (r, any) = self.removed(n, list);
+                        if any || !text {
                             self.w.prop(k, &format!("{r:.0}"), true);
                         }
                     }
