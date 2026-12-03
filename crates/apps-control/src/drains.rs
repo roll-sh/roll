@@ -631,6 +631,17 @@ impl Apps {
                 }
                 got = tap.recv() => {
                     let Some((key, line)) = got else { return };
+                    // A project's own change (a drain, a limit, a target): to its drains that take
+                    // `audit` and aren't narrowed to services or environments (it's none's).
+                    if let Some(project) = key.strip_prefix("audit-project:") {
+                        if self.drains_fresh(&mut drains, project).await {
+                            wanted_at = Instant::now() - REFRESH;
+                        }
+                        for o in drains[project].1.iter().filter(|o| o.drain.sources.iter().any(|s| s == "audit") && o.drain.services.is_empty() && o.drain.environments.is_empty()) {
+                            enqueue(&mut queues, &o.drain.id, project, json!({ "t": line.t, "source": "audit", "service": "", "service_name": null, "environment": "", "instance": null, "deployment": null, "stream": line.stream, "text": line.text }));
+                        }
+                        continue;
+                    }
                     // Which of a drain's sources the line is, and whose.
                     let (source, service, env) = if let Some((s, e)) = key.strip_prefix("env:").and_then(|k| k.split_once('/')) {
                         ("runtime", s.to_string(), e.to_string())

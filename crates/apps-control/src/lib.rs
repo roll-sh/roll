@@ -13,6 +13,7 @@
 //! runs its deploys, instances, cron and meter; other nodes forward to it.
 
 pub mod api;
+mod audit;
 pub mod challenge;
 pub mod chat;
 pub mod bots;
@@ -356,6 +357,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -414,6 +418,7 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
@@ -1248,7 +1253,9 @@ impl Apps {
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
         if !matches!(source, Source::Upload) && !await_connection {
-            self.deploy(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None).await?;
+            // Its branch's head, as a landing's deploy is: whichever of the two comes second
+            // answers the first's deployment.
+            self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
     }
@@ -5049,6 +5056,27 @@ impl Apps {
             self.logs.to_drains(&format!("audit:{service}/{env}"), line);
         }
         self.changed(service);
+    }
+
+    /// The audit entry for a project's own change (`audit.<what>`, no service): signing, drains,
+    /// limits, notification targets. Never a value.
+    pub async fn audit_project(self: &Arc<Self>, what: &str, project: &str, actor: Option<String>, mut data: Value) {
+        data["actor"] = json!(actor);
+        data["project"] = json!(project);
+        let (kind, p) = (format!("audit.{what}"), project.to_string());
+        let text = json!({ "event": kind, "data": data }).to_string();
+        if let Err(err) = self.db(move |s| s.add_project_event(&kind, &p, &data)).await {
+            tracing::warn!(project, error = %err, "apps: an audit entry wasn't written");
+        } else {
+            let line = crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
+            self.logs.to_drains(&format!("audit-project:{project}"), line);
+        }
+    }
+
+    /// `GET /v1/apps/projects/{project}/activity`: its own changes and every service's, newest first.
+    pub async fn project_activity(self: &Arc<Self>, project: &str, q: crate::store::ActivityFilter, limit: usize) -> Result<Vec<Event>> {
+        let p = project.to_string();
+        self.db(move |s| s.project_activity(&p, &q, limit)).await
     }
 
     /// `GET /v1/apps/services/{id}/activity`: its audit trail, newest first.

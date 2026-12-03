@@ -417,6 +417,8 @@ export interface PreviewEnvironment {
   schema_overlaps?: [string, string[]][];
   /** The project's rule for its release at each head, when it has one. */
   release_checks?: "check" | "required";
+  /** The project's `notes` rule (`roll/notes`; required: also a blocker) and the preview's open notes, `outside` of them from outside the team. */
+  open_notes?: { required: boolean; open: number; outside: number };
   /** Its release rehearsed on today's data at its head (`ok` null while it waits). */
   rehearsal?: { ok: boolean | null; error?: string };
   /** How long the release (migrations) took on the preview's data, and at the run before. */

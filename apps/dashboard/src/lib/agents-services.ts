@@ -28,7 +28,7 @@ import {
 import { ApiError, codeApi, type GithubMe, type GithubRepoChoice, type GithubRepoList, type Repo, type RepoImport } from "./code-api";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
-import type { GatewayApi } from "./agents-gateway";
+import type { GatewayApi } from "./agents-gateway-api";
 import type { IntegrationsApi } from "./integrations-api";
 import type { LinearApi } from "./linear-api";
 import type { LookupApi } from "./lookup-api";

@@ -303,6 +303,37 @@ impl EmailTo {
     }
 }
 
+/// A person's own email from a project (Vercel's, Netlify's, Render's and Railway's per-person
+/// notification settings): it only ever narrows what the project's email targets send them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyNotifications {
+    /// None of the project's email.
+    #[serde(default)]
+    pub none: bool,
+    /// Only these of what its targets send (empty: all of it). A resolved alert goes as its alert.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Only these environments' (empty: every one's). A project's own events (spend) come anyway.
+    #[serde(default)]
+    pub environments: Vec<String>,
+    /// When it was last set (absent: never; everything the targets send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+impl MyNotifications {
+    /// Whether it asks for less than everything.
+    pub fn narrows(&self) -> bool {
+        self.none || !self.events.is_empty() || !self.environments.is_empty()
+    }
+
+    /// Whether an event of `kind` (a resolution's: its alert's) in environment `env` (empty: the
+    /// project's own) still reaches them.
+    pub fn wants(&self, kind: &str, env: &str) -> bool {
+        !self.none && (self.events.is_empty() || self.events.iter().any(|e| e == kind)) && (env.is_empty() || self.environments.is_empty() || self.environments.iter().any(|e| e == env))
+    }
+}
+
 /// A target's escalation (Better Stack's escalation policies): an alert it was sent that's still
 /// open and unacknowledged `after_min` minutes on goes to the project's target `to`, once.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

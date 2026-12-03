@@ -68,3 +68,59 @@ impl Accounts {
         Ok(m)
     }
 }
+
+// ── a fresh second factor for one approval (docs/permissions.md, "A fresh second factor") ──
+
+impl Accounts {
+    /// Whether `user` has a passkey roll can check.
+    fn has_passkey(&self, user: &str) -> Result<bool> {
+        Ok(self.webauthn_site().is_ok() && !self.passkeys(user)?.is_empty())
+    }
+
+    /// How `user` proves a fresh factor bound to `binding`: their passkey when they have one (it
+    /// can't be phished), a challenge derived from the binding; else their authenticator app;
+    /// else nothing, and they add one first.
+    pub fn fresh_factor(&self, user: &str, binding: &str) -> Result<roll_auth::FreshFactor> {
+        if self.has_passkey(user)? {
+            return Ok(roll_auth::FreshFactor::Passkey(self.passkey_bound_options(user, binding)?));
+        }
+        let totp = self.db.read(|c| c.query_row("SELECT 1 FROM totp WHERE user_id = ? AND enabled = 1", [user], |_| Ok(())).optional())?.is_some();
+        Ok(if totp { roll_auth::FreshFactor::Totp } else { roll_auth::FreshFactor::None })
+    }
+
+    /// Check `user`'s fresh proof for `binding`: the factor, or why not (said to them). A passkey's
+    /// challenge must be one made for this same binding (used once, within its minutes); a TOTP
+    /// code counts only for someone without a passkey, once (its step is used up), with the
+    /// usual count of wrong codes. A recovery code never counts: it's for getting back in.
+    pub fn check_fresh_factor(&self, user: &str, binding: &str, proof: &roll_auth::FactorProof) -> Result<std::result::Result<roll_auth::Factor, String>> {
+        let passkey = self.has_passkey(user)?;
+        let said = |e: Error| match e {
+            Error::BadRequest(m, _) | Error::Forbidden(m, _) | Error::NotFound(m) | Error::Conflict(m) | Error::Unavailable(m, _) => Ok(Err(m)),
+            other => Err(other),
+        };
+        match proof {
+            roll_auth::FactorProof::Passkey { id, credential } => {
+                if !passkey {
+                    return Ok(Err("you have no passkey on roll: use your authenticator app".into()));
+                }
+                match self.passkey_check_for(&crate::passkeys::bound_purpose(binding), id, credential, Some(user)) {
+                    Ok(_) => Ok(Ok(roll_auth::Factor::Passkey)),
+                    Err(e) => said(e),
+                }
+            }
+            roll_auth::FactorProof::Totp(code) => {
+                if passkey {
+                    return Ok(Err("you have a passkey: approve with it (a code can be phished, a passkey can't)".into()));
+                }
+                if roll_auth::totp::parse_code(code).is_none() {
+                    return Ok(Err("a 6-digit code from your authenticator app (a recovery code doesn't approve)".into()));
+                }
+                match self.check_totp(user, code, true) {
+                    Ok(true) => Ok(Ok(roll_auth::Factor::Totp)),
+                    Ok(false) => Ok(Err("that code is wrong or was used already (or too many were tried): wait for the next one".into())),
+                    Err(e) => said(e),
+                }
+            }
+        }
+    }
+}

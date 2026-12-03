@@ -200,7 +200,8 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     let session = match (&m.config.access, grant.user.clone()) {
         (Some(a), Some(u)) if as_user => {
             let a = a.clone();
-            match tokio::task::spawn_blocking(move || a.session_grant(&u, None).ok()).await.ok().flatten() {
+            let id = grant.id.to_string();
+            match tokio::task::spawn_blocking(move || a.within_grant(&id, &u).ok()).await.ok().flatten() {
                 Some(s) => Some(s),
                 None => return Json(json!({ "tools": [], "prompts": [], "live": false })).into_response(),
             }
@@ -1416,7 +1417,10 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         let g = tokio::task::spawn_blocking(move || roll_auth::Grants::grant(&*a, &grant)).await.ok()??;
         // A person's roles as they are now too: a role changed while it listens changes its tools.
         let session = match (&ctx.session, g.user.clone()) {
-            (Some(_), Some(u)) => Some(tokio::task::spawn_blocking(move || a2.session_grant(&u, None).ok()).await.ok()??),
+            (Some(_), Some(u)) => {
+                let id = g.id.to_string();
+                Some(tokio::task::spawn_blocking(move || a2.within_grant(&id, &u).ok()).await.ok()??)
+            }
             _ => None,
         };
         let now = ctx.as_now(g, session);

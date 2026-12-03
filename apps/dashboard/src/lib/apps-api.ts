@@ -1646,6 +1646,24 @@ export interface NotifyTarget {
   secret?: string;
 }
 
+/** A person's own email from a project (`…/notifications/me`): it only narrows what the project's
+ *  email targets send them, never widens it. Nothing set: everything (`updated_at` absent). */
+export interface MyNotifications {
+  /** None of the project's email. */
+  none: boolean;
+  /** Only these of what its targets send; empty: all of it. */
+  events: NotifyEvent[];
+  /** Only these environments' events; empty: every one's (a project's own, spend, come anyway). */
+  environments: string[];
+  updated_at?: number;
+  /** Whether they have a role on the project (only then does its email reach them). */
+  member: boolean;
+  /** Its email targets that reach them now. */
+  targets: NotifyTarget[];
+  /** The names of its services' environments, previews left out: what there is to pick from. */
+  project_environments: string[];
+}
+
 /** Who an email target mails: the project's owners, its admins (and owners), everyone with a
  *  role on it, or who started the deploy (when roll knows their account and they're a member). */
 export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
@@ -1740,6 +1758,26 @@ export interface AppEvent {
   deployment: string | null;
   data: Record<string, unknown>;
 }
+
+/** One setting an audit entry says changed (`data.changes`): its value before and after when
+ *  it's plain, only its key when it can hold a secret or is long. */
+export interface AuditChange {
+  key: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+/** What a project's audit log is narrowed to (`GET …/projects/{project}/activity`). */
+export type ProjectActivityQuery = {
+  service?: string;
+  actor?: string;
+  /** A kind without `audit.`; `drain` takes `drain.added` too. */
+  action?: string;
+  /** Older than this entry's `seq`: the next page back. */
+  before?: number;
+  /** 1–200, default 50. */
+  limit?: number;
+};
 
 /** A project's log drain: where its services' runtime output is POSTed (NDJSON). */
 export type DrainSource = "runtime" | "http" | "build" | "audit" | "traces" | "metrics";
@@ -2014,6 +2052,8 @@ export const appsApi = {
   links: (id: string) => call<Link[]>("GET", `${svc(id)}/links`),
   /** `all`: every kind of event (its timeline), not only what people changed. */
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
+  /** A project's audit log: its own changes and every service's, newest first. */
+  projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
@@ -2061,6 +2101,11 @@ export const appsApi = {
   alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
+  /** The signed-in person's own email from the project (400 for the operator: no person). */
+  myNotifications: (project: string) => call<MyNotifications>("GET", `/v1/apps/projects/${enc(project)}/notifications/me`),
+  /** Replaces it: `{}` is everything again. */
+  setMyNotifications: (project: string, body: { none?: boolean; events?: NotifyEvent[]; environments?: string[] }) =>
+    call<MyNotifications>("PUT", `/v1/apps/projects/${enc(project)}/notifications/me`, body),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),

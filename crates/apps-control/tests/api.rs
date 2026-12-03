@@ -1577,6 +1577,40 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
+/// A landing read only after a service was connected to its repo (it landed just before): the
+/// service's own first deploy is of that revision, so the landing deploys nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_just_before_a_service_is_made_deploys_it_once() {
+    let w = world().await;
+    let deploys = |id: &str| format!("/v1/apps/services/{id}/environments/production/deploys");
+    let made = |name: &'static str| {
+        let w = &w;
+        async move {
+            let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            svc
+        }
+    };
+    // The landing follower is past its first look (it starts from the head then).
+    let a = made("a").await;
+    let a = a["id"].as_str().unwrap().to_string();
+    w.code.push("f0f0f0f0f0f0", "warm", &[]);
+    get_until(&w.api, &deploys(&a), |d| d.as_array().is_some_and(|d| d.iter().any(|x| x["revision"] == "f0f0f0f0f0f0"))).await;
+    // Landed, the service made, and only then the landing read.
+    let landing = w.code.landings.lock().len() as i64 + 1;
+    *w.code.head.lock() = ("e5e5e5e5e5e5".into(), "just landed".into());
+    let svc = made("b").await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let rev = |sha: &str| Revision { sha: sha.into(), message: "just landed".into() };
+    w.code.landings.lock().push(Landing { seq: landing, repo: "acme/site".into(), branch: "main".into(), revision: rev("e5e5e5e5e5e5"), author: None });
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    get_until(&w.api, &format!("{base}/logs?q=e5e5e5e5e5e5%20not%20deployed%20again"), |l| l.as_array().is_some_and(|a| !a.is_empty())).await;
+    let first = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((first["status"].as_str(), first["revision"].as_str()), (Some("active"), Some("e5e5e5e5e5e5")), "{first}");
+    let (_, all) = call(&w.api, "GET", &deploys(&id), None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1, "one deployment: {all}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -8862,12 +8896,18 @@ async fn a_tcp_service_answers_on_its_own_port() {
     client.connect(("127.0.0.1", ufree)).await.unwrap();
     let mut buf = [0u8; 512];
     let mut got = None;
-    // Sent until it's answered: the port is bound a moment after its address shows.
-    for _ in 0..200 {
+    // Sent until it's answered: the port is bound a moment after its address shows (until then
+    // a send is refused at once, so the wait is by the clock, not by tries).
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
         let _ = client.send(b"ping").await;
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
-            got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
-            break;
+        match tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
+                break;
+            }
+            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => {}
         }
     }
     let got = got.expect("an answer");
@@ -9518,17 +9558,19 @@ async fn a_deleted_service_is_restored_or_goes_for_good() {
     assert!(!w.fake.networks().contains(&net) && w.fake.instances(&web).is_empty(), "{:?}", w.fake.networks());
 }
 
-/// Mail a fake mailbox took: (user, subject, text).
+/// A mail a fake mailbox took: (user, subject, text, its one-click unsubscribe link).
+type Sent = (String, String, String, Option<String>);
+
 #[derive(Default)]
-struct FakeMail(parking_lot::Mutex<Vec<(String, String, String)>>);
+struct FakeMail(parking_lot::Mutex<Vec<Sent>>);
 
 #[async_trait::async_trait]
 impl apps_control::integrations::Mailbox for FakeMail {
     fn on(&self) -> bool {
         true
     }
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
-        self.0.lock().push((user.into(), subject.into(), text.into()));
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()> {
+        self.0.lock().push((user.into(), subject.into(), text.into(), unsubscribe.map(str::to_string)));
         Ok(())
     }
 }
@@ -9620,7 +9662,7 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(settled(&w, id, "production", d["id"].as_str().unwrap()).await["status"], "failed");
     let to = |why: &str| -> Vec<String> {
-        let mut v: Vec<String> = mail.0.lock().iter().filter(|(_, subject, text)| subject.contains("deploy failed") && text.contains(why)).map(|(u, ..)| u.clone()).collect();
+        let mut v: Vec<String> = mail.0.lock().iter().filter(|(_, subject, text, _)| subject.contains("deploy failed") && text.contains(why)).map(|(u, ..)| u.clone()).collect();
         v.sort();
         v.dedup();
         v
@@ -9635,6 +9677,86 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     assert_eq!(to("admins and owners"), ["usr_ada", "usr_bob"]);
     assert_eq!(to("you started this deploy"), ["usr_bob"]);
     assert!(!mail.0.lock().iter().any(|(u, ..)| u == "usr_dee"), "a member removed since gets nothing");
+}
+
+/// Each person's own email (Vercel's, Netlify's, Render's and Railway's per-person settings): what
+/// a member asks for only narrows what a `members` target sends them, and every mail carries a
+/// signed one-click unsubscribe (RFC 8058) that works without a session and never acts on a GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_person_narrows_their_own_email_and_unsubscribes_in_one_click() {
+    let w = world_with(|c| c.api_url = Some("https://api.roll.test".into())).await;
+    let mail = Arc::new(FakeMail::default());
+    w.apps.set_mailbox(mail.clone());
+    w.ws.set_people(Arc::new(Accounts));
+    let project = w.ws.create("usr_ada", "crew", "", None).unwrap().id;
+    for (user, role) in [("usr_bob", "developer"), ("usr_cy", "viewer")] {
+        let (_, link) = w.ws.invite(&roll_workspace::Actor::operator(), &project, &format!("{user}@example.com"), role, None).unwrap();
+        w.ws.accept(user, link.split("token=").nth(1).unwrap(), None).unwrap();
+    }
+    let base = format!("/v1/apps/projects/{project}/notifications");
+    let (st, t) = call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "members", "events": ["deploy.failed", "deploy.active"]}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    let me = format!("{base}/me");
+    let as_person = |user: &str, method: &str, body: Option<Value>| {
+        let mut req = Request::builder().method(method).uri(&me).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, session: format!("ses_{user}") });
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    // The operator is no one: it gets no project email of its own.
+    assert_eq!(call(&w.api, "GET", &me, None).await.0, StatusCode::BAD_REQUEST);
+    let (st, bob) = as_person("usr_bob", "PUT", Some(json!({"events": ["deploy.failed"]}))).await;
+    assert_eq!((st, &bob["events"], &bob["member"]), (StatusCode::OK, &json!(["deploy.failed"]), &json!(true)), "{bob}");
+    assert_eq!(bob["targets"][0]["id"], t["id"], "the targets that reach bob: {bob}");
+    assert_eq!(as_person("usr_cy", "PUT", Some(json!({"none": true}))).await.1["none"], true);
+    assert_eq!(as_person("usr_cy", "PUT", Some(json!({"events": ["deploy.nope"]}))).await.0, StatusCode::BAD_REQUEST);
+    // A deploy that goes live, then one that fails its health check.
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap();
+    settled(&w, id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, id, "production", d["id"].as_str().unwrap()).await["status"], "failed");
+    let got = |user: &str| -> Vec<String> { mail.0.lock().iter().filter(|m| m.0 == user).map(|m| m.1.clone()).collect() };
+    let both = |subjects: Vec<String>| subjects.iter().any(|s| s.contains("deploy failed")) && subjects.iter().any(|s| !s.contains("deploy failed"));
+    for _ in 0..1000 {
+        if both(got("usr_ada")) && !got("usr_bob").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // ada asked for nothing less: the success and the failure. bob only failures; cy neither.
+    assert!(both(got("usr_ada")), "{:?}", got("usr_ada"));
+    assert!(!got("usr_bob").is_empty() && got("usr_bob").iter().all(|s| s.contains("deploy failed")), "{:?}", got("usr_bob"));
+    assert!(got("usr_cy").is_empty(), "{:?}", got("usr_cy"));
+    // Every mail has its person's own link, in its headers and its text.
+    let sent = mail.0.lock().clone();
+    for (_, _, text, link) in &sent {
+        let link = link.as_deref().unwrap_or_else(|| panic!("no List-Unsubscribe: {text}"));
+        assert!(link.starts_with("https://api.roll.test/v1/apps/unsubscribe?t=") && text.contains(link), "{link}");
+    }
+    let link = sent.iter().find(|m| m.0 == "usr_bob").and_then(|m| m.3.clone()).unwrap();
+    let path = link.trim_start_matches("https://api.roll.test");
+    let anon = |method: &str, path: String, body: &'static str| {
+        let req = Request::builder().method(method).uri(path).header("content-type", "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        w.api.clone().oneshot(req)
+    };
+    // A GET shows a button and changes nothing (mail scanners open links).
+    let page = anon("GET", path.to_string(), "").await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(&page.into_body().collect().await.unwrap().to_bytes()).contains("List-Unsubscribe"));
+    assert_eq!(as_person("usr_bob", "GET", None).await.1["none"], false);
+    // A token changed by a character isn't one; the real one unsubscribes, with no session.
+    let tampered = format!("{}{}", &path[..path.len() - 1], if path.ends_with('0') { '1' } else { '0' });
+    assert_eq!(anon("POST", tampered, "List-Unsubscribe=One-Click").await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(anon("POST", path.to_string(), "List-Unsubscribe=One-Click").await.unwrap().status(), StatusCode::OK);
+    let (_, bob) = as_person("usr_bob", "GET", None).await;
+    assert_eq!((&bob["none"], &bob["events"], &bob["project_environments"]), (&json!(true), &json!([]), &json!(["production"])), "{bob}");
 }
 
 /// Any service runs a command on a schedule (Heroku Scheduler, Vercel crons): a job of its live
@@ -11593,4 +11715,54 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let (_, ev) = call(&w.api, "GET", "/v1/apps/events?after=0", None).await;
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
+}
+
+/// A project's audit log (Vercel's, Render's team audit logs): its own changes (drains, limits)
+/// and every service's in one listing, newest first, a page at a time; a plain setting before and
+/// after, a variable only by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"min_instances": 2}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"API_KEY": "sk-very-secret"}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let base = format!("/v1/apps/projects/{}", w.project);
+    let (st, d) = call(&w.api, "POST", &format!("{base}/drains"), Some(json!({"url": "http://127.0.0.1:9/logs", "headers": {"DD-API-KEY": "k-123"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{d}");
+    let (st, _) = call(&w.api, "PUT", &format!("{base}/limits"), Some(json!({"alert_usd": 50, "hard_usd": 100}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, log) = call(&w.api, "GET", &format!("{base}/activity"), None).await;
+    assert_eq!(st, StatusCode::OK, "{log}");
+    let entries = log.as_array().unwrap();
+    let kinds: Vec<&str> = entries.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in ["audit.limits", "audit.drain.added", "audit.variables", "audit.settings"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(entries.windows(2).all(|p| p[0]["seq"].as_i64() > p[1]["seq"].as_i64()), "newest first");
+    let settings = entries.iter().find(|e| e["kind"] == "audit.settings").unwrap();
+    assert_eq!(settings["service"], id, "a service's entry is in its project's listing");
+    assert!(settings["data"]["changes"].as_array().unwrap().contains(&json!({"key": "run.min_instances", "before": 0, "after": 2})), "{settings}");
+    let limits = entries.iter().find(|e| e["kind"] == "audit.limits").unwrap();
+    assert!(limits["data"]["changes"].as_array().unwrap().contains(&json!({"key": "hard_usd", "before": null, "after": 100.0})), "{limits}");
+    let text = log.to_string();
+    assert!(text.contains("API_KEY") && !text.contains("sk-very-secret"), "a variable by name only");
+    assert!(!text.contains("k-123") && !text.contains("/logs"), "a drain's header value and URL path never");
+
+    // Narrowed and paged: one service's, one kind's, then older than the newest.
+    let (_, only) = call(&w.api, "GET", &format!("{base}/activity?action=drain"), None).await;
+    assert_eq!(only.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["audit.drain.added"]);
+    let (_, mine) = call(&w.api, "GET", &format!("{base}/activity?service={id}"), None).await;
+    assert!(mine.as_array().unwrap().iter().all(|e| e["service"] == id) && !mine.as_array().unwrap().is_empty(), "{mine}");
+    let (_, page) = call(&w.api, "GET", &format!("{base}/activity?limit=1"), None).await;
+    let newest = page[0]["seq"].as_i64().unwrap();
+    let (_, next) = call(&w.api, "GET", &format!("{base}/activity?limit=1&before={newest}"), None).await;
+    assert_eq!(next[0]["seq"], entries[1]["seq"]);
+    assert_eq!(call(&w.api, "GET", &format!("{base}/activity?action=Drain%25"), None).await.0, StatusCode::BAD_REQUEST);
+    // Another project's listing has none of it.
+    let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
+    assert_eq!(other, json!([]));
 }

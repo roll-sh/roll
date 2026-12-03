@@ -202,11 +202,15 @@ where
     // The owner hears the address rolld's gate decided here (a trusted proxy's header, when the
     // operator names one), signed with the forward: its audit entries and the cluster's IP
     // allowlist go by it.
-    if req.extensions().get::<roll_cluster::Forwarded>().is_none()
-        && req.extensions().get::<roll_cluster::ClientAddr>().is_none()
-        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
-    {
-        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    // rolld's own call in process goes as roll's (`crate::audit::InProcess`).
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none() && req.extensions().get::<roll_cluster::ClientAddr>().is_none() {
+        let client = match req.extensions().get::<roll_auth::ClientIp>() {
+            Some(ip) => Some(ip.0.to_string()),
+            None => req.extensions().get::<crate::audit::InProcess>().map(|_| INTERNAL_CLIENT.to_string()),
+        };
+        if let Some(client) = client {
+            req.extensions_mut().insert(roll_cluster::ClientAddr(client));
+        }
     }
     cluster
         .dispatch(&key(name), req, |req, guard| async move {
