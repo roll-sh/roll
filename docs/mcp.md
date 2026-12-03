@@ -1951,6 +1951,7 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 | authorization: the dashboard's consent screen | `GET <dashboard>/oauth/authorize` | OAuth 2.1 §4.1 |
 | tokens: `authorization_code` (PKCE `S256` required) and `refresh_token` | `POST /v1/access/oauth/token` | OAuth 2.1, RFC 7636, RFC 8707 |
 | revocation | `POST /v1/access/oauth/revoke` | RFC 7009 |
+| DPoP: a token request with a proof gets tokens bound to its key (`token_type: DPoP`), and a bound token works only with a proof per request | `POST /v1/access/oauth/token`; every route, `/v1/mcp` too | RFC 9449; SEP-1932; docs/permissions.md, "DPoP: tokens bound to a key" |
 | a token's narrower child for a sub-agent: `urn:ietf:params:oauth:grant-type:token-exchange` (no MCP tool: its answer is a credential) | `POST /v1/access/oauth/token` | RFC 8693; docs/permissions.md, "Narrowing a token for a sub-agent" |
 
 - The issuer is the API's origin, and the resource is `<api>/v1/mcp`. The token endpoint checks
@@ -1971,6 +1972,15 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   credential guard, a read-only URL) can't be stepped around with its token. Refreshing keeps the
   audience; a token request naming another resource is `invalid_target`. A client that names none
   (`roll login`) gets API tokens.
+- DPoP (RFC 9449, SEP-1932), decided 2026-12-03 (the safest of each; reasons in
+  docs/permissions.md, "DPoP: tokens bound to a key"): binding is offered, not required (a client
+  without a proof gets bearer tokens as before; requiring it is a Next item); once bound, always
+  bound (never as Bearer, a refresh keeps it); the `jti` replay cache is per node, a replay to
+  another node inside the proof's minute an accepted risk since the token stays bound to the key;
+  only `ES256`, `EdDSA` and `RS256` verify a proof, never `none` or HS*; proofs are checked in the
+  gate before the evaluator, a failure always `401`. No `DPoP-Nonce`. Both metadata documents say
+  `dpop_signing_alg_values_supported`; the resource's says `dpop_bound_access_tokens_required:
+  false`. `roll login`'s tokens are always bound.
 - Codes are good for one minute, once. Access tokens (`rlo_`) last an hour. Refresh tokens (`rlf_`)
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
 - `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
@@ -3009,14 +3019,15 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    `roll mcp policy export --for claude-code|copilot|vscode` writes the managed settings that allow
    roll's gateway alone. Decided 2026-12-03 (safest): `--dry-run` first; a credential found in a
    file moves to roll only when confirmed, never silently.
-3. **DPoP sender-constrained tokens** (RFC 9449; SEP-1932, a draft not aimed at 2027-03-30, but
-   the roadmap of 2026-11-16 makes DPoP and workload identity federation, SEP-1933, a priority, and
-   clients are adding it). A token is bound when its client presents a proof; requiring DPoP is a
-   later policy choice.
-4. **Ask again when an agent changes** (Permit's agent interrogation). An OAuth connection whose
+3. **Ask again when an agent changes** (Permit's agent interrogation). An OAuth connection whose
    client metadata document, software id or version changes is held for an `ask`, never revoked.
-5. **Recording a gateway's calls, opt-in** (Teleport). Answers kept sealed with a retention, read
+4. **Recording a gateway's calls, opt-in** (Teleport). Answers kept sealed with a retention, read
    only with `reveal` on `mcp`; off per upstream, the credential guard redacting first.
+5. **Requiring DPoP, a deployment policy** (RFC 9449; the binding offered to every client
+   landed 2026-12-03, docs/permissions.md, "DPoP: tokens bound to a key"). An admin's policy
+   (`dpop_required`) refuses a token request without a proof, and the protected resource metadata
+   then says `dpop_bound_access_tokens_required: true`. Waits on MCP clients sending proofs: until
+   most do, it would cut them off.
 6. **Landed 2026-12-03:** the MCP gateway's `oauth` upstreams through a person's enterprise sign-in
    (Enterprise-Managed Authorization, the extension that was Cross App Access, #1696;
    [docs](#a-persons-own-sign-in)): its live check with Okta's Cross App Access needs an Okta
@@ -3024,7 +3035,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    gateway's phase 2 leftovers decided (a person's tokens stay in roll-access; no upstreams per
    group, since a group's role on a project reaches its upstreams). From a 2026-12-03 comparison
    (AgentCore, Cloudflare's portals, Docker's gateway, Teleport, Permit, Snyk, Okta and Entra for
-   agents, the MCP roadmap): items 1 to 6, and two that landed from it: definition scans before
+   agents, the MCP roadmap): items 1 to 4, this one, DPoP (landed 2026-12-03), and two that landed from it: definition scans before
    pinning (#1716, [Scanned before pinning](#scanned-before-pinning)) and argument constraints on
    tools ([Argument constraints](#argument-constraints)).
 7. **Egress for Postgres computes.** Decided 2026-12-02 (safest; with #1635): none. A compute
