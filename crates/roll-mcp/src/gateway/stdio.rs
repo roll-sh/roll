@@ -386,12 +386,17 @@ impl Gateway {
             req.body(Body::from(msg.to_string())).map_err(|_| Failure::Unreachable("its request couldn't be made".into()))
         };
         let read = async move {
-            // The current bearer; the previous one when the instance still running has it (401).
+            // The current bearer; the previous one when the instance still running has it (401);
+            // and the current one again when the new deployment took over between those two, so
+            // the previous one reached an instance that has only the current one.
             let mut resp = apps.serve(service.to_string(), env.to_string(), request(&bearers[0])?).await;
             if resp.status() == StatusCode::UNAUTHORIZED
                 && let Some(prev) = bearers.get(1)
             {
                 resp = apps.serve(service.to_string(), env.to_string(), request(prev)?).await;
+                if resp.status() == StatusCode::UNAUTHORIZED {
+                    resp = apps.serve(service.to_string(), env.to_string(), request(&bearers[0])?).await;
+                }
             }
             if resp.status() == StatusCode::UNAUTHORIZED {
                 return Err(Failure::Unreachable("its bridge refused roll's token: change it (PATCH its stdio) to deploy it again with a new one".into()));

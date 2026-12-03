@@ -18,6 +18,7 @@ use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tower::ServiceExt;
 mod acme;
 mod clouds;
@@ -48,10 +49,22 @@ fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
-/// The router of every product's routes (no gate), set once rolld has built it; and the same
-/// routes behind rolld's gate, for a call made as someone ([`Api::call_acting`]).
+/// The router of every product's routes (no gate), set once rolld has built it; the same routes
+/// behind rolld's gate, for a call made as someone ([`Api::rotate_as`]); and a test's own wait for
+/// every rotation's product call, in place of [`ROTATE_PASSWORD_WAIT`] and
+/// [`ROTATE_THROUGH_APPS_WAIT`].
 #[derive(Clone, Default)]
-pub struct Api(Arc<OnceLock<axum::Router>>, Arc<OnceLock<axum::Router>>);
+pub struct Api(Arc<OnceLock<axum::Router>>, Arc<OnceLock<axum::Router>>, Option<Duration>);
+
+/// How long a product may take to give a resource a new password of its own (a Redis or NoSQL
+/// database's, a Postgres branch's role) before roll stops waiting. The call is then dropped, and
+/// the rotation is recorded as one that may have changed the credential. Well under roll secrets'
+/// 45-minute heartbeat ceiling, so the claim is let go as the call ends, never by lapsing.
+const ROTATE_PASSWORD_WAIT: Duration = Duration::from_secs(5 * 60);
+/// [`ROTATE_PASSWORD_WAIT`] for a Postgres credential rotated through roll apps, which redeploys the
+/// service first and follows its redeploys for 15 minutes (`apps_control::rotate`'s `FOLLOW`).
+/// roll apps' rotation runs on a task of its own and ends by itself: only roll secrets' wait ends.
+const ROTATE_THROUGH_APPS_WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// Who a call to another product's route is made as, for a roll secrets caller.
 enum Acting {
@@ -103,6 +116,24 @@ fn rotation_answer((status, v): (axum::http::StatusCode, Json), what: &str, swap
     Err(SourceFailed { error, changed: swapped(status.as_u16()) })
 }
 
+/// A request to `router` (one of [`Api`]'s), carrying whoever `who` puts on it.
+fn request(router: &OnceLock<axum::Router>, method: Method, path: &str, content_type: &str, body: Body, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::Router, Request<Body>)> {
+    let router = router.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
+    let mut req = Request::builder().method(method).uri(path).header("content-type", content_type);
+    req.extensions_mut().map(who);
+    let req = req.body(body).map_err(|e| Error::Internal(e.to_string()))?;
+    Ok((router, req))
+}
+
+/// `req`'s status and JSON answer, whatever the status. In process, so dropping this future drops
+/// the product's handler with it (and on a fleet, the hop to another node).
+async fn answer(router: axum::Router, req: Request<Body>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+    let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
+    Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
+}
+
 /// What rolld puts on a call it makes in process for roll's own work: the operator (products
 /// answer it as theirs), marked as roll's own (roll search names it `roll` in a cluster's audit
 /// log, and no cluster's IP allowlist asks it).
@@ -121,23 +152,47 @@ impl Api {
         let _ = self.1.set(router);
     }
 
-    /// Call a product's route as `who`, whatever the status. The operator goes as
-    /// [`Api::call_status`]; a person or a grant through rolld's gate, as roll's own work for them
+    /// Ask a product to rotate a resource's own credential (`POST path`) as `who`, waiting `limit`
+    /// at most: [`rotation_answer`] of its answer. The operator goes as [`Api::call_status`]; a
+    /// person or a grant through rolld's gate, as roll's own work for them
     /// (`roll_auth::ActAsPerson`, `roll_auth::ActAs`): roll-access decides it as it would their
     /// own request, the product audits it as them, and on a fleet the hop to the resource's owner
-    /// carries them.
-    fn call_acting(&self, method: Method, path: &str, body: Option<Json>, who: &Acting) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        match who {
-            Acting::Operator => self.call_status(method, path, body),
-            Acting::Person(user) => self.call_on(&self.1, method, path, body, |e| {
+    /// carries them. Past `limit` the call is dropped, and with it the hop to another node. The
+    /// product may have swapped the credential before then, so that's a failure that may have
+    /// changed it.
+    fn rotate_as(&self, path: &str, body: Json, who: &Acting, what: &str, limit: Duration, swapped: impl Fn(u16) -> bool) -> Result<Json, SourceFailed> {
+        let limit = self.2.unwrap_or(limit);
+        let asked = match who {
+            Acting::Operator => self.call_within(&self.0, path, body, roll_own, limit),
+            Acting::Person(user) => self.call_within(&self.1, path, body, |e| {
                 let person = roll_auth::ActAsPerson(user.as_str().into());
                 e.insert(roll_cluster::Acting(person.hop()));
                 e.insert(person);
-            }),
-            Acting::Grant(id) => self.call_on(&self.1, method, path, body, |e| {
+            }, limit),
+            Acting::Grant(id) => self.call_within(&self.1, path, body, |e| {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
-            }),
-        }
+            }, limit),
+        }?;
+        let Some(answer) = asked else {
+            let waited = match limit.as_secs() {
+                s if s >= 60 => format!("{} minutes", s / 60),
+                _ => format!("{limit:?}"),
+            };
+            return Err(SourceFailed { error: Error::Link(format!("{what}: its product didn't answer within {waited}, so the credential may or may not have changed")), changed: true });
+        };
+        rotation_answer(answer, what, swapped)
+    }
+
+    /// `POST path` as [`Api::call_on`] does, waiting `limit` at most: `None` once it passed, the
+    /// call dropped (whatever the product did by then stays done).
+    fn call_within(&self, router: &OnceLock<axum::Router>, path: &str, body: Json, who: impl FnOnce(&mut axum::http::Extensions), limit: Duration) -> roll_secrets::Result<Option<(axum::http::StatusCode, Json)>> {
+        let (router, req) = request(router, Method::POST, path, "application/json", Body::from(body.to_string()), who)?;
+        tokio::runtime::Handle::current().block_on(async move {
+            match tokio::time::timeout(limit, answer(router, req)).await {
+                Ok(answered) => answered.map(Some),
+                Err(_) => Ok(None),
+            }
+        })
     }
 
     /// Call a product's route as the operator: its status and JSON answer, whatever the status.
@@ -154,33 +209,15 @@ impl Api {
     }
 
     fn call_on(&self, router: &OnceLock<axum::Router>, method: Method, path: &str, body: Option<Json>, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        let router = router.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
-        let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json");
-        req.extensions_mut().map(who);
-        let req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| Error::Internal(e.to_string()))?;
-        tokio::runtime::Handle::current().block_on(async move {
-            let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
-            Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
-        })
+        let (router, req) = request(router, method, path, "application/json", body.map_or(Body::empty(), |b| Body::from(b.to_string())), who)?;
+        tokio::runtime::Handle::current().block_on(answer(router, req))
     }
 
     /// POST `body` as is (`content_type`) to a product's route as the operator: its status and JSON
     /// answer (roll search's bulk takes NDJSON).
     fn post_raw(&self, path: &str, content_type: &str, body: Vec<u8>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
-        let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", content_type);
-        if let Some(e) = req.extensions_mut() {
-            roll_own(e);
-        }
-        let req = req.body(Body::from(body)).map_err(|e| Error::Internal(e.to_string()))?;
-        tokio::runtime::Handle::current().block_on(async move {
-            let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
-            let status = resp.status();
-            let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
-            Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
-        })
+        let (router, req) = request(&self.0, Method::POST, path, content_type, Body::from(body), roll_own)?;
+        tokio::runtime::Handle::current().block_on(answer(router, req))
     }
 
     /// Call a product's route as the operator; a status other than 2xx is an error naming it.
@@ -1319,14 +1356,14 @@ impl LinkProvider for Postgres {
             let what = format!("rotating postgres {ref}'s branch {name}'s role");
             // A branch that has no role of its own yet gets one first (nobody holds its password).
             if b["app_connection_uri"].as_str().is_none() {
-                rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({})), &who)?, &what, |_| false)?;
+                self.0.rotate_as(&path, json!({}), &who, &what, ROTATE_PASSWORD_WAIT, |_| false)?;
             }
-            rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({ "rotate": true })), &who)?, &what, |s| s >= 500)?;
+            self.0.rotate_as(&path, json!({ "rotate": true }), &who, &what, ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
             return Ok(Some(vec![format!("postgres {ref}'s branch {name} has a new password for its own role, and no roll apps service links it: anything else {RECONNECT}; sessions open with the old one stay until they disconnect")]));
         };
         // roll apps answers a 409 for a redeploy that failed, which may keep the new password.
         let through = format!("rotating postgres {ref}'s credential through roll apps' service {service}");
-        let v = rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?, &through, |s| s == 409 || s >= 500)?;
+        let v = self.0.rotate_as(&format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), json!({}), &who, &through, ROTATE_THROUGH_APPS_WAIT, |s| s == 409 || s >= 500)?;
         Ok(Some(rotated_through_apps(service, &v)))
     }
 }
@@ -1406,7 +1443,7 @@ impl LinkProvider for Redis {
     /// A new password, asked as the caller (reveal on the database).
     fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
         let who = Acting::rotating(caller, &format!("redis {ref}"))?;
-        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating redis {ref}'s password"), |s| s >= 500)?;
+        self.0.rotate_as(&format!("/v1/redis/databases/{}/password", enc(r#ref)), json!({}), &who, &format!("rotating redis {ref}'s password"), ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
         Ok(Some(vec![]))
     }
 }
@@ -1534,7 +1571,7 @@ impl LinkProvider for Nosql {
     /// A new password, asked as the caller (reveal on the database).
     fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
         let who = Acting::rotating(caller, &format!("nosql {ref}"))?;
-        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating nosql {ref}'s password"), |s| s >= 500)?;
+        self.0.rotate_as(&format!("/v1/nosql/databases/{}/password", enc(r#ref)), json!({}), &who, &format!("rotating nosql {ref}'s password"), ROTATE_PASSWORD_WAIT, |s| s >= 500)?;
         Ok(Some(vec![]))
     }
 }
@@ -3546,35 +3583,7 @@ mod tests {
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
             api.set(router);
-            let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
-            let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
-            if let Some(p) = &people {
-                ws.set_owners(Arc::new(p.clone()));
-            }
-            let project = ws.create("", "shop", "", None).unwrap().id;
-            ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
-            let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
-            let opts = roll_secrets::Options {
-                keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
-                key_source: roll_secrets::KeySource::Env,
-                links: super::links(api, None, None),
-                syncs: Default::default(),
-                open: true,
-                trust_forwarded_for: false,
-                web_url: None,
-                deliver: None,
-                grants: None,
-                people: people.map(|p| Arc::new(p) as Arc<dyn roll_secrets::People>),
-                kms: None,
-                sts: None,
-                outside: None,
-                directory: None,
-                github: None,
-                clouds: None,
-                workloads: None,
-                gateways: None,
-            };
-            let secrets = Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap());
+            let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
             Queues { broker, secrets, ws, project, _dir: dir }
         }
 
@@ -3600,6 +3609,40 @@ mod tests {
             out.sort();
             out
         }
+    }
+
+    /// roll secrets in `dir` with rolld's providers on `api`, and the operator's project `shop` with
+    /// `kind` `r#ref` on its canvas.
+    fn secrets_on(dir: &std::path::Path, api: super::Api, kind: roll_workspace::Kind, r#ref: &str, people: Option<super::People>) -> (Arc<roll_secrets::Secrets>, Arc<roll_workspace::Workspace>, String) {
+        let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("workspace.db")), "workspace").unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+        if let Some(p) = &people {
+            ws.set_owners(Arc::new(p.clone()));
+        }
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(roll_workspace::Scope::All, &project, kind, r#ref, 0.0, 0.0).unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("secrets.db")), "secrets").unwrap();
+        let opts = roll_secrets::Options {
+            keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
+            key_source: roll_secrets::KeySource::Env,
+            links: super::links(api, None, None),
+            syncs: Default::default(),
+            open: true,
+            trust_forwarded_for: false,
+            web_url: None,
+            deliver: None,
+            grants: None,
+            people: people.map(|p| Arc::new(p) as Arc<dyn roll_secrets::People>),
+            kms: None,
+            sts: None,
+            outside: None,
+            directory: None,
+            github: None,
+            clouds: None,
+            workloads: None,
+            gateways: None,
+        };
+        (Arc::new(roll_secrets::Secrets::new(db, ws.clone(), opts).unwrap()), ws, project)
     }
 
     async fn send(router: &axum::Router, method: &str, path: &str, body: Option<Json>) -> (u16, Json) {
@@ -3707,6 +3750,66 @@ mod tests {
         assert!((200..300).contains(&s), "{s} {e}");
     }
 
+
+    /// A product that never answers a rotation: rolld stops waiting (5 minutes, here 300 ms) and
+    /// drops the call, and it's recorded as a rotation that may have changed the credential. A
+    /// leak's frees its sweeper slot and the resource's claim, and health lists the key as failing;
+    /// the next rotation is asked of the product again, not answered "pending".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotation_whose_product_never_answers_is_dropped_and_may_have_changed() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// Rotations asked of the fake, and those whose handler was dropped.
+        #[derive(Clone, Default)]
+        struct Calls(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let calls = Calls::default();
+        let url = "redis://default:first-password-0001@cache.internal:6379";
+        let router = axum::Router::new()
+            .route("/v1/redis/databases/{id}", axum::routing::get(move || async move { axum::Json(json!({ "name": "cache", "redis_url": url, "host": "cache.internal", "port": 6379 })) }))
+            .route(
+                "/v1/redis/databases/{id}/password",
+                axum::routing::post(|axum::extract::State(c): axum::extract::State<Calls>| async move {
+                    c.0.fetch_add(1, SeqCst);
+                    let _dropped = Dropped(c.1.clone());
+                    std::future::pending::<axum::Json<Json>>().await
+                }),
+            )
+            .with_state(calls.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut api = super::Api::default();
+        api.2 = Some(std::time::Duration::from_millis(300));
+        api.set(router);
+        let (secrets, _ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Redis, "cache", None);
+        let call = |method: &'static str, path: &str, body: Option<Json>| {
+            let (secrets, path) = (secrets.clone(), format!("/v1/secrets/projects/{project}{path}"));
+            async move { send(&roll_secrets::router(secrets), method, &path, body).await }
+        };
+        let link = json!({ "link": { "kind": "redis", "ref": "cache", "field": "url", "mode": "live" } });
+        assert_eq!(call("PUT", "/environments/production/secrets/REDIS_URL", Some(link)).await.0, 200);
+        assert_eq!(call("GET", "/environments/production/digest", None).await.0, 200);
+        assert_eq!(call("PATCH", "", Some(json!({ "leaks": { "rotate": "managed" } }))).await.0, 200);
+
+        // Leaked: one sweeper slot's pass takes it, and is free again once rolld stops waiting.
+        let (s, p) = (secrets.clone(), project.clone());
+        tokio::task::spawn_blocking(move || s.leaks_in_code(&p, &[url.to_string()], "acme/web").unwrap()).await.unwrap();
+        let s = secrets.clone();
+        let swept = tokio::time::timeout(std::time::Duration::from_secs(30), tokio::task::spawn_blocking(move || s.sweep_leak_rotations().unwrap())).await.expect("the slot is let go").unwrap();
+        assert_eq!((swept.rotated, swept.failed), (0, 1), "{swept:?}");
+        assert_eq!((calls.0.load(SeqCst), calls.1.load(SeqCst)), (1, 1), "asked once, and the call dropped");
+        let health = call("GET", "/health", None).await.1;
+        let failing = health.as_array().unwrap().iter().find(|f| f["issue"] == "rotation_failing" && f["key"] == "REDIS_URL");
+        assert!(failing.is_some_and(|f| f["detail"].as_str().unwrap().contains("may or may not have changed")), "{health}");
+
+        // The claim was let go: a person's rotation asks the product again, and fails the same way.
+        let (s, e) = call("POST", "/environments/production/secrets/REDIS_URL/rotate", None).await;
+        assert!(s == 502 && e["error"].as_str().unwrap().contains("may or may not have changed"), "{s} {e}");
+        assert_eq!((calls.0.load(SeqCst), calls.1.load(SeqCst)), (2, 2));
+    }
 
     /// A service's deploy gets its project's environment as `app:<svc>`; where roll secrets has no
     /// such project or environment it gets nothing (a service needn't use secrets), never a failure.
