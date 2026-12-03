@@ -84,7 +84,7 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
 - It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
   `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
   can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
-  8252: its only redirects, on any port) or a device code, and opens the consent screen with PKCE
+  8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
   (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
   from. The person chooses what it may do there, as for any MCP client; a person's login waits for
   an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
@@ -1117,8 +1117,11 @@ offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supp
 consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
 for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
 CLI" with any redirect, or a device code started under any other client, never gets it. A device
-code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4); its page says
-when it was asked from another network than the browser's. A person's own
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4), and approved
+with `developer` it reveals their unprotected environments without asking, as `gh auth login`'s
+device codes give whatever they ask. Its page says when it was asked from another network than the
+browser's, which signing in over SSH also does, so the page, not the network, is what to read
+before approving. A person's own
 CLI acts within their session, so it reveals without asking only where their role already does
 (docs/members.md, D3). Protected environments, production included, still ask, as do delete and
 deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent

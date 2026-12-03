@@ -25,6 +25,14 @@ export interface Sso {
   allow: string[];
 }
 
+/** An issuer whose CI tokens open a preview (`access.bypass_issuers`, roll previews' rule with its subject resolved). */
+export interface BypassIssuer {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims?: Record<string, string>;
+}
+
 /** What a deploys list is narrowed to. */
 export interface DeployFilter {
   status?: DeployStatus;
@@ -749,7 +757,7 @@ export interface EnvironmentPut {
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
   /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean } | null;
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
   /** Creating it: start with this environment's variables. */
   variables_from?: string;
   wait_for_ci?: boolean;
@@ -931,6 +939,8 @@ export interface Environment extends EnvironmentSummary {
   preflight?: string[];
   /** Other services of the project let in with roll's token for this environment. */
   callers?: string[];
+  /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
+  bypass_issuers?: BypassIssuer[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */
@@ -1731,6 +1741,26 @@ export interface AppEvent {
   data: Record<string, unknown>;
 }
 
+/** One setting an audit entry says changed (`data.changes`): its value before and after when
+ *  it's plain, only its key when it can hold a secret or is long. */
+export interface AuditChange {
+  key: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+/** What a project's audit log is narrowed to (`GET …/projects/{project}/activity`). */
+export type ProjectActivityQuery = {
+  service?: string;
+  actor?: string;
+  /** A kind without `audit.`; `drain` takes `drain.added` too. */
+  action?: string;
+  /** Older than this entry's `seq`: the next page back. */
+  before?: number;
+  /** 1–200, default 50. */
+  limit?: number;
+};
+
 /** A project's log drain: where its services' runtime output is POSTed (NDJSON). */
 export type DrainSource = "runtime" | "http" | "build" | "audit" | "traces" | "metrics";
 
@@ -2004,6 +2034,8 @@ export const appsApi = {
   links: (id: string) => call<Link[]>("GET", `${svc(id)}/links`),
   /** `all`: every kind of event (its timeline), not only what people changed. */
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
+  /** A project's audit log: its own changes and every service's, newest first. */
+  projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
   link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
     call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),

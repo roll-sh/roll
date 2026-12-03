@@ -246,6 +246,9 @@ impl Engine {
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
                 }
+                if res.mode == Mode::Subset && !from_base {
+                    b.settle(&res.parent, &made.r#ref).await.map_err(|e| anyhow::anyhow!("settling {key}'s subset: {e:#}"))?;
+                }
                 self.keep_base(&r.id, &b, &res, &made.r#ref, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| x.state = ResourceState::Ready)?;
             }
@@ -595,6 +598,14 @@ impl Engine {
             Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await => a.bypass,
             _ => None,
         };
+        // CI's issuers (`bypass_issuers`), for a backend whose own gate serves the service (roll
+        // apps): each subject resolved for this preview, never a fork's (as the runtime's gate).
+        let bypass_issuers: Vec<crate::settings::BypassIssuer> = if (access_token.is_some() || signed_in) && r.trusted && !s.bypass_issuers.is_empty() {
+            let github = if s.bypass_issuers.iter().any(|b| b.subject.is_none()) { self.github_repo(&r.repo).await } else { None };
+            s.bypass_issuers.iter().filter_map(|b| Some(crate::settings::BypassIssuer { subject: Some(b.subject_for(github.as_deref())?), ..b.clone() })).collect()
+        } else {
+            Vec::new()
+        };
         // The key its services call each other with (`x-roll-preview-key`), for a backend whose own
         // gate serves them (roll apps): its hash, the same key the runtime's services get, so one
         // on each backend reach each other. None for a fork's under `egress_forks: "roll"`.
@@ -799,6 +810,8 @@ impl Engine {
                 // A webhook URL made or revoked: roll apps' gate is told again.
                 + &if on_apps && !hooks.is_empty() { format!("w{}", hooks.iter().map(|(p, h)| format!("{p}={}", &h[..h.len().min(12)])).collect::<Vec<_>>().join(",")) } else { String::new() }
                 + if signed_in && on_apps { "s" } else { "" }
+                // CI's issuers changed: roll apps' gate is told again.
+                + &if on_apps && !bypass_issuers.is_empty() { format!("b{}", config_fingerprint(&[("\0issuers".into(), serde_json::to_string(&bypass_issuers).unwrap_or_default())], false, None, false, false)) } else { String::new() }
                 + &if s.egress_for(r.trusted) == crate::settings::EgressRule::Roll { format!("e{}", s.egress_hosts.join(",")) } else { String::new() }
                 // Traces: a runtime service takes the OpenTelemetry variables when it starts;
                 // roll apps' environment turns its own on and redeploys.
@@ -899,6 +912,7 @@ impl Engine {
                     access_token: access_token.clone(),
                     signed_in,
                     bypass_sha256: bypass.clone(),
+                    bypass_issuers: if on_apps { bypass_issuers.clone() } else { Vec::new() },
                     key_sha256: key_sha256.clone(),
                     untrusted: !r.trusted,
                     webhooks: if on_apps { hooks.clone() } else { Vec::new() },

@@ -1,13 +1,15 @@
-import { CircleCheck, Dices, FileSearch, RotateCw, ShieldCheck } from "lucide-react";
+import { CircleCheck, Dices, EyeOff, FileSearch, RotateCcw, RotateCw, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
-import { needsApproval, secretsPolicyReport, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret } from "@/lib/secrets-api";
+import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, type Guardrails, type Op, type SecretsApi, type SetSecret } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
 import { generateValue } from "@/lib/secrets-generate";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ago, card, errorText, ErrorNote, ghost, Section, sized, useLoad } from "./ui";
 
 const ISSUES: { issue: Finding["issue"]; title: string; what: string; serious: boolean }[] = [
+  { issue: "leaked", title: "Leaked", what: "Values found where they shouldn't be: in a repository, in text someone reported published, in a push let through with break glass. Rotate a managed key here; for any other, revoke it where it was issued and set a new value. Each clears once the key's value changes. Dismiss one that's revoked elsewhere or a false positive.", serious: true },
   { issue: "decoy_used", title: "Decoy used", what: "Someone used a decoy key's credential (its token or database login): they found it where it was planted. Cut off whatever could reach that place, rotate the real credentials beside it, then delete the decoy and plant a new one.", serious: true },
   { issue: "production_unprotected", title: "Production isn't protected", what: "Checks, sandboxes and untrusted previews may read production, and no change there needs approval. New projects start with it protected; this one was made before. Protecting it keeps writes direct for whoever may write (no approvals until you ask for them) and keeps everything else out.", serious: true },
   { issue: "backup_left", title: "Backups that left", what: "Someone who may no longer back this project up took a backup that carried registrations' keys: they can restore those anywhere. Re-issue each CA it held and rotate each credential.", serious: true },
@@ -32,6 +34,15 @@ const ISSUES: { issue: Finding["issue"]; title: string; what: string; serious: b
   { issue: "unreferenced", title: "Not in the code", what: "No repository on this project's canvas mentions them (roll code's search): still needed?", serious: false },
 ];
 
+/** Why a finding isn't to fix, as Dismiss offers it (GitHub secret scanning's reasons). */
+const REASONS: { reason: DismissReason; label: string }[] = [
+  { reason: "revoked", label: "Revoked where it was issued" },
+  { reason: "false_positive", label: "False positive" },
+  { reason: "used_in_tests", label: "Used in tests" },
+  { reason: "wont_fix", label: "Won't fix" },
+];
+const reasonLabel = (r: DismissReason) => REASONS.find((x) => x.reason === r)?.label ?? r;
+
 /** A SaaS rotator's own credential ending (`expired`/`expiring` with no environment): named, not a key to open or date. */
 /** A registration's own finding (no environment): a SaaS rotator's credential, a public certificate's revocation. */
 const registration = (f: Finding) => (f.issue === "expired" || f.issue === "expiring" || f.issue === "revoke_failing") && !f.environment;
@@ -48,6 +59,22 @@ export function HealthView() {
   const found = { data: coded.data ?? base.data, error: base.error, loading: code && coded.loading, reload: () => (base.reload(), code && coded.reload()) };
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  // Something done to one finding (rotate, dismiss, reopen), then the list again.
+  const act = async (f: Finding, run: () => Promise<unknown>, done: string) => {
+    setError(null);
+    setBusy(rowKey(f));
+    try {
+      await run();
+      setNote(done);
+      found.reload();
+      reloadEnvs();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
   const fix = async (f: Finding, body: SetSecret, what: string) => {
     setError(null);
     try {
@@ -113,15 +140,19 @@ export function HealthView() {
         </p>
       )}
       {ISSUES.map(({ issue, title, what, serious }) => {
-        const rows = found.data!.filter((f) => f.issue === issue);
+        // Dismissed ones last, dimmed: listed, not counted.
+        const rows = found.data!.filter((f) => f.issue === issue).sort((a, b) => Number(!!a.dismissed) - Number(!!b.dismissed));
         if (!rows.length) return null;
+        const open = rows.filter((f) => !f.dismissed).length;
         return (
           <Section
             key={issue}
             title={
               <span className="flex items-center gap-2">
-                <span className={serious ? "text-danger" : undefined}>{title}</span>
-                <span className="grid h-4 min-w-4 place-items-center rounded-full bg-fg/[0.06] px-1 font-mono text-[10px] text-muted tabular-nums">{rows.length}</span>
+                <span className={serious && open ? "text-danger" : undefined}>{title}</span>
+                <span className="grid h-4 min-w-4 place-items-center rounded-full bg-fg/[0.06] px-1 font-mono text-[10px] text-muted tabular-nums" title={open < rows.length ? `${open} open, ${rows.length - open} dismissed` : undefined}>
+                  {open}
+                </span>
               </span>
             }
           >
@@ -140,7 +171,7 @@ export function HealthView() {
             )}
             <div className={`${card} divide-y divide-line`}>
               {rows.map((f) => (
-                <div key={`${f.environment}/${f.path}/${f.key}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px]">
+                <div key={rowKey(f)} className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px] ${f.dismissed ? "opacity-60" : ""}`}>
                   {f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
                   ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "identity_refused" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
@@ -163,7 +194,18 @@ export function HealthView() {
                       {decoyUse(f.decoy, ago)}
                     </span>
                   ) : (
-                    <span className={`ml-auto text-[11.5px] ${serious ? "text-danger" : "text-muted"}`}>{f.detail}</span>
+                    <span className={`ml-auto text-[11.5px] ${serious && !f.dismissed ? "text-danger" : "text-muted"}`}>{f.detail}</span>
+                  )}
+                  {f.dismissed && (
+                    <span className="w-full text-right text-[11px] text-subtle" title={f.dismissed.comment || undefined}>
+                      dismissed: {reasonLabel(f.dismissed.reason).toLowerCase()}
+                      {f.dismissed.comment ? ` (${f.dismissed.comment})` : ""} · {f.dismissed.by} · {ago(f.dismissed.at)}
+                    </span>
+                  )}
+                  {f.issue === "leaked" && f.leak?.rotatable && !f.dismissed && (
+                    <button className={`${ghost} h-6`} disabled={!!busy} onClick={() => void act(f, () => api.rotate(f.environment, f.key, f.path), `${f.key} in ${name(f.environment)}: rotated (a change request where it needs approvals); the leak clears with the old value`)} title="Issue a new credential now; the leaked one is revoked">
+                      <RotateCw className={`size-3.5 ${busy === rowKey(f) ? "motion-safe:animate-spin" : ""}`} /> Rotate
+                    </button>
                   )}
                   {f.issue === "weak" && (
                     <button className={`${ghost} h-6`} onClick={() => fix(f, { value: fresh(f) }, "a new random value")} title="48 random letters and digits (or what the key's password policy asks), made here; a change request where the environment is protected">
@@ -176,6 +218,24 @@ export function HealthView() {
                     </button>
                   )}
                   {(f.issue === "expired" || f.issue === "expiring") && !registration(f) && <NewDate onSet={(at) => fix(f, { expires_at: at }, "dated again")} />}
+                  {f.dismissed ? (
+                    <button className={`${ghost} h-6`} disabled={!!busy} onClick={() => void act(f, () => api.reopenFinding(f), `${f.key}: ${title.toLowerCase()} counts again`)} title="Take the dismissal back: it counts again">
+                      <RotateCcw className="size-3.5" /> Reopen
+                    </button>
+                  ) : (
+                    <Menu>
+                      <MenuTrigger className={`${ghost} h-6`} disabled={!!busy} title="It isn't to fix: say why (audited). It stays here, dimmed, and stops counting.">
+                        <EyeOff className="size-3.5" /> Dismiss
+                      </MenuTrigger>
+                      <MenuPopup align="end" className="w-56">
+                        {REASONS.filter((r) => f.issue === "leaked" || r.reason !== "revoked").map((r) => (
+                          <MenuItem key={r.reason} onClick={() => void act(f, () => api.dismissFinding(f, r.reason), `${f.key}: dismissed (${r.label.toLowerCase()})`)}>
+                            {r.label}
+                          </MenuItem>
+                        ))}
+                      </MenuPopup>
+                    </Menu>
+                  )}
                 </div>
               ))}
             </div>
@@ -187,6 +247,9 @@ export function HealthView() {
     </div>
   );
 }
+
+/** A finding's identity on the page (one key can have several issues). */
+const rowKey = (f: Finding) => `${f.issue}/${f.environment}/${f.path}/${f.key}`;
 
 /** roll secrets' policy as plain lines, `[]` when it sets no floor. */
 function guardrailLines(g: Guardrails): string[] {

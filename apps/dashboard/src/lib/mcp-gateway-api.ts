@@ -32,6 +32,14 @@ export interface OwnConnection {
   expires_at: number | null;
   connected_at: number;
   refreshed_at: number | null;
+  /** `ema`: it came through the person's enterprise sign-in (no Connect). Absent from a rolld before it. */
+  via?: "ema" | null;
+}
+
+/** An `oauth` upstream's enterprise-managed authorization: the SSO connection whose sign-ins it takes, and the authorization server pinned then. */
+export interface UpstreamEma {
+  connection: string;
+  issuer: string;
 }
 
 export interface OfferedTool {
@@ -106,6 +114,9 @@ export interface UpstreamStats {
   p95_ms: number | null;
   last_error_at: number | null;
   last_error: LastError | null;
+  /** People's enterprise sign-ins that got no token there since the node started, and the last (they got the Connect prompt). Absent from a rolld before it. */
+  ema_refusals?: number;
+  last_ema_refusal?: { at: number; text: string } | null;
 }
 
 export interface Upstream {
@@ -117,7 +128,7 @@ export interface Upstream {
   /** Where a `shared` upstream's credential goes, and the `roll://` reference it reads when it's
    * one (an upstream in a project); never its value. */
   credential: { header: string; scheme: string | null; ref?: string } | null;
-  oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
+  oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null; ema?: UpstreamEma | null } | null;
   protocol: string | null;
   reviewed_at: number | null;
   reviewed_by: string | null;
@@ -252,6 +263,8 @@ export const gatewayApi = {
   curateItem: (id: string, kind: ItemKind, name: string, change: Partial<ItemCuration>) => call<CuratedItem>("PUT", `${at(id)}/${kind}s/${encodeURIComponent(name)}/curation`, change),
   /** Sets an upstream's limits: only the ones given change, and `null` clears one. Nothing is asked of the upstream. */
   limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
+  /** Turns an `oauth` upstream's enterprise-managed authorization on through an SSO connection, or off (`null`): the operator's. Off drops every token it made. */
+  setEma: (id: string, connection: string | null) => call<Upstream>("PATCH", at(id), { ema: connection === null ? null : { connection } }),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
