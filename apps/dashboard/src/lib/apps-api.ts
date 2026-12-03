@@ -25,6 +25,14 @@ export interface Sso {
   allow: string[];
 }
 
+/** An issuer whose CI tokens open a preview (`access.bypass_issuers`, roll previews' rule with its subject resolved). */
+export interface BypassIssuer {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims?: Record<string, string>;
+}
+
 /** What a deploys list is narrowed to. */
 export interface DeployFilter {
   status?: DeployStatus;
@@ -182,6 +190,10 @@ export interface Run {
   pre_deploy?: string;
   /** Once before a preview environment is deleted (Heroku's `pr-predestroy`). */
   teardown?: string;
+  /** Another service of the project (its name) this one goes live after: a push's deploy waits at `ready` for the leader's release of the same push. */
+  release_after?: string;
+  /** How long such a deploy waits for its leader (60–21600 s; 1800 when unset). */
+  release_wait_s?: number;
   schedule?: string;
   /** The zone a cron schedule's fields are in (IANA); UTC when unset. */
   timezone?: string;
@@ -745,7 +757,7 @@ export interface EnvironmentPut {
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
   /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean } | null;
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
   /** Creating it: start with this environment's variables. */
   variables_from?: string;
   wait_for_ci?: boolean;
@@ -927,6 +939,8 @@ export interface Environment extends EnvironmentSummary {
   preflight?: string[];
   /** Other services of the project let in with roll's token for this environment. */
   callers?: string[];
+  /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
+  bypass_issuers?: BypassIssuer[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */
@@ -1107,8 +1121,21 @@ export interface Deployment {
   vulnerabilities?: ScanSummary;
   /** Who approved putting it live, where its environment asks for approvals (single GET only). */
   approved_by?: string[];
-  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals. */
+  /** Its own URL (`<id>--<env slug>`), where one answers: null for a worker, a volume, one never built, pruned or waiting for approvals or its leader's release. */
   url?: string | null;
+  /** The leader's release it waits or waited for (`run.release_after`). */
+  release?: Release;
+}
+
+/** A follower's deploy and its leader's deployment of the same push. */
+export interface Release {
+  leader: string;
+  leader_service: string;
+  leader_name: string;
+  /** `waiting` at ready; `released` once the leader went live; `held_by_release` when it failed for it; `ended` canceled or passed over. */
+  state: "waiting" | "released" | "held_by_release" | "ended";
+  /** When it stops waiting (unix ms). */
+  until: number;
 }
 
 export interface Slo {
@@ -2380,7 +2407,7 @@ export function deploymentUrl(envUrl: string | null | undefined, deployment: str
 
 export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 
-const STEP_LABEL: Record<string, string> = { build: "Build", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
+const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
 /** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. */
 export function stepDurations(d: Pick<Deployment, "created_at" | "steps">, now = Date.now()): { label: string; ms: number | null }[] {

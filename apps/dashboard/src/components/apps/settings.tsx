@@ -66,6 +66,8 @@ interface Form {
   port: string;
   start: string;
   preDeploy: string;
+  /** The service of the project this one goes live after (`run.release_after`). */
+  releaseAfter: string;
   schedule: string;
   timezone: string;
   timeout: string;
@@ -202,6 +204,7 @@ export function formOf(s: Service): Form {
     port: str(s.run.port),
     start: str(s.run.start),
     preDeploy: str(s.run.pre_deploy),
+    releaseAfter: str(s.run.release_after),
     schedule: str(s.run.schedule),
     timezone: str(s.run.timezone),
     timeout: str(s.run.timeout_s),
@@ -338,6 +341,7 @@ export function patchOf(s: Service, f: Form): ServicePatch {
   if (f.port !== before.port) run.port = num(f.port);
   if (f.start !== before.start) run.start = text(f.start);
   if (f.preDeploy !== before.preDeploy) run.pre_deploy = text(f.preDeploy);
+  if (f.releaseAfter !== before.releaseAfter) run.release_after = text(f.releaseAfter);
   if (f.schedule !== before.schedule) run.schedule = text(f.schedule);
   if (f.timezone !== before.timezone) run.timezone = text(f.timezone);
   if (f.timeout !== before.timeout) run.timeout_s = num(f.timeout);
@@ -783,6 +787,11 @@ export function SettingsTab({
             {form.type !== "cron" && (
               <Field label="Pre-deploy command" hint="runs before each switch: a failure stops the deploy">
                 {t("preDeploy", "npx prisma migrate deploy")}
+              </Field>
+            )}
+            {form.type !== "cron" && (
+              <Field label="Goes live after" hint="another service of the project: a push's deploy waits for its release (pre-deploy, then live)">
+                {t("releaseAfter", "web")}
               </Field>
             )}
             {form.type === "cron" && (

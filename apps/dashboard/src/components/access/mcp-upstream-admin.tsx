@@ -31,6 +31,7 @@ import {
   type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
+import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
 import { relative } from "./shell";
@@ -435,6 +436,15 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         )}
       </div>
       <ErrorNote error={error} />
+      {detail.auth === "oauth" && (
+        <EnterpriseSignIn
+          upstream={upstream}
+          ema={detail.oauth?.ema ?? null}
+          refusals={detail.stats?.ema_refusals ?? 0}
+          lastRefusal={detail.stats?.last_ema_refusal ?? null}
+          onSet={(u) => setDetail((d) => d && { ...d, oauth: u.oauth })}
+        />
+      )}
       {detail.auth === "oauth" && <Connected upstream={upstream} />}
       {removing && (
         <Confirm
@@ -763,6 +773,98 @@ function Definition({ r }: { r: ReviewRow }) {
   );
 }
 
+/**
+ * An `oauth` upstream's enterprise-managed authorization (docs/mcp.md, "Through a person's enterprise sign-in"): people signed
+ * in to roll through the SSO connection picked here get their token there with no Connect. The operator's alone; a
+ * connection is offered only once its own toggle is on (Single sign-on), and the server's authorization server is read
+ * and pinned when it's turned on.
+ */
+function EnterpriseSignIn({
+  upstream,
+  ema,
+  refusals,
+  lastRefusal,
+  onSet,
+}: {
+  upstream: Upstream;
+  ema: { connection: string; issuer: string } | null;
+  refusals: number;
+  lastRefusal: { at: number; text: string } | null;
+  onSet: (u: Upstream) => void;
+}) {
+  const [connections, setConnections] = useState<SsoConnection[] | null>(null);
+  const [picked, setPicked] = useState(ema?.connection ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    accountsApi.ssoConnections().then(setConnections, () => setConnections([]));
+  }, []);
+  useEffect(() => setPicked(ema?.connection ?? ""), [ema?.connection]);
+  const set = async (connection: string | null) => {
+    setBusy(true);
+    setError(null);
+    try {
+      onSet(await gatewayApi.setEma(upstream.id, connection));
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const usable = (connections ?? []).filter((c) => c.ema || c.id === ema?.connection);
+  const name = (id: string) => connections?.find((c) => c.id === id)?.name ?? id;
+  return (
+    <section aria-label={`${upstream.name}'s enterprise sign-in`} className="space-y-2">
+      <h3 className="text-[11px] text-subtle">Enterprise sign-in</h3>
+      <p className="text-subtle">
+        {ema ? (
+          <>
+            People signed in to roll through <span className="text-fg">{name(ema.connection)}</span> get their token here with no Connect (ID-JAGs for{" "}
+            <span className="font-mono">{ema.issuer}</span>). Anyone else connects themselves.
+          </>
+        ) : (
+          "Off: everyone connects themselves. On, people signed in to roll through your identity provider get their token here without a browser."
+        )}
+      </p>
+      {connections && usable.length === 0 && !ema ? (
+        <p className="text-subtle">No single sign-on connection signs its people in to MCP servers yet: turn that on for one under Single sign-on first.</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={picked}
+            onChange={(e) => setPicked(e.target.value)}
+            disabled={busy || !connections}
+            aria-label={`The single sign-on connection ${upstream.name} takes`}
+            className={`${input} w-auto text-[12px]`}
+          >
+            <option value="">Choose a connection…</option>
+            {usable.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <button onClick={() => void set(picked)} disabled={busy || !picked || picked === ema?.connection} className={btn}>
+            {busy ? <span className="shimmer">Saving…</span> : ema ? "Use this one" : "Turn on"}
+          </button>
+          {ema && (
+            <button onClick={() => void set(null)} disabled={busy} className={btn}>
+              Turn off
+            </button>
+          )}
+        </div>
+      )}
+      {refusals > 0 && lastRefusal && (
+        <p className="text-subtle">
+          {count(refusals)} sign-in{refusals === 1 ? "" : "s"} got no token here on this node; the last {relative(lastRefusal.at)}:{" "}
+          <span className="break-words text-muted">{lastRefusal.text}</span>. They were asked to connect instead.
+        </p>
+      )}
+      <ErrorNote error={error} />
+    </section>
+  );
+}
+
 /** Who signed in to an `oauth` upstream, and dropping one of them (never a token). */
 function Connected({ upstream }: { upstream: Upstream }) {
   const [list, setList] = useState<UpstreamConnection[] | null>(null);
@@ -799,7 +901,9 @@ function Connected({ upstream }: { upstream: Upstream }) {
           {list.map((c) => (
             <li key={c.user} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <span className="font-mono text-fg">{c.handle}</span>
-              <span className={c.state === "connected" ? "text-muted" : "text-fg"}>{c.state === "connected" ? `connected ${relative(c.connected_at)}` : "needs to connect again"}</span>
+              <span className={c.state === "connected" ? "text-muted" : "text-fg"}>
+                {c.state === "connected" ? `${c.via === "ema" ? "through enterprise sign-in" : "connected"} ${relative(c.connected_at)}` : "needs to connect again"}
+              </span>
               {c.state === "reconnect" && c.why && <span className="min-w-0 truncate text-subtle">{c.why}</span>}
               <span className="ml-auto flex items-center gap-2">
                 {asking === c.user ? (

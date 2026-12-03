@@ -212,26 +212,35 @@ impl Api {
     }
 }
 
-/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`),
-/// `ROLL_SECRET_KEY_KMS` (a KMS ciphertext, decrypted at startup), `ROLL_SECRET_KEY`, else (one
-/// node) a generated key file.
+/// The deployment key: the one a sealed start's shares gave (`ROLL_SECRET_KEY_SEALED`), the one
+/// wrapper whose setting is set (`ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`: a ciphertext,
+/// unwrapped at startup), `ROLL_SECRET_KEY`, else (one node) a generated key file.
 fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, String>, KeySource) {
+    use roll_secrets_wrap::{Chosen, Kind};
     if let Some(k) = &args.unsealed_key {
         return (Keyring::new(k, None).map_err(|e| e.to_string()), KeySource::Shares);
     }
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let Some(ct) = env("ROLL_SECRET_KEY_KMS") {
-        let run = async {
-            let conf = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
-            let key = kms_decrypt(&conf, &ct).await?;
-            let previous = match env("ROLL_SECRET_KEY_KMS_PREVIOUS") {
-                Some(p) => Some(kms_decrypt(&conf, &p).await?),
-                None => None,
+    match Chosen::from_env(env) {
+        // rolld refused to start with two (`check_wrappers`); this is for completeness.
+        Err(e) => return (Err(e), KeySource::Missing),
+        Ok(Some(chosen)) => {
+            let run = async {
+                let wrapper: Box<dyn roll_secrets_wrap::Wrapper> = match chosen.kind {
+                    Kind::AwsKms => Box::new(AwsKms(aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await)),
+                    Kind::GcpKms => Box::new(roll_secrets_wrap::gcp::GcpKms::from_env()?),
+                };
+                let (key, previous) = chosen.unwrap(&*wrapper).await?;
+                Keyring::new(&key, previous.as_deref().map(String::as_str)).map_err(|e| e.to_string())
             };
-            Keyring::new(key.expose(), previous.as_ref().map(Value::expose)).map_err(|e| e.to_string())
-        };
-        let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
-        return (keyring, KeySource::Kms);
+            let keyring = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(run));
+            let source = match chosen.kind {
+                Kind::AwsKms => KeySource::Kms,
+                Kind::GcpKms => KeySource::GcpKms,
+            };
+            return (keyring, source);
+        }
+        Ok(None) => {}
     }
     if let Some(k) = args.secret_key() {
         return (Keyring::new(&k, env("ROLL_SECRET_KEY_PREVIOUS").as_deref()).map_err(|e| e.to_string()), KeySource::Env);
@@ -254,21 +263,55 @@ fn keyring(args: &crate::Args, home: &Path, shared: bool) -> (Result<Keyring, St
     (Keyring::new(&key, None).map_err(|e| e.to_string()), KeySource::File)
 }
 
-/// The deployment key from its KMS ciphertext (base64, made with `aws kms encrypt
-/// --encryption-context roll=secrets`): the context binds it to roll secrets, and the plaintext
-/// lives only in memory (zeroized). Errors name KMS's code, never key material.
-async fn kms_decrypt(conf: &aws_config::SdkConfig, ciphertext: &str) -> Result<Value, String> {
-    use base64::Engine as _;
-    let blob = base64::engine::general_purpose::STANDARD.decode(ciphertext.trim()).map_err(|_| "ROLL_SECRET_KEY_KMS isn't base64 (the CiphertextBlob of aws kms encrypt)".to_string())?;
-    let out = aws_sdk_kms::Client::new(conf)
-        .decrypt()
-        .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob))
-        .encryption_context("roll", "secrets")
-        .send()
-        .await
-        .map_err(|e| format!("KMS couldn't decrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
-    let plain = out.plaintext.ok_or("KMS answered without a plaintext")?.into_inner();
-    String::from_utf8(plain).map(Value::new).map_err(|_| "the KMS-decrypted deployment key isn't text".to_string())
+/// Refuse to start with two wrappers' settings: the deployment key comes from one at a time.
+pub fn check_wrappers() -> anyhow::Result<()> {
+    roll_secrets_wrap::Chosen::from_env(|k| std::env::var(k).ok()).map(drop).map_err(anyhow::Error::msg)
+}
+
+/// AWS KMS holding the deployment key (`ROLL_SECRET_KEY_KMS`: the base64 `CiphertextBlob` of `aws
+/// kms encrypt --encryption-context roll=secrets`), with the standard AWS credentials. The context
+/// binds it to roll secrets, and the plaintext lives only in memory (zeroized). Errors name KMS's
+/// code, never key material.
+struct AwsKms(aws_config::SdkConfig);
+
+impl AwsKms {
+    fn context(ctx: roll_secrets_wrap::Context<'_>) -> std::collections::HashMap<String, String> {
+        ctx.0.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl roll_secrets_wrap::Wrapper for AwsKms {
+    fn kind(&self) -> roll_secrets_wrap::Kind {
+        roll_secrets_wrap::Kind::AwsKms
+    }
+
+    async fn unwrap(&self, setting: &str, ctx: roll_secrets_wrap::Context<'_>) -> Result<zeroize::Zeroizing<String>, String> {
+        use base64::Engine as _;
+        let blob = base64::engine::general_purpose::STANDARD.decode(setting.trim()).map_err(|_| "ROLL_SECRET_KEY_KMS isn't base64 (the CiphertextBlob of aws kms encrypt)".to_string())?;
+        let out = aws_sdk_kms::Client::new(&self.0)
+            .decrypt()
+            .ciphertext_blob(aws_sdk_kms::primitives::Blob::new(blob))
+            .set_encryption_context(Some(AwsKms::context(ctx)))
+            .send()
+            .await
+            .map_err(|e| format!("KMS couldn't decrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
+        let plain = zeroize::Zeroizing::new(out.plaintext.ok_or("KMS answered without a plaintext")?.into_inner());
+        String::from_utf8(plain.to_vec()).map(zeroize::Zeroizing::new).map_err(|_| "the KMS-decrypted deployment key isn't text".to_string())
+    }
+
+    async fn wrap(&self, target: &str, key: &str, ctx: roll_secrets_wrap::Context<'_>) -> Result<String, String> {
+        use base64::Engine as _;
+        let out = aws_sdk_kms::Client::new(&self.0)
+            .encrypt()
+            .key_id(target)
+            .plaintext(aws_sdk_kms::primitives::Blob::new(key.as_bytes()))
+            .set_encryption_context(Some(AwsKms::context(ctx)))
+            .send()
+            .await
+            .map_err(|e| format!("KMS couldn't encrypt the deployment key: {}", aws_sdk_kms::error::ProvideErrorMetadata::code(&e).unwrap_or("no answer")))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(out.ciphertext_blob.ok_or("KMS answered without a ciphertext")?.into_inner()))
+    }
 }
 
 /// Customers' own KMS keys for their projects' data keys (docs/secrets.md, "Customer-managed
@@ -597,9 +640,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes), and live ones whose node stopped midway: a task of their own, so neither of the
-    // others waits for them, and often, so a leak's rotation starts within seconds.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_rotations, 5);
+    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
+    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
+    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
+    // each project at most one at a time, so one slow project holds up no other.
+    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
+    for _ in 0..LEAK_ROTATIONS_PER_NODE {
+        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
+    }
     // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
     // new one or a renewal asked for starts within seconds.
     sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
@@ -699,6 +747,9 @@ fn issuer_url(args: &crate::Args) -> String {
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     format!("{}/v1/secrets/oidc", api.trim_end_matches('/'))
 }
+
+/// How many leaked live links' rotations one node runs at once (each waits on its product).
+const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
 fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     sweeper_every(s, what, pass, 30)
@@ -4108,10 +4159,12 @@ mod tests {
             .endpoint_url(&base)
             .credentials_provider(aws_sdk_kms::config::SharedCredentialsProvider::new(aws_sdk_kms::config::Credentials::new("AKIATEST", "secret", None, None, "test")))
             .build();
-        let key = super::kms_decrypt(&conf, &b64(b"sealed")).await.unwrap();
-        assert_eq!(key.expose(), "a-deployment-key-of-32-characters!!");
-        assert!(roll_secrets::Keyring::new(key.expose(), None).is_ok());
-        let wrong = super::kms_decrypt(&conf, &b64(b"other")).await.unwrap_err();
+        use roll_secrets_wrap::Wrapper as _;
+        let kms = super::AwsKms(conf);
+        let key = kms.unwrap(&b64(b"sealed"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap();
+        assert_eq!(key.as_str(), "a-deployment-key-of-32-characters!!");
+        assert!(roll_secrets::Keyring::new(&key, None).is_ok());
+        let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
     }
 }

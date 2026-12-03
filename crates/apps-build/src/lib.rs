@@ -30,6 +30,7 @@ mod dart;
 mod golang;
 mod heredoc;
 mod java;
+pub mod mcp_stdio;
 mod node;
 pub mod otel;
 pub mod profiling;
