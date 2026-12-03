@@ -8,6 +8,7 @@ import {
   definitionText,
   diffLines,
   gatewayApi,
+  hookUrlProblem,
   lastErrorText,
   limitField,
   limitsChange,
@@ -34,6 +35,7 @@ import {
   type UpstreamAuth,
   type UpstreamConnection,
   type UpstreamDetail,
+  type UpstreamHook,
   type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
@@ -405,6 +407,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         </p>
       )}
       <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
+      <Hook upstream={upstream} hook={detail.hook ?? null} stats={detail.stats} onChanged={(hook) => setDetail((d) => d && { ...d, hook })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools, prompts or resources.</p>
       ) : (
@@ -590,6 +593,90 @@ function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; li
         </button>
         <span className="min-w-0 basis-full text-subtle sm:basis-auto">
           {off ? "A limit is a whole number from 1 to 100,000, or empty for none." : "Past a limit a call is told when to come back (429) and never reaches the server. Each node allows its share."}
+        </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
+/**
+ * One upstream's hook (docs/mcp.md, "Hooks"): an https endpoint of the operator's (or the
+ * project admins') that roll asks before each call is sent and about its answer, which may allow,
+ * refuse or redact. Its signing secret is shown once, when it's set; a hook that doesn't answer in
+ * 2 s, or answers otherwise, refuses the call.
+ */
+function Hook({ upstream, hook, stats, onChanged }: { upstream: Upstream; hook: UpstreamHook | null; stats?: UpstreamStats; onChanged: (h: UpstreamHook | null) => void }) {
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const problem = url.trim() ? hookUrlProblem(url) : null;
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const set = () =>
+    run(async () => {
+      const made = await gatewayApi.setHook(upstream.id, url.trim());
+      setSecret(made.secret);
+      setUrl("");
+      onChanged(made.hook);
+    });
+  const off = () =>
+    run(async () => {
+      await gatewayApi.removeHook(upstream.id);
+      setSecret(null);
+      onChanged(null);
+    });
+  const decided = stats && (stats.hook_denied || stats.hook_failed || stats.hook_redacted);
+  return (
+    <section aria-label={`${upstream.name}'s hook`} className="space-y-2">
+      <p className="text-muted">
+        {hook ? (
+          <>
+            Every call is checked by the hook at <span className="font-mono text-[12px] text-fg">{hook.origin}</span> before it&apos;s sent, and its answer
+            after (set {relative(hook.set_at)} by {hook.set_by}).
+          </>
+        ) : (
+          "No hook: calls aren't checked by an endpoint of yours."
+        )}
+        {decided ? ` Since the node started it refused ${count(stats.hook_denied ?? 0)}, failed on ${count(stats.hook_failed ?? 0)} (so refused) and redacted ${count(stats.hook_redacted ?? 0)}.` : ""}
+        {stats?.last_hook_failure && <> Last failed {relative(stats.last_hook_failure.at)}: {stats.last_hook_failure.text}</>}
+      </p>
+      {secret && (
+        <p role="status" className="rise rounded-lg border border-line bg-panel px-3 py-2 text-muted">
+          Its signing secret, shown this once: <code className="font-mono text-[12px] break-all text-fg select-all">{secret}</code>. Each request carries
+          webhook-id, webhook-timestamp and webhook-signature (Standard Webhooks).
+        </p>
+      )}
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void set();
+        }}
+      >
+        <Field label={hook ? "Replace it (a new secret)" : "Hook URL"}>
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://hooks.example/roll" aria-label={`Hook URL for ${upstream.name}`} className={`${input} w-72 font-mono text-[12px]`} autoComplete="off" />
+        </Field>
+        <button type="submit" disabled={busy || !url.trim() || problem !== null} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Set hook"}
+        </button>
+        {hook && (
+          <button type="button" onClick={() => void off()} disabled={busy} className={btn}>
+            Take it off
+          </button>
+        )}
+        <span className="min-w-0 basis-full text-subtle sm:basis-auto">
+          {problem ?? "It may allow, refuse or redact a call, never widen one. One that doesn't answer in 2 s, or answers otherwise, refuses the call."}
         </span>
         <ErrorNote error={error} />
       </form>
