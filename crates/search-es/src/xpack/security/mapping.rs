@@ -34,10 +34,11 @@ const MAX_DEPTH: usize = 32;
 /// Why `rules` isn't a rule expression (Elasticsearch's `ExpressionParser` messages), and the
 /// key it failed at, so the caller can say where.
 pub fn validate(rules: &Value) -> Result<(), (String, Option<String>)> {
-    check(rules, None, 0)
+    check(rules, None, 0, &mut pattern_ok)
 }
 
-fn check(rule: &Value, within: Option<&str>, depth: usize) -> Result<(), (String, Option<String>)> {
+/// [`validate`], each string value handed to `pattern` (which says why it isn't a pattern).
+fn check(rule: &Value, within: Option<&str>, depth: usize, pattern: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), (String, Option<String>)> {
     let fail = |m: String, at: Option<&str>| Err((format!("failed to parse rules expression. {m}"), at.map(str::to_string)));
     if depth > MAX_DEPTH {
         return fail("it nests too deeply".into(), None);
@@ -50,13 +51,13 @@ fn check(rule: &Value, within: Option<&str>, depth: usize) -> Result<(), (String
     match k.as_str() {
         "any" | "all" => {
             let Some(items) = v.as_array() else { return fail(format!("field [{k}] must be an array"), Some(k)) };
-            items.iter().try_for_each(|r| check(r, Some(k), depth + 1))
+            items.iter().try_for_each(|r| check(r, Some(k), depth + 1, pattern))
         }
         "except" if within != Some("all") => match within {
             Some(w) => fail(format!("field [except] is not allowed within [{w}]"), Some(k)),
             None => fail("field [except] is not allowed here".into(), Some(k)),
         },
-        "except" => check(v, Some("except"), depth + 1),
+        "except" => check(v, Some("except"), depth + 1, pattern),
         "field" => {
             let Some(f) = v.as_object().filter(|f| f.len() == 1) else { return fail("field [field] must be an object with one field".into(), Some(k)) };
             let (_, values) = f.iter().next().unwrap();
@@ -72,7 +73,7 @@ fn check(rule: &Value, within: Option<&str>, depth: usize) -> Result<(), (String
             // `except` that would grant).
             for v in list {
                 if let Value::Str(p) = v
-                    && let Err(why) = pattern_ok(p)
+                    && let Err(why) = pattern(p)
                 {
                     return fail(format!("[{p}] isn't a valid pattern: {why}"), Some(k));
                 }
@@ -125,9 +126,11 @@ pub fn pattern_matches(pattern: &str, text: &str) -> bool {
     }
 }
 
-/// Matches values against a mapping's patterns, compiling each pattern once per evaluation.
+/// Matches values against mappings' patterns: those of the stored mappings compiled once per
+/// cluster state ([`Compiled`]), any other compiled once per evaluation.
 #[derive(Default)]
 struct Matcher {
+    stored: Option<std::sync::Arc<Compiled>>,
     compiled: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<MultiTermQuery>>>>,
 }
 
@@ -138,6 +141,9 @@ impl Matcher {
             (Value::Str(w), Value::Str(h)) => {
                 if !(w.contains(['*', '?']) || (w.len() >= 2 && w.starts_with('/') && w.ends_with('/'))) {
                     return w == h;
+                }
+                if let Some(q) = self.stored.as_ref().and_then(|c| c.patterns.get(w)) {
+                    return q.matches_term(h.as_bytes());
                 }
                 let q = self.compiled.borrow_mut().entry(w.clone()).or_insert_with(|| compile(w).and_then(Result::ok).map(std::rc::Rc::new)).clone();
                 q.is_some_and(|q| q.matches_term(h.as_bytes()))
@@ -178,19 +184,57 @@ fn eval_with(rule: &Value, user: &User<'_>, m: &Matcher) -> bool {
     }
 }
 
-/// The names of the stored role mappings whose rules are valid ([`validate`]), checked once per
-/// cluster state (its `state_uuid`) rather than on every sign-in and job run.
-#[derive(Default)]
-pub struct Valid(parking_lot::Mutex<Option<(String, std::sync::Arc<std::collections::HashSet<String>>)>>);
+/// The stored role mappings as evaluation needs them, built once per cluster state (its
+/// `state_uuid`) rather than on every sign-in and job run: which mappings' rules are valid
+/// ([`validate`]), and every pattern they hold, compiled.
+pub struct Compiled {
+    valid: std::collections::HashSet<String>,
+    patterns: std::collections::HashMap<String, std::sync::Arc<MultiTermQuery>>,
+}
 
-fn valid(cluster: &Cluster, st: &crate::meta::ClusterState) -> std::sync::Arc<std::collections::HashSet<String>> {
-    if let Some((_, names)) = cluster.xpack.role_mappings.0.lock().as_ref().filter(|(uuid, _)| *uuid == st.state_uuid) {
-        return names.clone();
+/// The cluster's [`Compiled`] mappings and the state they were built from.
+#[derive(Default)]
+pub struct Valid(parking_lot::Mutex<Option<(String, std::sync::Arc<Compiled>)>>);
+
+/// The stack a cluster's patterns are compiled on: a `/regex/` determinizes recursively, deep
+/// in debug builds, so it never runs on the stack of the request or job that asked.
+const COMPILE_STACK: usize = 64 << 20;
+
+fn compiled(cluster: &Cluster, st: &crate::meta::ClusterState) -> std::sync::Arc<Compiled> {
+    if let Some((_, c)) = cluster.xpack.role_mappings.0.lock().as_ref().filter(|(uuid, _)| *uuid == st.state_uuid) {
+        return c.clone();
     }
-    let names: std::sync::Arc<std::collections::HashSet<String>> =
-        std::sync::Arc::new(st.metadata.xpack.iter(super::users::MAPPINGS).filter(|(_, m)| m.get("rules").is_some_and(|r| validate(r).is_ok())).map(|(n, _)| n.clone()).collect());
-    *cluster.xpack.role_mappings.0.lock() = Some((st.state_uuid.clone(), names.clone()));
-    names
+    let build = || {
+        let mut patterns = std::collections::HashMap::new();
+        let mut valid = std::collections::HashSet::new();
+        for (name, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
+            let Some(rules) = m.get("rules") else { continue };
+            let mut keep = |p: &str| -> Result<(), String> {
+                if patterns.contains_key(p) {
+                    return Ok(());
+                }
+                match compile(p) {
+                    None => Ok(()),
+                    Some(Ok(q)) => {
+                        patterns.insert(p.to_string(), std::sync::Arc::new(q));
+                        Ok(())
+                    }
+                    Some(Err(e)) => Err(e),
+                }
+            };
+            if check(rules, None, 0, &mut keep).is_ok() {
+                valid.insert(name.clone());
+            }
+        }
+        Compiled { valid, patterns }
+    };
+    let built = std::thread::scope(|s| match std::thread::Builder::new().name("role-mappings".into()).stack_size(COMPILE_STACK).spawn_scoped(s, &build) {
+        Ok(h) => h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(_) => build(),
+    });
+    let built = std::sync::Arc::new(built);
+    *cluster.xpack.role_mappings.0.lock() = Some((st.state_uuid.clone(), built.clone()));
+    built
 }
 
 /// A role template as stored: Elasticsearch keeps the template object as a JSON string, with its
@@ -216,12 +260,12 @@ pub fn roles(cluster: &Cluster, user: &User<'_>) -> EsResult<Vec<String>> {
     let st = cluster.state();
     let mut out = std::collections::BTreeSet::new();
     let mut model = None;
-    let matcher = Matcher::default();
-    let valid = valid(cluster, &st);
+    let compiled = compiled(cluster, &st);
+    let matcher = Matcher { stored: Some(compiled.clone()), ..Matcher::default() };
     for (name, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
         // A mapping stored before rules were checked, holding one that doesn't parse or a
         // pattern that doesn't compile, maps nothing: it never fails open inside `except`.
-        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !valid.contains(name) || !m.get("rules").is_some_and(|r| eval_with(r, user, &matcher)) {
+        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !compiled.valid.contains(name) || !m.get("rules").is_some_and(|r| eval_with(r, user, &matcher)) {
             continue;
         }
         if let Some(Value::Arr(roles)) = m.get("roles") {
