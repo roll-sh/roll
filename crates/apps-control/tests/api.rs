@@ -331,7 +331,10 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
         use apps_control::model::RedisLength;
         REDIS_READ.lock().push(format!("{redis} {what:?}"));
-        anyhow::ensure!(!REDIS_DOWN.load(Ordering::SeqCst), "connection refused");
+        if REDIS_DOWN.load(Ordering::SeqCst) {
+            REDIS_FAILED.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("connection refused");
+        }
         Ok(match what {
             RedisLength::List(k) if k == "queue:default" => REDIS_DEPTH.load(Ordering::SeqCst),
             RedisLength::Due(_) => 1,
@@ -353,6 +356,9 @@ static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REDIS_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reads refused while it was down: counted before the read returns, so never fewer than the
+/// failed reads scaling has seen.
+static REDIS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 struct World {
     apps: Arc<Apps>,
@@ -6983,13 +6989,27 @@ async fn a_worker_follows_a_redis_queue() {
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     assert!(["List(\"queue:default\")", "Due(\"schedule\")", "Due(\"retry\")"].iter().all(|k| REDIS_READ.lock().contains(&format!("rd_jobs {k}"))), "{:?}", REDIS_READ.lock());
-    // The Redis stops answering: what it wanted stays a while, then one instance runs.
+    // The Redis stops answering: what it wanted stays a while, then one instance runs. The
+    // reaper's own pass (every ten seconds) reads it too, so count the reads that failed, not
+    // the passes made here: while fewer than FAILED_READS have (counted after `up`), three run.
+    let failed_reads = apps_control::scale::FAILED_READS;
+    REDIS_FAILED.store(0, Ordering::SeqCst);
     REDIS_DOWN.store(true, Ordering::SeqCst);
-    for _ in 0..apps_control::scale::FAILED_READS - 1 {
+    let mut kept = 0;
+    for _ in 0..300 {
         w.apps.scale_workers().await;
+        live.tick().await;
+        let n = up(&w);
+        let failed = REDIS_FAILED.load(Ordering::SeqCst);
+        if failed < failed_reads {
+            assert_eq!(n, 3, "{failed} failed reads keep what it wanted");
+            kept = failed;
+        }
+        if failed >= failed_reads - 1 {
+            break;
+        }
     }
-    live.tick().await;
-    assert_eq!(up(&w), 3, "a few failed reads keep what it wanted");
+    assert!(kept > 0, "a failed read kept what it wanted");
     settle(1).await;
     // Answering again and drained: down to none.
     REDIS_DOWN.store(false, Ordering::SeqCst);
