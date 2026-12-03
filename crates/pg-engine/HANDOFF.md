@@ -25804,6 +25804,105 @@ and range reads level. `crash-binary.py` ok. `quick-check.sh` with `QC_CHECKED=1
 (`Lookup::decode_into`) and the aggregate's states fed from them; an aggregate over a lookup could take its
 arguments from the stored values. The merged-profile pair.
 
+## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (`cand/a362`, agent 362)
+
+`cand/a362`: one code commit on origin's `994a7bb2b5` and this section; BENCH "Analytic CPU, round
+24" has the tables. From the brief's list of rows behind that nobody owned ("Standing, 2026-12-01":
+q01 7.36 G against pgrust's 6.76); the ranked list of all five rows is in "Bulk writes, round 33"
+(`cand/a362-2`).
+
+**Where q01 went** (plain dist `02ea0b529c`, 7.395 G; `perf record -e instructions:upp -c
+4000003`, 6 runs, self time): `Pre::decode` 2.95 G (format 4's column decode, agent 356's),
+`Partials::batch_run` 2.01, `Lanes::eval` 0.95, `Block::run_rows_to` 0.79, the filter 0.21. q01
+aggregates 5.92 M of lineitem's 6 M rows into 4 groups by two `char(1)` columns, eight aggregates
+over five numeric lanes: `batch_run` cost 340 instructions a row. By address (the dist binary has
+no line tables: the samples' addresses against `objdump`):
+- the group keys' packed words (`packed_run`) 0.99 G: for each of the two key columns each row
+  loaded the column's vectors' pointers and lengths again from the stack, bounds-checked the
+  buffer list for the row's string, ran `trim_spaces`' byte loop on a one-byte string and folded
+  the bytes in a loop: 84 instructions a row and column;
+- the lanes' sums (`run_sums`) 0.49 G: `acc[s * na + i] += v as i128` was a multiply, a bounds
+  check against a length reloaded from the stack, and a 128-bit add through memory, 16
+  instructions a row and lane, for 64-bit values;
+- the rows' groups (`run_packed`) and slots 0.3 G: the 32-entry direct-mapped lookup with its
+  vectors on the stack, a push a row.
+
+**What changed** (`exec/partial.rs`, `exec/vector.rs`). The loops are functions of their own over
+slices (`#[inline(never)]`: inlined into `batch_run`, whose frame holds forty live values, they
+spill again), and do less a row:
+- `pack_fixed` / `pack_bytes`: a key column's step of `packed_run`; the string buffer is looked up
+  where it changes (a batch's strings lie in a block's buffer or two).
+- `pack_bytes1`: a column of one-byte strings (a flag column: `char(1)`, a one-letter `text`)
+  whose rows' keys so far all have one length goes in at one shift, with no branch a row: the tests
+  (a NULL, a length other than one, a bpchar's blank, which packs as the empty string) are OR-ed
+  together and looked at after the pass; when one fired the rows' words are put back (their bytes
+  past the common length cleared) and the column is packed a row at a time as before. `packed_run`
+  tracks the common length (`uniform`) and fills the lengths before the first column packed a row
+  at a time, and at the end.
+- `seen_groups`: rows take their groups from the batch's direct-mapped keys until one is not
+  there; that row goes to `packed_miss` (the three maps and the new groups, the old loop's body
+  after its fast path, out of line), then the pass goes on.
+- `assign_slots`, `count_slots`: the slots and a slot's rows.
+- `run_sums` holds the batch's sums and counts by aggregate, then slot (an aggregate's are one
+  slice, copied whole for count(*) and for a second aggregate of one lane); `run_commit` and the
+  words spec read them so. `best` (min / max rows) is as it was.
+- `lane_sums64`: the lanes held in 64 bits whose sum over the batch stays in 64 bits (the lane's
+  bound times the batch's rows under 2^63; up to 8 lanes, each lane once) are added a row at a
+  time, side by side: the row's slot read once, `N` adds into a row of `N` (a const-generic loop
+  for 1 to 8 lanes), then each slot widened into the i128 sums. Other lanes (wide, or a bound too
+  large) go through `lane_sums` into the i128 sums as before.
+- `vector::node_lane`: a numeric column without a NULL among the batch's rows made three passes
+  (any NULL, the values with their scales and 64-bit fit, the bound); it is one. With a NULL the
+  second arm runs as before.
+
+**Why the results are the same.** Every value is computed as before, in another order of loops:
+the packed word of a one-byte string is `pack_bytes`' (kind 8, length 1, the byte), a blank or
+empty or NULL one takes the old path; the sums are exact integers within the bounds `batch_run`
+checks before (`l.bound * rows < 2^120`; the 64-bit sums by `< 2^63`), so their order of addition
+does not show; the groups are numbered in the order their first rows come, by the same maps. The
+conditions that send a batch to the row path are unchanged. `parallel_scan::
+vector_batches_match_rows` compares 120 random aggregations of a 40,000-row table between the
+batch path and the row path (and the serial plan): its table now has a `char(1)` column (letters,
+a blank, NULL) and a `text` column of one-byte and empty strings among the group keys, and every
+fourth query groups by three keys (keys past a packed word).
+
+**Measured** (TPC-H SF1, lane C, user instructions of the server's cgroup, plain dist; BENCH):
+q01 7.395 -> 6.238 G (-15.6%, both pairs to the digit), q18 -1.1 / -1.2% (its `sum(l_quantity)` by
+`l_orderkey` through `lane_sums64` and the one-pass lane), q15 -1.1%, every other query within
+0.11% (q14 +0.5% / -0.0%: its count moves 0.5% between runs of one binary), the 22 -1.86%; result
+hashes equal. `batch_run` and its loops 2.01 -> 0.93 G a run (157 instructions a row), `Lanes::
+eval` 0.95 -> 0.83. On `994a7bb2b5`, the commit handed in: q01 7.395 -> 6.259 G (-15.4%), the 22
+-1.83%, point select and the 100-row range level. pgrust's q01 in the standing is 6.76 G (its
+shipped build) and roll's shipped build read q01 at the plain build's count (7.36 against 7.39), so
+the row should turn; the pair on the shipped build follows the hand-in.
+
+**How it went.** Three builds: (n1) the one-byte fast path and the per-aggregate slices inside
+`batch_run`, the miss path out of line: q01 -9.1%; the profile showed the loops still reloading
+from the stack; (n1b) the loops out of line and the one-pass lane: -11.2%, `pack_bytes` then 0.71
+G (a branch on the string's length and the trim flag a row); (n1c) `pack_bytes1` and the lanes side
+by side: -15.6%; (n1d, handed in) n1c without `node_lane`'s old no-NULL arm, which the one-pass
+read had left unreachable: -15.4% on the new head.
+
+**q08 and q19 by plan part** (the same profiles with LBR call graphs, plain dist `02ea0b529c`, G a
+run, inclusive; for their owners: nothing of either is in sorting, aggregation or the index
+build). q08 1.19 G: the three lookup joins on the scan threads 0.44 (`Lookup::batch`; `multi_get`
+0.20 of it), the hash build of the region's 30,091 customers on the connection thread 0.17
+(`bitmap_keys` 0.14, `bitmap_rows` 0.11 inside it), the nested loops' steps there 0.16, part's
+scan through the heap model 0.11 (`DisplacedFill` 0.08, `sizing::displaced_inserts` 0.03), the
+planner 0.07 (`Planner::plan_joins_with`: an eight-table join planned for every execution through
+the simple protocol), the sort and the GroupAggregate under 0.01. q19 0.46 G: lineitem's scan 0.37
+(`Pre::decode` 0.20, the filter `VB::eval` 0.12), the lookup of part 0.11, part's rows through the
+heap model 0.12 (`DisplacedFill` 0.08 on the scan threads, `displaced_inserts` 0.04), the one sum
+0.02. Against PostgreSQL's 0.93 and 0.40 the gaps are 0.10 and 0.02 G on the shipped build: q08's
+is within what the heap model's scan of part and the planning cost together; the run-time swap to
+PostgreSQL's plan stays ruled out (round 22-23: it would count `customer_pkey` scans).
+
+**Left in q01** (6.24 G): `Pre::decode` 2.97 G and `Block::run_rows_to` 0.79 (format 4's column
+decode and block walk: 630 instructions a row; format 5's q01 is -29%, agent 356's), `Lanes::eval`
+0.83 (140 a row for five lanes: `(1 - l_discount)`, the two products, their bounds), `pack_bytes1`
+0.49 (41 a row and column: each row's (buffer, start, end) and NULL flag through the selection; a
+key column dictionary-coded in the block would give the word without the string), the filter 0.20.
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
 
 BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry
