@@ -22,9 +22,9 @@ import (
 )
 
 // roll_mcp_upstream: another MCP server roll's gateway fronts (docs/mcp.md, "Upstreams"),
-// /v1/mcp/upstreams. roll changes only an upstream's limits after it's registered, so everything
-// else replaces it (its pins go with it). Which of its tools are pinned and how they're offered
-// (review, curation) isn't here yet: that's a person's reading, in the dashboard or roll mcp.
+// /v1/mcp/upstreams, or a stdio server roll runs on roll apps. roll changes only an upstream's
+// limits and what a stdio server runs after it's registered, so everything else replaces it (its
+// pins go with it). Its pins, curation, hook and recording are mcp_gateway.go's resources.
 type mcpUpstreamResource struct{ c *client }
 
 type mcpUpstreamModel struct {
@@ -128,7 +128,7 @@ func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest
 		return schema.Int64Attribute{Optional: true, Description: desc, Validators: []validator.Int64{int64validator.Between(1, 100000)}}
 	}
 	resp.Schema = schema.Schema{
-		Description: "Another MCP server behind roll's gateway (docs/mcp.md): agents connected to roll list its pinned tools beside roll's, and roll decides, records and limits every call. Registered with the operator's token (a token with admin on mcp registers one without a credential), or in a project with a token of one of its admins. Its limits change in place; a new name, URL, auth, project or credential registers it again, and its pins go with the old one. Registering offers nothing yet: a person reviews what it lists and pins it (the dashboard, or roll mcp upstream review), and how each pinned tool is offered (its curation) is theirs too. Neither is in Terraform yet.",
+		Description: "Another MCP server behind roll's gateway (docs/mcp.md): agents connected to roll list its pinned tools beside roll's, and roll decides, records and limits every call. Registered with the operator's token (a token with admin on mcp registers one without a credential), or in a project with a token of one of its admins. Its limits, and what a stdio server runs, change in place; a new name, URL, auth, project or credential registers it again, and its pins go with the old one. Registering offers nothing yet: a person reviews what it lists and pins it by hash (roll_mcp_upstream_pins, the dashboard, or roll mcp upstream review), and roll_mcp_tool_curation says how each pinned tool is offered.",
 		Attributes: map[string]schema.Attribute{
 			"id":     schema.StringAttribute{Computed: true, Description: "The upstream's id (mcpu_…), what a rule names.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":   schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1 to 32 lowercase letters, digits and -: its tools are listed as <name>__<tool>."},
