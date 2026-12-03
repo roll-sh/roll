@@ -133,8 +133,9 @@ function Waiting({ a, onDecided }: { a: Approval; onDecided: () => void }) {
     }
   };
   const risky = RISKY.includes(a.action);
-  // A request that carries a body (a bulk, a push's refs, a copy) is reviewed on its page first.
-  const review = a.args !== null && a.args !== undefined;
+  // A request that carries a body (a bulk, a push's refs, a copy) is reviewed on its page first, as
+  // is one that takes a fresh passkey or code.
+  const review = (a.args !== null && a.args !== undefined) || a.fresh_factor_required;
   const where = approvalWhere(a);
   return (
     <li className="space-y-1.5 px-3 py-2.5 text-[12px]">

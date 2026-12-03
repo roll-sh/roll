@@ -167,10 +167,12 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     // looser one), its `repo` marked as what a call is about (an argument it doesn't take as a
     // string is refused), and `show` says so beside what the upstream listed.
     assert!(refused(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--resource-arg", "owner"], None)).contains("no such argument"));
-    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo"], Some("Open one issue.\n")));
-    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>)"), "{curated}");
+    let sets = r#"{"acme": {"repo": {"glob": "acme/*"}}}"#;
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo", "--constraints", sets], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>), constrained (acme: repo {\"glob\":\"acme/*\"})"), "{curated}");
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+    assert!(shown.contains("    constraints: acme: repo {\"glob\":\"acme/*\"}"), "{shown}");
     assert!(shown.contains("  create_issue  offered  delete  ") && shown.contains("    action: you hold it at delete (its annotations say write)"), "{shown}");
 
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
@@ -188,6 +190,17 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
     assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
+
+    // Its hook is set from the terminal: its secret is printed that once, `show` names where it
+    // is (never the secret), and --off takes it off. Anything but https is refused (plain http
+    // on loopback is this server's development switch).
+    assert!(refused(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--url", "ftp://hooks.example/roll"], None)).contains("https"));
+    let set = json_of(&roll(&api, &["--json", "mcp", "upstream", "hook", "tracker", "--url", "http://127.0.0.1:9/roll"], None));
+    let secret = set["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_") && set["hook"]["origin"] == "http://127.0.0.1:9", "{set}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("hook: http://127.0.0.1:9 (before each call") && !shown.contains(&secret), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--off"], None)).contains("tracker: no hook"));
 
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).

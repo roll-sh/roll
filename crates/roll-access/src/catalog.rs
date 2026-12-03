@@ -526,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
     ("/v1/access/notify", "where approvals go is the operator's choice"),
@@ -1363,6 +1364,11 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Its hook (docs/mcp.md, "Hooks"): managing it, as a review is. The route takes it only from
+    // the operator or a person in their own session (never a token: a token choosing where every
+    // call is sent would be a way out), so the secret its PUT answers once reaches no token.
+    row("PUT", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -1551,7 +1557,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/tasks/runs/{id}/cancel", "tasks", D, Tgt::Product),
     row("POST", "/v1/tasks/runs/{id}/rerun", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/keys", "tasks", REVEAL, Tgt::Product),
-    row("POST", "/v1/tasks/keys/rotate", "tasks", REVEAL, Tgt::Product),
+    // New signing keys for every receiver: admin, with reveal for the answer (`capable`; roll
+    // tasks checks it on the node the request came in on, where the gate's mark is).
+    row("POST", "/v1/tasks/keys/rotate", "tasks", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("GET", "/v1/tasks/api-keys", "tasks", R, Tgt::Product),
     row("POST", "/v1/tasks/api-keys", "tasks", REVEAL, Tgt::Product),
     row("DELETE", "/v1/tasks/api-keys/{id}", "tasks", ADMIN, Tgt::Product),
@@ -1565,7 +1573,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
-    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")),
+    // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A
+    // named user, or a new password for one that exists, re-passwords it and widens it to the whole
+    // vhost (roll secrets' queue links' users too), as `PUT /v1/queues/users/{name}` does: admin.
+    // Only roll queues knows whether the vhost's own user exists yet, so it asks both (`capable`).
+    row("POST", "/v1/queues/vhosts/{vhost}/credentials", "queues", REVEAL, one(&["vhost"], "vhost")).admin_if_field(&["user"]).capable(&[Action::Admin, Action::Reveal]),
     row("POST", "/v1/queues/vhosts/{vhost}/suspend", "queues", W, one(&["vhost"], "vhost")),
     row("POST", "/v1/queues/vhosts/{vhost}/wake", "queues", W, one(&["vhost"], "vhost")),
     row("*", "/v1/queues/vhosts/{vhost}/", "queues", M, one(&["vhost"], "vhost")),
@@ -1624,7 +1636,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/iam", "storage", Act::Body(iam_action), Tgt::Product),
     row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
-    row("POST", "/v1/storage/api/keys/rotate", "storage", REVEAL, Tgt::Product),
+    // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
+    // answer (`capable`), as a new Redis password.
+    row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
     row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -1689,7 +1703,9 @@ static ROWS: &[Row] = &[
     // A browser key's usage: counts and reasons, top users and origins (never a body or address).
     row("GET", "/v1/search/clusters/{id}/browser-keys/{key}/usage", "search", R, one(PG, "cluster")),
     // A derivable browser key's new signing secret: a credential, in the answer.
-    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", REVEAL, one(PG, "cluster")),
+    // A new signing secret: keys derived under the old one stop working at once. Admin, with reveal
+    // for the answer (`capable`).
+    row("POST", "/v1/search/clusters/{id}/browser-keys/{key}/rotate", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]),
     // A branch's own browser keys after its parent's (roll previews): it revokes the ones it made
     // before (admin, as a revoke is), and the keys and secrets are in the answer (search asks
     // reveal too, the row's `capable`).
@@ -2094,6 +2110,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
+    // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
+    // read the project may narrow what its email targets send them, never widen it; roll apps
+    // answers 400 to a caller that isn't a person (the operator, a token that's no one's).
+    row("GET", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
+    row("PUT", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     // Making one or changing it to mail the project's admins or members is admin.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
@@ -2219,6 +2240,8 @@ static ROWS: &[Row] = &[
     // admin in every environment, as an agent's shell is: its WebSocket, and all of a session
     // (opening, keys, screen, resizing, closing: what may close an admin's shell is admin too).
     row("GET", "/v1/apps/services/{id}/environments/{env}/shell", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A command streamed in an instance (the SSH listener's ssh, scp, sftp and rsync): a shell.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/exec", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // A tunnel reaches the service's port past its allow list, access token and maintenance
     // (a private service's admin page, say): admin, as a shell is.
     row("GET", "/v1/apps/services/{id}/environments/{env}/tunnel", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2257,6 +2280,8 @@ static ROWS: &[Row] = &[
     // A plan or an import of a roll code repo reads it: read there too.
     row("POST", "/v1/apps/plan", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
+    // The SSH listener's address and host key: public, for anyone's known_hosts.
+    row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2617,10 +2642,17 @@ mod tests {
         assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         assert_eq!(f.row.capable, &[Action::Reveal][..], "a rotated app role's answer asks reveal too");
         // So is a new Redis or NoSQL password, and the product asks reveal too for its answer.
-        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password"] {
+        for p in ["/v1/redis/databases/{id}/password", "/v1/nosql/databases/{id}/password", "/v1/storage/api/keys/rotate", "/v1/tasks/keys/rotate", "/v1/search/clusters/{id}/browser-keys/{key}/rotate"] {
             let f = find("POST", p, "x").unwrap();
             assert_eq!((f.row.action("POST", &[], None), f.row.capable), (Action::Admin, &[Action::Reveal][..]), "{p}");
         }
+        // A queue vhost's credentials re-password a named user: admin. Without one it's reveal, and
+        // roll queues asks admin itself when the vhost's own user exists (`capable`).
+        let f = find("POST", "/v1/queues/vhosts/{vhost}/credentials", "x").unwrap();
+        let none = axum::http::HeaderMap::new();
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({})), &none), Action::Reveal);
+        assert_eq!(f.row.action_with("POST", &[], Some(&serde_json::json!({ "user": "fake-user" })), &none), Action::Admin);
+        assert_eq!(f.row.capable, &[Action::Admin, Action::Reveal][..]);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();

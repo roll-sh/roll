@@ -78,6 +78,7 @@ pub mod sandboxes;
 pub mod peering;
 pub mod signing;
 pub mod shell;
+pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
@@ -335,6 +336,9 @@ pub struct AppsConfig {
     /// UDP services' ports (`run.udp`), at `tcp_host` too (one node only).
     pub udp_ports: Option<(u16, u16)>,
     pub tcp_host: String,
+    /// Where people reach the SSH listener (`ROLL_APPS_SSH_LISTEN`): its host and port, as
+    /// `GET /v1/apps/ssh` shows them. None: no SSH listener.
+    pub ssh: Option<(String, u16)>,
     /// Domains users can't add as custom domains (roll's own).
     pub reserved: Vec<String>,
     /// What custom domains point a CNAME at (default: the environment's own hostname).
@@ -357,6 +361,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -403,6 +410,7 @@ impl AppsConfig {
             tcp_ports: None,
             udp_ports: None,
             tcp_host: "127.0.0.1".into(),
+            ssh: None,
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
@@ -415,6 +423,7 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
@@ -495,6 +504,8 @@ pub struct Apps {
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
     /// roll code's chat ops (`chat` targets), once rolld has roll code.
     chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// People's SSH keys, for the SSH listener ([`crate::ssh`]).
+    ssh_keys: std::sync::OnceLock<Arc<dyn integrations::SshKeys>>,
     /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
     gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
@@ -641,10 +652,14 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
-    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
-    pub(crate) otlp_reads: tokio::sync::Semaphore,
-    /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
+    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503. A permit is
+    /// held until the read ends, even when its sender has gone.
+    pub(crate) otlp_reads: Arc<tokio::sync::Semaphore>,
+    /// Each environment's exports on this node, sent or being read ([`public`]): at most two.
     pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
+    /// Each project's exports whose bodies are coming in to this node ([`public`]): at most four,
+    /// so slow senders can't hold every place of the node's.
+    pub(crate) otlp_project_sends: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// What each environment's kept profiles take by hour, as this node counts it, against
@@ -686,6 +701,9 @@ pub struct Apps {
     sessions: Mutex<HashMap<String, Arc<shell::Session>>>,
     /// WebSocket shells open per environment (`env_key`), counted with the HTTP sessions.
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// Each person's execs open in an environment (`shell::PER_PERSON_EXECS`), by environment and
+    /// person.
+    exec_people: Mutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
@@ -955,6 +973,7 @@ impl Apps {
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
+            ssh_keys: std::sync::OnceLock::new(),
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
@@ -1021,8 +1040,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
-            otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_reads: Arc::new(tokio::sync::Semaphore::new(public::otlp_reads())),
             otlp_env_reads: Mutex::new(HashMap::new()),
+            otlp_project_sends: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
             profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
@@ -1030,6 +1050,7 @@ impl Apps {
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
+            exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             transfer_locks: Mutex::new(HashMap::new()),
@@ -2070,15 +2091,20 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's builders (closed builds' and the others'), with its last service (a
-        // deleted one counts).
-        let p = project.clone();
-        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
-            self.deps.runtime.remove_build_egress(&project).await;
-        }
+        self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
         Ok(())
+    }
+
+    /// The project's builders (closed builds' and the others') once it has no service left, a
+    /// deleted one counting: after its last one is purged or moves away. Other nodes' go by
+    /// their sweep ([`crate::runtime::Runtime::sweep_build_networks`]).
+    pub(crate) async fn drop_builders_if_empty(self: &Arc<Self>, project: &str) {
+        let p = project.to_string();
+        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
+            self.deps.runtime.remove_build_egress(project).await;
+        }
     }
 
     // ── environments ──
@@ -5402,6 +5428,15 @@ impl Apps {
 
     pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
         self.chat.get().cloned()
+    }
+
+    /// Who holds which SSH key, for the SSH listener. Set once.
+    pub fn set_ssh_keys(&self, keys: Arc<dyn integrations::SshKeys>) {
+        let _ = self.ssh_keys.set(keys);
+    }
+
+    pub(crate) fn ssh_keys(&self) -> Option<Arc<dyn integrations::SshKeys>> {
+        self.ssh_keys.get().cloned()
     }
 
     /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is

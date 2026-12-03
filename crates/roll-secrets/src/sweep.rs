@@ -150,15 +150,22 @@ fn record_interrupted(c: &code_sql::Conn<'_>, keys: &crate::Keyring, kind: &str,
     let keys_named: Vec<String> = claim.key.iter().cloned().collect();
     let summary = format!("rotating {kind} {ref}'s credential failed, and it may have changed: {why}", ref = r#ref);
     crate::audit::record_event(c, keys, project, &Caller::consumer(&claim.by), "secrets.rotate", claim.env.as_deref(), claim.path.as_deref(), &keys_named, &summary, now, event)?;
-    // Kept on the key it was asked for, as a product's failure is (`note_rotation`): health lists
-    // it as failing until a rotation works.
     if let (Some(env), Some(path), Some(key)) = (&claim.env, &claim.path, &claim.key) {
-        let why: String = why.chars().take(300).collect();
-        c.execute(
-            "UPDATE secrets SET rotation_error = ?, rotation_failed_at = ? WHERE project_id = ? AND path = ? AND key = ? AND owner = '' AND env_id = (SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL)",
-            params![why, now, project, path, key, project, env],
-        )?;
+        keep_may_have_changed(c, (project, env, path, key), &why, now)?;
     }
+    Ok(())
+}
+
+/// A live rotation that failed and may have changed the credential (its node stopped, its product
+/// failed after the swap or didn't answer in time), kept on the key it was asked for (`place`), as
+/// a leak's failure is (`note_rotation`): health lists it as failing (`rotation_failing`) until a
+/// rotation works.
+fn keep_may_have_changed(c: &code_sql::Conn<'_>, (project, env, path, key): Place<'_>, why: &str, now: i64) -> Result<()> {
+    let why: String = why.chars().take(300).collect();
+    c.execute(
+        "UPDATE secrets SET rotation_error = ?, rotation_failed_at = ? WHERE project_id = ? AND path = ? AND key = ? AND owner = '' AND env_id = (SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL)",
+        params![why, now, project, path, key, project, env],
+    )?;
     Ok(())
 }
 
@@ -683,11 +690,20 @@ impl Secrets {
                     return Ok(Applied { change: None, items: vec![], warnings: notes, request: None, pending: None });
                 };
                 let why: String = error.to_string().chars().take(300).collect();
-                // A leak's and a scheduled run's failures are their callers' events
+                // A leak's and a scheduled run's failures are their callers' events and health's
                 // (`note_rotation`); a person's is this one.
+                let persons = !leak && caller.principal != ROTATION;
                 data["reason"] = serde_json::json!(why);
-                let event = (!leak && caller.principal != ROTATION).then(|| crate::events::Event::new(crate::events::Kind::RotationFailed, data));
+                let event = persons.then(|| crate::events::Event::new(crate::events::Kind::RotationFailed, data));
                 self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotating {} {}'s credential failed, and it may have changed: {why}", link.kind, link.r#ref), event);
+                // On health as an interrupted one is: they may have stopped waiting for it
+                // (`…/rotate` answers within a minute).
+                if persons {
+                    let kept = self.db.now_ms().map_err(Error::from).and_then(|now| self.db.write(|c| keep_may_have_changed(c, (project, slug, &path, key), &why, now)));
+                    if let Err(e) = kept {
+                        tracing::warn!(%project, env = %slug, %key, "keeping a rotation's outcome failed: {e}");
+                    }
+                }
                 Err(error)
             }
             Mode::Dynamic => Err(Error::BadRequest(format!("{key} is dynamic: every resolve issues a fresh credential"))),

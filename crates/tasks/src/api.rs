@@ -27,6 +27,7 @@ impl IntoResponse for TaskError {
             TaskError::Invalid(_) => StatusCode::BAD_REQUEST,
             TaskError::Conflict(_) => StatusCode::CONFLICT,
             TaskError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            TaskError::Forbidden(_) => StatusCode::FORBIDDEN,
             TaskError::Internal(e) if e.chain().any(|c| c.is::<crate::store::log::Unavailable>()) => {
                 // This node stopped leading mid-request; nothing was committed. Proxies retry
                 // these on the new leader.
@@ -868,7 +869,13 @@ async fn signing_keys(State(t): S) -> ApiResult {
     ok(t.signing_keys().await?)
 }
 
-async fn rotate_keys(State(t): S) -> ApiResult {
+/// New signing keys for every receiver: the gate asks `admin` (the catalogue's row), and a grant
+/// needs `reveal` too for the answer, which the gate says through `Capable`. The operator carries
+/// no grant. Checked before anything changes.
+async fn rotate_keys(State(t): S, ext: axum::http::Extensions) -> ApiResult {
+    if roll_auth::Grant::on(&ext).is_some() && !ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Reveal)) {
+        return Err(TaskError::Forbidden("new signing keys are credentials: rotating them needs reveal allowed as well as admin".into()));
+    }
     ok(t.rotate_signing_keys().await?)
 }
 
