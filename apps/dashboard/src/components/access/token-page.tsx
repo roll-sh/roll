@@ -3,6 +3,7 @@ import { accessApi, auditWho, describeRule, productName, proposedRule, RISKY, st
 import { Link } from "../link";
 import { useResourceNames } from "./use-names";
 import { btn, Connecting, ErrorNote, Panel, primary } from "../ui";
+import { ClientDiff } from "./client-change";
 import { GrantRow } from "./overview";
 import { AccessShell, relative } from "./shell";
 import { usePoll } from "./use-access";
@@ -15,6 +16,27 @@ import { usePoll } from "./use-access";
 export function TokenPage({ id }: { id: string }) {
   // Another token's page starts from nothing, not from the last one's answers.
   return <Token key={id} id={id} />;
+}
+
+/**
+ * A held OAuth connection (docs/permissions.md, "When a client changes"): what its client says now
+ * against what you consented to, and the approval that decides it. Nothing works until then.
+ */
+function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable<Grant["client_changed"]>; approvals: Approval[] }) {
+  const waiting = approvals.find((a) => a.method === "CLIENT" && a.state === "pending");
+  return (
+    <Panel title="Changed since you consented">
+      <div className="p-5 text-[13px]">
+        <p className="text-muted">
+          {g.client?.name ?? "Its client"} says something other than what it said when you consented, so this connection is held: its tokens don&apos;t work until you approve the change or deny it (which revokes it).
+        </p>
+        <ClientDiff change={change} />
+        <Link href={`/dashboard/access/approvals${waiting ? `?id=${waiting.id}` : ""}`} className={`${primary} mt-4 inline-flex`}>
+          Review the change
+        </Link>
+      </div>
+    </Panel>
+  );
 }
 
 function Token({ id }: { id: string }) {
@@ -46,6 +68,7 @@ function Token({ id }: { id: string }) {
                 <GrantRow g={g} refresh={refresh} linked={false} />
               </ul>
             </Panel>
+            {g.client_changed && statusOf(g) === "active" && <ClientChanged g={g} change={g.client_changed} approvals={approvals ?? []} />}
             <Panel title="What it may do">
               <div className="space-y-1 p-5 text-[13px]">
                 {g.rules.map((r, i) => (

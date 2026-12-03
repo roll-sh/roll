@@ -1306,6 +1306,114 @@ async fn oauth_connects_an_mcp_client() {
     }
 }
 
+/// Asking again when a client changes (docs/permissions.md, "When a client changes"): a
+/// connection remembers what its client said it was when its person consented. A metadata
+/// document read again unchanged changes nothing; once it says something else, the connection is
+/// held (its access token 401 `client_changed`, its refresh token unspent and answered with the
+/// approval), its audit row names the fields only, approving takes the client as it is now, and
+/// declining revokes it. A registered client's new `software_version` (RFC 7592) holds it too.
+#[tokio::test]
+async fn a_changed_client_holds_its_connection_for_its_person() {
+    let d = Daemon::with(0, |c| c.metadata_ttl = std::time::Duration::ZERO);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let id = format!("{base}/agent.json");
+    let version = Arc::new(std::sync::Mutex::new("1.0.0".to_string()));
+    let (v, id2) = (version.clone(), id.clone());
+    let docs = Router::new().route(
+        "/agent.json",
+        get(move || {
+            let (v, id) = (v.lock().unwrap().clone(), id2.clone());
+            async move { axum::Json(json!({ "client_id": id, "client_name": "Agent", "redirect_uris": ["http://127.0.0.1:43120/cb"], "software_id": "agent", "software_version": v })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, docs).await.unwrap() });
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let connect = |client: String, redirect: &'static str| {
+        let (d, rules) = (&d, rules.clone());
+        async move {
+            let consent = json!({ "client_id": client, "redirect_uri": redirect, "code_challenge": challenge, "rules": rules });
+            let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+            assert_eq!(s, StatusCode::OK, "{out}");
+            let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+            let (s, tokens) = d.form("/v1/access/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client), ("code_verifier", verifier)]).await;
+            assert_eq!(s, StatusCode::OK, "{tokens}");
+            tokens
+        }
+    };
+    let refresh = |client: String, token: String| {
+        let d = &d;
+        async move { d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", &token), ("client_id", &client)]).await }
+    };
+    let works = |token: String| {
+        let d = &d;
+        async move { d.call(&token, Method::GET, "/v1/workspace/projects", None).await }
+    };
+    let tokens = connect(id.clone(), "http://127.0.0.1:43120/cb").await;
+    let grant = tokens["grant_id"].as_str().unwrap().to_string();
+
+    // Read again and the same: nothing changes (the refresh reads it, its cache being up).
+    let (s, tokens) = refresh(id.clone(), tokens["refresh_token"].as_str().unwrap().into()).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::OK);
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
+
+    // The agent was updated: its connection is held, its token says why and which approval.
+    *version.lock().unwrap() = "1.1.0".into();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
+    let (s, held) = refresh(id.clone(), refresh_token.clone()).await;
+    assert_eq!((s, held["error"].as_str()), (StatusCode::BAD_REQUEST, Some("client_changed")), "{held}");
+    assert_eq!(held["changed"], json!(["software_version"]));
+    let approval = held["approval"].as_str().unwrap().to_string();
+    let (s, denied) = works(tokens["access_token"].as_str().unwrap().into()).await;
+    assert_eq!((s, denied["code"].as_str(), denied["approval"].as_str()), (StatusCode::UNAUTHORIZED, Some("client_changed"), Some(approval.as_str())), "one approval per change: {denied}");
+    let (_, g) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!((g["client_changed"]["was"]["software_version"].as_str(), g["client_changed"]["now"]["software_version"].as_str()), (Some("1.0.0"), Some("1.1.0")), "{g}");
+    // Its audit row names the fields, never a value.
+    let log = d.audit_until("/v1/access/audit", |l| l.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT")).await;
+    let row = log.as_array().unwrap().iter().find(|e| e["method"] == "CLIENT").unwrap().clone();
+    assert_eq!((row["decision"].as_str(), row["args"].clone(), row["approval"].as_str()), (Some("ask"), json!({ "changed": ["software_version"] }), Some(approval.as_str())));
+    assert!(!row.to_string().contains("1.1.0") && !row.to_string().contains("1.0.0"), "{row}");
+
+    // Approved: the connection takes the client as it is now, and the refresh token it kept works.
+    let (s, a) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+    assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("used")), "{a}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::OK);
+    let (s, tokens) = refresh(id.clone(), refresh_token).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+
+    // Changed again and declined: the connection is revoked.
+    *version.lock().unwrap() = "2.0.0".into();
+    let (_, held) = refresh(id.clone(), tokens["refresh_token"].as_str().unwrap().into()).await;
+    let approval = held["approval"].as_str().unwrap().to_string();
+    assert_ne!(approval, a["id"].as_str().unwrap(), "a new version asks again");
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/deny"), None).await.0, StatusCode::OK);
+    let (_, g) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert!(g["revoked_at"].is_i64(), "{g}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::UNAUTHORIZED);
+    let decided = d.audit_until("/v1/access/audit", |l| l.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT" && e["decision"] == "revoke")).await;
+    assert!(decided.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT" && e["decision"] == "revoke" && e["args"]["changed"] == json!(["software_version"])), "{decided}");
+
+    // A registered client's update (RFC 7592) with a new software_version holds its connection.
+    let (s, reg) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Cursor", "redirect_uris": ["http://127.0.0.1:43121/cb"], "software_id": "cursor", "software_version": "3.1" }))).await;
+    assert_eq!((s, reg["software_version"].as_str()), (StatusCode::CREATED, Some("3.1")), "{reg}");
+    let client = reg["client_id"].as_str().unwrap().to_string();
+    let tokens = connect(client.clone(), "http://127.0.0.1:43121/cb").await;
+    let path = url::Url::parse(reg["registration_client_uri"].as_str().unwrap()).unwrap().path().to_string();
+    let mut update = reg.clone();
+    update["software_version"] = json!("3.2");
+    for k in ["registration_access_token", "registration_client_uri", "client_id_issued_at"] {
+        update.as_object_mut().unwrap().remove(k);
+    }
+    assert_eq!(d.call("rlcr_wrong", Method::PUT, &path, Some(update.clone())).await.0, StatusCode::UNAUTHORIZED);
+    let (s, out) = d.call(reg["registration_access_token"].as_str().unwrap(), Method::PUT, &path, Some(update)).await;
+    assert_eq!((s, out["client_id"].as_str(), out["software_version"].as_str()), (StatusCode::OK, Some(client.as_str()), Some("3.2")), "{out}");
+    let (s, denied) = works(tokens["access_token"].as_str().unwrap().into()).await;
+    assert_eq!((s, denied["code"].as_str(), denied["changed"].clone()), (StatusCode::UNAUTHORIZED, Some("client_changed"), json!(["software_version"])), "{denied}");
+}
+
 /// Step-up (MCP's `insufficient_scope` challenge): an OAuth connection's refused MCP call records
 /// the one rule it needed; its person's consent adds that rule to the same connection (its old
 /// token widens, nothing new is made, nothing else changes). The id is the only thing a client
@@ -3524,7 +3632,7 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     // on it.
     {
         use roll_access::store::{Client, Issuer, NewGrant};
-        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None };
+        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None, facts: None };
         let new = NewGrant { name: "Claude".into(), rules: serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
         d.access.store.issue_code(&client, &new, Issuer { created_by: "usr_alice", user: Some("usr_alice") }, "http://127.0.0.1:43114/cb", "challenge", None).unwrap();
     }

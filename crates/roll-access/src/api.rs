@@ -1439,6 +1439,9 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if found.method == crate::store::ELEVATE {
         return Err(Error::BadRequest("an elevation lasts the time it asked for: approve it as it is".into()));
     }
+    if found.method == crate::client_change::CLIENT_CHANGED {
+        return Err(Error::BadRequest("a client's change is approved as it is: it holds again when the client changes again".into()));
+    }
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }

@@ -176,6 +176,8 @@ struct FakeResources;
 /// The roles the fake made and ended for data copies, and the extensions it made for them, in
 /// order.
 static COPY_LOGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What followed copies did to `orders` (subscribed, set its sequences, unsubscribed), in order.
+static FOLLOWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The tools' image the fake names for `main`: pinned, as rolld's is.
 const COPY_IMAGE: &str = "postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb";
 /// What the fake branched and deleted for environments' own data, in order.
@@ -234,6 +236,27 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
         COPY_LOGINS.lock().push(format!("ended {kept}"));
         Ok(())
+    }
+
+    /// A followed copy's subscription on `orders`: recorded, and 72 bytes behind while it's there.
+    async fn copy_subscribe(&self, _kind: apps_control::model::LinkKind, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<()> {
+        FOLLOWS.lock().push(format!("subscribe {ref} {name} {publication} at {}:{}", source.hostaddr, source.port));
+        Ok(())
+    }
+
+    async fn copy_unsubscribe(&self, _kind: apps_control::model::LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {
+        FOLLOWS.lock().push(format!("unsubscribe {ref} {name}"));
+        Ok(())
+    }
+
+    async fn copy_subscription(&self, _kind: apps_control::model::LinkKind, _ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Subscription>> {
+        let there = FOLLOWS.lock().iter().rev().find(|l| l.contains(name)).is_some_and(|l| l.starts_with("subscribe "));
+        Ok(there.then(|| apps_control::integrations::Subscription { enabled: true, worker: true, received_lsn: Some("0/16B3F48".into()), applied_lsn: Some("0/16B3F00".into()), behind_bytes: Some(72), last_message_at: Some(1), apply_errors: 0 }))
+    }
+
+    async fn copy_sequences(&self, _kind: apps_control::model::LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<apps_control::integrations::SequencesSet> {
+        FOLLOWS.lock().push(format!("sequences {ref} {}", values.iter().map(|(s, n, v)| format!("{s}.{n}={v}")).collect::<Vec<_>>().join(",")));
+        Ok(apps_control::integrations::SequencesSet { set: values.len() as u64, ..Default::default() })
     }
 
     /// roll's own databases answer at `db.roll.test`, by name.
@@ -5190,6 +5213,145 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     assert!(w.apps.store.copy_logins(10).unwrap().is_empty());
 }
 
+/// A copy that follows its source (`follow`): a source that isn't `wal_level = logical` is
+/// refused with what to change; otherwise the copy makes the publication and slot, then
+/// subscribes the target and stays following, its lag on `GET`; a cutover stops everything of
+/// the environment's that writes (maintenance, its instances scaled to zero, its schedules
+/// paused) and is put back if a transaction started on the source after it caught up (its WAL
+/// moving with the server's own records alone is quiet); then a cutover runs its steps
+/// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
+/// redeployed on the link's URL with the environment's own old one removed, served again); the
+/// service isn't deleted while a copy follows into it; a cancel drops the subscription and the
+/// source's slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot() {
+    let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let copy = format!("{env}/data/copy");
+    // The app still runs on the old database: its own DATABASE_URL wins over the link's.
+    let vars = json!({"set": {"OLD_DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop", "DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop"}, "seal": ["OLD_DATABASE_URL", "DATABASE_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/orders"), Some(json!({}))).await.0, StatusCode::OK);
+    let ended = |job: String| {
+        let (api, env) = (w.api.clone(), env.clone());
+        async move {
+            for _ in 0..500 {
+                let (_, j) = call(&api, "GET", &format!("{env}/jobs/{job}"), None).await;
+                if j["status"] != "running" {
+                    let (_, log) = call(&api, "GET", &format!("{env}/jobs/{job}/logs"), None).await;
+                    return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("copy {job} never ended");
+        }
+    };
+    let follow = json!({"from_var": "OLD_DATABASE_URL", "follow": true});
+
+    // A source whose wal_level isn't logical: refused before anything is made, saying what to change.
+    *w.fake.copy_source_wal.lock() = "replica".into();
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(71)), "{job} {log}");
+    assert!(log.contains("wal_level is replica") && log.contains("ALTER SYSTEM SET wal_level = logical") && log.contains("Nothing was copied"), "{log}");
+    assert!(FOLLOWS.lock().is_empty(), "nothing subscribed");
+    w.fake.copy_source_wal.lock().clear();
+    // A source that asks for no TLS: refused before anything runs (its subscription is always TLS).
+    let plain = |url: &str| json!({"set": {"OLD_DATABASE_URL": url}, "seal": ["OLD_DATABASE_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(plain("postgres://old:s3cr3t-old@93.184.216.34:6543/shop?sslmode=disable"))).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("in the clear"), "{st} {e}");
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(plain("postgres://old:s3cr3t-old@93.184.216.34:6543/shop"))).await.0, StatusCode::OK);
+
+    // It follows: the copy makes the publication and the slot, then the target subscribes,
+    // dialing the source where the copy checked it.
+    let (st, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["command"], "data copy: OLD_DATABASE_URL into postgres orders, following");
+    let job_id = job["id"].as_str().unwrap().to_string();
+    let (job, log) = ended(job_id.clone()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
+    assert!(log.contains("copied 2 tables, 7 rows in ") && log.contains("following: postgres orders takes the source's changes"), "{log}");
+    let spec = w.fake.copies.lock().last().cloned().unwrap();
+    let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let slot = var("ROLL_COPY_SLOT");
+    assert!(slot.starts_with("roll_copy_") && var("ROLL_COPY_PUBLICATION") == slot && var("ROLL_COPY_MAKE_PUBLICATION") == "1" && var("ROLL_COPY_STEP") == "copy", "{:?}", spec.vars);
+    assert_eq!(*FOLLOWS.lock(), [format!("subscribe orders {slot} {slot} at 93.184.216.34:6543")]);
+    assert!(!log.contains("s3cr3t") && !log.contains("93.184.216.34"), "{log}");
+
+    // How far behind it is; another copy waits for it to end.
+    let (st, f) = call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await;
+    assert_eq!((st, &f["state"], &f["lag"]["behind_bytes"], &f["lag"]["worker"]), (StatusCode::OK, &json!("following"), &json!(72), &json!(true)), "{f}");
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("follows its source"), "{st} {e}");
+
+    // A cutover while something still writes to the source: put back, still following.
+    w.fake.copy_source_moves.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, out) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
+    w.fake.copy_source_moves.store(false, std::sync::atomic::Ordering::SeqCst);
+    let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!((st, out["ok"].as_bool(), steps), (StatusCode::OK, Some(false), vec!["maintenance", "caught_up", "sequences", "source_quiet", "put_back"]), "{out}");
+    let stopped = out["steps"][0]["said"].as_str().unwrap();
+    assert!(stopped.contains("maintenance on") && stopped.contains("schedules paused") && stopped.contains("scaled to zero"), "{out}");
+    assert!(out["steps"][3]["said"].as_str().unwrap().contains("moved from 0/16B3F48 to 0/16B4000"), "{out}");
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap(), "put back as it was");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.1["state"], "following");
+    assert_eq!(FOLLOWS.lock().len(), 2, "the subscription stays: {:?}", FOLLOWS.lock());
+    FOLLOWS.lock().truncate(1);
+
+    // The cutover, step by step. The source's WAL moves meanwhile with only the server's own
+    // records (no transaction started): that's still quiet.
+    w.fake.copy_source_wal_only.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, out) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
+    w.fake.copy_source_wal_only.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "source_quiet", "ended", "redeployed", "serving"]), "{out}");
+    assert!(out["steps"][3]["said"].as_str().unwrap().contains("no transaction started on the source"), "{out}");
+    assert!(out["steps"][5]["said"].as_str().unwrap().contains("the environment's own DATABASE_URL, the old database's, removed"), "{out}");
+    assert_eq!(FOLLOWS.lock()[1..], ["sequences orders public.users_id_seq=42".to_string(), format!("unsubscribe orders {slot}")]);
+    let steps_run: Vec<String> = w.fake.copies.lock().iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.clone()).unwrap_or_default()).collect();
+    assert_eq!(steps_run[steps_run.len() - 3..], ["drain".to_string(), "lsn".to_string(), "drop".to_string()], "the source caught up and stayed, then its slot and publication dropped");
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap(), "served again, its schedules on");
+    assert!(!w.apps.store.variables(&id, "production").unwrap().contains_key("DATABASE_URL"), "the old database's URL is gone, so the link's applies");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND, "nothing left of the follow");
+
+    // Another follow, canceled: the subscription, then the source's slot, dropped.
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    // Not deleted while it follows: only its environment reaches the source to drop the slot.
+    let (st, e) = call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains(&format!("copy {job_id} follows its source")), "{st} {e}");
+    let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}"), None).await;
+    assert_eq!((st, &out["ended"]), (StatusCode::OK, &json!(true)), "{out}");
+    let slot = FOLLOWS.lock().last().unwrap().split_whitespace().nth(2).unwrap().to_string();
+    assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {slot}"));
+    assert_eq!(w.fake.copies.lock().last().unwrap().vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str()), Some("drop"));
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // A third, canceled once its source is gone for good: only the slot is left, the service
+    // isn't deleted while it is, and forgetting it (nothing else) lets the delete through.
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    assert_eq!(call(&w.api, "DELETE", &format!("{copy}/{job_id}?forget=1"), None).await.0, StatusCode::CONFLICT, "a follow roll can still end isn't forgotten");
+    w.fake.copy_source_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}"), None).await;
+    assert_eq!((st, &out["ended"], &out["subscription"]), (StatusCode::OK, &json!(false), &json!("dropped")), "{out}");
+    let (st, e) = call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("hasn't dropped the source's slot") && e.to_string().contains("--forget"), "{st} {e}");
+    let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}?forget=1"), None).await;
+    assert_eq!((st, &out["forgotten"]), (StatusCode::OK, &json!(true)), "{out}");
+    assert!(out["said"].as_str().unwrap().contains("SELECT pg_drop_replication_slot('roll_copy_"), "{out}");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+}
+
 /// Moving a Redis' data in: a `redis://` source goes into the linked roll Redis, key by key with
 /// their times to live, by a tool in a container on the environment's network that has the
 /// source only in its environment; a target with keys is refused unless into_existing (then its
@@ -5208,6 +5370,8 @@ async fn a_data_copy_of_a_redis_restores_its_keys_into_the_linked_redis() {
     assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/cache"), Some(json!({}))).await.0, StatusCode::OK);
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_REDIS_URL"}))).await;
     assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address") && !e.to_string().contains("10.0.0.7") && !e.to_string().contains("s3cr3t"), "{st} {e}");
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL", "follow": true}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("follow is for a Postgres source"), "{st} {e}");
     let ended = |job: String| {
         let (api, env) = (w.api.clone(), env.clone());
         async move {

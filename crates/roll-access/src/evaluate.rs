@@ -183,6 +183,25 @@ fn invalid_token(access: &Access) -> Response {
 /// isn't revoked (the policy may allow it again), it just doesn't work.
 pub(crate) const CLIENT_NOT_ALLOWED: &str = "roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients)";
 
+/// 401 `client_changed`: a held connection's access token (docs/permissions.md, "When a client
+/// changes"), naming the fields that changed and the approval its person decides. An MCP client
+/// reads `invalid_token` in the challenge, so it refreshes, and its refresh is held too.
+pub(crate) fn client_changed(access: &Access, g: &crate::store::Grant, approval: &crate::store::Approval) -> Response {
+    let fields = g.client_changed.as_ref().map(|c| c.fields.clone()).unwrap_or_default();
+    let url = access.approval_url(&approval.id);
+    let mut r = deny(
+        StatusCode::UNAUTHORIZED,
+        "client_changed",
+        format!("this connection is held: its client changed since its person consented ({}). They approve it to keep it, or deny it to revoke it, at {url}", fields.join(", ")),
+        json!({ "approval": approval.id, "url": url, "changed": fields }),
+    );
+    let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
+    if let Ok(v) = HeaderValue::from_str(&meta) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
 fn invalid_token_because(access: &Access, why: &str) -> Response {
     let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", why.into(), json!({}));
     let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
@@ -511,6 +530,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
+            // Held for its person (docs/permissions.md, "When a client changes"): answered once a
+            // bound token's proof has passed, below.
+            crate::Standing::ClientChanged => g,
             // Unused longer than the operator's policy allows, it stops (making it again is a
             // person's choice, not an agent's).
             crate::Standing::Unusable | crate::Standing::Idle => return invalid_token(&access),
@@ -548,6 +570,15 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             }
             _ => {}
         }
+    }
+    // Held for its person (docs/permissions.md, "When a client changes"): the approval it waits
+    // on, asked once per version of the client. After the proof, so a bad one is still a bad one.
+    if grant.client_changed.is_some() {
+        let (a, g2) = (access.clone(), grant.clone());
+        return match blocking(move || a.hold(&g2)).await {
+            Ok(approval) => client_changed(&access, &grant, &approval),
+            Err(e) => e.into_response(),
+        };
     }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
