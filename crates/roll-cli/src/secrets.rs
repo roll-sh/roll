@@ -2890,6 +2890,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 ops.push(op);
             }
             write(&c, &env, ops, message, request, json_out).await?;
+            if personal && !json_out {
+                let keys: Vec<&str> = pairs.iter().map(|p| p.split_once('=').map_or(p.as_str(), |(k, _)| k)).collect();
+                println!("Your override of {}: you read it instead of the shared value; everyone else still reads theirs.", keys.join(", "));
+            }
         }
         Secrets::Expire { keys, on, request } => {
             let at = expiry(&on)?;
@@ -5083,7 +5087,7 @@ fn kube_reach(k: &Value) -> String {
 }
 
 /// Unix ms of a time given as RFC 3339 or a date (UTC midnight).
-fn parse_time(t: &str) -> anyhow::Result<i64> {
+pub(crate) fn parse_time(t: &str) -> anyhow::Result<i64> {
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(t) {
         return Ok(at.timestamp_millis());
     }
@@ -5149,7 +5153,7 @@ fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::P
 }
 
 /// A verification's answer, as a line; an error (a failed exit) when the log is broken.
-fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
+pub(crate) fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
     if !json_out {
         let (from, head) = (v["from"].as_i64(), v["head"].as_i64());
         match (from, head) {

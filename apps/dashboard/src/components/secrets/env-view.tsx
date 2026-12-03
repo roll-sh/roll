@@ -176,7 +176,7 @@ export function EnvView({ env }: { env: Environment }) {
                 </span>
               ) : env.protected ? (
                 <span className="flex items-center gap-1">
-                  <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals === 1 ? "approval" : "approvals"})
+                  <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals > 1 ? "approvals" : "approval"})
                 </span>
               ) : null}
             </p>
@@ -376,7 +376,8 @@ export function EnvView({ env }: { env: Environment }) {
                 cli={[`roll secrets set -p ${project.name} -e ${env.slug} KEY=value`, `roll run -p ${project.name} --env ${env.slug} -- <cmd>`]}
                 install
               >
-                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes. Writes here apply at once, each one a change you can roll back.
+                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes.{" "}
+                {env.protected ? "Writes here open a change request and apply once it's approved," : "Writes here apply at once,"} each one a change you can roll back.
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (

@@ -13,7 +13,7 @@ import { AgentRow, threadsOf, useAgentsState } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
 import { FleetPanel, LoosePanel, MonthPanel, NewProjectCard, NextSteps, Panel, ProjectCard } from "./home-panels";
 import { HomePrompt } from "./home-prompt";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 
 /**
  * `/dashboard`: the workspace at a glance. The top bar reads it out (projects, resources by state,

@@ -44,6 +44,10 @@ pub enum Issue {
     /// a kind the policy leaves out, or storing a cloud key under `no_stored_cloud_keys` (`key`
     /// the sync's id, which then isn't `stored_cloud_key` too).
     OffPolicy,
+    /// An enabled workload identity that making one refuses now (saved before a rule, or before
+    /// the shared-issuer rule knew a spelling of its issuer): it doesn't log in until an admin
+    /// makes it again. `key` is its id, `environment` and `path` empty, `detail` the rule's reason.
+    IdentityRefused,
     /// Its value stopped working outside roll. A SaaS rotator's registered credential too (`key`
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
@@ -594,6 +598,9 @@ impl Secrets {
             out.push(Finding { issue: Issue::StoredCloudKey, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if caller.allows(Action::Read, &Scope::whole(project)) {
+            for (id, detail) in self.refused_identities(project)? {
+                out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
+            }
             for (env, path, id, name) in identities {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None, leak: None, dismissed: None });
             }

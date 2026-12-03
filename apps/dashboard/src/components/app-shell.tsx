@@ -18,7 +18,7 @@ import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
-import { NewProjectDialog } from "./workspace/new-project";
+import { NewProjectHost } from "./workspace/new-project-open";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -99,7 +99,7 @@ export function AppShell({
                 <RollLogo state={state} size={15} />
               </span>
               <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium max-sm:hidden">{crumb}</span>
-              <span className="ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
+              <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
                 {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
                 {actions}
               </span>
@@ -130,7 +130,7 @@ export function AppShell({
           </div>
         )}
 
-        <NewProjectDialog />
+        <NewProjectHost />
         <ConfirmHost />
         <ReauthDialog />
         <GoKeys />

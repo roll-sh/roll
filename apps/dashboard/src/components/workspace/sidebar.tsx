@@ -13,7 +13,7 @@ import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 
 const row =

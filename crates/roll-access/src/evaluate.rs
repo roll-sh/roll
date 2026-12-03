@@ -385,7 +385,8 @@ impl Ctx {
                 started: self.started,
                 client: self.client.as_deref(),
             };
-            crate::audit::write(&self.access, AuditEvent { rule, ..e.event() });
+            // A time-boxed elevation's approval, when only it allowed the request.
+            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
             return;
         }
         let e = AuditEvent {
@@ -587,17 +588,19 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
-    let within = match person.as_ref().filter(|_| as_user) {
+    // With their live elevations (docs/members-v1-1.md): a token reaches them too, inside its rules.
+    let elevated = match person.as_ref().filter(|_| as_user) {
         Some(p) => {
             let (a, u) = (access.clone(), p.user.clone());
-            match blocking(move || a.session_grant(&u, None)).await {
-                Ok(g) => Some(g),
+            match blocking(move || a.session(&u, None)).await {
+                Ok(s) => Some(s),
                 Err(e) => return e.into_response(),
             }
         }
         None => None,
     };
-    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within }).await
+    let within = elevated.as_ref().map(|s| s.grant.clone());
+    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within, elevated }).await
 }
 
 /// How [`judge`] decides: for a token (a person's acts `within` their session), or for a person's
@@ -611,6 +614,9 @@ struct Judge {
     limit: Option<(u32, u32, std::time::Duration)>,
     person: Option<roll_auth::SignedIn>,
     within: Option<roll_auth::Grant>,
+    /// The person's session as it is now, with its standing rules and its time-boxed elevations
+    /// apart (the session's own, or the one a person's token acts within).
+    elevated: Option<crate::elevation::Session>,
 }
 
 /// A signed-in person's request (not an admin's) on a route their session may call: on a member
@@ -639,16 +645,19 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let (a, u, ses) = (access.clone(), person.user.clone(), person.session.clone());
     // A person roll acts for (`roll_auth::ActAsPerson`) has no session: named for them, as a
     // token's is.
-    let grant = match blocking(move || a.session_grant(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
-        Ok(g) => g,
+    let elevated = match blocking(move || a.session(&u, Some(ses.as_str()).filter(|s| !s.is_empty()))).await {
+        Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let stored = Grant { id: grant.id.to_string(), name: grant.name.to_string(), kind: "session", rules: (*grant.scope).clone(), user: Some(person.user.clone()), ..Default::default() };
+    // Its standing rules are its own; a live elevation's are rules an approval allowed until its
+    // end (added in `judge`, unless the route is decided by standing rules alone).
+    let grant = &elevated.grant;
+    let stored = Grant { id: grant.id.to_string(), name: grant.name.to_string(), kind: "session", rules: (*elevated.standing).clone(), user: Some(person.user.clone()), ..Default::default() };
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
     let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
-    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None }).await
+    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
 /// A refusal for a person's session or their token's session: a project they aren't a member of
@@ -690,7 +699,7 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
-    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within } = j;
+    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within, elevated } = j;
     let access = ctx.access.clone();
     ctx.person = as_user;
     // A nested service (storage) sees its path without the prefix: the original has it.
@@ -720,6 +729,17 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if !matches!(carried, Some(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_))) {
             ctx.audit(None, None, None, "deny", None, StatusCode::FORBIDDEN);
             return deny(StatusCode::FORBIDDEN, "operator_only", "a user's token reaches what their account does: roll code, agents, their projects (with their secrets and previews) and their search clusters".into(), json!({}));
+        }
+    }
+    // A person's time-boxed elevations do the work, and never decide for others (D16): a row
+    // decided by standing rules alone doesn't count them, for their session or their token.
+    if let Some(e) = &elevated {
+        if row.standing {
+            if !session {
+                within = Some(e.standing_grant());
+            }
+        } else if session {
+            ctx.grant.temporary.extend(e.elevations.iter().cloned());
         }
     }
     // Matched by its real path (a catch-all, a nest, a signed hop): the log names the real route.
@@ -1162,6 +1182,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     let mut approved: Option<roll_auth::Approved> = None;
+    let mut approved_rule: Option<roll_auth::scope::Rule> = None;
     match outcome {
         Outcome::Deny => {
             ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
@@ -1300,13 +1321,38 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             });
             let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: quota_decided.clone().or_else(|| decided(rule)), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
-                Ok(a) => approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None }),
+                Ok(a) => {
+                    // What the person approved reaches the product too, for this request alone: a
+                    // product that asks the grant again (roll secrets' reveal) sees the approved
+                    // action on the approved resource allowed, as a remembered approval's rule is.
+                    // Only about one resource, where the request was: never a lend's (its rules go
+                    // already), nor a route that answers per environment or index, nor a part a rule
+                    // can't name exactly, where a rule from it would reach more than was asked.
+                    let one = matches!(&target, Target::One(r) if r.id.is_some()) && lent.is_none() && !row.filters_itself && !row.filters_index;
+                    if one && a.scope_index.as_deref().is_none_or(|ix| roll_auth::scope::rememberable_part(&a.product, ix)) && let Ok(r) = crate::api::rule_of(&a) {
+                        approved_rule = Some(r);
+                    }
+                    approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None });
+                }
                 Err(resp) => return *resp,
             }
         }
-        Outcome::Allow if session => {}
+        // A person's session: allowed by an elevation's rule alone names its approval.
         Outcome::Allow if passed.is_some() => approved = passed,
         Outcome::Allow => approved = remembered(&access, &ctx.grant, &scope, &target, action).await,
+    }
+    // A person's token within their session: the token's rules allowed it, and their session
+    // reached it through an elevation only.
+    if approved.is_none()
+        && !session
+        && !row.standing
+        && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
+        && let Some(e) = &elevated
+        && let Some((id, until)) = e.elevated_for(&target, &needs)
+    {
+        let (a, id2) = (access.clone(), id.clone());
+        let by = blocking(move || a.store.elevation_row(&id2)).await.ok().flatten().map(|r| r.approved_by.iter().map(|b| b.as_str().into()).collect()).unwrap_or_default();
+        approved = Some(roll_auth::Approved { id: id.into(), by, until: Some(until) });
     }
     // Allowed: on as the operator's, narrowed, with the grant for products and the audit. A grant
     // reviews and comments only as itself (roll code takes these headers from the operator).
@@ -1374,7 +1420,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         id: ctx.grant.id.as_str().into(),
         name: ctx.grant.name.as_str().into(),
         kind: ctx.grant.kind(),
-        scope: if lent_rules.is_empty() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).collect())) },
+        scope: if lent_rules.is_empty() && approved_rule.is_none() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).chain(approved_rule).collect())) },
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
         consented: ctx.grant.consented,
@@ -2085,7 +2131,9 @@ async fn post_process(
                 let id = item.get(id_field).and_then(Value::as_str)?;
                 let named = prefix.as_ref().map(|p| format!("{p}/{id}"));
                 let id = named.as_deref().unwrap_or(id);
-                Some(if product == "workspace" { Resource { project: Some(id.into()), ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
+                // A project is listed to a grant that reaches any part of it (a rule limited to its
+                // development environment): its name is how a person names it (`roll run -p shop`).
+                Some(if product == "workspace" { Resource { project: Some(id.into()), filters_itself: true, ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
             };
             let may = |item: &Value, act: Action| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), act) && s.outcome(&Target::One(r), act) == Outcome::Allow);
             if filter_list {
