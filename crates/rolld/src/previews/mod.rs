@@ -74,6 +74,10 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
         Ok(true)
     }
 
+    fn mentionable(&self, handle: &str, project: &str) -> bool {
+        self.accounts.user_by_handle(handle).ok().flatten().is_some_and(|user| self.maker_reaches(&user, project))
+    }
+
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an
     /// admin or still has a role that reveals the project's previews.
     fn maker_reaches(&self, user: &str, project: &str) -> bool {

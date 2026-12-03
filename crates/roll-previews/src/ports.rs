@@ -1421,6 +1421,13 @@ pub trait Visitors: Send + Sync {
     fn mail(&self, _handle: &str, _project: &str, _subject: &str, _text: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Whether roll handle `handle` names a person who may open `project`'s previews now (the
+    /// check [`Visitors::mail`] makes): whom a note's `@handle` mentions. A handle nobody has and
+    /// one whose person isn't on the project get the same no, so a mention never says whether an
+    /// account exists. A failed lookup is a no. Called off the async workers.
+    fn mentionable(&self, _handle: &str, _project: &str) -> bool {
+        false
+    }
 }
 
 /// A project's secrets, per environment (roll secrets; docs/secrets.md).

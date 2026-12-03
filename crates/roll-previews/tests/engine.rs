@@ -1998,14 +1998,14 @@ async fn a_notes_people_are_told_by_mail() {
     let reply = |text: &str| format!("**Reply on the preview** · `rv_n`\n\n{text}");
     // A reader who can't push (a public repo's) mails nobody, however many notes they write.
     let p = e.engine.store.row_by_change("chg_m").unwrap().unwrap();
-    e.engine.tell_on_review("chg_m", "rv_o", "mallory", note, "carol", None, true).unwrap();
+    e.engine.heard_review("chg_m", "rv_o", "mallory", note, None, "carol", None, true).await.unwrap();
     assert!(e.engine.store.pending_tells(&p.id).unwrap().is_empty(), "nothing for an outside reader's note");
-    e.engine.tell_on_review("chg_m", "rv_n", "bob", note, "carol", None, false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_n", "bob", note, "carol", None, false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r1", "carol", &reply("Fixed in the next push"), "carol", Some("bob"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r2", "bob", &reply("Thanks"), "carol", Some("bob"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r3", "carol", &reply("Resolved."), "carol", Some("guest:Ada"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_x", "bob", "LGTM", "carol", None, false).unwrap();
+    e.engine.heard_review("chg_m", "rv_n", "bob", note, None, "carol", None, false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_n", "bob", note, None, "carol", None, false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r1", "carol", &reply("Fixed in the next push"), None, "carol", Some("bob"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r2", "bob", &reply("Thanks"), None, "carol", Some("bob"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r3", "carol", &reply("Resolved."), None, "carol", Some("guest:Ada"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_x", "bob", "LGTM", None, "carol", None, false).await.unwrap();
     e.engine.tend_tells().await;
     // One went; the other couldn't, and waits for its retry, one attempt counted.
     let (sent, waiting) = (mailbox.0.lock().clone(), e.engine.store.pending_tells(&p.id).unwrap());
@@ -2019,7 +2019,7 @@ async fn a_notes_people_are_told_by_mail() {
     let mut s = e.engine.store.settings(&e.project).unwrap();
     s.note_mail = false;
     e.engine.store.put_settings(&e.project, &s).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_y", "dan", note, "carol", None, false).unwrap();
+    e.engine.heard_review("chg_m", "rv_y", "dan", note, None, "carol", None, false).await.unwrap();
     assert_eq!(e.engine.store.pending_tells(&p.id).unwrap().len(), 1, "nothing more queued");
 }
 

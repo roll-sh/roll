@@ -714,11 +714,8 @@ impl PreviewBackend for Backend {
         let note = code_control::review::preview_note::parse_reply(&review.body).and_then(|(note, _)| self.source.code.db.review(&note).ok().flatten());
         let note_path = note.as_ref().and_then(|n| code_control::review::preview_note::parse(&n.body)).map(|(path, _, _)| path);
         let note_author = note.map(|n| n.reviewer.name);
-        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, &review.body, note_path.as_deref(), review.outside) {
-            tracing::warn!(change = %change.id, error = %e, "previews: a note's event");
-        }
-        if let Err(e) = engine.tell_on_review(&change.id, &review.id, &review.reviewer.name, &review.body, change_author, note_author.as_deref(), review.outside) {
-            tracing::warn!(change = %change.id, error = %e, "previews: queueing mail about a note");
+        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, &review.body, note_path.as_deref(), change_author, note_author.as_deref(), review.outside).await {
+            tracing::warn!(change = %change.id, error = %e, "previews: a note's event and mail");
         }
         self.inner.reviewed(change, review).await;
     }

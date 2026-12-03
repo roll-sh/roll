@@ -40,6 +40,19 @@ pub struct NoteRecording {
     pub guest: bool,
 }
 
+/// Whom a note or a reply mails, besides its words ([`Engine::tell`]).
+struct Told<'a> {
+    /// A new note's person: the change's author, or [`Engine::branch_person`].
+    author: Option<&'a str>,
+    /// A reply's note's author, and its thread when it was read.
+    note_author: Option<&'a str>,
+    thread: Option<&'a crate::notes::Note>,
+    /// Whom it mentions ([`Engine::mentions`]).
+    mentions: &'a [String],
+    /// A share link's guest's words: a reply tells the note's author and nobody else.
+    outside: bool,
+}
+
 impl Engine {
     // ── what the API asks for ──
 
@@ -170,9 +183,10 @@ impl Engine {
 
     /// `body` (a note or a reply, in a comment review's shape) said on a preview by `by`: a review
     /// on its change, or kept as the preview's own when it previews none, with its `note` event,
-    /// and its mail queued as roll code's review would queue it: a new note to the branch's last
-    /// pusher (or the preview's maker), a reply or a resolve to the note's author. Its id; `None`
-    /// when the change takes none. `outside`: a share link's guest's words.
+    /// and its mail queued as roll code's review would queue it ([`Engine::tell`]): a new note to
+    /// the branch's last pusher (or the preview's maker), a reply to its thread, a resolve to the
+    /// note's author, and either to whom it mentions. Its id; `None` when the change takes none.
+    /// `outside`: a share link's guest's words.
     async fn say_on(&self, r: &Row, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
         let Some(change) = r.change_id.as_deref() else {
             let note = match crate::notes::parse_reply(body) {
@@ -180,11 +194,12 @@ impl Engine {
                 None => None,
             };
             let event = crate::notes::NoteEvent::of(r, body, by, outside, note.as_ref().map(|n| n.path.as_str()));
-            let event = event.ok_or_else(|| Error::BadRequest("expected a note or a reply".into()))?;
+            let mut event = event.ok_or_else(|| Error::BadRequest("expected a note or a reply".into()))?;
+            event.mentions = self.mentions(r, body, by, outside).await;
             let review = self.store.add_own_note(&r.id, body, by, outside, &event)?;
-            let note_author = note.map(|n| n.by);
-            let told = self.branch_person(r);
-            if let Err(e) = self.tell(r, &review, by, body, told.as_deref(), note_author.as_deref()) {
+            let person = self.branch_person(r);
+            let told = Told { author: person.as_deref(), note_author: note.as_ref().map(|n| n.by.as_str()), thread: note.as_ref(), mentions: &event.mentions, outside };
+            if let Err(e) = self.tell(r, &review, by, body, &told) {
                 tracing::warn!(preview = %r.id, error = %e, "previews: queueing the mail about a note");
             }
             return Ok(Some(review));
@@ -1230,61 +1245,112 @@ impl Engine {
         pusher.or_else(|| (r.created_by != crate::store::BASELINE_BY && !r.created_by.contains(':')).then(|| r.created_by.clone()))
     }
 
-    /// The `note` event of review `review` just made on `change` by `by` (`body`; a reply's note
-    /// on `note_path`), when it's a note or a reply on the change's preview: roll code keeps the
-    /// note and says it to the repo's webhooks and automations; previews' feed says it to its own
-    /// followers (roll MCP's events and webhooks).
-    pub fn heard_review(&self, change: &str, review: &str, by: &str, body: &str, note_path: Option<&str>, outside: bool) -> Result<()> {
-        let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
-        match crate::notes::NoteEvent::of(&r, body, by, outside, note_path) {
-            Some(event) => self.store.emit_note(&r.id, review, &event),
-            None => Ok(()),
+    /// Whom note or reply `body` by `by` on preview `r` mentions: of its first
+    /// [`crate::notes::MENTIONS_MAX`] `@handle`s, those naming a person who can open the project's
+    /// previews now ([`crate::ports::Visitors::mentionable`]). Words from outside the team (a share
+    /// link's guest's, a reader's who can't push) mention nobody: they aren't the project's. Any
+    /// other handle stays text, and nothing says whether its account exists.
+    async fn mentions(&self, r: &Row, body: &str, by: &str, outside: bool) -> Vec<String> {
+        let words = crate::notes::parse(body).map(|(_, _, note)| note).or_else(|| crate::notes::parse_reply(body).map(|(_, reply)| reply));
+        let handles = words.map(|w| crate::notes::mentioned(&w)).unwrap_or_default();
+        let Some(visitors) = self.visitors.get().cloned() else { return Vec::new() };
+        if outside || by.starts_with("guest:") || handles.is_empty() {
+            return Vec::new();
         }
+        let project = r.project_id.clone();
+        tokio::task::spawn_blocking(move || handles.into_iter().filter(|h| visitors.mentionable(h, &project)).collect()).await.unwrap_or_default()
     }
 
-    /// A review just made on `change` by `by` (`body`): a note tells `change_author`, a reply
-    /// tells `note_author` (the note's), "Resolved." saying who resolved it (Vercel's comment
-    /// notifications). Not to a guest (no account), nor to whoever wrote it, nor when the
-    /// project's `note_mail` is off. Queued: [`Engine::tend_tells`] sends it.
+    /// Review `review` roll code just took on `change` by `by` (`body`), when it's a note or a
+    /// reply on the change's preview: its `note` event (roll code keeps the note and tells the
+    /// repo's webhooks and automations; previews' feed tells its own followers, roll MCP's events
+    /// and webhooks), and its mail queued ([`Engine::tell`]): a note to `change_author`, a reply to
+    /// `note_author` (the note's) and its thread, a resolve to `note_author`, and either to whom
+    /// it mentions. `note_path`: a reply's note's page. `outside`: a reader who can't push, or a
+    /// share link's guest.
     #[allow(clippy::too_many_arguments)]
-    pub fn tell_on_review(&self, change: &str, review: &str, by: &str, body: &str, change_author: &str, note_author: Option<&str>, outside: bool) -> Result<()> {
+    pub async fn heard_review(&self, change: &str, review: &str, by: &str, body: &str, note_path: Option<&str>, change_author: &str, note_author: Option<&str>, outside: bool) -> Result<()> {
+        let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
+        let Some(mut event) = crate::notes::NoteEvent::of(&r, body, by, outside, note_path) else { return Ok(()) };
+        event.mentions = self.mentions(&r, body, by, outside).await;
+        if let Err(e) = self.store.emit_note(&r.id, review, &event) {
+            tracing::warn!(change = %change, error = %e, "previews: a note's event");
+        }
         // A reader who can't push mails nobody (else any public repo's reader could fill an
         // author's inbox); a share link's guest's note is previews' own, made within its limit.
         if outside && !by.starts_with("guest:") {
             return Ok(());
         }
-        let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
-        self.tell(&r, review, by, body, Some(change_author), note_author)
+        // A reply's thread, as roll code has it now (unread, the note's author is still told).
+        let thread = match crate::notes::parse_reply(body) {
+            Some((to, reply)) if reply != crate::notes::RESOLVED => self.notes_on(&r).await.ok().and_then(|ns| ns.into_iter().find(|n| n.id == to)),
+            _ => None,
+        };
+        self.tell(&r, review, by, body, &Told { author: Some(change_author), note_author, thread: thread.as_ref(), mentions: &event.mentions, outside })
     }
 
-    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; on a
-    /// preview of no change, [`Engine::branch_person`]), a reply or a resolve `note_author`.
-    fn tell(&self, r: &Row, review: &str, by: &str, body: &str, author: Option<&str>, note_author: Option<&str>) -> Result<()> {
+    /// Mail about note or reply `review` (`body`) by `by` on preview `r` (Vercel's comment
+    /// notifications): a new note to `told.author` (the change's; on a preview of no change,
+    /// [`Engine::branch_person`]), a reply to the note's author and everyone in its thread (who
+    /// wrote under it, whom it and its replies mention), "Resolved." to the note's author only,
+    /// and a note or a reply to whom it mentions. Each person once a review, never `by`, never a
+    /// guest (no account), nothing when the project's `note_mail` is off. Queued:
+    /// [`Engine::tend_tells`] sends it, to each person's own address only while they can open the
+    /// project's previews, so a handle written in a note reaches nobody who isn't the project's.
+    fn tell(&self, r: &Row, review: &str, by: &str, body: &str, told: &Told) -> Result<()> {
         use code_control::review::preview_note;
         if !self.store.settings(&r.project_id)?.note_mail {
             return Ok(());
         }
         let page = |path: &str| format!("{}{path}", self.store.services(&r.id).ok().and_then(|s| s.into_iter().next()).map(|s| s.url).unwrap_or_default().trim_end_matches('/'));
-        let (to, subject, text) = if let Some((path, _, note)) = preview_note::parse(body) {
-            let Some(author) = author else { return Ok(()) };
+        // (to, subject, text), the first reason a person is told standing.
+        let mut mail: Vec<(String, String, String)> = Vec::new();
+        if let Some((path, _, note)) = preview_note::parse(body) {
             let (of, answer) = match (&r.change_id, &r.branch) {
                 (Some(_), _) => ("your change's preview".to_string(), "in roll, on the change, or on the page itself"),
                 (None, Some(b)) => (format!("the preview of {b}"), "in roll or on the page itself"),
                 (None, None) => ("its preview".to_string(), "in roll or on the page itself"),
             };
-            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of {of}:\n\n{note}\n\nAnswer it {answer}.", page(&path)))
+            let at = page(&path);
+            if let Some(author) = told.author {
+                mail.push((author.into(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {at} of {of}:\n\n{note}\n\nAnswer it {answer}.")));
+            }
+            let of = if r.change_id.is_some() { format!("the preview of {}", r.repo) } else { of };
+            for m in told.mentions {
+                mail.push((m.clone(), format!("{by} mentioned you in a note on {}'s preview", r.repo), format!("{by} mentioned you in a note on {at} of {of}:\n\n{note}\n\nAnswer it {answer}.")));
+            }
         } else if let Some((_, reply)) = preview_note::parse_reply(body) {
-            let Some(author) = note_author else { return Ok(()) };
-            let what = if reply == crate::notes::RESOLVED { format!("{by} resolved your note") } else { format!("{by} replied to your note") };
-            (author.to_string(), format!("{what} on {}'s preview", r.repo), if reply == crate::notes::RESOLVED { format!("{what} on the preview of {}.", r.repo) } else { format!("{what}:\n\n{reply}") })
-        } else {
-            return Ok(());
-        };
-        let to = to.trim_start_matches('@');
-        if to.is_empty() || to == "github" || to.starts_with("guest:") || to.eq_ignore_ascii_case(by) {
-            return Ok(());
+            let author = told.note_author.or(told.thread.map(|n| n.by.as_str()));
+            if reply == crate::notes::RESOLVED {
+                if let Some(author) = author {
+                    mail.push((author.into(), format!("{by} resolved your note on {}'s preview", r.repo), format!("{by} resolved your note on the preview of {}.", r.repo)));
+                }
+            } else {
+                if let Some(author) = author {
+                    mail.push((author.into(), format!("{by} replied to your note on {}'s preview", r.repo), format!("{by} replied to your note:\n\n{reply}")));
+                }
+                for m in told.mentions {
+                    mail.push((m.clone(), format!("{by} mentioned you in a reply on {}'s preview", r.repo), format!("{by} mentioned you in a reply to a note on the preview of {}:\n\n{reply}", r.repo)));
+                }
+                // The thread: a guest's reply tells the note's author only.
+                if let Some(n) = told.thread.filter(|_| !told.outside) {
+                    let people = std::iter::once(&n.by).chain(n.replies.iter().map(|x| &x.by)).cloned();
+                    let said = std::iter::once((n.outside, n.note.as_str())).chain(n.replies.iter().map(|x| (x.outside, x.note.as_str())));
+                    let named = said.filter(|(outside, _)| !outside).flat_map(|(_, words)| crate::notes::mentioned(words));
+                    let (subject, text) = (format!("{by} replied to a note you're in on {}'s preview", r.repo), format!("{by} replied to a note you're in on the preview of {}:\n\n{reply}", r.repo));
+                    mail.extend(people.chain(named).map(|p| (p, subject.clone(), text.clone())));
+                }
+            }
         }
-        self.store.add_tell(&r.id, review, to, &subject, &text)
+        let mut seen = std::collections::HashSet::new();
+        for (to, subject, text) in mail {
+            let to = to.trim_start_matches('@');
+            if to.is_empty() || to == "github" || to.contains(':') || to.eq_ignore_ascii_case(by) || !seen.insert(to.to_ascii_lowercase()) {
+                continue;
+            }
+            self.store.add_tell(&r.id, review, to, &subject, &text)?;
+        }
+        Ok(())
     }
 
     /// Send the mail about notes that's due (a few at a time; each claimed first, so one node
