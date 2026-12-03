@@ -534,7 +534,7 @@ pub(crate) fn run_as_denied(ctx: &Ctx, authn: &Principal, target: &str, action: 
     let target_realm = super::users::lookup_user(ctx.cluster, target).map(|u| u.realm_name);
     let indices = super::request_index_names(ctx);
     let indices = (!indices.is_empty()).then_some(indices.as_slice());
-    r.emit(Kind::RunAsDenied, Some(&authn.username), Some(action), |event, e| e.transport(event, authn, action, indices, Some((target, target_realm))));
+    r.emit(Kind::RunAsDenied, Some(&authn.username), Some(action), |event, e| e.transport(event, authn, action, indices, Some((target, target_realm.as_deref()))));
 }
 
 /// OpenSearch Security's REST API refused `p` (`reason`: the plugin's text).
@@ -828,7 +828,7 @@ impl Entry<'_> {
                     Some((target, realm)) => {
                         m.insert("user.name".into(), p.username.as_str().into());
                         m.insert("user.run_as.name".into(), target.into());
-                        m.insert("user.realm".into(), p.realm_name.into());
+                        m.insert("user.realm".into(), (&*p.realm_name).into());
                         if let Some(r) = realm {
                             m.insert("user.run_as.realm".into(), r.into());
                         }
@@ -898,9 +898,9 @@ fn es_principal(m: &mut Map, p: &Principal, with_type: bool) {
         }
         return;
     }
-    m.insert("user.realm".into(), p.realm_name.into());
+    m.insert("user.realm".into(), (&*p.realm_name).into());
     if let Some(a) = &p.authenticating {
-        m.insert("user.run_by.realm".into(), a.realm_name.into());
+        m.insert("user.run_by.realm".into(), (&*a.realm_name).into());
     }
     m.insert("user.roles".into(), strs(&p.roles));
 }
@@ -1071,6 +1071,9 @@ fn config_changes(ctx: &Ctx, reply: &Reply) -> Vec<(&'static str, Value)> {
             one("put_role_mapping", "put", "role_mapping", Value::Obj(m))
         }
         Api::SecurityDeleteRoleMapping => one("delete_role_mapping", "delete", "role_mapping", obj! { "name" => param("name") }),
+        // roll's realms: settings by name, whether each secret was given, never a secret.
+        Api::RollSecurityPutRealm => one("put_realm", "put", "realm", super::realms::audited(&param("name"), &body)),
+        Api::RollSecurityDeleteRealm => one("delete_realm", "delete", "realm", obj! { "name" => param("name") }),
         Api::SecurityCreateApiKey | Api::SecurityGrantApiKey | Api::SecurityCreateCrossClusterApiKey => {
             let key = if ctx.api == Api::SecurityGrantApiKey { body.get("api_key").cloned().unwrap_or(Value::Null) } else { body.clone() };
             let mut m = Map::new();

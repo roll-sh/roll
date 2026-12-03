@@ -823,7 +823,17 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   read from stdin without `--file`). The additional authenticated data `roll=secrets` binds the
   ciphertext to roll secrets, as AWS's encryption context does. rolld calls `cryptoKeys.decrypt`
   once at startup with Google's standard credentials: the metadata server on GCE and GKE
-  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key.
+  (workload identity), or `GOOGLE_APPLICATION_CREDENTIALS` naming a service account's JSON key or
+  an external account's (workload identity federation, Google's advice off Google Cloud: no key
+  file to leak). An external account reads its subject token from a file (`credential_source.file`,
+  text or a JSON field: a workload's OIDC token) or from AWS (`environment_id: aws1`: a signed
+  `GetCallerIdentity`, with keys from the environment, then the ECS task role, then the instance's
+  metadata server, IMDSv2 when the file names its token URL), exchanges it at Google's STS, then,
+  with `service_account_impersonation_url`, for the service account's own token. The calls go to
+  Google's own hosts whatever the file says (its `token_url` isn't used, and impersonation only
+  through `iamcredentials.googleapis.com`); a URL credential source isn't read. Every Cloud KMS call
+  carries its integrity fields (`…Crc32c`, as Google advises): a key or ciphertext damaged on the
+  way is refused, so `key wrap --gcp` never prints a setting that wouldn't open.
   rolld's account needs `roles/cloudkms.cryptoKeyDecrypter` on the key, and whoever wraps it
   `roles/cloudkms.cryptoKeyEncrypter`. Rotation works the same with
   `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
@@ -3963,7 +3973,10 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   login the CA doesn't allow is refused when it's linked. Each lease gets a new Ed25519 key and a
   user certificate (`permit-pty`, `permit-port-forwarding`; the key id names the lease) for its TTL
   plus five minutes, at most `max_hours`. Links are `dynamic` only: a certificate lives hours, and a
-  managed rotation counts in days.
+  managed rotation counts in days. Critical options narrow it, as Vault's SSH roles' do:
+  `options.source_address` (the addresses it logs in from, CIDRs, a list or comma-separated; 32 at
+  most) and `options.force_command` (the one command it runs). sshd refuses a certificate whose
+  options it can't honour; an address that isn't one is refused when it's linked.
 - **Who links it:** linking an SSH CA takes what `sign-user` takes, `reveal` and `write` on the whole
   project (besides `admin` on the key's folder, as every link), since every resolve of the link is a login as its principals (`root`, `deploy`) on each
   server that trusts the CA, production's too. An admin who wants a CA linked by one environment's
@@ -8266,7 +8279,7 @@ isn't in the workspace is 404.
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
-| `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?}` | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
+| `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?, source_address?, force_command?}` (critical options, as a link's) | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |
 | `GET /transit` | | `TransitKey[]` (`read`; versions and dates, never key material) |
 | `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64, and `reveal` too) |
