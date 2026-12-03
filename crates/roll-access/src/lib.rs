@@ -1620,7 +1620,7 @@ impl Access {
     /// protected environments at all has none. An elevation is decided by its own policy.
     pub fn needs_fresh_factor(&self, a: &store::Approval) -> bool {
         let risky = roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == a.action);
-        if !risky || a.method == store::ELEVATE {
+        if !risky || a.method == store::ELEVATE || a.method == client_change::CLIENT_CHANGED {
             return false;
         }
         let id = a.resource.as_deref().map(|r| a.scope_index.as_deref().and_then(|ix| r.strip_suffix(&format!("/{ix}"))).unwrap_or(r));

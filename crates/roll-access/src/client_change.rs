@@ -147,6 +147,12 @@ impl Access {
     /// new one (its person told, and an audit row naming the fields that changed). Blocking.
     pub fn hold(self: &Arc<Self>, g: &Grant) -> Result<Approval> {
         let change = g.client_changed.as_ref().ok_or_else(|| Error::Conflict("its client hasn't changed".into()))?;
+        let hash = request_hash(&g.id, &change.fingerprint);
+        // Every request of a held token lands here: the approval it waits on is read, and written
+        // only the first time.
+        if let Some(open) = self.store.open_approval(&g.id, &hash)?.filter(|a| a.state == "pending") {
+            return Ok(open);
+        }
         let client = g.client.as_ref().map_or("its client", |c| c.name.as_str());
         let fields = change.fields.join(", ");
         let (approval, new) = self.store.ask_once(Ask {
@@ -167,7 +173,7 @@ impl Access {
                 "fingerprint": change.fingerprint,
             }),
             tool: None,
-            request_hash: request_hash(&g.id, &change.fingerprint),
+            request_hash: hash,
             environment: None,
             scope_path: None,
             scope_index: None,
