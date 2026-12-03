@@ -472,7 +472,7 @@ impl RollResources {
         use crate::previews::data;
         let api = (**self.branches.as_ref()?).clone();
         Some(match kind {
-            LinkKind::Postgres => Box::new(data::Postgres(api)),
+            LinkKind::Postgres => Box::new(data::Postgres(api, data::Su::Internal(self.postgres.clone()?))),
             LinkKind::Redis => Box::new(data::Redis(api)),
             LinkKind::Nosql => Box::new(data::Nosql(api)),
             LinkKind::Bucket => Box::new(data::Bucket(api)),
