@@ -169,6 +169,14 @@ impl AuditTo {
     }
 }
 
+/// The id (`aud_…`) the request's own audit row will have, in its extensions: put there by
+/// whoever writes that row (rolld's gate, for a token's request and a person's that changes
+/// something; roll's MCP server, for a call of the operator's) before the route runs, so what a
+/// product keeps about the request (the MCP gateway's recordings) can name its row. Absent where
+/// no row is written for the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRow(pub String);
+
 /// A request's way into the audit log: who it is, and where events go. Taken from the request's
 /// extensions at the start of a handler and kept for as long as the handler runs (it's `Clone`,
 /// `Send` and `'static`: a task the handler spawns may record too).
