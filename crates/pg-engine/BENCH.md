@@ -2062,6 +2062,51 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 34: the bulk DELETE's rewrite written with LZ4 (2026-12-03, agent 351)
+
+HANDOFF "Bulk writes, round 34" has what changed and why. Lane C, `~/.cache/a351/bench` (`dpair.sh`,
+`tpch01.sh`, `lzread.sh`: reads of the table after the DELETE on a fresh server, the files' block
+codecs counted by `sstcodecs.py`). The builds:
+- Plain dist: **b12** `c46873e1fd` (sha256 `bca506a2...`), **n29** the candidate (sha256
+  `8950a637...`).
+- Shipped (`cand/a351-8`'s pair, `tools/dist-pgo.sh` from the two trainings merged): **pb12**
+  `994a7bb2b5` (`37ddc524...`), **pn12** `dece46d6ba` (`177829ef...`).
+
+### The bulk script (two runs an arm, both orders)
+
+| | b12 | n29 | % | pb12 | pn12 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.174 | 12.174 | 0.00 | 10.431 | 10.431 | 0.00 |
+| **DELETE a quarter, with its compaction** | **5.511** | **4.409** | **-20.0** | **5.346** | **5.015** | **-6.2** |
+| count after | 0.348 | 0.347 | | 0.344 | 0.344 | |
+| MB written by the DELETE | 51.6 | 62.1 | | | | |
+| data directory after the DELETE, KB | 46,416 | 51,816 | +11.6 | | | |
+
+TPC-H's 22 once, shipped: pb12 11.2249 / 11.2400 / 11.2281, pn12 11.2242 / 11.2237 / 11.2228
+(-0.07%), hashes equal.
+
+### Reads of the table whose file is the rewrite (`lzread.sh`, interleaved; per operation)
+
+| | b12 | n29 | % |
+|---|---:|---:|---:|
+| the count, cold (first read), G | 1.0245-1.0247 | 0.6998-0.7000 | -31.7 |
+| the count, warm, G | 0.3474 | 0.3473-0.3474 | 0.0 |
+| point select by id (29 windows) | 43,535 | 43,522 | -0.03 |
+| 100-row range sum (5 servers) | 1,009,375 | 1,010,016 | +0.06 |
+| 1,000-row range sum (5 servers) | 4,072,857 | 4,074,925 | +0.05 |
+| the cgroup's anon memory after them, MB | 90.9-93.1 | 92.2-92.9 | |
+
+The point windows ranged 42,596-45,875 (b12) and 42,115-47,069 (n29); the ranges 1,003,914-1,013,969
+/ 1,003,009-1,015,341 and 4,054,419-4,096,540 / 4,054,337-4,086,682.
+
+### The files by block codec
+
+| | b12 | n29 |
+|---|---|---|
+| after the DELETE (on restart) | 25,495 zstd + dictionary, 7 zstd; 43,692 KB | 20,265 zstd + dictionary, 5,230 LZ4, 7 zstd; 49,092 KB |
+| after VACUUM | the same; 45,736 KB | the same; 51,136 KB |
+| after the next compaction (three UPDATEs of half the rows) | 25,465 zstd + dictionary, 9 zstd, 1 raw; 44,200 KB | the same: no LZ4 block; 44,200 KB |
+
 ## Bulk writes, round 33: a bulk DELETE's deletions kept by keyspace; the step by phase next to PostgreSQL 18.6 and pgrust (2026-12-02, agent 351)
 
 HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a351/bench`. Plain
