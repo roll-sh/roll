@@ -4,6 +4,7 @@
 //! made under one already names its approval (`Caller::approval`).
 
 use crate::{Caller, Result, Secrets, audit};
+use code_sql::OptionalExtension;
 
 /// An elevation's start or end, as roll-access tells it.
 #[derive(Clone, Debug)]
@@ -49,7 +50,16 @@ impl Secrets {
         };
         let caller = Caller::consumer("roll:elevations");
         let now = self.db.now_ms()?;
-        self.db.write(|c| audit::record(c, self.keys()?, e.project, &caller, action, e.environment, None, &[], &summary, now))?;
+        // Told at least once (roll-access's outbox): a row already chained for this elevation's
+        // start or end isn't written twice.
+        let marker = format!("%({})%", e.id);
+        self.db.write(|c| {
+            let had = c.query_row("SELECT 1 FROM audit WHERE project_id = ? AND action = ? AND summary LIKE ?", [e.project, action, marker.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
+            if had {
+                return Ok(());
+            }
+            audit::record(c, self.keys()?, e.project, &caller, action, e.environment, None, &[], &summary, now)
+        })?;
         if e.ended.is_some() {
             self.member_changed(e.project, e.user)?;
         }
