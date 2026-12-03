@@ -169,6 +169,8 @@ export function Deployments({
           {rows!.map((d) => {
             const active = d.id === activeId;
             const selected = shown?.id === d.id;
+            // Built, waiting for its leader's release of the same push before it goes live.
+            const waiting = d.status === "ready" && d.release?.state === "waiting" ? d.release : null;
             return (
               <li key={d.id}>
                 {/* The whole row opens it for a pointer; its message is the button keyboards and screen
@@ -202,6 +204,11 @@ export function Deployments({
                       )}
                       <span title={d.id} className="truncate">{d.id}</span>
                     </p>
+                    {waiting && (
+                      <p className="mt-1 text-[12px] text-muted" title={`It goes live once ${waiting.leader_name}'s deployment ${waiting.leader} has passed its pre-deploy and gone live`}>
+                        Waiting for {waiting.leader_name}'s release
+                      </p>
+                    )}
                     {d.error && <p className="mt-1 line-clamp-2 text-[12px] text-danger">{d.error}</p>}
                     {d.fix && <p className="mt-1 text-[12px] text-muted">How to fix it: {d.fix}</p>}
                     {d.error_detail && <p className="mt-1 line-clamp-3 break-words font-mono text-[11.5px] text-muted">{d.error_detail}</p>}
@@ -218,7 +225,7 @@ export function Deployments({
                         {d.pinned_at ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />} {d.pinned_at ? "Pinned" : "Pin"}
                       </button>
                     )}
-                    {isPending(d.status) && (
+                    {(isPending(d.status) || waiting) && (
                       <button
                         className={btn}
                         disabled={runner.busy !== null}
@@ -228,7 +235,7 @@ export function Deployments({
                         <X className="size-3.5" /> Cancel
                       </button>
                     )}
-                    {own && d.image && d.status !== "removed" && !isPending(d.status) && (
+                    {own && d.image && d.status !== "removed" && !isPending(d.status) && !waiting && (
                       <a
                         href={deploymentUrl(env.url, d.id) ?? undefined}
                         target="_blank"
@@ -249,7 +256,7 @@ export function Deployments({
                         <Check className="size-3.5" /> Approve
                       </button>
                     )}
-                    {!active && !isPending(d.status) && d.image && !d.pruned_at && d.status !== "removed" && (
+                    {!active && !isPending(d.status) && !waiting && d.image && !d.pruned_at && d.status !== "removed" && (
                       <SureButton
                         className={`${btn} ${d.status === "ready" ? "" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"}`}
                         disabled={runner.busy !== null}

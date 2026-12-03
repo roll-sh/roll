@@ -18,6 +18,21 @@ const NAMESPACE = /^(\*|[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?|[a-z0-9][-a-z0-9]{0,6
 /** The namespaces typed in one field, split on commas and spaces. */
 const parseNamespaces = (text: string) => text.split(/[\s,]+/).filter(Boolean);
 const namespacesOk = (list: string[]) => list.length > 0 && list.length <= 64 && list.every((n) => NAMESPACE.test(n));
+/** Why a typed list can't be saved (null: it can, or nothing is typed yet), so a disabled Save says why. */
+function namespacesProblem(text: string): string | null {
+  const list = parseNamespaces(text);
+  const bad = list.filter((n) => !NAMESPACE.test(n));
+  if (bad.length) return `Not a namespace: ${bad.join(", ")} (lowercase letters, digits and -, up to 63; a trailing * for a prefix)`;
+  if (list.length > 64) return `At most 64 namespaces (${list.length} typed)`;
+  return null;
+}
+/** The problem under a namespaces field, read aloud with it. */
+const Problem = ({ id, text }: { id: string; text: string | null }) =>
+  text ? (
+    <span id={id} role="status" className="mt-1 block text-[11px] text-danger">
+      {text}
+    </span>
+  ) : null;
 export function KubernetesClusters() {
   const { api } = useSecrets();
   const list = useLoad(() => api.kubernetesClusters(), [api]);
@@ -109,7 +124,8 @@ export function KubernetesClusters() {
           </label>
           <label className="sm:col-start-2">
             <span className="mb-1 block text-[11px] font-medium text-subtle">Namespaces links may name (team-* for a prefix, * for any)</span>
-            <input value={namespaces} onChange={(e) => setNamespaces(e.target.value)} placeholder="ci, staging, team-*" spellCheck={false} autoComplete="off" className={`${field} font-mono text-[12px]`} />
+            <input value={namespaces} onChange={(e) => setNamespaces(e.target.value)} placeholder="ci, staging, team-*" spellCheck={false} autoComplete="off" aria-invalid={!!namespacesProblem(namespaces) || undefined} aria-describedby="k8s-namespaces-problem" className={`${field} font-mono text-[12px]`} />
+            <Problem id="k8s-namespaces-problem" text={namespacesProblem(namespaces)} />
           </label>
           <label className="sm:col-start-2 flex items-center gap-2 text-[12px] text-muted">
             <input type="checkbox" checked={wide} onChange={(e) => setWide(e.target.checked)} className="accent-[var(--accent)]" /> Links&apos; roles may be cluster-wide
@@ -179,7 +195,7 @@ export function KubernetesClusters() {
                       if (namespacesOk(parseNamespaces(editing.namespaces)) && !busy) void save();
                     }}
                   >
-                    <input autoFocus value={editing.namespaces} onChange={(e) => setEditing({ ...editing, namespaces: e.target.value })} placeholder="ci, staging, team-*" aria-label="Namespaces links may name" spellCheck={false} autoComplete="off" className={`${field} min-w-0 flex-1 font-mono text-[12px]`} />
+                    <input autoFocus value={editing.namespaces} aria-invalid={!!namespacesProblem(editing.namespaces) || undefined} aria-describedby="k8s-edit-problem" onChange={(e) => setEditing({ ...editing, namespaces: e.target.value })} placeholder="ci, staging, team-*" aria-label="Namespaces links may name" spellCheck={false} autoComplete="off" className={`${field} min-w-0 flex-1 font-mono text-[12px]`} />
                     <label className="flex items-center gap-2 text-[12px] text-muted">
                       <input type="checkbox" checked={editing.wide} onChange={(e) => setEditing({ ...editing, wide: e.target.checked })} className="accent-[var(--accent)]" /> Cluster-wide roles
                     </label>
@@ -189,6 +205,9 @@ export function KubernetesClusters() {
                     <button type="button" className={ghost} onClick={() => setEditing(null)}>
                       Cancel
                     </button>
+                    <span className="basis-full">
+                      <Problem id="k8s-edit-problem" text={namespacesProblem(editing.namespaces)} />
+                    </span>
                   </form>
                 )}
               </div>
