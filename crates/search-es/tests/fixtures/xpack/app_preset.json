@@ -151,6 +151,7 @@
     },
     {
       "req": "GET /compat-xpack-products/_mapping",
+      "unordered": true,
       "status": 200,
       "response": {
         "compat-xpack-products": {
