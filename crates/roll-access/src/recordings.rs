@@ -193,7 +193,7 @@ impl Access {
     /// records go until they hold at most [`TOTAL_MAX`]. Whether it was kept.
     pub fn keep_recording(&self, r: &NewRecording<'_>) -> Result<bool> {
         let bytes = r.sealed.len() as i64;
-        Ok(self.store.db.write(|c| {
+        self.store.db.write(|c| {
             let days: Option<Option<i64>> = c.query_row("SELECT rec_days FROM mcp_upstreams WHERE id = ?", [r.upstream], |x| x.get(0)).optional()?;
             let Some(Some(days)) = days else { return Ok::<_, Error>(false) };
             c.execute(
@@ -234,7 +234,7 @@ impl Access {
                 }
             }
             Ok(true)
-        })?)
+        })
     }
 
     /// An upstream's records that haven't expired, newest first: `limit` of them (at most
@@ -264,7 +264,7 @@ impl Access {
     /// Expired records, deleted: how many (the hourly prune's; anything may call it).
     pub fn sweep_recordings(&self) -> Result<usize> {
         let now = self.store.db.now_ms()?;
-        Ok(self.store.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM mcp_upstream_recordings WHERE expires_at <= ?", [now])?))?)
+        self.store.db.write(|c| Ok::<_, Error>(c.execute("DELETE FROM mcp_upstream_recordings WHERE expires_at <= ?", [now])?))
     }
 
     /// A read of one record's content, in the audit log (`mcp.recording.read`): who read which

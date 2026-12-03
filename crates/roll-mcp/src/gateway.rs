@@ -1281,7 +1281,7 @@ async fn get_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Exte
     let ext = ext.clone();
     let fields = object_body(&body)?;
     let arguments = prompt_arguments(fields.get("arguments"))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1311,7 +1311,7 @@ async fn complete_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: 
         return Err(Error::BadRequest("argument is {name, value}: the argument's name and what's typed so far (at most 1 KiB)".into()));
     };
     let context = prompt_arguments(fields.get("context").and_then(|c| c.get("arguments")))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1342,7 +1342,7 @@ async fn read_resource_seen(g: &Gateway, (id, resource): (String, String), ext: 
     let ext = ext.clone();
     let fields = object_body(&body)?;
     let uri = fields.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Resource, &resource, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Resource, &resource, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
