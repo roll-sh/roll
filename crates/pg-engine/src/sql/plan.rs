@@ -429,6 +429,12 @@ pub struct JoinMeta {
     /// over the clause left them (RestrictInfo's cache, `joinpath::Search::buckets`): the
     /// bucket size fraction and MCV frequency it used, which EXPLAIN costs it with.
     pub hash_bucket: Option<(f64, f64)>,
+    /// A hash join's inner columns (places in its right input's row) that the Hash's target
+    /// list has: its relation's reltarget, which beside what the join and the nodes above
+    /// read carries an equivalence class's member up to the join of all the class's
+    /// relations (add_vars_to_targetlist over ec_relids), though no clause there reads
+    /// it. The table's tuples have them (their lengths, the table's memory and batches).
+    pub hash_carried: Vec<usize>,
     /// A hash join reads its outer side's first row before it builds the hash table
     /// (ExecHashJoin: the outer path's startup cost is below the Hash's total, its inner
     /// path's): over an empty outer side the inner side never runs.

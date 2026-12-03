@@ -7231,6 +7231,8 @@ struct HashJoinNode {
     /// condition: they come first in the Hash's tuple (the relation's reltarget lists the
     /// target list's columns before the join clauses').
     above: Option<Box<[bool]>>,
+    /// The inner columns the Hash's target list has beside those (`JoinMeta::hash_carried`).
+    carried: Vec<usize>,
     left_plan: Arc<Plan>,
     batching: Option<Box<Batching>>,
 }
@@ -7393,6 +7395,7 @@ impl HashJoinNode {
         HashJoinNode {
             keep: join_keep(need, cond.as_ref(), nleft + nright),
             above: need.map(|n| (nleft..nleft + nright).map(|i| n.get(i).copied().unwrap_or(false)).collect()),
+            carried: meta.hash_carried.clone(),
             lnorm,
             rnorm,
             level: super::pipe::ALL,
@@ -7530,6 +7533,12 @@ impl HashJoinNode {
         inner.resize(self.nright.max(inner.len()), false);
         if !self.rkeys.iter().all(|e| super::need::mark(e, &mut inner)) {
             return None;
+        }
+        // (The Hash's target list has them too: `JoinMeta::hash_carried`.)
+        for &c in &self.carried {
+            if let Some(x) = inner.get_mut(c) {
+                *x = true;
+            }
         }
         Some(inner)
     }
