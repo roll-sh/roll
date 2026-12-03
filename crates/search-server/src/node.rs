@@ -1309,6 +1309,17 @@ impl Node {
         self.clusters.read().get(name).and_then(|s| s.get().cloned())
     }
 
+    /// Cross-cluster replication: a leader shipped operations of its index `leader_index_uuid`,
+    /// and cluster `name` follows it. Its follower indices of it look now, when the cluster is
+    /// loaded here; otherwise nothing (its owner is elsewhere, and its fallback poll looks).
+    pub fn follow_notified(&self, name: &str, leader_index_uuid: &str) {
+        if let Some(l) = self.get_loaded(name)
+            && let Some(d) = l.data.as_ref()
+        {
+            d.follow_notified(&l.cluster, leader_index_uuid);
+        }
+    }
+
     /// Loads (or returns the loaded) cluster described by `spec`.
     pub async fn open(self: &Arc<Self>, spec: ClusterSpec) -> anyhow::Result<Arc<Loaded>> {
         let name = spec.name.clone();
