@@ -39,6 +39,10 @@ pub enum Issue {
     /// a kind the policy leaves out, or storing a cloud key under `no_stored_cloud_keys` (`key`
     /// the sync's id, which then isn't `stored_cloud_key` too).
     OffPolicy,
+    /// An enabled workload identity that making one refuses now (saved before a rule, or before
+    /// the shared-issuer rule knew a spelling of its issuer): it doesn't log in until an admin
+    /// makes it again. `key` is its id, `environment` and `path` empty, `detail` the rule's reason.
+    IdentityRefused,
     /// Its value stopped working outside roll. A SaaS rotator's registered credential too (`key`
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
@@ -67,6 +71,11 @@ pub enum Issue {
     /// required): a trusted reader's placeholder may ride in any header, one the host might echo,
     /// and an untrusted consumer's doesn't swap.
     Unplaced,
+    /// A Kubernetes cluster registered before namespace allowlists: any folder admin's link to it
+    /// may name any namespace, and make cluster-wide roles. Setting its namespaces (`PATCH
+    /// …/kubernetes/{id}`, a project admin's) ends it. `key` is the cluster's name, `environment`
+    /// and `path` empty.
+    KubernetesUnscoped,
     /// A sync or a workload identity whose maker is the operator account: made from an admin's
     /// session before makers were people, so it would act after they're demoted or can't sign
     /// in. Re-saving it from a person's session binds it to them. `key` is the sync's or the
@@ -251,6 +260,10 @@ impl Secrets {
         let floors = self.floors()?;
         out.extend(self.off_policy(project, caller, &floors, &envs)?);
         out.extend(self.public_repos_unrotated(project, caller, &floors)?);
+        for name in self.kubernetes_unscoped(project)? {
+            let detail = "registered before namespace allowlists: a link to it may name any namespace and make cluster-wide roles; set the namespaces it allows".to_string();
+            out.push(Finding { issue: Issue::KubernetesUnscoped, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None });
+        }
         let mut have: HashSet<(String, String, String)> = HashSet::new();
         for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public) in &rows {
             let Some(e) = slug.get(env_id.as_str()) else { continue };
@@ -502,6 +515,9 @@ impl Secrets {
             out.push(Finding { issue: Issue::StoredCloudKey, environment: env, path, key: id, detail, owner: None, decoy: None });
         }
         if caller.allows(Action::Read, &Scope::whole(project)) {
+            for (id, detail) in self.refused_identities(project)? {
+                out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None });
+            }
             for (env, path, id, name) in identities {
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None });
             }

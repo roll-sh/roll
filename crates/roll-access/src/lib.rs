@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod audit;
+pub mod audit_chain;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
@@ -302,6 +303,9 @@ pub struct Config {
     pub github_keys_url: String,
     /// How often a device signing in may poll (RFC 8628's `interval`; tests shorten it).
     pub device_interval: std::time::Duration,
+    /// What chains the audit log, from `ROLL_SECRET_KEY` (docs/permissions.md, "Tamper
+    /// evidence"); without it rows aren't chained.
+    pub audit_key: Option<audit_chain::AuditKey>,
 }
 
 impl Default for Config {
@@ -319,6 +323,7 @@ impl Default for Config {
             metadata_allow_private: false,
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
+            audit_key: None,
         }
     }
 }
@@ -736,7 +741,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::new(db)?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.

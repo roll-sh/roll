@@ -2933,8 +2933,11 @@ service's: "Notes on every preview", below).
   - **Counted.** Whatever a page sends roll to keep for a note (a picture, a replay, its
     requests, a draft) is counted, before it's read, in one write with its count: 40 an hour
     (`notes::UPLOADS_PER_HOUR`, a note's worth of each for a share link's 10 notes) per visit
-    of the team's, and per share link for all of its guests together, then a 429 until the
-    hour moves on. What waits for a note is capped per visit (the hash of the visit's own id,
+    of the team's, and per share link for all of its guests together, and 200 an hour from all of
+    a preview's pages (`notes::PREVIEW_UPLOADS_PER_HOUR`), then a 429 until the hour moves on.
+    A visit is only the id its own cookie names, so a page that makes up a new one for each
+    upload gets past the visit's 40 but not the preview's 200: that, with half an hour's wait,
+    bounds what's kept for one preview's notes (the twentieth review). What waits for a note is capped per visit (the hash of the visit's own id,
     `roll_own_<preview>`, never anything of the person), not per preview or per link, so a
     visitor sending many never pushes out another reviewer's before their note claims it. A
     request with no visit (the cookie a page load with the button gets) sends none (403).
@@ -4094,6 +4097,13 @@ type Settings = {
   - `roll preview down [--name N] [--repo owner/name]` deletes that preview and the
     `preview/<handle>/<name>` branch: a delete push, as `up`'s, always sent (a branch already
     gone is gone).
+  - `roll preview notes <id> --post <text> [--page /path]` leaves a note on the preview's page
+    and `--reply <note> <text>` answers one, as the caller (`-` for the text reads it from
+    stdin; 1 to 4,000 characters), in the shapes roll's window posts: `POST /v1/previews/{id}/notes`
+    on a preview of no change, and a `comment` review on the change
+    (`POST /v1/code/changes/{id}/reviews`) on a change's, so it reaches the pull request as the
+    window's does. It prints the new id (`--json`: `{id}`), and the list shows it with its
+    replies (`roll-cli/tests/preview.rs::notes_posted_and_answered_from_the_cli`).
   For CI outside GitHub, `roll preview wait --change chg_…` (or `create … --wait`) blocks until
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the
