@@ -2062,6 +2062,94 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 33, second part: an index build's entries appended as index entries (2026-12-03, agent 362)
+
+HANDOFF "Bulk writes, round 33, second part" has what changed and why. Lane C,
+`~/.cache/a362/bench/pairbulk.sh` (two arms in one hold). G user instructions of the server's
+cgroup, plain dist: **b1** origin's `994a7bb2b5` (sha256 `76958fde...`), **n2r** `cand/a362-2`'s
+code on it (sha256 `db4787a3...`), **n4** `cand/a362-4`'s (sha256 `5679623a...`). The shipped (PGO)
+pair follows the hand-in.
+
+| step | b1 | n2r | % | n2r | n4 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| CREATE INDEX (a), sizing the heap | 2.868 | 2.469 | -13.91 | 2.443 | 2.245 | -8.10 |
+| CREATE UNIQUE INDEX (id) | 2.527 | 1.870 | -26.00 | 1.870 | 1.652 | -11.66 |
+| COPY in | 6.323 | 6.323 | 0.00 | 6.323 | 6.323 | 0.00 |
+| COPY out | 2.262 | 2.262 | 0.00 | 2.262 | 2.262 | 0.00 |
+| INSERT ... SELECT | 4.411 | 4.411 | 0.00 | 4.411 | 4.411 | 0.00 |
+| UPDATE half | 12.174 | 12.171 | -0.02 | 12.174 | 12.174 | 0.00 |
+| DELETE a quarter, with its compaction | 5.931 | 5.931 | 0.00 | 5.931 | 5.931 | 0.00 |
+| VACUUM | 1.657 | 1.657 | 0.00 | 1.657 | 1.657 | 0.00 |
+| ANALYZE | 0.419 | 0.419 | 0.00 | 0.419 | 0.419 | 0.00 |
+| count after | 0.348 | 0.348 | 0.00 | 0.348 | 0.348 | 0.00 |
+| COPY with a primary key and an index | 17.936 | 17.940 | +0.02 | 17.935 | 17.939 | +0.02 |
+| COPY with an index | 12.696 | 12.692 | -0.03 | 12.697 | 12.697 | 0.00 |
+| the whole script | 69.562 | 68.500 | -1.53 | 68.480 | 68.066 | -0.60 |
+
+One run an arm, two holds (2026-12-03 14:45 and 15:17 UTC). The first pair is `cand/a362-2`'s on
+the head it was handed in on (round 33's table was on `02ea0b529c`). MB written by the two builds
+10.1 and 7.0 in every arm; row sums and ctid hashes equal on every check. Foreign load 6.5 and 6.0
+cores on the lane (`lane.sh`), 2.5-3.9 on the server CPUs: instruction counts only. Against b1
+`cand/a362-4` reads CREATE UNIQUE INDEX 2.527 -> 1.652 G (-34.6%) and CREATE INDEX 2.868 -> 2.245
+G (-21.7%).
+
+## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by sort words (2026-12-02, agent 362)
+
+HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
+359's standing harness copied: `bulk.sh` the 1M-row bulk script with joined windows, `pairbulk.sh`
+/ `pairu.sh` two arms in one hold, `uprof.sh` the unique build's profile, `dups.sh` the duplicate
+cases on roll and PostgreSQL 18.6, `crashix.sh` kills inside the build). G user instructions of the
+server's cgroup. Plain dist (`tools/dist.sh`): **b0** origin's `02ea0b529c` (sha256
+`244c3fee...`), **n2** the candidate's code on it (sha256 `685530f2...`). The shipped (PGO) pair
+follows the hand-in.
+
+| step | b0 | n2 | % |
+|---|---:|---:|---:|
+| CREATE INDEX (a), sizing the heap | 2.868 | 2.439 | -14.96 |
+| CREATE UNIQUE INDEX (id) | 2.521 | 1.870 | -25.82 |
+| COPY in | 6.323 | 6.323 | 0.00 |
+| COPY out | 2.262 | 2.262 | 0.00 |
+| INSERT ... SELECT | 4.411 | 4.411 | 0.00 |
+| UPDATE half | 12.287 | 12.287 | 0.00 |
+| DELETE a quarter, with its compaction | 6.068 | 6.068 | 0.00 |
+| VACUUM | 1.659 | 1.660 | +0.06 |
+| ANALYZE | 0.418 | 0.418 | 0.00 |
+| count after | 0.348 | 0.348 | 0.00 |
+| COPY with a primary key and an index | 17.939 | 17.936 | -0.02 |
+| COPY with an index | 12.697 | 12.691 | -0.05 |
+| the whole script | 69.809 | 68.722 | -1.56 |
+
+One run an arm in one hold (2026-12-02 18:00-18:05 UTC); a second pair through CREATE UNIQUE INDEX
+gave CREATE INDEX 2.874 -> 2.493 and CREATE UNIQUE INDEX 2.525 -> 1.867 (the first build's chunks
+fall to the participants differently run to run: 2.44 / 2.49). MB written: 10.1 / 10.1 and 7.0 /
+7.0 for the two builds (the same index files). Row sums and ctid hashes equal on every check
+(`ctids`, `check`, `check2`, `checkp`, `checks`). Peak anon+shmem of the step (0.2 s samples):
+CREATE INDEX 132.5 / 142.6 MB and 133.2 / 140.2, CREATE UNIQUE INDEX 128.7 / 124.8 and 124.6 /
+128.5; the sampler's spread on a step with identical code in both arms was 11 MB (UPDATE 246.4 /
+257.4), so no difference is read from these. Foreign load 7.6 cores on the lane's 8 CPUs
+(`lane.sh`), 3.5-4.0 on the server CPUs: instruction counts only.
+
+Reads, one pair each at 5-6 foreign cores (the code is not on their paths; a read's instructions
+follow the load, the arm with the lower tps reading higher in either order): select-only 8 clients
+40,674 / 36,411 (b0 / n2) and, n2 first, 38,596 / 36,671 (n2 / b0) user instructions a read; the
+100-row range 309,545 / 325,502 at 19.8k / 16.6k tps. Not a measurement of a difference.
+
+Where the unique build's instructions go, before and after (G a build, `perf record -e
+instructions:upp -c 4000003`, 8 builds an arm, self time; the DROP INDEX between builds is in the
+window; 5,000 and 3,650 samples, so a part is good to about 0.03 G):
+
+| part | b0 2.48 | n2 1.83 |
+|---|---:|---:|
+| the scan: `Plan::run` / `row` (n2: `int_entry`) | 0.30 | 0.20 |
+| the scan: key column decoded, cloned, encoded, dropped (`decode_cols`, `decode_value`, `encode_value`, `split_header_tid`, `Value`) | 0.33 | 0 |
+| the scan: `Block::run_rows_to`, `RowBatch::get`, `Rows::next` | 0.21 | 0.21 |
+| the write: zstd | 0.48 | 0.5 |
+| the write: `SstWriter::add_from`, `FreshRun::push` | 0.41 | 0.28 |
+| the write: the merge (`put_runs`' closure) | 0.15 | 0.06 |
+| the write: duplicate check (`Dups::push`, its memcmp and copies) | 0.15 | 0.06 |
+| the write: btree measure (`FusedMeasure`, `BtreeMeasure::group`, `EstBuilder::push`) | 0.17 | 0.15 |
+| libc copies and compares, the rest | 0.28 | 0.37 |
+
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64 (2026-12-01, agent 351)
 
 HANDOFF "Bulk writes, round 32" has what changed and why. Lane C, `~/.cache/a351/bench`: `dpair.sh`
@@ -2833,67 +2921,6 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
-
-## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (2026-12-03, agent 362)
-
-HANDOFF "Analytic CPU, round 24" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
-359's standing harness copied: `tpch.sh` a copy of the SF1 load, a warm-up pass, then each query in
-its own perf stat window; `pair22.sh` two arms in one hold; `cmp22.py`). G user instructions of the
-server's cgroup, plain dist (`tools/dist.sh`): **b0** origin's `02ea0b529c` (sha256
-`244c3fee...`), **n1c** the candidate's code on it (sha256 `239c72d5...`). TPC-H SF1 loaded by b0
-(`l0=0`, 59 files in the last level). The shipped (PGO) pair follows the hand-in.
-
-| query | b0 | n1c | % | b0 (n1c first) | n1c | % |
-|---|---:|---:|---:|---:|---:|---:|
-| q01 | 7.395 | 6.238 | -15.65 | 7.395 | 6.238 | -15.65 |
-| q15 | 1.122 | 1.110 | -1.11 | 1.122 | 1.110 | -1.09 |
-| q18 | 14.994 | 14.809 | -1.23 | 14.980 | 14.814 | -1.11 |
-| q13 | 3.859 | 3.862 | +0.08 | 3.858 | 3.850 | -0.22 |
-| q14 | 1.336 | 1.342 | +0.51 | 1.343 | 1.343 | -0.02 |
-| the other 17, each | | | -0.08 to +0.11 | | | |
-| the 22 | 71.879 | 70.541 | -1.86 | 71.874 | 70.536 | -1.86 |
-
-Two pairs, one hold each (2026-12-03 10:17-10:21 UTC), the second with the candidate first; every
-result hash and row count equal. Foreign load on the server CPUs 1.05 / 2.47 and 1.70 / 2.95 cores
-(the harness), 4.8 and 5.9 on the lane's 8 CPUs (`lane.sh`): instruction counts only. q14's and
-q13's counts move by 0.5% and 0.9% between runs of one binary (b0: 1.336 / 1.343, 3.849 / 3.882
-over five passes). Peak anon+shmem of the pass 1,608 / 1,602 MB.
-
-The same on origin's `994a7bb2b5`, the head handed in on (**b1** sha256 `76958fde...`, **n1d** the
-candidate's commit, sha256 `7598c1b7...`, its numeric lane without the arm the one-pass read left
-unreachable; one pair, 2026-12-03 11:46 UTC, 2.8 / 2.1 foreign cores on the server CPUs):
-
-| query | b1 | n1d | % |
-|---|---:|---:|---:|
-| q01 | 7.395 | 6.259 | -15.37 |
-| q15 | 1.122 | 1.110 | -1.04 |
-| q18 | 14.980 | 14.806 | -1.16 |
-| q11 | 0.637 | 0.639 | +0.27 |
-| q14 | 1.336 | 1.342 | +0.46 |
-| the other 17, each | | | -0.19 to +0.07 |
-| the 22 | 72.074 | 70.757 | -1.83 |
-
-Hashes and row counts equal. Reads (b1 / n1d, one pair each; the code is not on their paths):
-select-only, 8 clients 36,139 / 35,719 user instructions a read at 69.9k / 70.1k tps (lane A, 1.0 /
-1.2 foreign cores on the server CPUs); the 100-row range 302,264 / 297,161 at 28.0k / 23.9k tps
-(lane B, 0.1 / 0.7): level within what a read's count moves with the load.
-
-Where q01's instructions go (G a run; `perf record -e instructions:upp -c 4000003`, 6 and 5 runs,
-self time):
-
-| part | b0 7.395 | n1c 6.238 |
-|---|---:|---:|
-| `Pre::decode` (format 4's column decode) | 2.95 | 2.97 |
-| `Block::run_rows_to` | 0.79 | 0.79 |
-| `Lanes::eval` | 0.95 | 0.83 |
-| `Partials::batch_run` and its loops | 2.01 | 0.93 |
-| of it: the keys' packed words | 0.99 | 0.49 (`pack_bytes1`) |
-| of it: the lanes' sums | 0.49 | 0.14 (`lane_sums64`) |
-| of it: groups, slots, counts, the rest | 0.53 | 0.30 |
-| the filter (`VB::eval`), `partial_chunk` | 0.34 | 0.34 |
-
-The candidate's earlier forms, one pair each against b0 (2026-12-02, 6.5-7 foreign cores on the
-lane): n1 q01 6.720 (-9.1%), the 22 -1.02%; n1b q01 6.566 (-11.2%), q18 -1.05%, the 22 -1.37%.
 
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 

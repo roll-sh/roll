@@ -1010,6 +1010,98 @@ impl SstWriter {
         Ok(())
     }
 
+    /// The last key added (with its version; empty: none yet).
+    pub(crate) fn last_key(&self) -> &[u8] {
+        &self.prev_key
+    }
+
+    /// `add` of a secondary index's entry to an index run (`index_run`) of plain values: its
+    /// user key `ukey` under `version`, its value the row's data key, `table` (the table's
+    /// 8-byte prefix) and the user key's last `tail` bytes. The block's bytes, the restarts
+    /// and every counter are `add`'s of that key and value (`put2`'s entry with the version
+    /// left out and the value derived: tests::index_entries_append_as_added compares the
+    /// files), without the key and value being put together to be taken apart again. An entry
+    /// or writer that isn't such a one (another version than the block's, a user key that
+    /// holds the one before as its beginning, a table prefix the key doesn't start with, a
+    /// tagged or format 1 writer) goes through `add`.
+    pub fn add_index_entry(&mut self, ukey: &[u8], version: &[u8; 8], table: &[u8], tail: usize) -> Result<()> {
+        let ulen = ukey.len();
+        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        // (The bytes shared with the key before: found inside both user keys, they are the
+        // whole keys' shared bytes too.)
+        let common = if restart {
+            0
+        } else {
+            let prev = &self.prev_key[..self.prev_key.len().saturating_sub(8)];
+            let c = common_prefix(prev, ukey);
+            if c >= prev.len().min(ulen) {
+                return self.add_index_entry_whole(ukey, version, table, tail);
+            }
+            c
+        };
+        let plain = self.v2
+            && self.index_run
+            && !self.tagged
+            && self.b2.ts.is_none_or(|ts| ts == *version)
+            && ulen >= 8
+            && tail <= ulen
+            && table.len() == 8
+            && table[..4] == ukey[..4]
+            && table[4..] == [0; 4]
+            && index_entry(ukey);
+        if !plain {
+            return self.add_index_entry_whole(ukey, version, table, tail);
+        }
+        if self.first_key.is_none() {
+            let mut k = Vec::with_capacity(ulen + 8);
+            k.extend_from_slice(ukey);
+            k.extend_from_slice(version);
+            self.first_key = Some(k);
+        }
+        let b = &mut self.b2;
+        b.ts.get_or_insert(*version);
+        b.derived = true;
+        b.odd = true;
+        let (klen, vl) = (ulen + 8, 8 + tail + 1);
+        self.raw1 += varint_len(common) + varint_len(klen - common) + varint_len(vl) + klen - common + vl - 1;
+        if restart {
+            b.roffs.push(self.block.len() as u32);
+            b.rvals.push(b.vals.len() as u32);
+            b.rkeys.extend_from_slice(ukey);
+            b.rkeys.extend_from_slice(version);
+            b.rends.push(b.rkeys.len() as u32);
+            if self.block_entries == 0 {
+                b.stored0 = ulen;
+            }
+        }
+        put_varint(&mut self.block, common as u64);
+        put_varint(&mut self.block, ((ulen - common) << 2 | F_TS | F_DERIVED) as u64);
+        put_varint(&mut self.block, tail as u64);
+        self.block.extend_from_slice(&ukey[common..]);
+        self.prev_key.clear();
+        self.prev_key.extend_from_slice(ukey);
+        self.prev_key.extend_from_slice(version);
+        self.block_entries += 1;
+        self.entries += 1;
+        let ts = !u64::from_be_bytes(*version);
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        self.dirty = true;
+        if self.raw1 >= self.target(true) << self.stretched as u32 {
+            self.finish_block()?;
+        }
+        Ok(())
+    }
+
+    /// `add_index_entry` through `add`: the key and value put together.
+    #[cold]
+    #[inline(never)]
+    fn add_index_entry_whole(&mut self, ukey: &[u8], version: &[u8; 8], table: &[u8], tail: usize) -> Result<()> {
+        let key = [ukey, &version[..]].concat();
+        let value = [table, &ukey[ukey.len() - tail.min(ukey.len())..]].concat();
+        self.add(&key, Some(&value))
+    }
+
     /// The block being made, whose last entry is more than the block's target, ended as two:
     /// the entries before it, then it alone. A read of the keys before it doesn't decompress
     /// it (an estimate record of megabytes), and the file's index tells it is one entry
@@ -5467,6 +5559,62 @@ mod tests {
         }
         let want: Vec<(Vec<u8>, Vec<u8>)> = ids.iter().zip(&rows).map(|(&i, v)| (k(i), v.clone())).collect();
         assert_eq!(got, want);
+    }
+
+    /// `add_index_entry` writes the file `add` writes of the same entries, byte for byte, with
+    /// the same metadata: entries a block apart and at restarts, tails of every length, a
+    /// user key that begins with the one before, entries of a second version, a table prefix
+    /// the keys don't start with (a value that isn't derived), a writer that isn't an index
+    /// run.
+    #[test]
+    fn index_entries_append_as_added() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        // (User key, version, tail length), in key order.
+        let mut entries: Vec<(Vec<u8>, [u8; 8], usize)> = Vec::new();
+        let mut id = 0u64;
+        for i in 0..30_000u32 {
+            id += 1 + next(3) * next(2) * 1000;
+            let mut k = vec![0, 0, 0x40, 0x41, 0, 0, 0, 3, 0x20];
+            k.extend_from_slice(&(id ^ 1 << 63).to_be_bytes());
+            k.extend_from_slice(&(i as u64 * 7).to_be_bytes()[next(8) as usize..]);
+            let version = (!(5 + (i > 20_000 && next(50) == 0) as u64)).to_be_bytes();
+            let tail = next(k.len() as u64 - 7) as usize;
+            entries.push((k.clone(), version, tail));
+            // (A key that begins with the one before.)
+            if next(97) == 0 {
+                k.extend_from_slice(&[0, 9]);
+                entries.push((k, version, 2));
+            }
+        }
+        for (table, index_run) in [([0, 0, 0x40, 0x41, 0, 0, 0, 0], true), ([0, 0, 0x40, 0x42, 0, 0, 0, 0], true), ([0, 0, 0x40, 0x41, 0, 0, 0, 0], false)] {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let writer = |dir: &Path| {
+                let mut w = SstWriter::create_run(dir, 1, true).unwrap();
+                if index_run {
+                    w.index_run();
+                }
+                w
+            };
+            let (mut wa, mut wb) = (writer(a.path()), writer(b.path()));
+            for (k, version, tail) in &entries {
+                wa.add(&[&k[..], &version[..]].concat(), Some(&[&table[..], &k[k.len() - tail..]].concat())).unwrap();
+                wb.add_index_entry(k, version, &table, *tail).unwrap();
+                assert_eq!(wa.last_key(), wb.last_key());
+            }
+            let (ma, mb) = (wa.finish().unwrap(), wb.finish().unwrap());
+            assert_eq!(format!("{ma:?}"), format!("{mb:?}"), "{table:?} {index_run}");
+            let read = |dir: &Path| std::fs::read(sst_path(dir, 1)).unwrap();
+            assert!(read(a.path()) == read(b.path()), "{table:?} {index_run}: the files differ");
+            // (And the entries read back.)
+            let r = SstReader::open(b.path(), mb, BlockCache::new(1 << 20)).unwrap();
+            assert_eq!(r.meta.entries as usize, entries.len());
+        }
     }
 
     /// A file of index entries alone has no bloom filter (every key passes); one with rows

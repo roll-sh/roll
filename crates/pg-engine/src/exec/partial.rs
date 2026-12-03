@@ -440,200 +440,6 @@ impl GroupsIter {
     }
 }
 
-/// `x`'s low `len` bytes after a row's packed key so far (`w`, `n` bytes of it); past 8
-/// bytes: no packed key (`NO_PACK`).
-#[inline(always)]
-fn pack_put(w: &mut u64, n: &mut u8, x: u64, len: u8) {
-    if *n <= 8 - len {
-        *w |= x << (8 * *n as u32);
-        *n += len;
-    } else {
-        *n = NO_PACK;
-    }
-}
-
-/// `Partials::packed_run`'s step over a key column of fixed-size values: each live row's
-/// kind byte and value (`word`, `len` bytes of it), or a NULL's zero byte. (Apart from
-/// `batch_run`, as the loops below: inlined there each row reloaded its vectors' pointers and
-/// lengths from the stack.)
-#[inline(never)]
-fn pack_fixed<T: Copy>(v: &[T], word: impl Fn(T) -> u64, len: u8, nulls: &[bool], live: &[u32], pks: &mut [u64], pkn: &mut [u8]) {
-    for (&r, (w, n)) in live.iter().zip(pks.iter_mut().zip(pkn.iter_mut())) {
-        let r = r as usize;
-        match nulls[r] {
-            true => pack_put(w, n, 0, 1),
-            false => pack_put(w, n, word(v[r]), len),
-        }
-    }
-}
-
-/// `pack_fixed` over a key column of strings (`trim`: a bpchar's, compared without its
-/// trailing spaces): kind, length and bytes, at most 6 of them.
-#[inline(never)]
-fn pack_bytes(v: &[(u32, u32, u32)], nulls: &[bool], bufs: &[bytes::Bytes], trim: bool, live: &[u32], pks: &mut [u64], pkn: &mut [u8]) {
-    // (A batch's strings lie in a block's buffer or two: looked up where it changes, not a
-    // row at a time.)
-    let (mut cur, mut data): (u32, &[u8]) = (u32::MAX, &[]);
-    for (&r, (w, n)) in live.iter().zip(pks.iter_mut().zip(pkn.iter_mut())) {
-        let r = r as usize;
-        if nulls[r] {
-            pack_put(w, n, 0, 1);
-            continue;
-        }
-        let (buf, s, e) = v[r];
-        if buf != cur {
-            (cur, data) = (buf, &bufs[buf as usize][..]);
-        }
-        let mut t = &data[s as usize..e as usize];
-        // (One byte, a flag column's: nothing to trim by words or to fold.)
-        if let [c] = *t {
-            let (x, len) = match trim && c == b' ' {
-                true => (8, 2),
-                false => (8 | 1 << 8 | (c as u64) << 16, 3),
-            };
-            pack_put(w, n, x, len);
-            continue;
-        }
-        if trim {
-            t = crate::storage::cols::trim_spaces(t);
-        }
-        // (Kind, length and bytes: at most 6 of them fit.)
-        if t.len() > 6 {
-            *n = NO_PACK;
-            continue;
-        }
-        let x = t.iter().rev().fold(0u64, |x, &c| x << 8 | c as u64);
-        pack_put(w, n, 8 | (t.len() as u64) << 8 | x << 16, 2 + t.len() as u8);
-    }
-}
-
-/// `pack_bytes` where every live row's string is one byte, none NULL and (a bpchar's) none a
-/// blank, and every row's key so far is `n` bytes (at most 5): each row's kind, length and
-/// byte at one shift, the tests gathered and looked at once. False: not such a column; the
-/// rows' words are as they were (nothing of theirs lay past `n` bytes).
-#[inline(never)]
-fn pack_bytes1(v: &[(u32, u32, u32)], nulls: &[bool], bufs: &[bytes::Bytes], trim: bool, live: &[u32], pks: &mut [u64], n: u8) -> bool {
-    let shift = 8 * n as u32;
-    let (mut cur, mut data): (u32, &[u8]) = (u32::MAX, &[]);
-    let mut bad = 0u32;
-    for (&r, w) in live.iter().zip(pks.iter_mut()) {
-        let r = r as usize;
-        let (buf, s, e) = v[r];
-        if buf != cur {
-            (cur, data) = (buf, bufs.get(buf as usize).map_or(&[][..], |d| &d[..]));
-        }
-        // (A byte that isn't there: a NULL's or an empty string's place; not such a column.)
-        let (c, there) = match data.get(s as usize) {
-            Some(&c) => (c, 0),
-            None => (0, 1),
-        };
-        bad |= there | nulls[r] as u32 | (e.wrapping_sub(s) ^ 1) | (trim & (c == b' ')) as u32;
-        *w |= (8 | 1 << 8 | (c as u64) << 16) << shift;
-    }
-    if bad != 0 {
-        let keep = (1u64 << shift) - 1;
-        pks.iter_mut().for_each(|w| *w &= keep);
-    }
-    bad == 0
-}
-
-/// A batch's packed keys seen, direct-mapped by `seen_at`, each with its group: a few groups
-/// never reach the map. (No packed key is all ones: its first byte is a kind, at most 8.)
-type SeenKeys = [(u64, u32); 32];
-
-#[inline(always)]
-fn seen_at(k: u64) -> usize {
-    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
-}
-
-/// The rows from `from` on take their groups (`gids`) from `seen` by their packed keys
-/// (`pks`; `pkn` NO_PACK: none), up to the first whose key isn't there: its position (the
-/// rows' count: every row has its group).
-#[inline(never)]
-fn seen_groups(seen: &SeenKeys, pks: &[u64], pkn: &[u8], gids: &mut [u32], from: usize) -> usize {
-    let n = gids.len().min(pks.len()).min(pkn.len());
-    for p in from..n {
-        let k = pks[p];
-        let (sk, sg) = seen[seen_at(k)];
-        if pkn[p] == NO_PACK || sk != k {
-            return p;
-        }
-        gids[p] = sg;
-    }
-    n
-}
-
-/// Each row's slot into `slots`, by its group (`gids`): a group's slot is its place among
-/// the groups the batch touches, in the order their first rows come (`touched`, `slot_of`).
-/// (Apart from `run_sums`, as the loops below: on slices of their own they stay in registers;
-/// inside it each row reloaded its vectors' pointers and lengths from the stack.)
-#[inline(never)]
-fn assign_slots(gids: &[u32], slot_of: &mut [u32], touched: &mut Vec<u32>, slots: &mut Vec<u32>) {
-    slots.clear();
-    slots.resize(gids.len(), 0);
-    for (o, &g) in slots.iter_mut().zip(gids) {
-        let s = &mut slot_of[g as usize];
-        if *s == u32::MAX {
-            *s = touched.len() as u32;
-            touched.push(g);
-        }
-        *o = *s;
-    }
-}
-
-/// Each slot's rows (`rows`, zeroed, one a slot).
-#[inline(never)]
-fn count_slots(slots: &[u32], rows: &mut [i64]) {
-    for &s in slots {
-        rows[s as usize] += 1;
-    }
-}
-
-/// A lane's values added to their rows' slots' sums.
-#[inline(never)]
-fn lane_sums<T: Copy + Into<i128>>(acc: &mut [i128], slots: &[u32], v: &[T]) {
-    for (&s, &v) in slots.iter().zip(v) {
-        acc[s as usize] += v.into();
-    }
-}
-
-/// `lane_sums` of up to 8 lanes of 64-bit values whose sums over the batch stay inside 64
-/// bits (each lane's bound times its rows), a row at a time: `lanes` are (aggregate, values),
-/// `acc` every aggregate's sums by slot (`nslots` an aggregate). Each row's slot is read once
-/// and its `N` values added side by side in `tmp`, then widened a slot.
-fn lane_sums64(acc: &mut [i128], nslots: usize, tmp: &mut Vec<i64>, slots: &[u32], lanes: &[(usize, &[i64])]) {
-    #[inline(never)]
-    fn rows<const N: usize>(acc: &mut [i128], nslots: usize, tmp: &mut Vec<i64>, slots: &[u32], lanes: &[(usize, &[i64])]) {
-        let n = slots.len();
-        let v: [&[i64]; N] = std::array::from_fn(|k| &lanes[k].1[..n]);
-        tmp.clear();
-        tmp.resize(nslots * N, 0);
-        let (t, _) = tmp.as_chunks_mut::<N>();
-        for i in 0..n {
-            let t = &mut t[slots[i] as usize];
-            for k in 0..N {
-                t[k] += v[k][i];
-            }
-        }
-        for (s, t) in t.iter().enumerate() {
-            for k in 0..N {
-                acc[lanes[k].0 * nslots + s] += t[k] as i128;
-            }
-        }
-    }
-    match lanes.len() {
-        0 => {}
-        1 => rows::<1>(acc, nslots, tmp, slots, lanes),
-        2 => rows::<2>(acc, nslots, tmp, slots, lanes),
-        3 => rows::<3>(acc, nslots, tmp, slots, lanes),
-        4 => rows::<4>(acc, nslots, tmp, slots, lanes),
-        5 => rows::<5>(acc, nslots, tmp, slots, lanes),
-        6 => rows::<6>(acc, nslots, tmp, slots, lanes),
-        7 => rows::<7>(acc, nslots, tmp, slots, lanes),
-        _ => rows::<8>(acc, nslots, tmp, slots, &lanes[..8]),
-    }
-}
-
 /// Each slot's best row of a batch for a min / max (`max`) of column `col` into `best` (by
 /// slot and aggregate, `na` of them; this one `i`), by the row path's rule: a later row equal
 /// to the best replaces it. (Apart from `run_sums`: its loops are every aggregation's.)
@@ -757,14 +563,11 @@ struct RunScratch {
     /// By group number: its slot this batch (u32::MAX: none).
     slot_of: Vec<u32>,
     touched: Vec<u32>,
-    /// By aggregate and slot (an aggregate's are one slice: `run_sums`' loops index it by
-    /// slot alone): the batch's sum and count. By slot and aggregate: a min / max's best row
+    /// By slot and aggregate: the batch's sum and count, and a min / max's best row
     /// (u32::MAX: none).
     acc: Vec<i128>,
     cnt: Vec<i64>,
     best: Vec<u32>,
-    /// The 64-bit lanes' sums by slot and lane (`lane_sums64`).
-    acc64: Vec<i64>,
     /// By slot: its rows in the batch.
     rows: Vec<i64>,
     /// New groups by their key's bytes (`batch_key`, or a words key's), and the groups.
@@ -1379,33 +1182,64 @@ impl<'a> Partials<'a> {
         pks.resize(live.len(), 0);
         pkn.clear();
         pkn.resize(live.len(), 0);
-        let (pks, pkn) = (&mut pks[..], &mut pkn[..]);
-        // (Every row's key bytes so far, while they are as many for all: a column of
-        // one-byte strings then goes in at one shift, `pack_bytes1`. `pkn` is filled with
-        // them before a column packed a row at a time, and at the end.)
-        let mut uniform: Option<u8> = Some(0);
-        for (c, trim) in plan.keys.iter().zip(&self.spec.trim) {
-            let Some(col) = b.cols[*c].as_ref() else { return false };
-            if let (D::Bytes(v), Some(n)) = (&col.data, uniform)
-                && n <= 5
-                && pack_bytes1(v, &col.nulls, &b.bufs, *trim, live, pks, n)
-            {
-                uniform = Some(n + 3);
-                continue;
-            }
-            if let Some(n) = uniform.take() {
-                pkn.fill(n);
-            }
-            match &col.data {
-                D::I32(v) => pack_fixed(v, |x| 2 | (x as u32 as u64) << 8, 5, &col.nulls, live, pks, pkn),
-                D::Date(v) => pack_fixed(v, |x| 4 | (x as u32 as u64) << 8, 5, &col.nulls, live, pks, pkn),
-                D::Bool(v) => pack_fixed(v, |x| 7 | (x as u64) << 8, 2, &col.nulls, live, pks, pkn),
-                D::Bytes(v) => pack_bytes(v, &col.nulls, &b.bufs, *trim, live, pks, pkn),
-                _ => return false,
+        // (`x`'s low `len` bytes after the row's key so far; past 8 bytes: no packed key.)
+        #[inline(always)]
+        fn put(w: &mut u64, n: &mut u8, x: u64, len: u8) {
+            if *n <= 8 - len {
+                *w |= x << (8 * *n as u32);
+                *n += len;
+            } else {
+                *n = NO_PACK;
             }
         }
-        if let Some(n) = uniform {
-            pkn.fill(n);
+        for (c, trim) in plan.keys.iter().zip(&self.spec.trim) {
+            let Some(col) = b.cols[*c].as_ref() else { return false };
+            let rows = live.iter().zip(pks.iter_mut().zip(pkn.iter_mut()));
+            macro_rules! fixed {
+                ($v:expr, $kind:expr) => {
+                    for (&r, (w, n)) in rows {
+                        let r = r as usize;
+                        match col.nulls[r] {
+                            true => put(w, n, 0, 1),
+                            false => put(w, n, $kind | ($v[r] as u32 as u64) << 8, 5),
+                        }
+                    }
+                };
+            }
+            match &col.data {
+                D::I32(v) => fixed!(v, 2),
+                D::Date(v) => fixed!(v, 4),
+                D::Bool(v) => {
+                    for (&r, (w, n)) in rows {
+                        let r = r as usize;
+                        match col.nulls[r] {
+                            true => put(w, n, 0, 1),
+                            false => put(w, n, 7 | (v[r] as u64) << 8, 2),
+                        }
+                    }
+                }
+                D::Bytes(_) => {
+                    for (&r, (w, n)) in rows {
+                        let r = r as usize;
+                        if col.nulls[r] {
+                            put(w, n, 0, 1);
+                            continue;
+                        }
+                        let mut t = col.bytes(b, r);
+                        if *trim {
+                            t = crate::storage::cols::trim_spaces(t);
+                        }
+                        // (Kind, length and bytes: at most 6 of them fit.)
+                        if t.len() > 6 {
+                            *n = NO_PACK;
+                            continue;
+                        }
+                        let x = t.iter().rev().fold(0u64, |x, &c| x << 8 | c as u64);
+                        put(w, n, 8 | (t.len() as u64) << 8 | x << 16, 2 + t.len() as u8);
+                    }
+                }
+                _ => return false,
+            }
         }
         true
     }
@@ -1552,73 +1386,63 @@ impl<'a> Partials<'a> {
         ok
     }
 
-    /// `run_groups` by each row's packed key (`packed_run`'s): a key the batch has seen takes
-    /// its group from `seen`; another (and a row whose key doesn't pack) asks `packed_miss`.
+    /// `run_groups` by each row's packed key (`packed_run`'s).
     #[allow(clippy::too_many_arguments)]
     fn run_packed(&mut self, plan: &super::vector::AggPlan, b: &crate::storage::cols::ColBatch, live: &[u32], base: u32, run: &mut RunScratch, pks: &[u64], pkn: &[u8]) -> bool {
-        let mut seen: SeenKeys = [(u64::MAX, 0u32); 32];
-        let mut gids = std::mem::take(&mut run.gids);
-        gids.clear();
-        gids.resize(live.len(), 0);
-        let (mut ok, mut p) = (true, 0);
-        loop {
-            p = seen_groups(&seen, pks, pkn, &mut gids, p);
-            if p >= live.len() {
-                break;
-            }
+        // (The batch's packed keys seen, direct-mapped: a few groups never reach the map.
+        // No packed key is all ones: its first byte is a kind, at most 8.)
+        let mut seen = [(u64::MAX, 0u32); 32];
+        let slot = |k: u64| (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize;
+        for (p, &r) in live.iter().enumerate() {
+            let r = r as usize;
             let pk = (pkn[p] != NO_PACK).then_some(pks[p]);
-            let Some(found) = self.packed_miss(plan, b, live[p] as usize, base, run, pk) else {
-                ok = false;
-                break;
-            };
             if let Some(k) = pk {
-                seen[seen_at(k)] = (k, found);
+                let (sk, sg) = seen[slot(k)];
+                if sk == k {
+                    run.gids.push(sg);
+                    continue;
+                }
+                if let Some(&g) = self.pidx.get(&k) {
+                    seen[slot(k)] = (k, g);
+                    run.gids.push(g);
+                    continue;
+                }
             }
-            gids[p] = found;
-            p += 1;
-        }
-        run.gids = gids;
-        ok
-    }
-
-    /// Row `r`'s group where the batch hasn't seen its packed key `pk` (or it has none): an
-    /// existing group's number, or a new one's (`run.newg`). None: a key it doesn't take.
-    #[inline(never)]
-    fn packed_miss(&mut self, plan: &super::vector::AggPlan, b: &crate::storage::cols::ColBatch, r: usize, base: u32, run: &mut RunScratch, pk: Option<u64>) -> Option<u32> {
-        if let Some(k) = pk
-            && let Some(&g) = self.pidx.get(&k)
-        {
-            return Some(g);
-        }
-        if !self.batch_key(plan, b, r) {
-            return None;
-        }
-        if let Some(&g) = self.bidx.get(&self.bkey[..]) {
-            if let Some(k) = pk {
-                self.pidx.insert(k, g);
+            if !self.batch_key(plan, b, r) {
+                return false;
             }
-            return Some(g);
-        }
-        if let Some(&g) = run.newk.get(&self.bkey[..]) {
-            return Some(g);
-        }
-        let (key, own) = self.batch_values(plan, b, r)?;
-        Some(match self.index.get(&key[..]) {
-            // (Remembered for the rows after: an existing group's.)
-            Some(&g) => {
-                self.bidx.insert(self.bkey.as_slice().into(), g);
+            let g = if let Some(&g) = self.bidx.get(&self.bkey[..]) {
                 if let Some(k) = pk {
                     self.pidx.insert(k, g);
                 }
                 g
-            }
-            None => {
-                let g = base + run.newg.len() as u32;
-                run.newk.insert(self.bkey.as_slice().into(), g);
-                run.newg.push(NewGroup::Values(key, own, self.bkey.as_slice().into(), pk));
+            } else if let Some(&g) = run.newk.get(&self.bkey[..]) {
                 g
+            } else {
+                let Some((key, own)) = self.batch_values(plan, b, r) else { return false };
+                match self.index.get(&key[..]) {
+                    // (Remembered for the rows after: an existing group's.)
+                    Some(&g) => {
+                        self.bidx.insert(self.bkey.as_slice().into(), g);
+                        if let Some(k) = pk {
+                            self.pidx.insert(k, g);
+                        }
+                        g
+                    }
+                    None => {
+                        let g = base + run.newg.len() as u32;
+                        run.newk.insert(self.bkey.as_slice().into(), g);
+                        run.newg.push(NewGroup::Values(key, own, self.bkey.as_slice().into(), pk));
+                        g
+                    }
+                }
+            };
+            if let Some(k) = pk {
+                seen[slot(k)] = (k, g);
             }
-        })
+            run.gids.push(g);
+        }
+        true
     }
 
     /// `batch_run`'s sums and counts by slot and aggregate, and (a words spec) each
@@ -1638,10 +1462,16 @@ impl<'a> Partials<'a> {
         if run.slot_of.len() < ngroups {
             run.slot_of.resize(ngroups, u32::MAX);
         }
-        assign_slots(&run.gids, &mut run.slot_of, &mut run.touched, &mut run.slots);
+        run.slots.clear();
+        for &g in &run.gids {
+            let s = &mut run.slot_of[g as usize];
+            if *s == u32::MAX {
+                *s = run.touched.len() as u32;
+                run.touched.push(g);
+            }
+            run.slots.push(*s);
+        }
         let nslots = run.touched.len();
-        // (Sums and counts by aggregate, then slot: an aggregate's are one slice.)
-        let cell = |s: usize, i: usize| i * nslots + s;
         run.acc.clear();
         run.acc.resize(nslots * na, 0);
         run.cnt.clear();
@@ -1651,36 +1481,17 @@ impl<'a> Partials<'a> {
         // (Each slot's rows, counted once: count(*)'s, and a lane's without NULLs.)
         run.rows.clear();
         run.rows.resize(nslots, 0);
-        count_slots(&run.slots, &mut run.rows);
-        // (The 64-bit lanes whose sums over the batch stay 64-bit, each lane's first
-        // aggregate, up to 8 of them: summed together a row at a time, `lane_sums64`.)
-        let mut narrow: [(usize, &[i64]); 8] = [(0, &[]); 8];
-        let mut nn = 0;
-        for (i, arg) in plan.args.iter().enumerate() {
-            if nn == narrow.len() || !matches!(arg, AggArg::Num(_)) || (0..i).any(|i0| matches!(plan.args[i0], AggArg::Num(_)) && lanes.same(i0, i)) {
-                continue;
-            }
-            let l = lanes.arg(i);
-            if let super::vector::LaneVals::Narrow(v) = l.vals()
-                && l.bound.saturating_mul(live.len() as u128) < 1 << 63
-            {
-                narrow[nn] = (i, v);
-                nn += 1;
-            }
+        for &s in &run.slots {
+            run.rows[s as usize] += 1;
         }
-        let narrow = &narrow[..nn];
-        lane_sums64(&mut run.acc, nslots, &mut run.acc64, &run.slots, narrow);
         for (i, arg) in plan.args.iter().enumerate() {
-            let (before, acc) = run.acc.split_at_mut(i * nslots);
-            let acc = &mut acc[..nslots];
-            let (cnt_before, cnt) = run.cnt.split_at_mut(i * nslots);
-            let cnt = &mut cnt[..nslots];
+            let (acc, cnt) = (&mut run.acc, &mut run.cnt);
             match arg {
-                AggArg::Star => cnt.copy_from_slice(&run.rows),
+                AggArg::Star => (0..nslots).for_each(|s| cnt[s * na + i] = run.rows[s]),
                 AggArg::Count(c) => {
                     if let Some(col) = &b.cols[*c] {
                         for (&s, &r) in run.slots.iter().zip(live) {
-                            cnt[s as usize] += !col.nulls[r as usize] as i64;
+                            cnt[s as usize * na + i] += !col.nulls[r as usize] as i64;
                         }
                     }
                 }
@@ -1694,23 +1505,31 @@ impl<'a> Partials<'a> {
                     // (An argument an aggregate before took already (sum and avg of one
                     // column): its sums and counts copied.)
                     if let Some(i0) = (0..i).find(|&i0| matches!(plan.args[i0], AggArg::Num(_)) && lanes.same(i0, i)) {
-                        acc.copy_from_slice(&before[i0 * nslots..(i0 + 1) * nslots]);
-                        cnt.copy_from_slice(&cnt_before[i0 * nslots..(i0 + 1) * nslots]);
+                        for s in 0..nslots {
+                            (acc[s * na + i], cnt[s * na + i]) = (acc[s * na + i0], cnt[s * na + i0]);
+                        }
                         continue;
                     }
                     let l = lanes.arg(i);
-                    match l.nulls.is_empty() {
-                        true => cnt.copy_from_slice(&run.rows),
-                        false => {
-                            for (&s, &null) in run.slots.iter().zip(&l.nulls) {
-                                cnt[s as usize] += !null as i64;
+                    macro_rules! sums {
+                        ($v:expr) => {
+                            if l.nulls.is_empty() {
+                                for (&s, &v) in run.slots.iter().zip($v) {
+                                    acc[s as usize * na + i] += v as i128;
+                                }
+                                (0..nslots).for_each(|s| cnt[s * na + i] = run.rows[s]);
+                            } else {
+                                for ((&s, &v), &null) in run.slots.iter().zip($v).zip(&l.nulls) {
+                                    let j = s as usize * na + i;
+                                    acc[j] += v as i128;
+                                    cnt[j] += !null as i64;
+                                }
                             }
-                        }
+                        };
                     }
                     match l.vals() {
-                        _ if narrow.iter().any(|f| f.0 == i) => {}
-                        super::vector::LaneVals::Narrow(v) => lane_sums(acc, &run.slots, v),
-                        super::vector::LaneVals::Wide(v) => lane_sums(acc, &run.slots, v),
+                        super::vector::LaneVals::Narrow(v) => sums!(v),
+                        super::vector::LaneVals::Wide(v) => sums!(v),
                     }
                 }
             }
@@ -1722,9 +1541,9 @@ impl<'a> Partials<'a> {
                 if (g as usize) < self.groups.len() {
                     for (i, st) in self.groups[g as usize].1.iter().enumerate() {
                         match st {
-                            Partial::AvgInt(sum, _) if sum.checked_add(run.acc[cell(s, i)]).is_none() => return false,
+                            Partial::AvgInt(sum, _) if sum.checked_add(run.acc[s * na + i]).is_none() => return false,
                             Partial::SumInt(Some(t))
-                                if t.unsigned_abs() as u128 + lanes.arg(i).bound * run.cnt[cell(s, i)] as u128 > i64::MAX as u128 =>
+                                if t.unsigned_abs() as u128 + lanes.arg(i).bound * run.cnt[s * na + i] as u128 > i64::MAX as u128 =>
                             {
                                 return false;
                             }
@@ -1746,7 +1565,7 @@ impl<'a> Partials<'a> {
             }
             let mut o = at;
             for (i, st) in l.states.iter().enumerate() {
-                let (x, n) = (run.acc[cell(s, i)], run.cnt[cell(s, i)]);
+                let (x, n) = (run.acc[s * na + i], run.cnt[s * na + i]);
                 let w = &mut run.wnew[o..o + st.width()];
                 o += st.width();
                 match st {
@@ -1834,10 +1653,9 @@ impl<'a> Partials<'a> {
                 }
             }
             None => {
-                let nslots = run.touched.len();
                 for (s, &g) in run.touched.iter().enumerate() {
                     for (i, st) in self.groups[g as usize].1.iter_mut().enumerate() {
-                        let (x, n) = (run.acc[i * nslots + s], run.cnt[i * nslots + s]);
+                        let (x, n) = (run.acc[s * na + i], run.cnt[s * na + i]);
                         match st {
                             Partial::Count(c) => *c += n,
                             Partial::SumNum(sn) => sn.add_sum(x, lanes.arg(i).scale, n),
