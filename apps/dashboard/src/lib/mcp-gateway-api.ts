@@ -197,6 +197,72 @@ export function hookUrlProblem(url: string): string | null {
   return null;
 }
 
+/**
+ * An upstream's recording (docs/mcp.md, "Recording an upstream's calls"): on, keeping each call
+ * `retention_days`, since when and by whom. Off is `null`.
+ */
+export interface UpstreamRecording {
+  retention_days: number;
+  set_at: number;
+  set_by: string;
+}
+
+/** One recorded call as a list shows it: never what it sent or answered. */
+export interface RecordedCall {
+  id: string;
+  upstream: string;
+  at: number;
+  expires_at: number;
+  kind: ReviewKind;
+  /** The tool's, prompt's or resource's own name at the upstream. */
+  name: string;
+  method: string;
+  caller: { grant: string | null; person: string | null; operator: boolean };
+  /** `answered`, `tool_error`, or roll's refusal (`hook_denied`, `upstream_unreachable`, …). */
+  outcome: string;
+  status: number;
+  duration_ms: number;
+  /** Its call's row in the audit log, when one was written. */
+  audit: string | null;
+  bytes: number;
+  /** Bytes cut past what a record keeps (256 KiB). */
+  cut_bytes: number;
+}
+
+export interface RecordingList {
+  upstream: string;
+  name: string;
+  recording: UpstreamRecording | null;
+  /** `all`: every caller's (you manage it, or may reveal on it); `own`: your own calls. */
+  whose: "all" | "own";
+  records: RecordedCall[];
+}
+
+/** One record read with its content: a reveal, audited. The answer is the upstream's words, outside roll. */
+export interface RecordedContent extends RecordedCall {
+  outside: true;
+  content: { arguments: unknown; answer: unknown };
+}
+
+export const RETENTION_DEFAULT = 30;
+export const RETENTION_MAX = 365;
+
+/** Why `text` can't be a retention in days, before it's sent (rolld checks it again). `null`: it can. */
+export function retentionProblem(text: string): string | null {
+  const n = Number(text.trim());
+  return text.trim() !== "" && Number.isInteger(n) && n >= 1 && n <= RETENTION_MAX ? null : `Kept 1 to ${RETENTION_MAX} days.`;
+}
+
+/** Who made a recorded call, in a few words. */
+export function recordedCaller(c: RecordedCall["caller"]): string {
+  if (c.operator) return "operator";
+  if (c.person && c.grant) return `${c.person} (${c.grant})`;
+  return c.person ?? c.grant ?? "-";
+}
+
+/** A record's content as text to read: JSON, with what a reader can't see written out. */
+export const recordedText = (v: unknown): string => seen(JSON.stringify(v, null, 2) ?? "null");
+
 export interface Upstream {
   id: string;
   name: string;
@@ -225,6 +291,8 @@ export interface Upstream {
   project?: string | null;
   /** Its hook, or `null`: off. Absent from a rolld before hooks. */
   hook?: UpstreamHook | null;
+  /** Its calls recorded, or `null`: off. Absent from a rolld before recordings. */
+  recording?: UpstreamRecording | null;
 }
 
 /** A pinned prompt or resource, as the list names it. */
@@ -366,6 +434,14 @@ export const gatewayApi = {
   setHook: (id: string, url: string) => call<HookSet>("PUT", `${at(id)}/hook`, { url }),
   /** Takes its hook off: calls go unhooked from the next one. */
   removeHook: (id: string) => call<null>("DELETE", `${at(id)}/hook`),
+  /** Records its calls from the next one, kept `days`: the operator's, or a project admin's in their session, never a token's. */
+  setRecording: (id: string, days: number) => call<Upstream>("PUT", `${at(id)}/recording`, { retention_days: days }),
+  /** Records nothing more; what was kept stays until it expires. */
+  stopRecording: (id: string) => call<null>("DELETE", `${at(id)}/recording`),
+  /** Its records, newest first, never their content. */
+  recordings: (id: string) => call<RecordingList>("GET", `${at(id)}/recordings`),
+  /** One record with what it sent and answered: a reveal on the upstream, and audited. */
+  recording: (id: string, rec: string) => call<RecordedContent>("GET", `${at(id)}/recordings/${encodeURIComponent(rec)}`),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),

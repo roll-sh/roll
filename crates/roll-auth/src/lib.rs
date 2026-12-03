@@ -35,13 +35,14 @@
 
 pub mod audit;
 pub mod credentials;
+pub mod dpop;
 pub mod lockdown;
 pub mod mcp;
 pub mod roles;
 pub mod scope;
 pub mod totp;
 
-pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, McpConnection, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -96,10 +97,18 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("bearer") && !t.is_empty())
 }
 
-/// A grant's token as a request presents it: `Authorization: Bearer <token>`, or as the password
-/// of `Basic` (what git sends). Only grant tokens are taken from `Basic`.
+/// The token in `Authorization: DPoP <token>` (RFC 9449 7.1): a token bound to a key, whose
+/// request carries a `DPoP` proof the authorizer checks.
+pub fn dpop_bound(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("dpop") && !t.is_empty())
+}
+
+/// A grant's token as a request presents it: `Authorization: Bearer <token>`, `DPoP <token>`
+/// ([`dpop_bound`]), or as the password of `Basic` (what git sends). Only grant tokens are taken
+/// from `Basic`.
 pub fn grant_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(t) = bearer(headers) {
+    if let Some(t) = bearer(headers).or_else(|| dpop_bound(headers)) {
         return Some(t.to_string());
     }
     use base64::Engine;
@@ -395,6 +404,13 @@ pub trait Grants: Send + Sync + 'static {
             None => Ok(None),
         }
     }
+    /// `user`'s live time-boxed elevations (docs/members-v1-1.md): each one's rules, its end and
+    /// its approval. What a product issues under one (roll secrets' dynamic leases) ends by its
+    /// `until`, decided per check. None by default.
+    fn try_elevations(&self, user: &str) -> Result<Vec<Elevated>, String> {
+        let _ = user;
+        Ok(Vec::new())
+    }
     /// Whose grant `id` is, whether or not it still works: `Some(Some(usr_…))` a person's,
     /// `Some(None)` the operator's, `None` unknown. What a person registered through their token
     /// (a rotator, a sink) is theirs, and acts while they may, after the token ends. Blocking.
@@ -402,6 +418,17 @@ pub trait Grants: Send + Sync + 'static {
         let _ = id;
         None
     }
+}
+
+/// One live time-boxed elevation as a product sees it ([`Grants::try_elevations`]).
+#[derive(Clone, Debug)]
+pub struct Elevated {
+    pub rules: Vec<scope::Rule>,
+    /// Unix ms.
+    pub until: i64,
+    /// Its approval (`apr_…`), and who approved it.
+    pub approval: String,
+    pub by: Vec<String>,
 }
 
 /// The evaluator for scoped tokens (`roll-access`).

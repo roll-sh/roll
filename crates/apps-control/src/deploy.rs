@@ -3835,6 +3835,7 @@ impl Apps {
             self.refresh_intercepts(&services, now).await;
             self.retry_orphan_branches().await;
             self.retry_copy_logins().await;
+            self.follow_pass(now).await;
             self.reap_sandboxes(now).await;
             self.peering_pass().await;
         }

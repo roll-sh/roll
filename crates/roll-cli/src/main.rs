@@ -11,6 +11,7 @@ mod gateway;
 mod stream;
 mod tasks;
 
+use crate::login::RollAuth as _;
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use serde_json::{Value, json};
@@ -294,6 +295,19 @@ impl ApiStatus {
     }
 }
 
+/// A refusal that names an elevation the project's policy would let the person ask for (its
+/// `request`, docs/members-v1-1.md): the `roll access request` that asks for it.
+fn elevation_hint(refusal: &Value) -> Option<String> {
+    let r = &refusal["request"];
+    let (project, role) = (r["project"].as_str()?, r["role"].as_str()?);
+    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !ok(project) || !ok(role) {
+        return None;
+    }
+    let env = r["environments"][0].as_str().filter(|e| ok(e)).map(|e| format!(" --env {e}")).unwrap_or_default();
+    Some(format!("\nYou may ask for it for a while: roll access request -p {project} --role {role}{env} --for 1h --reason \"…\""))
+}
+
 impl std::fmt::Display for ApiStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -353,7 +367,7 @@ impl Api {
     async fn open_stream(&self, path: &str) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.get(format!("{}{path}", self.base));
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -376,7 +390,7 @@ impl Api {
     async fn open_post_stream(&self, path: &str, body: &Value) -> anyhow::Result<reqwest::Response> {
         let mut req = self.http.post(format!("{}{path}", self.base)).json(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -399,7 +413,7 @@ impl Api {
     async fn put_bytes(&self, path: &str, content_type: &str, body: Vec<u8>) -> anyhow::Result<Value> {
         let mut req = self.http.put(format!("{}{path}", self.base)).header("content-type", content_type).body(body);
         if let Some(k) = &self.bearer().await? {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -479,11 +493,14 @@ impl Api {
             let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             // Batch endpoints report per-record errors.
             let per_record = value["offsets"].as_array().and_then(|o| o.iter().find_map(|r| r["error"].as_str()));
-            let message = match value["error"].as_str().or(per_record) {
+            let mut message = match value["error"].as_str().or(per_record) {
                 Some(e) => e.to_string(),
                 None if text.trim().is_empty() => status.to_string(),
                 None => format!("{status}: {}", text.trim()),
             };
+            if let Some(hint) = elevation_hint(&value) {
+                message.push_str(&hint);
+            }
             return Ok(Err(ApiStatus { status, message, code: value["code"].as_str().map(str::to_string) }));
         }
         if text.is_empty() {
@@ -497,7 +514,7 @@ impl Api {
         let mut req = self.http.request(method, format!("{}{path}", self.base));
         let used = self.bearer().await?;
         if let Some(k) = &used {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -557,7 +574,7 @@ impl Api {
     async fn get_text(&self, p: &str) -> anyhow::Result<String> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -575,7 +592,7 @@ impl Api {
     async fn get_bytes(&self, p: &str) -> anyhow::Result<Vec<u8>> {
         let mut req = self.http.get(format!("{}{p}", self.base));
         if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         for (k, v) in &self.headers {
             req = req.header(k, v);
@@ -1069,6 +1086,16 @@ mod tests {
             .filter(|c| !doc.lines().any(|l| l.starts_with(&format!("| `{c}`")) && l.contains("::")))
             .collect();
         assert!(missing.is_empty(), "no row with tests in docs/code/test-coverage.md for: {missing:?}");
+    }
+
+    /// A refusal that names an elevation (docs/members-v1-1.md, "A refusal offers it") says the
+    /// `roll access request` that asks for it; one that doesn't, or names something odd, says nothing.
+    #[test]
+    fn a_refusal_names_the_elevation_to_ask_for() {
+        let r = serde_json::json!({ "error": "your role can't reveal", "request": { "project": "prj_abc", "role": "developer", "environments": ["production"] } });
+        assert_eq!(super::elevation_hint(&r).as_deref(), Some("\nYou may ask for it for a while: roll access request -p prj_abc --role developer --env production --for 1h --reason \"…\""));
+        assert_eq!(super::elevation_hint(&serde_json::json!({ "error": "no" })), None);
+        assert_eq!(super::elevation_hint(&serde_json::json!({ "request": { "project": "prj_a; rm -rf", "role": "admin" } })), None);
     }
 
     /// `roll secrets --help` lists every subcommand once, under a heading of its own.

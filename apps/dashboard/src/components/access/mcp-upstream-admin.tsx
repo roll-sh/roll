@@ -15,6 +15,10 @@ import {
   needsAcknowledgement,
   newUpstream,
   NO_CURATION,
+  recordedCaller,
+  recordedText,
+  RETENTION_DEFAULT,
+  retentionProblem,
   NO_LIMITS,
   offeredKeys,
   refusedRow,
@@ -36,7 +40,10 @@ import {
   type UpstreamConnection,
   type UpstreamDetail,
   type UpstreamHook,
+  type UpstreamRecording,
   type UpstreamStats,
+  type RecordedContent,
+  type RecordingList,
 } from "@/lib/mcp-gateway-api";
 import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
@@ -292,6 +299,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [tab, setTab] = useState<"review" | "recordings">("review");
 
   const take = (d: UpstreamDetail) => {
     setDetail(d);
@@ -396,6 +404,23 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           <RefreshCw className="size-3.5" strokeWidth={1.5} /> Read again
         </button>
       </div>
+      <div role="tablist" aria-label={`${upstream.name}'s admin`} className="flex gap-1 border-b border-line">
+        {(["review", "recordings"] as const).map((t) => (
+          <button
+            key={t}
+            role="tab"
+            aria-selected={tab === t}
+            onClick={() => setTab(t)}
+            className={`-mb-px border-b px-2 py-1 text-[12px] ${tab === t ? "border-accent text-fg" : "border-transparent text-subtle hover:text-muted"}`}
+          >
+            {t === "review" ? "Review" : "Recordings"}
+          </button>
+        ))}
+      </div>
+      {tab === "recordings" ? (
+        <Recordings upstream={upstream} recording={detail.recording ?? null} onChanged={(recording) => setDetail((d) => d && { ...d, recording })} />
+      ) : (
+        <>
       {!detail.reachable && (
         <p className="rounded-lg border border-line bg-panel px-3 py-2 text-muted">
           {upstream.name} couldn&apos;t be read just now, so nothing of it is offered: {detail.error ?? "it didn't answer"}
@@ -504,12 +529,146 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           its tools, prompts and resources at once.
         </Confirm>
       )}
+        </>
+      )}
     </div>
   );
 }
 
 const count = (n: number) => n.toLocaleString("en-US");
 const took = (ms: number | null) => (ms === null ? "–" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+
+const bytes = (n: number) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
+
+/**
+ * One upstream's recorded calls (docs/mcp.md, "Recording an upstream's calls"): turning it on or
+ * off with how long records are kept (the operator's, or the project admins'), the list (who
+ * called what and how it went), and one record read: a reveal, audited, its text the upstream's
+ * own words, shown escaped and never as HTML.
+ */
+function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; recording: UpstreamRecording | null; onChanged: (r: UpstreamRecording | null) => void }) {
+  const [list, setList] = useState<RecordingList | null>(null);
+  const [open, setOpen] = useState<RecordedContent | null>(null);
+  const [days, setDays] = useState(String(recording?.retention_days ?? RETENTION_DEFAULT));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    try {
+      setList(await gatewayApi.recordings(upstream.id));
+    } catch (e) {
+      setError(said(e));
+    }
+  }, [upstream.id]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const problem = retentionProblem(days);
+  const on = () =>
+    run(async () => {
+      const up = await gatewayApi.setRecording(upstream.id, Number(days.trim()));
+      onChanged(up.recording ?? null);
+      await load();
+    });
+  const off = () =>
+    run(async () => {
+      await gatewayApi.stopRecording(upstream.id);
+      onChanged(null);
+      await load();
+    });
+  const read = (rec: string) =>
+    run(async () => {
+      setOpen(await gatewayApi.recording(upstream.id, rec));
+    });
+  const records = list?.records ?? [];
+  return (
+    <section aria-label={`${upstream.name}'s recordings`} className="space-y-3">
+      <p className="text-muted">
+        {recording ? (
+          <>
+            Its calls are recorded, each kept {recording.retention_days} days (since {relative(recording.set_at)}, by {recording.set_by}).
+          </>
+        ) : (
+          "Its calls aren't recorded."
+        )}{" "}
+        A record keeps what a call sent, with credentials taken out, and what it answered, sealed; reading one is a reveal, and it&apos;s in the audit log.
+      </p>
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void on();
+        }}
+      >
+        <Field label="Kept (days)">
+          <input value={days} onChange={(e) => setDays(e.target.value)} inputMode="numeric" aria-label={`Days ${upstream.name}'s records are kept`} className={`${input} w-24 font-mono text-[12px] tabular-nums`} />
+        </Field>
+        <button type="submit" disabled={busy || problem !== null} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : recording ? "Save" : "Record its calls"}
+        </button>
+        {recording && (
+          <button type="button" onClick={() => void off()} disabled={busy} className={btn}>
+            Stop recording
+          </button>
+        )}
+        {problem && <span className="text-subtle">{problem}</span>}
+      </form>
+      <ErrorNote error={error} />
+      {list?.whose === "own" && <p className="text-subtle">Your own calls only.</p>}
+      {list && records.length === 0 ? (
+        <p className="text-subtle">No records.</p>
+      ) : (
+        <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-panel">
+          {records.map((r) => (
+            <li key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
+              <span className="text-subtle">{relative(r.at)}</span>
+              <span className="font-mono text-fg">
+                {r.kind} {r.name}
+              </span>
+              <span className="font-mono text-muted">{recordedCaller(r.caller)}</span>
+              <span className={r.outcome === "answered" ? "text-muted" : "text-danger"}>{r.outcome}</span>
+              <span className="font-mono text-subtle tabular-nums">{took(r.duration_ms)}</span>
+              <span className="font-mono text-subtle tabular-nums">
+                {bytes(r.bytes)}
+                {r.cut_bytes > 0 && `, ${bytes(r.cut_bytes)} cut`}
+              </span>
+              <button onClick={() => void read(r.id)} disabled={busy} className={`${btn} ml-auto`} aria-label={`Read record ${r.id}`}>
+                Read
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && (
+        <div aria-label={`Record ${open.id}`} className="rise space-y-2 rounded-lg border border-line bg-panel px-3 py-2">
+          <p className="text-muted">
+            <span className="font-mono text-fg">{open.id}</span>: {open.method} {open.outcome} (HTTP {open.status}) in {took(open.duration_ms)}, by {recordedCaller(open.caller)}
+            {open.audit && (
+              <>
+                ; audit row <span className="font-mono">{open.audit}</span>
+              </>
+            )}
+            {open.cut_bytes > 0 && `; ${bytes(open.cut_bytes)} cut past what a record keeps`}
+          </p>
+          <h5 className="text-[11px] text-subtle">What it sent (credentials taken out)</h5>
+          <pre className="max-h-64 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.arguments)}</pre>
+          <h5 className="text-[11px] text-subtle">What it answered (the server&apos;s words, from outside roll)</h5>
+          <pre className="max-h-96 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.answer)}</pre>
+        </div>
+      )}
+    </section>
+  );
+}
 
 const FAILED: Record<NonNullable<UpstreamStats["last_error"]>["kind"], string> = {
   tool_error: "the server's own error",

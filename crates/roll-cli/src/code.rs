@@ -4,6 +4,7 @@
 //! 1 = `name` is unavailable (and every other error, usage errors included: `main` maps clap's
 //! exit 2 to 1 for `roll code`).
 
+use crate::login::RollAuth as _;
 use crate::{Api, ago, s};
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -609,7 +610,7 @@ impl Client<'_> {
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut req = self.api.http.request(method, format!("{}{path}", self.api.base));
         if let Some(k) = &self.api.key {
-            req = req.bearer_auth(k);
+            req = req.roll_auth(k);
         }
         req
     }

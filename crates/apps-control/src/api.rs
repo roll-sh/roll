@@ -187,6 +187,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/shell/sessions/{{sh}}/resize"), post(session_resize))
         .route(&format!("{env}/private-network"), get(private_network).put(set_private_network).delete(delete_private_network))
         .route(&format!("{env}/data/copy"), post(data_copy))
+        .route(&format!("{env}/data/copy/{{copy}}"), get(data_copy_status).delete(data_copy_cancel))
+        .route(&format!("{env}/data/copy/{{copy}}/cutover"), post(data_copy_cutover))
         .route(&format!("{env}/sandboxes"), get(sandboxes).post(create_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}"), get(get_sandbox).delete(delete_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}/exec"), post(sandbox_exec))
@@ -2500,12 +2502,41 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let body = body(&b)?;
     // What it was asked for: names, never the URL they hold.
-    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
+    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link"), "follow": body.get("follow").and_then(Value::as_bool).unwrap_or(false), "publication": body.get("publication") });
     let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
     let mut data = asked;
     data["job"] = json!(job.id);
     apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+/// `GET …/data/copy/{copy}`: a copy that follows its source, and how far behind it the target
+/// is; see `crate::data_follow`.
+async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>) -> R {
+    ok(apps.data_copy(&id, &env, &copy).await?)
+}
+
+/// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
+/// into, each step's outcome answered.
+async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
+    apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;
+    ok(out)
+}
+
+#[derive(Deserialize)]
+struct CancelCopyQuery {
+    /// A follow left with only the source's slot to drop, forgotten without reaching the source.
+    forget: Option<String>,
+}
+
+/// `DELETE …/data/copy/{copy}`: a follow canceled, its subscription and the source's slot dropped
+/// (`forget`: one whose source is gone for good, forgotten).
+async fn data_copy_cancel(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, Query(q): Query<CancelCopyQuery>, ext: Extensions) -> R {
+    let forget = truthy(&q.forget);
+    let out = apps.cancel_data_copy(&id, &env, &copy, forget).await?;
+    apps.audit("data.copy_canceled", &id, &env, actor(&ext), json!({ "job": copy, "ended": out["ended"], "forgotten": forget })).await;
+    ok(out)
 }
 
 async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

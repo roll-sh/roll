@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseSse, parseSubset, previewsApi, subsetLines } from "./previews-api";
+import { GITHUB_ACTIONS_ISSUER, issuerForm, issuerRules, parseSse, parseSubset, previewsApi, subsetLines } from "./previews-api";
 import { ROLL_API } from "./roll-api";
 
 /** A fetch that answers from a table (`METHOD /path?query`) and records what it was asked. */
@@ -90,4 +90,21 @@ describe("following logs", () => {
     expect(parseSse(c.rest, "\ndata: web\r\n\r\n").events).toEqual([{ event: "service", data: "web" }]);
   });
 
+  it("builds bypass_issuers from the GitHub switch and the other issuers' rows, saving nothing for a form left as it was", () => {
+    // The switch alone: GitHub's issuer with no subject (each preview's own repo), the audience left to roll.
+    expect(issuerRules(undefined, true, []).rules).toEqual([{ issuer: GITHUB_ACTIONS_ISSUER }]);
+    expect(issuerRules(undefined, false, []).rules).toBeUndefined();
+    const row = { issuer: " https://gitlab.com ", audience: "roll-previews", subject: "project_path:acme/web:*", claims: "ref = main, ref_type=branch" };
+    const built = issuerRules(undefined, true, [row, { issuer: "", audience: "", subject: "", claims: "" }]);
+    expect(built).toEqual({ rules: [{ issuer: GITHUB_ACTIONS_ISSUER }, { issuer: "https://gitlab.com", subject: "project_path:acme/web:*", claims: { ref: "main", ref_type: "branch" } }], bad: [] });
+    // As the server answers them (audiences filled in, its own order): read back unchanged.
+    const saved = [{ issuer: "https://gitlab.com", audience: "roll-previews", subject: "project_path:acme/web:*", claims: { ref_type: "branch", ref: "main" } }, { issuer: GITHUB_ACTIONS_ISSUER, audience: "roll-previews" }];
+    const form = issuerForm(saved);
+    expect(form.ownRepos).toBe(true);
+    expect(form.rows).toHaveLength(1);
+    expect(issuerRules(saved, form.ownRepos, form.rows).rules).toBe(saved);
+    // A GitHub rule naming a subject is a row, not the switch; a claim that isn't a pair is said back.
+    expect(issuerForm([{ issuer: GITHUB_ACTIONS_ISSUER, subject: "repo:acme/*" }]).ownRepos).toBe(false);
+    expect(issuerRules(undefined, false, [{ ...row, claims: "ref" }]).bad).toEqual(["ref"]);
+  });
 });

@@ -607,6 +607,11 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             )}
             <span className="rounded border border-line px-1.5 text-[11px] text-subtle">{kindLabel ?? (g.kind === "oauth" ? (g.client?.name ?? "OAuth") : g.kind)}</span>
             {g.pending && status === "active" && <span className="rounded border border-accent/50 px-1.5 text-[11px] text-accent">waits for an admin</span>}
+            {g.client_changed && status === "active" && (
+              <span title={`Held until you decide: ${g.client_changed.fields.join(", ")} changed`} className="rounded border border-accent/50 px-1.5 text-[11px] text-accent">
+                changed since you consented
+              </span>
+            )}
             {g.pending && admin && status === "active" && (
               <span className="flex items-center gap-1.5">
                 <button onClick={() => void decide(true)} disabled={busy} className={`${btn} h-6 px-2 text-[11px]`}>

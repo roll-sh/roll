@@ -42,7 +42,7 @@ approves it, the request then running as sent) and one evaluator shared by the A
 | --- | --- | --- |
 | operator token | (any) | `ROLL_ADMIN_TOKEN`: everything. The person who runs roll. |
 | scoped token | `rlt_` | created by the operator (or a token allowed to manage access) with the builder |
-| OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour |
+| OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour; bound to the client's key when it sent a DPoP proof ("DPoP: tokens bound to a key") |
 | exchanged child | `rlt_` | a token's own narrower child for a sub-agent (RFC 8693 token exchange): at most an hour, revoked with its parent ("Narrowing a token for a sub-agent") |
 | OAuth refresh token | `rlf_` | rotates on every use; 30 days since its last use; a spent one used again revokes the connection |
 | product credentials | `rlc_`, `rla_`, keys… | roll code owner tokens, storage IAM, stream and tasks keys: unchanged, checked by their product |
@@ -144,6 +144,13 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
   of a scoped or signed-in token still unanswered after 5 seconds says it may be held for a person.
 - Logging in again revokes the login it replaces; `roll logout` revokes the connection (its refresh
   token) and forgets it.
+- **Its tokens are bound to a key of its own** (DPoP, below): each login makes an ES256 key, kept in
+  `logins.json` beside its tokens (the same 0600 file), and roll binds the tokens to it. Every
+  request with the login's token goes as `Authorization: DPoP` with a fresh proof (a tunnel or
+  shell's WebSocket, and each connection a tunnel carries, too), so a copy of the file's tokens
+  without its key opens nothing. git can't send a proof, so `roll preview` pushes with a bearer
+  child of the login that ends in 15 minutes (`dpop_bound=false` on the exchange, which itself
+  takes a proof by the key). A roll that answers bearer tokens (older) keeps no key.
 
 Grants are made by the operator: the operator's token, or a signed-in admin (docs/accounts.md:
 an admin's session acts as the operator). The grant records who made it (`created_by`: the admin's
@@ -155,6 +162,68 @@ they can reach). A grant never uses a session cookie, and a cookie never carries
 Data planes keep their own credentials (Postgres passwords, Redis users, S3 keys, SASL). A scoped
 token never opens a data plane. It can be allowed to **reveal** those credentials, which is then
 an explicit action of its own.
+
+### DPoP: tokens bound to a key
+
+A client that sends a DPoP proof (RFC 9449; MCP's SEP-1932) with its token request gets tokens
+bound to its key: a copy of them, leaked from a log, a config or a proxy, is useless without the
+private key. roll's own CLI always does (`roll login`, above).
+
+- **At the token endpoint** (`POST /v1/access/oauth/token`): a `DPoP` header holding a JWT with
+  `typ: dpop+jwt`, an `ES256`, `EdDSA` or `RS256` signature (RSA of 2048 bits at least), the public
+  key as `jwk` in its header (a private member is refused), `htm: POST`, `htu` the token endpoint,
+  an `iat` within a minute of roll's clock and a `jti`. Tokens it makes, of every grant (a code, a
+  refresh, a device code, a machine client's, an ID-JAG's, an exchange; not Claude's express
+  setup's five-minute token, "Enterprise identity providers"), are bound to the key's
+  SHA-256 JWK thumbprint (RFC 7638; RFC 9449's `cnf.jkt`, kept with each token as `jkt`), and the
+  answer says `token_type: DPoP`. A refresh token is bound with its access token. A proof that
+  doesn't check out is `400 invalid_dpop_proof`; two `DPoP` headers are too.
+- **On every route** (rolld's gate, `/v1/mcp` included; `roll_access::evaluate`): a bound token
+  works only as `Authorization: DPoP <token>` with a `DPoP` proof by that key whose `htm` and `htu`
+  are this request's (`htu` is roll's public API URL and the path, `ROLL_CODE_PUBLIC_URL` or
+  `http://ROLL_PUBLIC_HOST:<port>`, the issuer; its query isn't compared), whose `ath` is the
+  token's SHA-256, whose `iat` is within a minute either way, and whose `jti` this node hasn't seen
+  for this token. Otherwise it's `401` with `WWW-Authenticate: DPoP error="invalid_dpop_proof",
+  algs="ES256 EdDSA RS256"`; a bound token sent as `Bearer` (or git's `Basic`) is `401` with
+  `DPoP error="invalid_token"`, and an unbound one sent as `DPoP` is `401 invalid_token` saying to
+  send it as Bearer. The calls roll's MCP server makes for a tool, and a hop another node already
+  decided, were checked where the request came in and aren't checked again. roll code's own
+  `/v1/code/mcp` takes bearer tokens only (docs/code/mcp.md): a bound connection reaches roll
+  code's tools through `/v1/mcp?toolsets=code`.
+- **A refresh** with a bound refresh token needs a proof by its key (`invalid_dpop_proof`
+  otherwise), checked before anything is spent, so a copy without the key can't burn the
+  connection (a spent token used again revokes it, "Principals"). The new pair is bound to the
+  same key. An unbound connection refreshed with a proof is bound from then on.
+- **Narrowing** a bound token (RFC 8693, "Narrowing a token for a sub-agent") takes a proof by its
+  key, and its child is bound to it, unless the request says `dpop_bound=false`: then a bearer
+  child, which only the key's holder can ask for (git can't send a proof; `roll preview` pushes so).
+- **Metadata**: the authorization server's says `dpop_signing_alg_values_supported`; the protected
+  resource's says it too, with `dpop_bound_access_tokens_required: false`.
+
+Decided (2026-12-03, the safest of each; docs/mcp.md has them too):
+
+- **Binding is offered, not required.** A client that sends a proof gets bound tokens; one that
+  doesn't gets bearer tokens exactly as before. Why: most MCP clients don't send proofs yet, and
+  refusing them would cut them off. A deployment policy that requires DPoP is a later item
+  (docs/mcp.md, "Next").
+- **Once bound, always bound.** A bound token never works as a bearer token, its refresh keeps the
+  binding, and nothing turns it back. Why: a fallback is exactly what a thief with a copy would use.
+  (A bearer child for git is a new token, asked for with the key.)
+- **The replay cache is per node** (`jti`s per token, each kept until its proof would be stale
+  anyway: a minute after its `iat`; at most 5,000 a token and 200,000 in all, a full one refusing
+  rather than forgetting). Accepted risk: a proof replayed to another node inside its minute is
+  taken there once. It's narrow (seconds, the same method and URL, the proof taken off the wire
+  with its token), and the token is still bound to the key: nothing new can be signed. The token
+  endpoint keeps no `jti`s: a replay there gets only tokens bound to the same key.
+- **Only the algorithms listed** verify a proof: never `none`, never an HS* shared secret.
+- **Proofs are checked in the gate before the evaluator** decides anything, and a failure is a
+  `401`, never another decision (no audit row, no ask).
+- **No server nonces** (`DPoP-Nonce`, optional in RFC 9449 8 and 9). Why: they'd make every client
+  retry its first request, and the minute's window with the `jti` cache already bounds a replay;
+  a nonce would mainly cover a client whose clock is far off, which a proof refused for its `iat`
+  says to check.
+- **No `dpop_jkt` at the authorization endpoint** (RFC 9449 10, binding the code): the code is
+  PKCE-bound already, and the key is bound when the code is traded.
 
 ### Machine clients
 
@@ -1468,8 +1537,10 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   Left-out `actions` or `environments` mean all; a request about no one environment is covered
   (the stricter reading). The names match roll secrets' protected environments, whose change
   requests count approvals the same way.
-- Who counts: with `approvers` left out, signed-in people (`usr_…`: admins, and a person for their
-  own tokens' requests, except as below). With no accounts, a rule must name its approvers
+- Who counts: with `approvers` left out, the people the operator chose: roll's admin accounts, and
+  the accounts the operator linked to chat approvers ("Approvals in chat"), while they can sign in;
+  never any other signed-in person, who may be another tenant's. One function decides it for a
+  token's approval and a person's elevation alike (`Access::rule_counts`). With no accounts, a rule must name its approvers
   (`operator`): the policy refuses one that doesn't. The operator's token (`operator`) and chat approvers
   (`slack:U…`) count only where a rule names them: anyone may hold the token, and a chat id isn't
   tied to an account, so one human could otherwise count twice, or approve their own token's
@@ -1573,7 +1644,13 @@ reason (docs/members-v1-1.md, "Time-boxed elevation"; D13 to D17 as option (a)).
 not a second system:
 
 - `POST /v1/access/elevations {project, role, environment?, for, reason}` with the person's
-  session (a token, the operator's or theirs, is refused): `202` with the `Elevation`, `pending`.
+  session, or a token of theirs (an agent's `access_request` tool): `202` with the `Elevation`.
+  A session's ask is `pending`. A token's is named on it (`via`, "asked through their token …")
+  and starts `unconfirmed` (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): invisible to approvers,
+  unmailed and not approvable (404) until its person confirms it with their own session (`POST
+  /v1/access/elevations/{id}/confirm`, the answer's `confirm_url`; a token is refused), and it
+  lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which agents
+  often run on. The operator's tokens are refused.
   `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
   the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
   403 `elevation_off` while the policy is off (D13); 404 for a project they aren't in; 409 `limit`
@@ -1583,6 +1660,9 @@ not a second system:
   protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
   `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
   plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  Such an entry that names no approvers counts the accounts the operator linked to chat approvers
+  too ("Who counts" above), in every project it covers: linking one who isn't roll's admin lets them
+  approve those elevations everywhere, which is the operator's choice to make.
   The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
   nor a token (403). Each approval is counted again when the next one lands: an approver demoted
   meanwhile stops counting. It can't be remembered (400).
@@ -1597,12 +1677,29 @@ not a second system:
   agent's) acts within their standing rules: `/v1/access/check`, roll MCP's tool listing and roll
   secrets' `Within` (`Grants::try_within`) all read the same. An agent that needs more asks with
   its own access request.
+- **Asking from a refusal.** A person's session, or `roll login`'s connection, refused on a member
+  product of a project whose policy is on and where they're a member gets `request: {project, role,
+  action, environments, url}` on the 403: the weakest role the policy lets them ask for whose rules
+  would allow it, and the dashboard's request sheet filled in. The dashboard offers it on any
+  refusal and the CLI prints `roll access request …`. Never for the operator, an admin account, an
+  agent's call through roll's MCP server, or a token an elevation wouldn't reach (D19).
 - Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
   button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
   under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
-  renewal never goes past it. Each start and end leaves an `elevation.start` / `elevation.end` row
-  in the project's roll secrets chain, from a durable outbox (`Access::on_elevation`); an end also
-  re-checks what the person made.
+  renewal never goes past it. That's decided per check: a credential reached through a reference
+  into another environment (`${production.KEY}` read from development) is clamped by the
+  elevation that environment needed, and a `lease.issue` row names it. Each start and end leaves an
+  `elevation.start` / `elevation.end` row in the project's roll secrets chain, from a durable
+  outbox (`Access::on_elevation`): a node claims a row, and marks it told only after its hooks
+  succeed; a claim older than 5 minutes is retaken, and the chain skips a row it already has. An
+  end also re-checks what the person made.
+- Who sees and decides one: its requester, the people who count for one of its gates while it's
+  pending (a roll rule naming no approvers: admin accounts, above), those who approved it, and the
+  project's standing admins. Anyone else, another tenant included, gets 404 on its list, read,
+  approve, deny and end. A live one is ended by its requester, a standing admin or the operator.
+  Approvals are counted and the elevation started in one write over the approvals as they were
+  read: one landing in between has the count taken again. A `group:grp_…` approver is accepted only
+  for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
   policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
@@ -2207,6 +2304,64 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+### When a client changes
+
+An OAuth connection is held for its person when its client says it's something other than what they
+consented to (Permit's agent interrogation; `roll_access::client_change`): the agent was updated,
+moved its redirects, or changed its keys or its look.
+
+- **What's compared.** When a person consents, the connection remembers what its client said it
+  was. For a client known by its metadata document, that's the document's `client_name`,
+  `client_uri`, `redirect_uris`, `logo_uri`, `policy_uri`, `tos_uri`, `jwks_uri`, `jwks`,
+  `token_endpoint_auth_method`, `software_id` and `software_version`. A key set, or any value
+  longer than 2,000 characters, is kept as its hash. For a registered client, it's the name, URI,
+  redirect URIs, `software_id` and `software_version` (RFC 7591), which its id carries. A
+  connection made before this was kept remembers its client's name, URI and redirects, and takes
+  the rest the first time roll reads the client again unchanged.
+- **When roll sees the client.** roll compares when it reads a client's metadata document again:
+  at a consent, or a refresh once the copy roll keeps is an hour old. It also compares when a
+  registered client updates its registration (RFC 7592: `PUT
+  /v1/access/oauth/register/{client_id}` with the `registration_access_token` its registration
+  answered). A registered client's id is its registration, so a registration that says something
+  new is a new client, and its person consents to it anyway. Only a kept client, one a person has
+  consented to, can be updated. A document roll can't read at a refresh leaves the copy it has.
+- **Held.** The connection's access tokens get `401 client_changed`, with the fields that changed
+  and `approval`, the approval its person decides. They also carry `WWW-Authenticate: Bearer
+  error="invalid_token"`, so an MCP client refreshes. Its refresh is answered `400
+  client_changed` with the same approval, and the refresh token isn't spent. roll asks once per
+  version of the client: a new approval, mailed to its person (to the admins for the operator's
+  own connection) and posted where approvals go. It waits a day, and the next use after that asks
+  again. The connection can't step up while it's held.
+- **Deciding.** The connection's own person, or an admin, approves or denies it on the approvals
+  page, from chat, or through the approvals API and tools. The approval shows each field that
+  changed with what it was and what it is now. Approving takes the client as it is now into the
+  connection (the approval is `used`), and its tokens and its kept refresh token work again. An
+  approval about a version the client has since moved on from is refused (409), and the next use
+  asks about the new one. Denying revokes the connection. Neither is remembered, and roll's
+  approval rules (two-person approvals) don't cover it: this is the person's own consent again,
+  not a request.
+- **Audit.** The ask, and the person's decision (`allow` or `revoke`), are rows of source
+  `oauth` with method `CLIENT`. Their `args` hold `changed`, the field names only, and `by` for
+  the decision. Never a value.
+- **The token's page.** A held connection's grant carries `client_changed: {fields, was, now}`,
+  public metadata only. The dashboard shows "Changed since you consented" with each field's old
+  and new value, and a link to the approval.
+
+Decided 2026-12-03 (safest):
+
+- **Ask, never revoke on its own.** A client update is usually legitimate (a new release), and a
+  revoke would leave the person to sign in again for nothing.
+- **Only public metadata is shown**: field names, and values from the client's own metadata
+  document or registration. Never a secret, and never a value that isn't in public metadata.
+- **`software_version` counts.** That's "the agent was updated", and the person approves once per
+  version.
+- **`logo_uri` or `policy_uri` alone still asks**, since a client could swap its identity's look.
+- **Holding doesn't revoke the refresh token.** The refresh token works again after approval.
+- **A registration access token is derived from the client's id** (under the key every node shares,
+  so registration still stores nothing) and doesn't rotate. All it lets anyone do is change what
+  the client says it is, which holds its connections for their people. It's no more than
+  registering a lookalike client would give.
+
 ### Who can do X
 
 `GET /v1/access/reach?product=&resource=&action=` (`roll token who-can <product> <resource>
@@ -2280,7 +2435,8 @@ curl -s https://api.roll.sh/v1/access/oauth/token \
 SUB=$(roll token narrow --rules rules.json --minutes 20)   # the same, with ROLL_TOKEN or `roll login`
 ```
 
-- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token. `rules` is the
+- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token (a DPoP-bound one
+  with a proof by its key, which binds the child too; "DPoP: tokens bound to a key"). `rules` is the
   child's rules as JSON (a token's own rules when left out); `scope=read-only` keeps only their
   reads, and any other scope is `invalid_scope`. `expires_in` is 1 to 3600 seconds (3600 when left
   out). `resource` (or `audience`) is roll's API or its MCP server; the MCP server's makes the
@@ -2546,7 +2702,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
-| `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas") |
+| `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |
 | `PATCH /v1/access/tokens/{id}` | access admin | `{name?, rules?, expires_at?, ip_allow?, rate_per_minute?}`: narrow or widen (within the caller's own); `rate_per_minute: null` takes the limit off |
 | `DELETE /v1/access/tokens/{id}` | access admin | revoke, at once |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
@@ -2582,6 +2738,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |
 | `GET /v1/access/oauth/clients` | access read | MCP clients with a live connection |
+| `GET`, `PUT /v1/access/oauth/register/{client_id}` | public (the client's `registration_access_token`) | RFC 7592: read or update a registered client's registration (`PUT` takes all of it, as registration does; its id stays). A client nobody has consented to yet registers again instead (400). A change holds its connections ("When a client changes"); 401 for a wrong token or another client's |
 | `GET /v1/access/oauth/clients/{id}` | access read | a registered client (the consent screen shows it); only the operator's lookups fetch a metadata document |
 | `POST /v1/access/oauth/authorize` | operator | the consent screen's answer: `{client_id, redirect_uri, code_challenge, state, resource, name, rules, expires_at?}` → `{redirect}` |
 | `POST /v1/access/oauth/device_authorization` | public | RFC 8628: `client_id`, `scope` (form) → `{device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}`; 10 a minute per network |
@@ -2653,7 +2810,7 @@ classify, so the check skips them):
 | `/v1/workspace/invites` | a person's own project invites (docs/members.md): listing, accepting and declining take their session, never a token |
 | `/v1/workspace/groups` | groups (docs/members-v1-1.md): making, changing and filling them is the operator's and roll's admins' (D12); a person's session lists the groups it's in and those with a role on a project it manages; never a token |
 | `/v1/code/mcp` | roll code's MCP server calls roll code without the gate; grants use `/v1/mcp` |
-| `POST /v1/access/elevations` | a person asks for a time-boxed elevation with their session, never a token (docs/members-v1-1.md) |
+| `/v1/access/elevations/{id}/confirm` | a person confirms an elevation their token asked for, in their own session; never a token |
 | `/v1/access/approvals/{id}/approve` and `/deny`, `/v1/access/oauth/authorize`, `/v1/access/oauth/devices/{code}`, `/v1/access/notify`, `/v1/access/policy`, `/v1/access/audit/sinks` | the operator decides |
 
 Rows match a route by its shape, not its parameters' names (`…/secrets/{key}/value` finds the row

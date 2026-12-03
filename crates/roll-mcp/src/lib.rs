@@ -1696,6 +1696,12 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
     on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) });
+    // The operator's row is written here, after the call: named now, so the route can say which
+    // row is its call's (a gateway recording's `audit`). A grant's is the gate's to name.
+    let row = operator_row(ctx);
+    if let Some(id) = &row {
+        ext.insert(roll_auth::AuditRow(id.clone()));
+    }
     let started = std::time::Instant::now();
     // A credential headed where people and other agents read it is refused before it's sent
     // (guard.rs): a data-loss check, not a permission (the gate decides those).
@@ -1785,16 +1791,22 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     }
     // The operator's calls don't pass the evaluator: the audit row is written here.
     let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
-    operator_audit(ctx, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
+    operator_audit(ctx, row, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
     Some(result)
+}
+
+/// The id the operator's row of a call will have (`roll_auth::AuditRow`), when it's the
+/// operator's and there's a log to write it to.
+fn operator_row(ctx: &Ctx) -> Option<String> {
+    (matches!(ctx.principal, Principal::Operator) && ctx.m.config.access.is_some()).then(|| roll_access::new_id("aud"))
 }
 
 /// The audit row of an MCP request the operator made: the gate decides (and audits) every
 /// request a grant makes, and the operator's don't pass it.
-async fn operator_audit(ctx: &Arc<Ctx>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
+async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
     if let (Principal::Operator, Some(access)) = (&ctx.principal, &ctx.m.config.access) {
         let e = roll_access::store::AuditEvent {
-            id: roll_access::new_id("aud"),
+            id: row.unwrap_or_else(|| roll_access::new_id("aud")),
             at: code_sql_now(),
             grant_id: None,
             grant_name: None,
@@ -2269,12 +2281,16 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     let mut req = req.body(Body::from(body.to_string())).map_err(|e| fail(e.to_string()))?;
     let redacted = roll_access::redact::value(&body, "mcp");
     on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: false });
+    let row = operator_row(ctx);
+    if let Some(id) = &row {
+        req.extensions_mut().insert(roll_auth::AuditRow(id.clone()));
+    }
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
     };
     let status = resp.status();
-    operator_audit(ctx, label, route, status.as_u16(), redacted, started).await;
+    operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
     if !status.is_success() {
         let mut r = outcome(label, None, resp).await;
         hook_reason(&mut r, ctx.lockdown);

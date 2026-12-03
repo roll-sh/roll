@@ -434,6 +434,13 @@ fn connection_urls(c: &QueuesControl, vhost: &str, user: &str, pass: &str) -> Va
     })
 }
 
+/// A user roll secrets made for a queue link (rolld's `Queue` provider): `roll-` and 12 of
+/// `names::new_id`'s letters and digits, with no tags (a vhost's own user always has `management`).
+/// A new password here would cut the link's clients and widen its permissions to `.*`.
+fn made_by_secrets(u: &User) -> bool {
+    u.tags.is_empty() && u.name.strip_prefix("roll-").is_some_and(|r| r.len() == 12 && r.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+}
+
 /// Creates `user` (or gives it a new password) with full rights on `vhost` and none
 /// elsewhere, and returns its credentials and connection URLs. The password is only ever
 /// shown here.
@@ -443,6 +450,9 @@ async fn provision_user(c: &QueuesControl, vhost: &str, user: &str) -> ApiResult
         return Err(ApiError::bad("user name is required"));
     }
     let existing = c.broker.user(user);
+    if existing.as_ref().is_some_and(made_by_secrets) {
+        return Err(ApiError::new(StatusCode::CONFLICT, format!("user '{user}' is one roll secrets made for a queue link, and roll secrets manages it: rotate the link instead")));
+    }
     if let Some(u) = &existing {
         // Never hand out a new password for a user that can reach other vhosts.
         let foreign = c.broker.permissions().into_iter().any(|(v, u, _)| u == user && v != vhost);
