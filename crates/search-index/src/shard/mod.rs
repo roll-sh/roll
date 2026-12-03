@@ -752,11 +752,12 @@ struct Job {
     bp_ram: Option<usize>,
 }
 
-/// Groups of segments whose merge failed, by their uids (sorted): their segments sit out of
-/// natural merges until `until` ([`Shard::note_failure`]).
+/// Segments of merges that failed, by uid: how many times, and until when they sit out of
+/// natural merges ([`Shard::note_failure`]). Per segment, not per group, so a retry that picks
+/// the same segments in another combination still waits longer.
 #[derive(Default)]
 struct Failures {
-    by_group: HashMap<Vec<u64>, (u32, Instant)>,
+    by_segment: HashMap<u64, (u32, Instant)>,
 }
 
 /// The longest a failed merge's segments wait before the next try (1 s doubling: 17 min).
@@ -2109,15 +2110,13 @@ impl Shard {
         // Segments of a merge that failed sit out until its backoff ends; records of groups
         // whose segments are gone (merged another way, or deleted) go.
         let mut f = self.inner.failures.lock();
-        if !f.by_group.is_empty() {
+        if !f.by_segment.is_empty() {
             let now = Instant::now();
             let at: HashMap<u64, usize> = st.segments.iter().enumerate().map(|(i, e)| (e.uid, i)).collect();
-            f.by_group.retain(|uids, _| uids.iter().all(|u| at.contains_key(u)));
-            for (uids, (_, until)) in &f.by_group {
+            f.by_segment.retain(|u, _| at.contains_key(u));
+            for (u, (_, until)) in &f.by_segment {
                 if *until > now {
-                    for u in uids {
-                        infos[at[u]].merging = true;
-                    }
+                    infos[at[u]].merging = true;
                 }
             }
         }
@@ -2125,17 +2124,17 @@ impl Shard {
     }
 
     /// A natural merge of `group` failed with `e`: its segments sit out for 1 s, doubling at each
-    /// failure of the same group up to 17 min, and the failure shows in the shard's stats. One
-    /// log line per failure, so per backoff step.
+    /// failure of a merge with any of them up to 17 min, and the failure shows in the shard's
+    /// stats. One log line per failure, so per backoff step.
     fn note_failure(&self, group: &[Arc<SegEntry>], e: &Error) {
-        let mut uids: Vec<u64> = group.iter().map(|g| g.uid).collect();
-        uids.sort_unstable();
         let step = {
             let mut f = self.inner.failures.lock();
-            let entry = f.by_group.entry(uids).or_insert((0, Instant::now()));
-            let step = entry.0.min(MAX_BACKOFF_STEP);
-            entry.0 += 1;
-            entry.1 = Instant::now() + Duration::from_secs(1 << step);
+            let tries = group.iter().filter_map(|g| f.by_segment.get(&g.uid)).map(|(n, _)| *n).max().unwrap_or(0);
+            let step = tries.min(MAX_BACKOFF_STEP);
+            let until = Instant::now() + Duration::from_secs(1 << step);
+            for g in group {
+                f.by_segment.insert(g.uid, (tries + 1, until));
+            }
             step
         };
         let mut m = self.inner.merges.lock();
