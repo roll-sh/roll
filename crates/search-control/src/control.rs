@@ -597,6 +597,15 @@ enum ResetTo<'a> {
 
 /// The storage name of the point-in-time copy a reset to a moment of cluster `id` reads from:
 /// derived from the id, so a reset's leftovers are found again; `_` keeps every cluster off it.
+/// The longest any node waits between saying its history settings are still its own
+/// ([`Control::refresh_history_windows`]): what the fleet's freshness and a raise's lag are
+/// counted from, whatever each node's `purge_interval`.
+const HISTORY_REFRESH_MAX: Duration = Duration::from_secs(600);
+
+/// How old a reset's mark must be before anything but the reset itself cleans what it left: a
+/// reset still running elsewhere (a node that stalled past its lease) is long over by then.
+const RESET_STALE_MS: i64 = 3_600_000;
+
 fn reset_copy(id: &str, started_ms: i64) -> String {
     format!("reset_{id}_{started_ms}")
 }
@@ -1185,7 +1194,7 @@ impl Control {
         let (default, max) = (control.cfg.history_retention.as_secs() as i64, control.cfg.history_max.max(control.cfg.history_retention).as_secs() as i64);
         // On a fleet, a refresh period (other nodes adopt the new window by then) and a minute
         // of clock skew between nodes.
-        let lag = if control.cfg.catalog.is_some() { control.history_refresh().as_secs() as i64 + 60 } else { 0 };
+        let lag = if control.cfg.catalog.is_some() { HISTORY_REFRESH_MAX.as_secs() as i64 + 60 } else { 0 };
         let now_s = (now_ms() + 999).div_euclid(1000);
         match control.store.widen_history(&control.cfg.node_name, default, max, now_s, lag, control.history_fresh_s()).await {
             Ok(0) => {}
@@ -1467,14 +1476,16 @@ impl Control {
 
     /// How often a node says its history settings are still its own ([`Control::refresh_history_windows`]
     /// runs with every purge pass).
+    /// At most [`HISTORY_REFRESH_MAX`], whatever `purge_interval` says (sooner where it's shorter),
+    /// so the fleet-wide bounds below hold on every node alike.
     fn history_refresh(&self) -> Duration {
-        self.cfg.purge_interval.unwrap_or(Duration::from_secs(600))
+        self.cfg.purge_interval.unwrap_or(HISTORY_REFRESH_MAX).min(HISTORY_REFRESH_MAX)
     }
 
-    /// How long a node's recorded settings count after it last said so (three refreshes, at
-    /// least half an hour): a node that left drops out after it.
+    /// How long a node's recorded settings count after it last said so: the same on every node
+    /// (three of the longest refresh), so no two nodes disagree on who's still in the fleet.
     fn history_fresh_s(&self) -> i64 {
-        (self.history_refresh().as_secs() as i64 * 3).max(1800)
+        HISTORY_REFRESH_MAX.as_secs() as i64 * 3
     }
 
     /// Refuses a moment (`at_ms`) before what `c`'s store still keeps: its oldest retained state,
@@ -2054,8 +2065,11 @@ impl Control {
     /// deleted.
     async fn clean_reset(&self, id: &str, started: i64, undo: Option<&str>) -> Result<()> {
         self.data.delete_cluster(&reset_copy(id, started)).await?;
-        // #1559 named the copy `reset_<id>` (its mark in seconds): gone too, idempotently.
-        self.data.delete_cluster(&format!("reset_{id}")).await?;
+        // #1559 marked in seconds and named the copy `reset_<id>`: a mark that small is one of
+        // its (ms marks are past 10^12 since 2001).
+        if started < 100_000_000_000 {
+            self.data.delete_cluster(&format!("reset_{id}")).await?;
+        }
         if let Some(u) = undo
             && !self.store.name_in_use(u).await?
         {
@@ -2507,8 +2521,15 @@ impl Control {
     /// What a crash left of a reset of cluster `id` (its mark), removed by its owner as it loads:
     /// a cluster that stays loaded (always-on, busy) never lets the purge sweep take its lease.
     /// Under its operation, as a reset; a reset running here (its operation held) is left alone.
+    ///
+    /// Only a mark older than [`RESET_STALE_MS`], as the sweep: a younger one may be a reset still
+    /// running on a node that lost the lease mid-way, whose copies this would delete under it. It
+    /// waits for the next load, the next reset or the sweep.
     async fn clean_on_load(self: Arc<Self>, id: String) {
         let Ok(Some((started, undo))) = self.store.reset_marker(&id).await else { return };
+        if started >= now_ms() - RESET_STALE_MS {
+            return;
+        }
         let Ok(Some(c)) = self.store.get(&id).await else { return };
         let Ok(_op) = self.operation(&c, true, "clean-up") else { return };
         if let Err(e) = self.clean_reset(&id, started, undo.as_deref()).await {
@@ -2930,7 +2951,7 @@ impl Control {
                     Ok(n) => tracing::info!(purged = n, "purged deleted search clusters"),
                     Err(e) => tracing::warn!(error = %e, "purging deleted search clusters failed"),
                 }
-                match c.sweep_resets(now_ms() - 3_600_000).await {
+                match c.sweep_resets(now_ms() - RESET_STALE_MS).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(cleaned = n, "removed what unfinished search resets left"),
                     Err(e) => tracing::warn!(error = %e, "removing what unfinished search resets left failed"),

@@ -18,7 +18,11 @@
 //!   outside. Managing the cluster (its settings, the allowlist itself, keys, deleting it) isn't
 //!   filtered: somebody the list locks out can still change the list.
 //! - **roll's own work** (jobs, sampling, migrations' copies, in-process calls with nobody's
-//!   address) is exempt from the allowlist and named [`SYSTEM`].
+//!   address) is exempt from the allowlist and named [`SYSTEM`]. So are rolld's own calls in
+//!   process ([`InProcess`], carried across a forward as [`crate::cluster::INTERNAL_CLIENT`]) and,
+//!   for now, the operator's token from a loopback peer (roll previews call over loopback HTTP):
+//!   no address, no allowlist. The loopback rule goes once previews call in process
+//!   (docs/search/README.md, the open LOWs).
 //! - **A deleted cluster's entry** goes with its kept storage (back with a restore, gone with its
 //!   purge), and every entry is also a line of the operator's log (`search audit`), which is
 //!   what outlives the cluster's data.
