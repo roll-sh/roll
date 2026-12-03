@@ -1699,10 +1699,20 @@ A link is `{kind, ref, field, mode, options}`:
     the product's audit names them. Who can't be asked as (a workload identity's login, a sync)
     gets a 403. A leak's automatic rotation goes as the operator.
   - **Recorded when it may have changed.** A product that fails after it swapped the credential
-    (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
-    every reader on: the folders' digests move, the syncs that push it check theirs, and the
-    `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
-    error is the answer.
+    (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password), or doesn't
+    answer in time, still moves every reader on: the folders' digests move, the syncs that push
+    it check theirs, and the `secrets.rotate` row says it failed and may have changed
+    (`rotation.failed`), before the error is the answer (a 502). The key it was asked for is
+    failing on health (`rotation_failing`) until a rotation works, a person's as a leak's: they
+    may have stopped waiting for it.
+  - **Waited for 5 minutes at most.** rolld waits 5 minutes for a product to give a resource a
+    new password (a Redis or NoSQL database's, a Postgres branch's role), and 20 minutes for
+    roll apps' rotation (it redeploys first and follows the redeploys for 15). Then it drops the
+    call (in process, with the handler and any hop to another node) and the rotation failed and
+    may have changed: "… didn't answer within 5 minutes, so the credential may or may not have
+    changed". The claim goes as the call ends, so a hung product holds neither the resource nor
+    one of the node's four leak rotations for longer. A leak's is failed, as for a product that
+    failed after the swap. roll apps' own rotation runs on a task of its own and ends by itself.
   - **One at a time, answered within a minute.** A rotation claims the resource
     (`live_rotations`, with who asked and the key it was asked for) before its product is asked;
     asking again while it runs answers that one with a 202 and
@@ -1714,10 +1724,10 @@ A link is `{kind, ref, field, mode, options}`:
     leak's `rotation.failed` says so.
   - **Recorded when its node stopped.** The node running a rotation says so every minute while
     its product works (`live_rotations.seen_at`), for 45 minutes at most, so a slow one (roll
-    apps' redeploys, 15 minutes) doesn't lapse and a hung one doesn't hold the resource, or its
-    project's leak queue, for good. A claim lapses 20 minutes after its node went quiet, or after
-    those 45 minutes: it stopped between asking the product and recording the answer, or the
-    product never answered, so the credential may have changed. The sweeper for these
+    apps' redeploys, 15 minutes) doesn't lapse. rolld's own wait (above) ends every call well
+    before that; the ceiling is for a provider that doesn't. A claim lapses 20 minutes after its
+    node went quiet, or after those 45 minutes: it stopped between asking the product and
+    recording the answer, or the product never answered, so the credential may have changed. The sweeper for these
     (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
     records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
     rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
