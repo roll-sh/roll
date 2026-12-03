@@ -39,7 +39,6 @@ Ranked next:
 1. The work in flight above.
 2. The fifty-ninth review (cold, read only), once #1746 and #1753 have landed.
 3. FIPS past step 1, once the user has decided the four questions.
-4. `roll secrets ssh-cas sign-user --source-address/--force-command`: the API takes them (#1746), the CLI doesn't yet.
 
 **State, 2026-12-03 06:15.** The fifty-seventh review is done. It found four live security bugs on main: three in roll secrets, all fixed, and one in other products' routes, which is in flight. It also found a UX gap, now in flight. The fifty-sixth review's live bugs are all fixed. Landed since 14:15, each with main's CI green:
 - #1637: `roll login` → `roll run` works for a person. The `developer` preset belongs to roll's own CLI only (the fixed `roll-cli` client: loopback redirects and the device flow). PKCE S256 is required for every client.
