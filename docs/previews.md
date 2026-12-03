@@ -4587,17 +4587,17 @@ foreign keys, and runs as the superuser it is (`SET ROLE NONE`, `row_security = 
 `NO_TRIGGERS` guard from roll MCP's #1605) (#1609); write and admin answers redacting credentials as
 reads do, the hand-off and URL grants taken on a top-level navigation only, `__Host-` cookies, and
 page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
-reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
-with no change waking its preview at the next pass (#1600).
+reaching someone through a `note` event and mail (#1612); subsetting (#1623); a branch that moved
+with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
+mailing its whole thread (#1719).
 
 1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
    (Vercel's check for unresolved comments).
 2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
-3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-4. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
+3. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
    consistency).
-5. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
+4. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 
