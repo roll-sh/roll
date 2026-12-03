@@ -614,6 +614,14 @@ pub struct Approval {
     /// as a rule (the rules allow it already).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
+    /// The fresh second factor each approver proved (`usr_…` → `passkey` | `totp`; docs/permissions.md,
+    /// "A fresh second factor"). Never a code.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fresh_factors: std::collections::BTreeMap<String, String>,
+    /// While it's pending: approving it takes a fresh second factor (filled when it's answered;
+    /// not stored).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_factor_required: bool,
 }
 
 /// One rule an approval must pass: how many approvals from whom, and how many it has.
@@ -1044,7 +1052,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1076,6 +1084,8 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         also: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
         scope_key: r.get(24)?,
         flow: r.get(25)?,
+        fresh_factors: r.get::<_, Option<String>>(26)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        fresh_factor_required: false,
     })
 }
 
@@ -1181,7 +1191,8 @@ impl Store {
         // ...and the route's own rule a lend's approval covers too (`also`).
         // ...and the one secret key a lend's approval is about (`scope_key`).
         // ...and why the flow guard asked, when it did (`flow`).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow"] {
+        // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -1952,7 +1963,7 @@ impl Store {
                 return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
             }
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)"),
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)"),
                 params![
                     id,
                     a.grant.id,
@@ -2081,13 +2092,16 @@ impl Store {
     ///
     /// `grants`: an access request's rule, for how long, and whether gates covered it: added to the
     /// token's rules for a while in the same write that approves it, however it was decided.
-    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>) -> Result<Approval> {
+    ///
+    /// `factor`: the fresh second factor `by` proved for it, kept beside their name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
-            let row: Option<(String, i64, Option<String>, String)> = c
-                .query_row("SELECT state, expires_at, approved_by, grant_id FROM approvals WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let row: Option<(String, i64, Option<String>, String, Option<String>)> = c
+                .query_row("SELECT state, expires_at, approved_by, grant_id, fresh_factors FROM approvals WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .optional()?;
-            let Some((state, expires_at, so_far, grant_id)) = row else { return Err(Error::NotFound(format!("no approval {id}"))) };
+            let Some((state, expires_at, so_far, grant_id, factors)) = row else { return Err(Error::NotFound(format!("no approval {id}"))) };
             if state != "pending" || expires_at <= now {
                 return Ok(false);
             }
@@ -2104,11 +2118,16 @@ impl Store {
             }
             who.push(by.to_string());
             let list = serde_json::to_string(&who).unwrap_or_default();
+            let mut proved: std::collections::BTreeMap<String, String> = factors.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if let Some(f) = factor {
+                proved.insert(by.to_string(), f.to_string());
+            }
+            let proved = (!proved.is_empty()).then(|| serde_json::to_string(&proved).unwrap_or_default());
             if enough(&who) {
                 // An approved request may run within the next ten minutes, once.
                 c.execute(
-                    "UPDATE approvals SET state = 'approved', decided_at = ?, decided_by = ?, approved_by = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ?",
-                    params![now, by, list, now + APPROVAL_TTL_MS, id],
+                    "UPDATE approvals SET state = 'approved', decided_at = ?, decided_by = ?, approved_by = ?, fresh_factors = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ?",
+                    params![now, by, list, proved, now + APPROVAL_TTL_MS, id],
                 )?;
                 if let Some((rule, for_ms, gated)) = grants {
                     let temp: Option<Option<String>> = c.query_row("SELECT temp_rules FROM grants WHERE id = ? AND revoked_at IS NULL", [&grant_id], |r| r.get(0)).optional()?;
@@ -2117,7 +2136,7 @@ impl Store {
                     }
                 }
             } else {
-                c.execute("UPDATE approvals SET approved_by = ? WHERE id = ?", params![list, id])?;
+                c.execute("UPDATE approvals SET approved_by = ?, fresh_factors = ? WHERE id = ?", params![list, proved, id])?;
             }
             Ok(true)
         })?;

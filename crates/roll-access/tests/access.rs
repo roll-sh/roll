@@ -44,7 +44,16 @@ impl Resolver for DefaultBranch {
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
 /// The last: accounts' own lookups fail (its database didn't answer).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool, std::sync::Mutex<Factors>);
+
+/// People's second factors, as accounts checks them: who has which, the passkey challenges made
+/// (id → the binding it was made for, taken once), and the codes used.
+#[derive(Default)]
+struct Factors {
+    has: std::collections::HashMap<String, &'static str>,
+    challenges: std::collections::HashMap<String, String>,
+    used: std::collections::HashSet<String>,
+}
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
@@ -103,6 +112,34 @@ impl roll_auth::Sessions for People {
     }
     fn admins(&self) -> roll_auth::BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(vec!["usr_root".to_string()]) })
+    }
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> roll_auth::BoxFuture<'a, Result<roll_auth::FreshFactor, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match f.has.get(user).copied() {
+            Some("passkey") => {
+                let id = format!("pkc_{}", f.challenges.len());
+                f.challenges.insert(id.clone(), binding.to_string());
+                roll_auth::FreshFactor::Passkey(json!({ "id": id, "publicKey": { "challenge": binding } }))
+            }
+            Some(_) => roll_auth::FreshFactor::Totp,
+            None => roll_auth::FreshFactor::None,
+        };
+        Box::pin(async move { Ok(out) })
+    }
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a roll_auth::FactorProof) -> roll_auth::BoxFuture<'a, Result<Result<roll_auth::Factor, String>, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match (f.has.get(user).copied(), proof) {
+            (Some("passkey"), roll_auth::FactorProof::Passkey { id, credential }) => match f.challenges.get(id) {
+                Some(b) if b == binding && credential["challenge"] == binding => {
+                    f.challenges.remove(id);
+                    Ok(roll_auth::Factor::Passkey)
+                }
+                _ => Err("that passkey request was made for another approval".to_string()),
+            },
+            (Some("totp"), roll_auth::FactorProof::Totp(code)) if code == "123456" && f.used.insert(format!("{user}:{code}")) => Ok(roll_auth::Factor::Totp),
+            _ => Err("refused".to_string()),
+        };
+        Box::pin(async move { Ok(out) })
     }
 
     fn tell<'a>(&'a self, user: &'a str, subject: &'a str, _text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
@@ -1933,7 +1970,7 @@ async fn a_token_asks_for_access_for_a_while() {
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({ "remember": "always" }))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(d.call(&token, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
     // Decided anywhere (chat decides through the same call), it's the rule at once.
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "approved");
     // Now it may, on that one database, for the hour; never another.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
@@ -1945,8 +1982,8 @@ async fn a_token_asks_for_access_for_a_while() {
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2, "approvers": ["operator", "usr_bob"] }] }))).await;
     let ask = json!({ "product": "postgres", "action": "delete", "resource": "pc", "for": "15m", "reason": "and this one" });
     let apr = d.call(&token, Method::POST, "/v1/access/requests", Some(ask)).await.1["id"].as_str().unwrap().to_string();
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "pending");
-    assert_eq!(d.access.decide(&apr, true, "usr_bob", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "pending");
+    assert_eq!(d.access.decide(&apr, true, "usr_bob", None, None).unwrap().state, "approved");
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pc", None).await.0, StatusCode::OK);
     // And the one approved by one person before the gate asks again.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["code"], "approval_pending");
@@ -4666,4 +4703,82 @@ async fn a_quota_asks_once_its_count_is_spent() {
     let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
     let (_, c) = check(Some(tomorrow)).await;
     assert_eq!((c["decision"].as_str(), c["rule"]["kind"].as_str()), (Some("allow"), Some("rule")), "{c}");
+}
+
+/// A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"):
+/// deleting a protected cluster is approved only with a passkey proof bound to that approval (one
+/// made for another approval never decides it), or a code once by someone with no passkey; never
+/// with the operator's token, from a chat button (that answers with the dashboard's link), or by
+/// someone with neither. The record and the audit row say which factor, never a code. Deleting an
+/// unprotected cluster, or reading the protected one, takes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_root", "root"), ("usr_ana", "ana"), ("usr_ben", "ben")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.people.5.lock().unwrap().has.extend([("usr_root".to_string(), "passkey"), ("usr_ana".to_string(), "totp")]);
+    let (s, _) = d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U1": "usr_root" } } }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (agent, _) = d.token(json!([{ "product": "search", "resources": "*", "actions": { "delete": "ask", "read": "ask" } }]), json!({})).await;
+    let ask = |method: Method, path: &'static str| {
+        let (d, agent) = (&d, agent.clone());
+        async move {
+            let (s, v) = d.call(&agent, method, path, None).await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+            v["approval"].as_str().unwrap().to_string()
+        }
+    };
+    let approve = |id: &str, proof: Value| {
+        let (d, path) = (&d, format!("/v1/access/approvals/{id}/approve"));
+        async move { d.as_user("usr_root", Method::POST, &path, Some(json!({ "proof": proof }))).await }
+    };
+
+    let risky = ask(Method::DELETE, "/v1/search/clusters/cl_foreign").await;
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{risky}"), None).await;
+    assert_eq!(a["fresh_factor_required"], true, "{a}");
+    // The operator's token, a chat button and a bare approve decide nothing; the chat press is told where.
+    let (s, v) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("fresh_factor_required")), "{v}");
+    let chat = d.access.decide_from_chat(risky.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
+    assert!(chat.contains(&format!("/dashboard/access/approvals?id={risky}")), "{chat}");
+    assert_eq!(d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await.1["code"], "fresh_factor_required");
+    // Ben has no second factor: refused, and told to add one.
+    assert_eq!(d.as_user("usr_ben", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await.1["code"], "no_second_factor");
+
+    // Root's passkey: a proof made for another approval never decides this one.
+    let other = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=1").await;
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start["factor"], "passkey", "{start}");
+    let replayed = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    assert_eq!(approve(&risky, replayed.clone()).await.1["code"], "fresh_factor_refused");
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await;
+    let proof = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    let (s, a) = approve(&risky, proof).await;
+    assert_eq!((s, a["state"].as_str(), a["fresh_factors"].clone()), (StatusCode::OK, Some("approved"), json!({ "usr_root": "passkey" })), "{a}");
+    let approved = |e: &Value| e["route"] == "/v1/access/approvals/{id}/approve" && e["status"] == 200;
+    let log = d.audit_until(&format!("/v1/access/audit?source=access&resource={risky}"), |l| l.as_array().is_some_and(|l| l.iter().any(approved))).await;
+    let row = log.as_array().unwrap().iter().find(|e| approved(e)).unwrap().clone();
+    assert_eq!(row["args"], json!({ "by": "usr_root", "fresh_factor": "passkey" }), "{row}");
+
+    // Ana has no passkey: her app's code approves once.
+    let (_, start) = d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start, json!({ "factor": "totp" }));
+    let third = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=2").await;
+    let by_ana = |id: String| {
+        let d = &d;
+        async move { d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{id}/approve"), Some(json!({ "proof": { "totp": "123456" } }))).await }
+    };
+    let (s, a) = by_ana(other.clone()).await;
+    assert_eq!((s, a["fresh_factors"].clone()), (StatusCode::OK, json!({ "usr_ana": "totp" })), "{a}");
+    assert_eq!(by_ana(third).await.1["code"], "fresh_factor_refused", "a code works once");
+
+    // Unprotected, or a read: no factor, approved as ever (from chat too).
+    for (method, path) in [(Method::DELETE, "/v1/search/clusters/cl_other"), (Method::GET, "/v1/search/clusters/cl_foreign")] {
+        let id = ask(method, path).await;
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
+        assert!(a.get("fresh_factor_required").is_none(), "{a}");
+        d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
+    }
 }

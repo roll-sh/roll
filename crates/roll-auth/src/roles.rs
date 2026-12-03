@@ -58,6 +58,19 @@ pub mod decisions {
     /// D17: an elevation's default and longest length, in milliseconds.
     pub const ELEVATION_DEFAULT_MAX_MS: i64 = 8 * 3_600_000;
     pub const ELEVATION_MAX_MS: i64 = 24 * 3_600_000;
+
+    // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
+    // each the safest option (decided 2026-12-03).
+
+    /// Approving an `ask` for one of these actions in a protected environment needs a fresh
+    /// passkey (or, without one, TOTP) proof bound to that one approval.
+    pub const FRESH_FACTOR_ACTIONS: &[crate::scope::Action] = &[crate::scope::Action::Delete, crate::scope::Action::Deploy, crate::scope::Action::Reveal, crate::scope::Action::Admin];
+    // Who proves it: the person signed in, roll's admins too (being the operator doesn't skip
+    // it); never the operator's token, which has no person to prove one.
+    /// A proof is good for its one approval, within this long of its challenge.
+    pub const FRESH_FACTOR_TTL_MS: i64 = 5 * 60_000;
+    /// A chat button (Slack, Discord) never decides one: it answers with the dashboard's link.
+    pub const FRESH_FACTOR_FROM_CHAT: bool = false;
 }
 
 /// D11's options: who may give a group a role on a project.

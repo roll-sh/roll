@@ -406,7 +406,19 @@ export interface Approval {
   scope_index?: string | null;
   /** The one secret key a lend's approval is about (its path names another product's route). */
   scope_key?: string | null;
+  /** While pending: approving it takes a fresh passkey or authenticator code, bound to it (delete, deploy, reveal or admin in a protected environment). */
+  fresh_factor_required?: boolean;
+  /** The fresh factor each approver proved (`usr_…` → how), never a code. */
+  fresh_factors?: Record<string, "passkey" | "totp">;
 }
+
+/** A fresh second factor bound to one approval: a passkey assertion for `startFactor`'s challenge, or an authenticator code. */
+export type FactorProof = { passkey: { id: string; credential: Record<string, unknown> } } | { totp: string };
+
+/** How to prove a fresh factor for an approval: a passkey challenge bound to it, or a code from the authenticator app. */
+export type FactorStart =
+  | { factor: "passkey"; passkey: { id: string; publicKey: { challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[]; [k: string]: unknown } } }
+  | { factor: "totp" };
 
 /** Actions that destroy, ship, expose a credential or change who may do what: approve them with care. */
 export const RISKY: Action[] = ["delete", "deploy", "reveal", "admin"];
@@ -1069,7 +1081,10 @@ export const accessApi = {
   /** The newest approvals, in a state and of one token (`grant`) when given. */
   approvals: (state?: ApprovalState, grant?: string) => call<Approval[]>("GET", `/v1/access/approvals${query({ state, grant })}`),
   /** `remember`: also allow the same action on the same resource for a while, or always. */
-  approve: (id: string, remember?: Remember) => call<Approval>("POST", `${approval(id)}/approve`, remember && remember !== "once" ? { remember } : {}),
+  approve: (id: string, remember?: Remember, proof?: FactorProof) =>
+    call<Approval>("POST", `${approval(id)}/approve`, { ...(remember && remember !== "once" ? { remember } : {}), ...(proof ? { proof } : {}) }),
+  /** Start a fresh second factor for approving `id` (one that takes it): a passkey challenge bound to that approval, or a code. */
+  startFactor: (id: string) => call<FactorStart>("POST", `${approval(id)}/factor`),
   deny: (id: string, reason?: string) => call<Approval>("POST", `${approval(id)}/deny`, { reason }),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */

@@ -1577,15 +1577,56 @@ impl Access {
                 .into_iter()
                 .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| g.may_approve(b)).count(), approvals: g.approvals, approvers: g.approvers })
                 .collect();
+            a.fresh_factor_required = self.needs_fresh_factor(&a);
         }
         a
+    }
+
+    /// Whether approving `a` takes a fresh second factor (docs/permissions.md, "A fresh second
+    /// factor"): an `ask` for one of `FRESH_FACTOR_ACTIONS` in a protected environment. Protected
+    /// is what the product says now: an environment it can't say about, or a request naming no
+    /// resource or environment (it reaches every one), counts as protected; a product with no
+    /// protected environments at all has none. An elevation is decided by its own policy.
+    pub fn needs_fresh_factor(&self, a: &store::Approval) -> bool {
+        let risky = roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == a.action);
+        if !risky || a.method == store::ELEVATE {
+            return false;
+        }
+        let id = a.resource.as_deref().map(|r| a.scope_index.as_deref().and_then(|ix| r.strip_suffix(&format!("/{ix}"))).unwrap_or(r));
+        if let Some(f) = self.resolvers.protected.get(a.product.as_str()) {
+            return match (id, a.environment.as_deref()) {
+                (Some(id), Some(env)) => f(id, env) != Some(false),
+                _ => true,
+            };
+        }
+        match self.resolvers.protected_whole.get(a.product.as_str()) {
+            Some(f) => id.is_none_or(|id| f(id) != Some(false)),
+            None => false,
+        }
+    }
+
+    /// What a fresh proof for `a` is bound to: its id and the hash of the request it decides, so
+    /// a proof made for one approval never decides another.
+    pub fn fresh_binding(a: &store::Approval) -> String {
+        hash(&format!("roll approval\n{}\n{}", a.id, a.request_hash))
+    }
+
+    /// Where a person approves `a` on the dashboard.
+    pub fn approval_url(&self, id: &str) -> String {
+        format!("{}/dashboard/access/approvals?id={id}", self.web_url())
     }
 
     /// Decide an approval as `by`, under the policy's approval rules: when rules cover it, `by`
     /// must be an approver of one of them and never the person whose token asked, and it's approved
     /// once every rule has its approvals. Without one, one person decides.
-    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<store::Approval> {
+    ///
+    /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
+    /// caller checked it, bound to this approval); without one such an approval isn't approved.
+    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        if approve && factor.is_none() && self.needs_fresh_factor(&found) {
+            return Err(Error::Code(403, "fresh_factor_required", format!("approving this takes a fresh passkey or authenticator code: approve it at {}", self.approval_url(id))));
+        }
         // An elevation is decided by its project's policy and the approval rules covering it.
         if found.method == store::ELEVATE {
             return self.decide_elevation(id, approve, by, reason);
@@ -1611,7 +1652,7 @@ impl Access {
             _ => None,
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
-        self.store.decide(id, approve, by, reason, &|who| gates.iter().all(|g| g.met(who)), grants).map(|a| self.gated(a))
+        self.store.decide(id, approve, by, reason, &|who| gates.iter().all(|g| g.met(who)), grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
     }
 
     /// A press in chat: decide, when it came from the install approvals go to and from one of the
@@ -1631,7 +1672,11 @@ impl Access {
             }
             // An approver the operator linked to their roll account decides as that person.
             let by = notify["chat"]["people"][user].as_str().map_or(by, str::to_string);
-            let r = me.decide(&approval, approve, &by, None);
+            // A press proves no second factor: approving what takes one is the dashboard's.
+            if approve && !roll_auth::roles::decisions::FRESH_FACTOR_FROM_CHAT && me.store.approval(&approval).is_ok_and(|a| a.state == "pending" && me.needs_fresh_factor(&a)) {
+                return Err(Error::Forbidden(format!("approving this takes a fresh passkey or authenticator code, which a chat button can't prove: approve it at {}", me.approval_url(&approval))));
+            }
+            let r = me.decide(&approval, approve, &by, None, None);
             // Already decided or expired: bring the card up to date as well.
             if r.is_err()
                 && let Ok(a) = me.store.approval(&approval)

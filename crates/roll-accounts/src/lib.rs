@@ -1485,6 +1485,16 @@ impl roll_auth::Sessions for Resolver {
         })
     }
 
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> roll_auth::BoxFuture<'a, Result<roll_auth::FreshFactor, String>> {
+        let (accounts, user, binding) = (self.0.clone(), user.to_string(), binding.to_string());
+        Box::pin(async move { tokio::task::spawn_blocking(move || accounts.fresh_factor(&user, &binding).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
+    }
+
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a roll_auth::FactorProof) -> roll_auth::BoxFuture<'a, Result<Result<roll_auth::Factor, String>, String>> {
+        let (accounts, user, binding, proof) = (self.0.clone(), user.to_string(), binding.to_string(), proof.clone());
+        Box::pin(async move { tokio::task::spawn_blocking(move || accounts.check_fresh_factor(&user, &binding, &proof).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
+    }
+
     fn missing<'a>(&'a self, user: &'a str, session: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {
         let (accounts, user, session) = (self.0.clone(), user.to_string(), session.to_string());
         Box::pin(async move { tokio::task::spawn_blocking(move || accounts.missing(&user, &session).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })

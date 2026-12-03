@@ -38,6 +38,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/decided", get(decided))
         .route("/v1/access/approvals/{id}", get(approval))
         .route("/v1/access/approvals/{id}/approve", post(approve))
+        .route("/v1/access/approvals/{id}/factor", post(start_factor))
         .route("/v1/access/approvals/{id}/deny", post(deny))
         .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
         .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
@@ -72,6 +73,11 @@ pub fn router(access: Arc<Access>) -> Router {
 /// token, a client connected): set on the answer by the handler.
 #[derive(Clone)]
 pub(crate) struct Changed(pub String);
+
+/// The fresh second factor an approval was approved with (`passkey`, `totp`): the audit row says
+/// which, never a code.
+#[derive(Clone, Copy)]
+pub(crate) struct ProvedFactor(pub roll_auth::Factor);
 
 /// What a change is called in the audit log (`decision`), by its route and method: GitHub's
 /// `personal_access_token.create`, `oauth_authorization.create` and the like.
@@ -123,6 +129,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
     let grant_id = res.extensions().get::<Changed>().map(|c| c.0.clone()).or_else(|| id.clone().filter(|_| about_token));
     let resource = if about_token { named.iter().find(|(p, _)| p == "{approval}").map(|(_, v)| v.clone()) } else { id };
     let status = res.status().as_u16();
+    let factor = res.extensions().get::<ProvedFactor>().map(|f| f.0);
     let a2 = a.clone();
     tokio::spawn(async move {
         let name = match grant_id.clone() {
@@ -147,7 +154,10 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
-            args: Some(json!({ "by": by })),
+            args: Some(match factor {
+                Some(f) => json!({ "by": by, "fresh_factor": f.as_str() }),
+                None => json!({ "by": by }),
+            }),
             ip,
             duration_ms: 0,
             client: None,
@@ -1295,22 +1305,99 @@ struct Approve {
     /// Also allow the same action on the same resource from now on: `1h`, `8h`, `1d`, `7d`, `30d`
     /// or `always`.
     remember: Option<String>,
+    /// A fresh second factor bound to this approval, when approving it takes one
+    /// (docs/permissions.md, "A fresh second factor"): `{"passkey": {"id", "credential"}}` from
+    /// `…/factor`'s challenge, or `{"totp": "123456"}`.
+    proof: Option<roll_auth::FactorProof>,
 }
 
 /// Approve a request, once, or also for what's asked again (docs/permissions.md, "Remembered
 /// approvals"): the same action on the same resource for a while, or for good.
-async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum::body::Bytes) -> crate::Result<Json<Value>> {
+async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum::body::Bytes) -> crate::Result<Response> {
     let by = may_decide(&a, &ext, &id).await?;
-    let ap: Approve = if body.iter().all(u8::is_ascii_whitespace) { Approve::default() } else { serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))? };
+    // Never the parser's words: they could quote a code.
+    let ap: Approve = if body.iter().all(u8::is_ascii_whitespace) {
+        Approve::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| Error::BadRequest("invalid body: expected {\"remember\"?: \"1h\"|…, \"proof\"?: {\"passkey\": {\"id\", \"credential\"}} | {\"totp\": \"123456\"}}".into()))?
+    };
     let remembered = remembered(&a, &id, ap.remember.as_deref()).await?;
-    let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None)).await?;
+    let factor = proved_factor(&a, &ext, &id, ap.proof.as_ref()).await?;
+    let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None, factor)).await?;
     a.changed(&decided);
-    // Checked again now it's decided: a gate added meanwhile means it was approved once.
+    // Checked again now it's decided: a gate added meanwhile means it was approved once. A
+    // remembered rule was set by this approval, the one with the proof; the requests it lets
+    // through later ask nobody.
     if let Some((grant, rules, until)) = remembered.filter(|_| decided.state == "approved" && a.policy().gates(&decided).is_empty()) {
         let apr = decided.id.clone();
         blocking(a.clone(), move |a| a.store.remember(&grant, &rules, until, &apr)).await?;
     }
-    Ok(Json(json!(decided)))
+    let mut res = Json(json!(decided)).into_response();
+    if let Some(f) = factor {
+        res.extensions_mut().insert(ProvedFactor(f));
+    }
+    Ok(res)
+}
+
+/// The person who proves a fresh factor for approval `id`: the one signed in (an admin too: being
+/// the operator doesn't skip it). The operator's token never: it has no person to prove one.
+fn factor_person(a: &Access, ext: &Extensions, id: &str) -> crate::Result<String> {
+    match ext.get::<roll_auth::SignedIn>() {
+        Some(u) if roll_auth::Grant::on(ext).is_none() => Ok(u.user.clone()),
+        _ => Err(Error::Code(
+            403,
+            "fresh_factor_required",
+            format!("the operator's token never approves this: it takes a fresh passkey or authenticator code from a person. Sign in and approve it at {}", a.approval_url(id)),
+        )),
+    }
+}
+
+/// The fresh factor the caller proved for approval `id`, checked and used up, when approving it
+/// takes one (`None` when it doesn't).
+async fn proved_factor(a: &Arc<Access>, ext: &Extensions, id: &str, proof: Option<&roll_auth::FactorProof>) -> crate::Result<Option<roll_auth::Factor>> {
+    let id2 = id.to_string();
+    let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
+    if found.state != "pending" || !a.needs_fresh_factor(&found) {
+        return Ok(None);
+    }
+    let user = factor_person(a, ext, id)?;
+    let Some(proof) = proof else {
+        return Err(Error::Code(403, "fresh_factor_required", format!("approving this takes a fresh passkey or authenticator code (POST /v1/access/approvals/{id}/factor starts one): approve it at {}", a.approval_url(id))));
+    };
+    let Some(people) = a.people.get() else {
+        return Err(no_second_factor());
+    };
+    match people.check_fresh_factor(&user, &Access::fresh_binding(&found), proof).await.map_err(Error::Internal)? {
+        Ok(f) => Ok(Some(f)),
+        Err(why) => Err(Error::Code(403, "fresh_factor_refused", why)),
+    }
+}
+
+fn no_second_factor() -> Error {
+    Error::Code(403, "no_second_factor", "approving this takes a fresh passkey or authenticator code, and your account has neither: add one (your account's security page), then approve it".into())
+}
+
+/// Start a fresh second factor for approving `id` (docs/permissions.md, "A fresh second factor"):
+/// `{"factor": "passkey", "passkey": {id, publicKey}}` with a challenge bound to this approval
+/// (good for a few minutes, once), `{"factor": "totp"}` for someone with no passkey, or 403
+/// `no_second_factor`.
+async fn start_factor(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
+    may_decide(&a, &ext, &id).await?;
+    let id2 = id.clone();
+    let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
+    if found.state != "pending" {
+        return Err(Error::Conflict(format!("the approval is {}", found.state)));
+    }
+    if !a.needs_fresh_factor(&found) {
+        return Err(Error::BadRequest("approving this takes no second factor: approve it".into()));
+    }
+    let user = factor_person(&a, &ext, &id)?;
+    let Some(people) = a.people.get() else { return Err(no_second_factor()) };
+    match people.fresh_factor(&user, &Access::fresh_binding(&found)).await.map_err(Error::Internal)? {
+        roll_auth::FreshFactor::Passkey(o) => Ok(Json(json!({ "factor": "passkey", "passkey": o }))),
+        roll_auth::FreshFactor::Totp => Ok(Json(json!({ "factor": "totp" }))),
+        roll_auth::FreshFactor::None => Err(no_second_factor()),
+    }
 }
 
 /// What approving `id` with `remember` would also allow: the grant, the rule (the request's action
@@ -1594,7 +1681,7 @@ async fn deny(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum::
     let by = may_decide(&a, &ext, &id).await?;
     let d: Decision = if body.iter().all(u8::is_ascii_whitespace) { Decision::default() } else { serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))? };
     let reason = d.reason.map(|r| r.chars().take(500).collect::<String>());
-    let decided = blocking(a.clone(), move |a| a.decide(&id, false, &by, reason.as_deref())).await?;
+    let decided = blocking(a.clone(), move |a| a.decide(&id, false, &by, reason.as_deref(), None)).await?;
     a.changed(&decided);
     Ok(Json(json!(decided)))
 }

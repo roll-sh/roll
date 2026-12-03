@@ -570,6 +570,65 @@ pub trait Sessions: Send + Sync + 'static {
     fn admins(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// How `user` proves a fresh second factor bound to `binding` (one approval and the request it
+    /// decides; docs/permissions.md, "A fresh second factor"): a passkey challenge derived from
+    /// it, else their authenticator app, else none. None by default. Never cached.
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> BoxFuture<'a, Result<FreshFactor, String>> {
+        let _ = (user, binding);
+        Box::pin(async { Ok(FreshFactor::None) })
+    }
+    /// Check `user`'s proof for `binding`: the factor it was, or why not (`Ok(Err(..))`, said to
+    /// them). A passkey's challenge must have been made for this binding and is used once; a TOTP
+    /// code's step is used once. Refused by default.
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a FactorProof) -> BoxFuture<'a, Result<Result<Factor, String>, String>> {
+        let _ = (user, binding, proof);
+        Box::pin(async { Ok(Err("roll can't check a second factor here".to_string())) })
+    }
+}
+
+/// How a person proves a fresh second factor ([`Sessions::fresh_factor`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FreshFactor {
+    /// What `navigator.credentials.get` needs (`{id, publicKey}`), its challenge bound.
+    Passkey(serde_json::Value),
+    /// A code from their authenticator app (they have no passkey).
+    Totp,
+    /// Neither: they add one first.
+    None,
+}
+
+/// The factor a fresh proof was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Factor {
+    Passkey,
+    Totp,
+}
+
+impl Factor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Factor::Passkey => "passkey",
+            Factor::Totp => "totp",
+        }
+    }
+}
+
+/// A fresh proof as a request sends it: `{"passkey": {"id": "pkc_…", "credential": {…}}}` or
+/// `{"totp": "123456"}`. Its `Debug` never prints a code.
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum FactorProof {
+    Passkey { id: String, credential: serde_json::Value },
+    Totp(String),
+}
+
+impl fmt::Debug for FactorProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FactorProof::Passkey { id, .. } => write!(f, "Passkey({id})"),
+            FactorProof::Totp(_) => f.write_str("Totp(..)"),
+        }
+    }
 }
 
 /// In the request an [`Authorizer`] decides: who the gate's rules let call its route, so a user's
