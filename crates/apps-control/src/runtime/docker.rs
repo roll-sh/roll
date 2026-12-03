@@ -1652,6 +1652,27 @@ impl Runtime for Docker {
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
+        // The projects' builders on the node's build network (buildx's container for a builder
+        // is `buildx_buildkit_<builder>0`), with their caches. Never one whose proxy is another
+        // running rolld's on this host: its projects aren't in this one's store.
+        let builders: std::collections::HashSet<String> = projects.iter().map(|p| open_builder_name(p)).collect();
+        let theirs = open_builder_name("");
+        if let Some(others) = other_build_proxies(&open_build_key(&self.scratch)).await
+            && let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await
+        {
+            for line in listed.lines() {
+                let Some((name, created)) = line.split_once('\t') else { continue };
+                let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
+                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_within(created, chrono::Duration::minutes(10)) {
+                    continue;
+                }
+                let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
+                if env.lines().filter_map(|l| l.strip_prefix("HTTPS_PROXY=")).any(|p| others.contains(p.trim())) {
+                    continue;
+                }
+                let _ = docker(&["buildx", "rm", "-f", builder]).await;
+            }
+        }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
         let prefix = format!("{}build-", super::PREFIX);
         let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={LABEL}.project"), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
@@ -2027,30 +2048,57 @@ async fn drop_dead_relays(key: &str) {
     let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={OPEN_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
     for relay in on.lines().map(str::trim).filter(|r| r.starts_with(super::egress::NAME_PREFIX) && !r.starts_with(&ours)) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
-        if !src.trim().is_empty() && !std::path::Path::new(src.trim()).exists() {
+        // Gone for certain: a directory this process may not read (another rolld's) is no proof.
+        if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             let _ = docker(&["rm", "-f", relay]).await;
         }
     }
 }
 
+/// The proxy addresses (`http://<ip>:3128`, as a builder's `HTTPS_PROXY` has them) of the relays
+/// running on [`OPEN_BUILD_NETWORK`] that aren't `key`'s: other rollds' on this host. None when
+/// the network can't be read.
+async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<String>> {
+    let ours = super::egress::relay_name(key, "");
+    let on = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}}\t{{.IPv4Address}}{{println}}{{end}}", OPEN_BUILD_NETWORK]).await.ok()?;
+    let others = on.lines().filter_map(|l| l.split_once('\t')).filter(|(name, _)| name.starts_with(super::egress::NAME_PREFIX) && !name.starts_with(&ours));
+    Some(others.filter_map(|(_, ip)| ip.split('/').next().filter(|ip| !ip.is_empty())).map(|ip| format!("http://{ip}:{}", super::egress::PORT)).collect())
+}
+
+
 /// The BuildKit that runs a build's builder: the one the daemon's own builds use.
 const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
 
+/// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
+/// (one builder a project, so caches don't grow without bound).
+const BUILDER_CACHE: &str = "5GB";
+
+/// Each builder's `buildkitd.toml`: its cache kept under [`BUILDER_CACHE`].
+fn buildkitd_config() -> String {
+    format!("[worker.oci]\n  gc = true\n  reservedSpace = \"1GB\"\n  maxUsedSpace = \"{BUILDER_CACHE}\"\n")
+}
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
-/// fetches URLs through it too); one for an older proxy address goes.
+/// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
+/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes.
 async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
+    let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
-        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) {
+        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\"")) {
             return Ok(());
         }
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
+    // buildx reads the file as it makes the builder.
+    let config = tempfile::NamedTempFile::new().context("the builder's buildkitd.toml")?;
+    std::fs::write(config.path(), buildkitd_config()).context("the builder's buildkitd.toml")?;
+    let config_path = config.path().to_string_lossy().into_owned();
     let net = format!("network={}", egress.network);
     let http = format!("env.HTTP_PROXY={}", egress.proxy);
     let image = format!("image={BUILDKIT_IMAGE}");
-    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &image];
+    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
