@@ -22,14 +22,14 @@ import { titled } from "@/lib/head";
 import { ApiError } from "@/lib/roll-api";
 import { workspace, useWorkspace } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
-import { btn, Connecting, EmptyPanel, input, Offline, primary } from "../ui";
+import { btn, Connecting, EmptyPanel, input, LoadError, Offline, primary } from "../ui";
 import { Deployments } from "./deployments";
 import { DomainsTab } from "./domains";
 import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark, usePageVisible } from "./live";
 import { MetricsTab } from "./metrics";
 import { SkeletonPanel } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
-import { clock, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
+import { clock, message, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
@@ -52,7 +52,18 @@ interface Loaded {
   service: Service;
   env: Environment | null;
   deploys: Deployment[] | null;
+  /** Why the environment or its deployments couldn't be read (shown with a Retry, never as
+   *  "nothing deployed" or "no deployments"). */
+  envError: string | null;
+  deploysError: string | null;
 }
+
+type Read<T> = { value: T; error: null } | { value: null; error: string };
+const read = <T,>(p: Promise<T>, missing?: T): Promise<Read<T>> =>
+  p.then(
+    (value) => ({ value, error: null }),
+    (e: unknown) => (missing !== undefined && e instanceof ApiError && e.status === 404 ? { value: missing, error: null } : { value: null, error: message(e) }),
+  );
 
 /**
  * The service, the environment shown, and its deployments: read again on each of the service's
@@ -70,10 +81,12 @@ function useService(id: string, envName: string | undefined) {
     try {
       const service = await appsApi.service(id);
       const name = envName ?? mainEnvironment(service)?.name;
+      // An environment that isn't there (a typed `?env=`) is "nothing deployed"; any other
+      // failure says so.
       const [env, deploys] = name
-        ? await Promise.all([appsApi.environment(id, name).catch(() => null), appsApi.deploys(id, name).catch(() => [] as Deployment[])])
-        : [null, []];
-      const next = { service, env, deploys };
+        ? await Promise.all([read<Environment | null>(appsApi.environment(id, name), null), read(appsApi.deploys(id, name))])
+        : [{ value: null, error: null }, { value: [], error: null }];
+      const next = { service, env: env.value, deploys: deploys.value, envError: env.error, deploysError: deploys.error };
       setData(next);
       setState("ready");
       return next;
@@ -720,7 +733,9 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
 
       <div key={`${tab}:${envName}`} className="rise mt-5">
         <Suspense fallback={<SkeletonPanel rows={6} />}>
-          {!env && tab !== "settings" ? (
+          {data.envError && tab !== "settings" ? (
+            <LoadError what={`the ${envName} environment`} error={data.envError} onRetry={refresh} className="" />
+          ) : !env && tab !== "settings" ? (
             <p className="text-[13px] text-muted">
               {service.source.kind === "upload" ? (
                 <>
@@ -730,6 +745,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
                 <>Nothing's deployed to {envName} yet. Deploy builds the source and rolls it out here.</>
               )}
             </p>
+          ) : tab === "deployments" && data.deploysError ? (
+            <LoadError what="deployments" error={data.deploysError} onRetry={refresh} className="" />
           ) : tab === "deployments" ? (
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
           ) : tab === "logs" ? (
