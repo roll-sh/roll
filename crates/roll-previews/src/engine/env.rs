@@ -158,6 +158,7 @@ impl EnvSource for Engine {
             access_token: None,
             signed_in: false,
             bypass_sha256: None,
+            bypass_issuers: Vec::new(),
             key_sha256: None,
             untrusted: !r.trusted,
             // The runtime's gate checks them itself.

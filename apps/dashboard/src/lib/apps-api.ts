@@ -25,6 +25,14 @@ export interface Sso {
   allow: string[];
 }
 
+/** An issuer whose CI tokens open a preview (`access.bypass_issuers`, roll previews' rule with its subject resolved). */
+export interface BypassIssuer {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims?: Record<string, string>;
+}
+
 /** What a deploys list is narrowed to. */
 export interface DeployFilter {
   status?: DeployStatus;
@@ -745,7 +753,7 @@ export interface EnvironmentPut {
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
   /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean } | null;
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
   /** Creating it: start with this environment's variables. */
   variables_from?: string;
   wait_for_ci?: boolean;
@@ -927,6 +935,8 @@ export interface Environment extends EnvironmentSummary {
   preflight?: string[];
   /** Other services of the project let in with roll's token for this environment. */
   callers?: string[];
+  /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
+  bypass_issuers?: BypassIssuer[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
   /** What its code may reach: roll and the listed hosts (`roll`), or anything (`open`). */

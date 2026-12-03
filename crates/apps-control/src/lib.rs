@@ -511,6 +511,11 @@ pub struct Apps {
     pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
     pub(crate) visitor_sign_in: std::sync::OnceLock<Arc<dyn integrations::VisitorSignIn>>,
+    /// How previews' `bypass_issuers`' keys are fetched (rolld's guarded client), set once; none:
+    /// no CI token opens anything.
+    oidc: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
+    /// Their issuers' keys, cached by roll-oidc's rules. A token's verdict is never kept.
+    oidc_keys: Arc<roll_oidc::Keys>,
     /// Log drains whose batch came back (the drainer sends the next).
     drain_done: Arc<Mutex<Vec<String>>>,
     /// Projects whose drains changed on this node: the drainer reads theirs again (only theirs).
@@ -958,6 +963,8 @@ impl Apps {
             visitors: std::sync::OnceLock::new(),
             service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
+            oidc: std::sync::OnceLock::new(),
+            oidc_keys: Arc::default(),
             drain_done: Arc::new(Mutex::new(Vec::new())),
             drains_dirty: Mutex::new(Default::default()),
             preview_lines,
@@ -2209,6 +2216,7 @@ impl Apps {
         let preflight = gate.as_ref().map(|a| a.preflight.clone()).unwrap_or_default();
         let callers = gate.as_ref().map(|a| a.callers.clone()).unwrap_or_default();
         let webhook_paths = gate.as_ref().map(|a| a.webhooks.iter().map(|h| h.path.clone()).collect()).unwrap_or_default();
+        let bypass_issuers = gate.as_ref().map(|a| a.bypass_issuers.clone()).unwrap_or_default();
         let (sid, e) = (r.service.clone(), r.name.clone());
         let waiting_for_ci = self.db(move |s| s.ci_waits()).await?.into_iter().find(|(w, _)| w.service == sid && w.env == e).map(|(w, _)| w.sha);
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -2244,6 +2252,7 @@ impl Apps {
             preflight,
             callers,
             webhook_paths,
+            bypass_issuers,
             password,
             next_run_at,
             schedules: self.schedule_states(&svc, &r).await,
@@ -2765,7 +2774,7 @@ impl Apps {
             None => None,
             Some(Value::Null) => Some(None),
             Some(Value::Object(a)) => {
-                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks", "key_sha256", "untrusted"].contains(&k.as_str())) {
+                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks", "key_sha256", "untrusted", "bypass_issuers"].contains(&k.as_str())) {
                     return Err(Error::BadRequest(format!("access.{k} isn't a field")));
                 }
                 let signed_in = match a.get("signed_in") {
@@ -2839,8 +2848,8 @@ impl Apps {
                 // its code is from outside the repo: roll previews' (the API lets only the operator
                 // send them), a `pv-` environment's only. Left out, what it had stays (a client
                 // sending the rest of `access` again never drops them); null clears the key.
-                if !env.starts_with("pv-") && (a.contains_key("key_sha256") || a.contains_key("untrusted")) {
-                    return Err(Error::BadRequest("access.key_sha256 and access.untrusted are a preview's (a pv- environment roll previews makes)".into()));
+                if !env.starts_with("pv-") && (a.contains_key("key_sha256") || a.contains_key("untrusted") || a.contains_key("bypass_issuers")) {
+                    return Err(Error::BadRequest("access.key_sha256, access.untrusted and access.bypass_issuers are a preview's (a pv- environment roll previews makes)".into()));
                 }
                 let key_hash = match a.get("key_sha256") {
                     None => stored.as_ref().and_then(|a| a.key_hash.clone()),
@@ -2853,11 +2862,27 @@ impl Apps {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.untrusted is a boolean".into())),
                 };
+                // CI's issuers (roll previews' `bypass_issuers`, each subject resolved for this
+                // preview), roll previews' too: left out, what it had stays; null clears them.
+                let bypass_issuers = match a.get("bypass_issuers") {
+                    None => stored.as_ref().map(|a| a.bypass_issuers.clone()).unwrap_or_default(),
+                    Some(Value::Null) => Vec::new(),
+                    Some(v) => {
+                        let list: Vec<crate::model::BypassIssuer> = serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(format!("access.bypass_issuers is [{{issuer, audience, subject, claims?}}]: {e}")))?;
+                        if list.len() > crate::model::MAX_BYPASS_ISSUERS || list.iter().enumerate().any(|(i, b)| list[..i].iter().any(|o| o.issuer == b.issuer && o.subject == b.subject)) {
+                            return Err(Error::BadRequest(format!("access.bypass_issuers is at most {} issuers, each issuer and subject once", crate::model::MAX_BYPASS_ISSUERS)));
+                        }
+                        for b in &list {
+                            b.check().map_err(Error::BadRequest)?;
+                        }
+                        list
+                    }
+                };
                 // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let preflight = stored.map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted }))
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted, bypass_issuers }))
             }
-            Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
+            Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?, bypass_issuers?} or null".into())),
         };
         // A new environment may start with another's variables (cloning staging from production).
         let variables_from = match o.get("variables_from") {
@@ -5263,6 +5288,44 @@ impl Apps {
     /// Where visitors a provider vouches for start signing in (roll-accounts). Set once.
     pub fn set_visitor_sign_in(&self, v: Arc<dyn integrations::VisitorSignIn>) {
         let _ = self.visitor_sign_in.set(v);
+    }
+
+    /// How a preview's `bypass_issuers`' keys are fetched: rolld's guarded client (public
+    /// addresses, no redirects, bounded). Without one, no CI token opens a preview.
+    pub fn set_oidc_fetch(&self, f: Arc<dyn roll_oidc::Fetch + Send + Sync>) {
+        let _ = self.oidc.set(f);
+    }
+
+    /// Whether CI's OIDC `token` is one `rules` (a preview's `bypass_issuers`) takes: roll-oidc's
+    /// one verifier (the signature against the issuer's keys, `iss` exactly, `aud`, `exp`, `nbf`),
+    /// its shared-issuer rule asked again at every use, then the subject's pattern and the claims.
+    /// Only an issuer a rule names is ever fetched from, never one the token names.
+    pub(crate) async fn oidc_admits(&self, rules: &[crate::model::BypassIssuer], token: &str) -> bool {
+        let Some(fetch) = self.oidc.get().cloned() else { return false };
+        let Some(iss) = roll_oidc::Jwt::parse(token).ok().and_then(|j| j.str("iss").map(|i| i.trim_end_matches('/').to_string())) else { return false };
+        let rules: Vec<_> = rules.iter().filter(|b| b.issuer == iss).cloned().collect();
+        if rules.is_empty() {
+            return false;
+        }
+        let (keys, token, now) = (self.oidc_keys.clone(), token.to_string(), code_sql::now_ms() / 1000);
+        // A key fetch is blocking I/O (bounded by the guarded client).
+        tokio::task::spawn_blocking(move || {
+            let Ok(jwt) = roll_oidc::Jwt::parse(&token) else { return false };
+            rules.iter().any(|rule| {
+                if roll_oidc::check_identity(&rule.issuer, &rule.subject, &rule.claims).is_err() {
+                    return false;
+                }
+                if let Err(e) = keys.verify(Some(&*fetch), None, &jwt, &rule.issuer, &rule.audience, now) {
+                    if !matches!(e, roll_oidc::Error::Invalid(_)) {
+                        tracing::warn!(issuer = %rule.issuer, "a preview's bypass issuer's keys couldn't be had: {e}");
+                    }
+                    return false;
+                }
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// How email reaches people (roll-accounts' mailer). Set once.
