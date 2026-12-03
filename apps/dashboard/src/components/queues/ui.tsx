@@ -61,7 +61,7 @@ export function StatGrid({ stats, cols = 4 }: { stats: StatItem[]; cols?: 3 | 4 
         <div key={s.label} className="min-w-0 bg-panel p-5">
           <p title={s.label} className="truncate text-[12px] text-subtle">{s.label}</p>
           <p className="mt-2 truncate font-mono text-2xl font-semibold tracking-[-0.04em] tabular-nums">{s.value}</p>
-          {s.hint !== undefined && <p className="mt-1 truncate text-[12px] text-muted">{s.hint}</p>}
+          {s.hint !== undefined && <p title={typeof s.hint === "string" ? s.hint : undefined} className="mt-1 text-[12px] text-pretty text-muted sm:truncate">{s.hint}</p>}
         </div>
       ))}
     </div>

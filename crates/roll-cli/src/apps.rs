@@ -405,6 +405,13 @@ pub enum AppsCmd {
         /// A preview environment's teardown command, run once before it's deleted (`none` clears it).
         #[arg(long)]
         teardown: Option<String>,
+        /// Another service of the project this one goes live after: a push's deploy waits for
+        /// the leader's release of the same push (`none` clears it).
+        #[arg(long)]
+        release_after: Option<String>,
+        /// How long such a deploy waits for its leader, in seconds (60–21600; `0` the default, 1800).
+        #[arg(long)]
+        release_wait: Option<u32>,
         /// The path checked at each deploy and every 10 s while running; `none`: the port
         /// accepting.
         #[arg(long)]
@@ -2958,6 +2965,11 @@ async fn watch(api: &Api, svc: &Value, env: &str, dep: &Value) -> anyhow::Result
             }
             Ok(())
         }
+        // Built, waiting for its leader's release of the same push: it goes live after.
+        Some("ready") if d["release"]["state"] == "waiting" => {
+            println!("\n✓ {} is built, waiting for {}'s release ({}): it goes live once that has", s(&svc["name"]), s(&d["release"]["leader_name"]), s(&d["release"]["leader"]));
+            Ok(())
+        }
         // Built and checked, not live (`--no-traffic`): its own URL, and how it goes live.
         Some("ready") => {
             println!("\n✓ {} is ready, not live: {}", s(&svc["name"]), s(&d["url"]));
@@ -3393,7 +3405,8 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
     // Every app's service id, for links between them (made once all are made).
     let mut ids: std::collections::BTreeMap<String, String> = services.iter().map(|(n, svc)| (n.clone(), s(&svc["id"]))).collect();
     let db_links = |a: &apps_build::project::AppEntry| a.links.iter().filter(|l| f.databases.contains_key(*l)).cloned().collect::<Vec<_>>();
-    for (n, a) in &f.apps {
+    // A leader before what goes live after it (`release_after` names a service made already).
+    for (n, a) in apps_build::project::in_release_order(&f) {
         let fresh = !services.contains_key(n);
         let svc = match services.get(n) {
             Some(svc) => svc.clone(),
@@ -4278,7 +4291,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, release_after, release_wait, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4452,6 +4465,8 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 ("start", text(start)),
                 ("pre_deploy", text(pre_deploy)),
                 ("teardown", text(teardown)),
+                ("release_after", text(release_after)),
+                ("release_wait_s", release_wait.map(|n| if n == 0 { Value::Null } else { Value::from(n) })),
                 ("health_path", text(health)),
                 ("health_timeout_s", health_timeout.map(Value::from)),
                 ("health_every_s", health_every.map(|n| if n == 0 { Value::Null } else { Value::from(n) })),
@@ -5063,6 +5078,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     println!("{}  {status:<10} {:<8} {rev:<8} {age:>8}  {}{by}{vulns}", s(&d["id"]), s(&d["trigger"]), s(&d["message"]));
                     if let Some(f) = d["fix"].as_str() {
                         println!("    fix: {f}");
+                    }
+                    if d["release"]["state"] == "waiting" {
+                        println!("    waiting for {}'s release ({})", s(&d["release"]["leader_name"]), s(&d["release"]["leader"]));
                     }
                 }
                 return Ok(());

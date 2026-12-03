@@ -19,6 +19,7 @@
 //! [`api::router`] serves it under `/v1/workspace`.
 
 pub mod api;
+pub mod elevation;
 pub mod events;
 pub mod groups;
 pub mod members;
@@ -33,6 +34,7 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub use api::router;
+pub use elevation::ElevationPolicy;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -323,6 +325,9 @@ impl Workspace {
         db.ensure_schema(members::SCHEMA)?;
         db.ensure_schema(groups::SCHEMA)?;
         db.ensure_schema(events::SCHEMA)?;
+        // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
+        db.add_column("projects", "elevation", "TEXT")?;
+        db.add_column("deleted_projects", "elevation", "TEXT")?;
         db.migrate("workspace-owners-copy", |c| {
             if !c.has_column("projects_v1", "id")? {
                 return Ok(());
@@ -491,7 +496,7 @@ impl Workspace {
                     events::forget(c, p)?;
                 }
             }
-            c.execute(&format!("INSERT INTO deleted_projects ({PROJECT_COLUMNS}, deleted_at) SELECT {PROJECT_COLUMNS}, ? FROM projects WHERE id = ?"), params![now, id])?;
+            c.execute(&format!("INSERT INTO deleted_projects ({PROJECT_COLUMNS}, elevation, deleted_at) SELECT {PROJECT_COLUMNS}, elevation, ? FROM projects WHERE id = ?"), params![now, id])?;
             c.execute("INSERT INTO deleted_resources (project_id, owner, kind, ref, x, y, added_at) SELECT project_id, owner, kind, ref, x, y, added_at FROM resources WHERE project_id = ?", [id])?;
             c.execute("DELETE FROM resources WHERE project_id = ?", [id])?;
             members::put_aside(c, id)?;
@@ -534,7 +539,7 @@ impl Workspace {
             )?;
             let (owner, name): (String, String) = c.query_row("SELECT owner, name FROM deleted_projects WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.ok_or_else(|| not_found(id))?;
             name_free(c, &owner, &name, None).map_err(|_| Error::Conflict(format!("a project named {name} exists now: rename it, then restore this one")))?;
-            c.execute(&format!("INSERT INTO projects ({PROJECT_COLUMNS}) SELECT {PROJECT_COLUMNS} FROM deleted_projects WHERE id = ?"), [id])?;
+            c.execute(&format!("INSERT INTO projects ({PROJECT_COLUMNS}, elevation) SELECT {PROJECT_COLUMNS}, elevation FROM deleted_projects WHERE id = ?"), [id])?;
             c.execute(
                 "INSERT INTO resources (owner, kind, ref, project_id, x, y, added_at) SELECT owner, kind, ref, project_id, x, y, added_at FROM deleted_resources WHERE project_id = ? ON CONFLICT (owner, kind, ref) DO NOTHING",
                 [id],

@@ -166,7 +166,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(x) = crate::mask::suggest(*kind, c) {
-                    suggestions.push(serde_json::json!({ "resource": key, "path": c.path, "rule": x.rule, "why": x.why }));
+                    suggestions.push(serde_json::json!({ "resource": key, "path": c.path, "rule": x.rule, "why": x.why, "carries": x.carries }));
                 }
             }
         }
