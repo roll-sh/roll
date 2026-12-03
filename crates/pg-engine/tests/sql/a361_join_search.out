@@ -1,0 +1,717 @@
+> CREATE TABLE a361_f (id int NOT NULL, k int, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361_f SELECT i, i % 7000, md5((i * 3)::text) FROM generate_series(1, 21000) i
+-- INSERT 0 21000
+
+> INSERT INTO a361_f SELECT 500000 + i, 77, 'hot ' || i FROM generate_series(1, 250) i
+-- INSERT 0 250
+
+> CREATE INDEX a361_f_k ON a361_f (k)
+-- CREATE INDEX
+
+> CREATE TABLE a361_o (k int, g int)
+-- CREATE TABLE
+
+> INSERT INTO a361_o SELECT i, i % 7 FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> INSERT INTO a361_o VALUES (NULL, 1), (6999, 2), (7000, 3), (900000, 4)
+-- INSERT 0 4
+
+> CREATE TABLE a361_x (id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a361_x SELECT i * 3, i FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> VACUUM ANALYZE a361_f
+-- VACUUM
+
+> ANALYZE a361_o
+-- ANALYZE
+
+> ANALYZE a361_x
+-- ANALYZE
+
+> CREATE TABLE a361_a (id int PRIMARY KEY, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO a361_a SELECT i, i % 300, i % 40 FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE TABLE a361_b (id int PRIMARY KEY, a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO a361_b SELECT i, i % 2000 + 1, i % 5000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361_b_a ON a361_b (a)
+-- CREATE INDEX
+
+> CREATE TABLE a361_c (id int, e int)
+-- CREATE TABLE
+
+> INSERT INTO a361_c SELECT i, i % 40 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE a361_d (id int, f int)
+-- CREATE TABLE
+
+> INSERT INTO a361_d SELECT i, i % 7 FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> CREATE TABLE a361_e (id int, g int)
+-- CREATE TABLE
+
+> INSERT INTO a361_e SELECT i, i % 3 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> VACUUM ANALYZE a361_a
+-- VACUUM
+
+> VACUUM ANALYZE a361_b
+-- VACUUM
+
+> ANALYZE a361_c
+-- ANALYZE
+
+> ANALYZE a361_d
+-- ANALYZE
+
+> ANALYZE a361_e
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> CREATE TEMP TABLE a361_s AS SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE indexrelname = 'a361_f_k'
+-- SELECT 1
+
+> EXPLAIN
+> SELECT count(*), sum(x.w), sum(f.id) FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400
+QUERY PLAN:text
+Aggregate  (cost=1380.18..1380.19 rows=1 width=24)
+  ->  Hash Join  (cost=1142.81..1312.05 rows=9085 width=8)
+        Hash Cond: ((x.id % 400) = f.k)
+        ->  Seq Scan on a361_x x  (cost=0.00..44.00 rows=3000 width=8)
+              Disabled: true
+        ->  Hash  (cost=1127.52..1127.52 rows=1223 width=12)
+              ->  Nested Loop  (cost=0.29..1127.52 rows=1223 width=12)
+                    ->  Seq Scan on a361_o o  (cost=0.00..6.04 rows=404 width=4)
+                          Disabled: true
+                    ->  Index Scan using a361_f_k on a361_f f  (cost=0.29..2.75 rows=3 width=8)
+                          Index Cond: (k = o.k)
+-- EXPLAIN
+
+> SELECT count(*), sum(x.w), sum(f.id) FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400
+count:int8 | sum:int8 | sum:int8
+10979 | 16588900 | 1064880300
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS read, i.idx_tup_fetch - s.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i, a361_s s WHERE i.indexrelname = 'a361_f_k'
+scans:int8 | read:int8 | fetched:int8
+403 | 1453 | 1453
+-- SELECT 1
+
+> SET join_collapse_limit = 1
+-- SET
+
+> EXPLAIN
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+QUERY PLAN:text
+Hash Join  (cost=54.79..113.88 rows=1 width=12)
+  Hash Cond: ((x.id % 400) = f.k)
+  ->  Seq Scan on a361_x x  (cost=0.00..59.00 rows=15 width=8)
+        Disabled: true
+        Filter: ((w % 250) = 0)
+  ->  Hash  (cost=54.68..54.68 rows=9 width=16)
+        ->  Nested Loop  (cost=0.29..54.68 rows=9 width=16)
+              ->  Seq Scan on a361_o o  (cost=0.00..7.55 rows=3 width=8)
+                    Disabled: true
+                    Filter: (k = ANY ('{50,150,300}'::integer[]))
+              ->  Index Scan using a361_f_k on a361_f f  (cost=0.29..15.68 rows=3 width=8)
+                    Index Cond: (k = o.k)
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+QUERY PLAN:text
+Hash Join (actual rows=12.00 loops=1)
+  Hash Cond: ((x.id % 400) = f.k)
+  ->  Seq Scan on a361_x x (actual rows=12.00 loops=1)
+        Disabled: true
+        Filter: ((w % 250) = 0)
+        Rows Removed by Filter: 2988
+  ->  Hash (actual rows=9.00 loops=1)
+        Buckets: 1024  Batches: 1  Memory Usage: 9kB
+        ->  Nested Loop (actual rows=9.00 loops=1)
+              ->  Seq Scan on a361_o o (actual rows=3.00 loops=1)
+                    Disabled: true
+                    Filter: (k = ANY ('{50,150,300}'::integer[]))
+                    Rows Removed by Filter: 401
+              ->  Index Scan using a361_f_k on a361_f f (actual rows=3.00 loops=3)
+                    Index Cond: (k = o.k)
+                    Index Searches: 3
+-- EXPLAIN
+
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+w:int4 | id:int4 | g:int4
+500 | 14300 | 6
+500 | 7300 | 6
+500 | 300 | 6
+1250 | 14150 | 3
+1250 | 7150 | 3
+1250 | 150 | 3
+1750 | 14050 | 1
+1750 | 7050 | 1
+1750 | 50 | 1
+2500 | 14300 | 6
+2500 | 7300 | 6
+2500 | 300 | 6
+-- SELECT 12
+
+> RESET join_collapse_limit
+-- RESET
+
+> EXPLAIN
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+QUERY PLAN:text
+Nested Loop  (cost=7.88..80.88 rows=3 width=12)
+  Join Filter: (f.k = o.k)
+  ->  Hash Join  (cost=7.59..66.68 rows=1 width=16)
+        Hash Cond: ((x.id % 400) = o.k)
+        ->  Seq Scan on a361_x x  (cost=0.00..59.00 rows=15 width=8)
+              Disabled: true
+              Filter: ((w % 250) = 0)
+        ->  Hash  (cost=7.55..7.55 rows=3 width=8)
+              ->  Seq Scan on a361_o o  (cost=0.00..7.55 rows=3 width=8)
+                    Disabled: true
+                    Filter: (k = ANY ('{50,150,300}'::integer[]))
+  ->  Index Scan using a361_f_k on a361_f f  (cost=0.29..14.17 rows=3 width=8)
+        Index Cond: (k = (x.id % 400))
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+QUERY PLAN:text
+Nested Loop (actual rows=12.00 loops=1)
+  Join Filter: (f.k = o.k)
+  ->  Hash Join (actual rows=4.00 loops=1)
+        Hash Cond: ((x.id % 400) = o.k)
+        ->  Seq Scan on a361_x x (actual rows=12.00 loops=1)
+              Disabled: true
+              Filter: ((w % 250) = 0)
+              Rows Removed by Filter: 2988
+        ->  Hash (actual rows=3.00 loops=1)
+              Buckets: 1024  Batches: 1  Memory Usage: 9kB
+              ->  Seq Scan on a361_o o (actual rows=3.00 loops=1)
+                    Disabled: true
+                    Filter: (k = ANY ('{50,150,300}'::integer[]))
+                    Rows Removed by Filter: 401
+  ->  Index Scan using a361_f_k on a361_f f (actual rows=3.00 loops=4)
+        Index Cond: (k = (x.id % 400))
+        Index Searches: 4
+-- EXPLAIN
+
+> SELECT x.w, f.id, o.g FROM a361_x x JOIN (a361_o o JOIN a361_f f ON f.k = o.k) ON f.k = x.id % 400 WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0
+w:int4 | id:int4 | g:int4
+500 | 300 | 6
+500 | 7300 | 6
+500 | 14300 | 6
+1250 | 150 | 3
+1250 | 7150 | 3
+1250 | 14150 | 3
+1750 | 50 | 1
+1750 | 7050 | 1
+1750 | 14050 | 1
+2500 | 300 | 6
+2500 | 7300 | 6
+2500 | 14300 | 6
+-- SELECT 12
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.idx_scan - s.idx_scan AS scans, i.idx_tup_read - s.idx_tup_read AS read, i.idx_tup_fetch - s.idx_tup_fetch AS fetched
+> FROM pg_stat_user_indexes i, a361_s s WHERE i.indexrelname = 'a361_f_k'
+scans:int8 | read:int8 | fetched:int8
+417 | 1495 | 1495
+-- SELECT 1
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_memoize
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SET join_collapse_limit = 1
+-- SET
+
+> EXPLAIN
+> SELECT count(*) FROM a361_e e JOIN (a361_d d JOIN a361_b b ON b.d = d.id) ON d.id = e.id
+QUERY PLAN:text
+Aggregate  (cost=798.40..798.41 rows=1 width=8)
+  ->  Hash Join  (cost=137.40..798.00 rows=160 width=0)
+        Hash Cond: (b.d = e.id)
+        ->  Hash Join  (cost=135.50..719.50 rows=20000 width=8)
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b  (cost=0.00..309.00 rows=20000 width=4)
+              ->  Hash  (cost=73.00..73.00 rows=5000 width=4)
+                    ->  Seq Scan on a361_d d  (cost=0.00..73.00 rows=5000 width=4)
+        ->  Hash  (cost=1.40..1.40 rows=40 width=4)
+              ->  Seq Scan on a361_e e  (cost=0.00..1.40 rows=40 width=4)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_e e JOIN (a361_d d JOIN a361_b b ON b.d = d.id) ON d.id = e.id
+count:int8
+160
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN (a361_d d JOIN (a361_a a JOIN (a361_c c JOIN a361_e e ON e.id = c.e) ON c.id = a.b) ON d.id = a.c) ON a.id = b.a WHERE e.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Hash Join
+              Hash Cond: (a.c = d.id)
+              ->  Hash Join
+                    Hash Cond: (a.b = c.id)
+                    ->  Seq Scan on a361_a a
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (c.e = e.id)
+                                ->  Seq Scan on a361_c c
+                                ->  Hash
+                                      ->  Seq Scan on a361_e e
+                                            Filter: (g = 1)
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Index Only Scan using a361_b_a on a361_b b
+              Index Cond: (a = a.id)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_b b JOIN (a361_d d JOIN (a361_a a JOIN (a361_c c JOIN a361_e e ON e.id = c.e) ON c.id = a.b) ON d.id = a.c) ON a.id = b.a WHERE e.g = 1
+count:int8
+6530
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b LEFT JOIN a361_d d ON d.id = b.d JOIN a361_e e ON e.id = b.a
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (b.a = e.id)
+        ->  Hash Left Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b LEFT JOIN (a361_a a LEFT JOIN (a361_c c LEFT JOIN a361_e e ON e.id = c.e) ON c.id = a.b) ON a.id = b.a WHERE b.id < 100
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (b.a = a.id)
+        ->  Index Scan using a361_b_pkey on a361_b b
+              Index Cond: (id < 100)
+        ->  Hash
+              ->  Hash Left Join
+                    Hash Cond: (a.b = c.id)
+                    ->  Seq Scan on a361_a a
+                    ->  Hash
+                          ->  Hash Left Join
+                                Hash Cond: (c.e = e.id)
+                                ->  Seq Scan on a361_c c
+                                ->  Hash
+                                      ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d WHERE EXISTS (SELECT 1 FROM a361_e e WHERE e.id = b.a)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (b.a = e.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN a361_a a ON a.id = b.a WHERE NOT EXISTS (SELECT 1 FROM a361_e e WHERE e.id = a.c)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (a.c = e.id)
+        ->  Hash Join
+              Hash Cond: (b.a = a.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_a a
+        ->  Hash
+              ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b LEFT JOIN a361_d d ON d.id = b.d LEFT JOIN a361_e e ON e.id = b.a WHERE d.f = 1 AND e.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (b.a = e.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+                          Filter: (f = 1)
+        ->  Hash
+              ->  Seq Scan on a361_e e
+                    Filter: (g = 1)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_b b LEFT JOIN a361_d d ON d.id = b.d JOIN a361_e e ON e.id = b.a
+count:int8
+400
+-- SELECT 1
+
+> SELECT count(*) FROM a361_b b JOIN a361_a a ON a.id = b.a WHERE NOT EXISTS (SELECT 1 FROM a361_e e WHERE e.id = a.c)
+count:int8
+500
+-- SELECT 1
+
+> SET join_collapse_limit = 3
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d JOIN a361_a a ON a.id = b.a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.b = c.id)
+        ->  Hash Join
+              Hash Cond: (b.a = a.id)
+              ->  Hash Join
+                    Hash Cond: (b.d = d.id)
+                    ->  Seq Scan on a361_b b
+                    ->  Hash
+                          ->  Seq Scan on a361_d d
+              ->  Hash
+                    ->  Seq Scan on a361_a a
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (c.e = e.id)
+                    ->  Seq Scan on a361_c c
+                    ->  Hash
+                          ->  Seq Scan on a361_e e
+                                Filter: (g = 1)
+-- EXPLAIN
+
+> SET join_collapse_limit = 4
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d JOIN a361_a a ON a.id = b.a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (c.e = e.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Hash Join
+                    Hash Cond: (b.a = a.id)
+                    ->  Seq Scan on a361_b b
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (a.b = c.id)
+                                ->  Seq Scan on a361_a a
+                                ->  Hash
+                                      ->  Seq Scan on a361_c c
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Seq Scan on a361_e e
+                    Filter: (g = 1)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d JOIN a361_a a ON a.id = b.a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1
+count:int8
+6528
+-- SELECT 1
+
+> RESET join_collapse_limit
+-- RESET
+
+> SET from_collapse_limit = 2
+-- SET
+
+> EXPLAIN
+> SELECT count(*) FROM a361_e e, (SELECT b.d, d.f FROM a361_d d, a361_b b WHERE b.d = d.id) s WHERE s.d = e.id
+QUERY PLAN:text
+Aggregate  (cost=798.40..798.41 rows=1 width=8)
+  ->  Hash Join  (cost=137.40..798.00 rows=160 width=0)
+        Hash Cond: (b.d = e.id)
+        ->  Hash Join  (cost=135.50..719.50 rows=20000 width=8)
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b  (cost=0.00..309.00 rows=20000 width=4)
+              ->  Hash  (cost=73.00..73.00 rows=5000 width=4)
+                    ->  Seq Scan on a361_d d  (cost=0.00..73.00 rows=5000 width=4)
+        ->  Hash  (cost=1.40..1.40 rows=40 width=4)
+              ->  Seq Scan on a361_e e  (cost=0.00..1.40 rows=40 width=4)
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_e e, (SELECT b.d, d.f FROM a361_d d, a361_b b WHERE b.d = d.id) s WHERE s.d = e.id
+count:int8
+160
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b, (SELECT a.id, c.e FROM a361_a a, a361_c c, a361_e e WHERE c.id = a.b AND e.id = c.e AND e.g = 1) s WHERE s.id = b.a
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Hash Join
+              Hash Cond: (a.b = c.id)
+              ->  Seq Scan on a361_a a
+              ->  Hash
+                    ->  Hash Join
+                          Hash Cond: (c.e = e.id)
+                          ->  Seq Scan on a361_c c
+                          ->  Hash
+                                ->  Seq Scan on a361_e e
+                                      Filter: (g = 1)
+        ->  Index Only Scan using a361_b_a on a361_b b
+              Index Cond: (a = a.id)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_d d JOIN a361_b b ON b.d = d.id, a361_e e WHERE d.id = e.id
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (b.d = e.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> SET from_collapse_limit = 4
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_e e0, (SELECT b.a, b.d FROM a361_b b, a361_d d WHERE d.id = b.d) s1, a361_a a, (SELECT c.id FROM a361_c c, a361_e e WHERE e.id = c.e) s2 WHERE s1.a = a.id AND s2.id = a.b AND e0.id = a.c
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (b.a = a.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (a.b = c.id)
+                    ->  Hash Join
+                          Hash Cond: (a.c = e0.id)
+                          ->  Seq Scan on a361_a a
+                          ->  Hash
+                                ->  Seq Scan on a361_e e0
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (c.e = e.id)
+                                ->  Seq Scan on a361_c c
+                                ->  Hash
+                                      ->  Seq Scan on a361_e e
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_e e0, (SELECT b.a, b.d FROM a361_b b, a361_d d WHERE d.id = b.d) s1, a361_a a, (SELECT c.id FROM a361_c c, a361_e e WHERE e.id = c.e) s2 WHERE s1.a = a.id AND s2.id = a.b AND e0.id = a.c
+count:int8
+19256
+-- SELECT 1
+
+> SET from_collapse_limit = 3
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d, a361_a a JOIN a361_c c ON c.id = a.b, a361_e e WHERE a.id = b.a AND e.id = c.e AND e.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (b.a = a.id)
+        ->  Hash Join
+              Hash Cond: (b.d = d.id)
+              ->  Seq Scan on a361_b b
+              ->  Hash
+                    ->  Seq Scan on a361_d d
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (c.e = e.id)
+                    ->  Hash Join
+                          Hash Cond: (a.b = c.id)
+                          ->  Seq Scan on a361_a a
+                          ->  Hash
+                                ->  Seq Scan on a361_c c
+                    ->  Hash
+                          ->  Seq Scan on a361_e e
+                                Filter: (g = 1)
+-- EXPLAIN
+
+> RESET from_collapse_limit
+-- RESET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3
+> WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND e3.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (d1.f = e2.id)
+        ->  Hash Join
+              Hash Cond: (b1.d = d1.id)
+              ->  Hash Join
+                    Hash Cond: (b1.a = a1.id)
+                    ->  Seq Scan on a361_b b1
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (a1.b = c1.id)
+                                ->  Seq Scan on a361_a a1
+                                ->  Hash
+                                      ->  Hash Join
+                                            Hash Cond: (c1.e = e1.id)
+                                            ->  Seq Scan on a361_c c1
+                                            ->  Hash
+                                                  ->  Seq Scan on a361_e e1
+              ->  Hash
+                    ->  Seq Scan on a361_d d1
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (a2.b = c2.id)
+                    ->  Hash Join
+                          Hash Cond: (a2.c = e3.id)
+                          ->  Seq Scan on a361_a a2
+                          ->  Hash
+                                ->  Seq Scan on a361_e e3
+                                      Filter: (g = 1)
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (c2.e = e2.id)
+                                ->  Seq Scan on a361_c c2
+                                ->  Hash
+                                      ->  Seq Scan on a361_e e2
+-- EXPLAIN
+
+> SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3
+> WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND e3.g = 1
+count:int8
+294738
+-- SELECT 1
+
+> SET geqo = off
+-- SET
+
+> EXPLAIN (COSTS OFF)
+> SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3, a361_c c3, a361_d d3, a361_e e4
+> WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND c3.e = e3.id AND d3.id = c3.id AND e4.id = d3.f AND e4.g = 1
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (d1.f = e2.id)
+        ->  Hash Join
+              Hash Cond: (b1.d = d1.id)
+              ->  Hash Join
+                    Hash Cond: (b1.a = a1.id)
+                    ->  Seq Scan on a361_b b1
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (a1.b = c1.id)
+                                ->  Seq Scan on a361_a a1
+                                ->  Hash
+                                      ->  Hash Join
+                                            Hash Cond: (c1.e = e1.id)
+                                            ->  Seq Scan on a361_c c1
+                                            ->  Hash
+                                                  ->  Seq Scan on a361_e e1
+              ->  Hash
+                    ->  Seq Scan on a361_d d1
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (a2.c = e3.id)
+                    ->  Hash Join
+                          Hash Cond: (a2.b = c2.id)
+                          ->  Seq Scan on a361_a a2
+                          ->  Hash
+                                ->  Hash Join
+                                      Hash Cond: (c2.e = e2.id)
+                                      ->  Seq Scan on a361_c c2
+                                      ->  Hash
+                                            ->  Seq Scan on a361_e e2
+                    ->  Hash
+                          ->  Hash Join
+                                Hash Cond: (c3.e = e3.id)
+                                ->  Hash Join
+                                      Hash Cond: (d3.f = e4.id)
+                                      ->  Hash Join
+                                            Hash Cond: (d3.id = c3.id)
+                                            ->  Seq Scan on a361_d d3
+                                            ->  Hash
+                                                  ->  Seq Scan on a361_c c3
+                                      ->  Hash
+                                            ->  Seq Scan on a361_e e4
+                                                  Filter: (g = 1)
+                                ->  Hash
+                                      ->  Seq Scan on a361_e e3
+-- EXPLAIN
+
+> RESET geqo
+-- RESET
+

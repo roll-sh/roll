@@ -870,7 +870,7 @@ impl<F: FillRows> KeyedFill<F> {
         // (A store scan passes a column block's rows of other keys over by its key column,
         // `Scan::pass_keys`: those never come here.)
         if !lz.wants() && inner.keyed() {
-            lz.want(set.clone());
+            lz.want_skipping(set.clone());
         }
         let set = &**set;
         let target = b.len() + max;
@@ -1742,8 +1742,16 @@ fn fill_lazy(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, lazy: &mut LazyRow
     // (Rows of other keys the fill passed over, `fill_wants`: told to the key set now, before
     // the chunk's end is, so the scan's end finds them all.)
     if lazy.wants() {
-        let n = lazy.report_passed();
-        KEYED_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        // (Placed: counted where they lie, the reader's log's, which counts them in
+        // `KEYED_PASSED` too: `log_gaps`.)
+        let n = match lazy.placed() {
+            true => lazy.take_passed(),
+            false => {
+                let n = lazy.report_passed();
+                KEYED_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                n
+            }
+        };
         KEYED_BLOCK_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
     if !lazy.is_empty() && lazy.rows() != batch.len() {
@@ -1766,20 +1774,42 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
 /// keyed`) tells its fill it wants the rows of those keys alone, where the fill can pass the
 /// others over (`FillRows::keyed`: a store scan of column blocks, by their key columns). The
 /// rows it passes over are the ones `Pre::keyed_whole` drops: read all the same, told to the
-/// key set at each fill (`fill_lazy`) and counted at the scan's end (`ParScan::trailing`).
-/// Only where every row of the scan is read whatever is above it (an aggregate's input,
-/// `Decode::spec`): a scan whose rows go on one by one is read as far as its consumer takes
-/// them (a LIMIT), each row counted with those dropped before it, and the rows passed over in
-/// a block aren't told apart by where they lie.
+/// key set at each fill (`fill_lazy`) and counted at the scan's end (`ParScan::trailing`),
+/// where every row of the scan is read whatever is above it (an aggregate's input,
+/// `Decode::spec`). A scan whose rows go on one by one is read as far as its consumer takes
+/// them (a LIMIT), each row counted with those dropped before it: its fill notes the rows it
+/// passes over where they lie (`LazyRows::want_placed`), the reader logs them (`log_gaps`)
+/// and counts them as it reaches the row after them (`Reader::credit`); a worker's chunk's
+/// reader only (an inline slice's reader is
+/// dropped with its batch's rows left, an index-only scan's reader counts no row dropped).
 #[cold]
 #[inline(never)]
 fn fill_wants(scan: &mut Reader<'_>, d: &Decode) {
+    let whole = scan.left == usize::MAX;
     let Some(lazy) = &mut scan.lazy else { return };
     if !lazy.wants()
-        && let (Source::Fill(f), Some(set), Some(_)) = (&*scan.src, &d.keyed, &d.spec)
+        && let (Source::Fill(f), Some(set)) = (&*scan.src, &d.keyed)
         && f.keyed()
     {
-        lazy.want(set.clone());
+        match (&d.spec, whole && d.ios.is_none() && d.ahead.is_none()) {
+            (Some(_), _) => lazy.want(set.clone()),
+            (None, true) => lazy.want_placed(set.clone()),
+            (None, false) => {}
+        }
+    }
+}
+
+/// The rows a fill of column blocks passed over where they lie (`LazyRows::want_placed`) into
+/// the reader's log (`KeyWant`, a format 4 fill's by its keys too): counted as the reader
+/// reaches the row after them (`Reader::credit`).
+#[cold]
+#[inline(never)]
+fn log_gaps(lazy: &LazyRows, want: &mut Option<Box<KeyWant>>) {
+    use crate::storage::batch::WantKeys;
+    if let Some(w) = want {
+        for &(at, n) in lazy.gaps() {
+            w.passed(n as u64, at as usize);
+        }
     }
 }
 
@@ -1809,8 +1839,10 @@ impl<'c> Reader<'c> {
             fill_wants(&mut self, d);
         }
         // (A probe's keys known: the fill reads the rows of those, the others passed and
-        // counted, not pushed. Not of column blocks: `fill_lazy` reads them its own way.)
-        if self.lazy.is_none()
+        // counted, not pushed. Not of column blocks: `fill_lazy` reads them its own way, and
+        // where it notes the rows it passes where they lie (`LazyRows::want_placed`), the log
+        // here counts them (`log_gaps`).)
+        if (self.lazy.is_none() || self.lazy.as_deref().is_some_and(LazyRows::placed))
             && let Some(k) = &d.keyed
         {
             self.want = Some(Box::new(KeyWant { set: k.clone(), a: 0, log: Vec::new(), head: 0 }));
@@ -1906,6 +1938,9 @@ impl<'c> Reader<'c> {
                         None => Self::fill_one(f, self.batch, &mut self.want),
                         Some(l) => {
                             let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
+                            if l.placed() {
+                                log_gaps(l, &mut self.want);
+                            }
                             // (Without `Pre` every row is read by index.)
                             if pre.is_none() && !l.is_empty() {
                                 l.make_cols(self.batch, 0, &|_| true, self.mask.as_deref());
@@ -2103,14 +2138,23 @@ impl IndexChunk {
                             }
                         }
                     }
-                    // (Rows of column blocks made of the reader's columns alone.)
-                    Ok(None) if L && let Some(m) = mask.as_deref() => {
-                        let got = store.get_sorted_cols(&keys, *ts, true, m).inspect_err(|_| *done = true)?;
+                    // (Rows of column blocks left unmade, the reader's columns decoded from their
+                    // blocks (`Pre::decode_lazy`), or made of those alone: the reader reads some
+                    // columns only (`mask`), so an unmade row's length isn't asked for but to
+                    // size its buffer: 1 stands for it.)
+                    Ok(None) if L && mask.is_some() && lazy.is_some() => {
+                        let lazy = lazy.take().expect("lazy rows");
+                        let got = store.point_reader(*ts, false).get_sorted_found(&keys).inspect_err(|_| *done = true)?;
                         for (e, d) in ds.iter().enumerate() {
-                            if let Ok(j) = place(e, d)
-                                && let Some(v) = &got[j]
-                            {
-                                b.push(d, v.clone());
+                            if let Ok(j) = place(e, d) {
+                                match &got[j] {
+                                    Some(crate::storage::point::Found::Col(blk, row)) => {
+                                        let buf = lazy.buf_of(b, blk);
+                                        lazy.push(b, d, buf, 1, *row);
+                                    }
+                                    Some(crate::storage::point::Found::Bytes(v)) => b.push(d, v.clone()),
+                                    None => {}
+                                }
                             }
                         }
                     }

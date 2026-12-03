@@ -12,6 +12,7 @@ use crate::sql::costs::PgMulAdd;
 use std::rc::Rc;
 
 pub(super) mod foreign;
+mod geqo;
 mod lift;
 mod partial;
 
@@ -80,15 +81,6 @@ fn joinlist_without(list: Vec<JItem>, r: usize) -> Vec<JItem> {
         .collect()
 }
 
-/// The most items a list of the joinlist (itself or a sub-list) has: the size of the
-/// largest join problem.
-fn joinlist_widest(list: &[JItem]) -> usize {
-    list.iter().fold(list.len(), |m, it| match it {
-        JItem::List(sub) => m.max(joinlist_widest(sub)),
-        JItem::Leaf(_) => m,
-    })
-}
-
 /// Whether a joinlist has a sub-list (else: one problem of all its leaves).
 fn joinlist_nested(list: &[JItem]) -> bool {
     list.iter().any(|it| matches!(it, JItem::List(_)))
@@ -143,6 +135,14 @@ impl Limits {
             from: get("from_collapse_limit"),
             remaining: 0,
         }
+    }
+
+    /// A limit below its default: a FROM subquery's join tree may then stay a sub-list, or
+    /// keep sub-lists of its own, by how it was written (its JOIN syntax, its FROM
+    /// list), which its planned tree no longer has; `lift` pulls it up as its level had
+    /// it before planning.
+    pub(super) fn lowered(self) -> bool {
+        self.join < 8 || self.from < 8
     }
 
     /// For an item of its own (a side of JOIN syntax, a FROM item).
@@ -728,6 +728,9 @@ struct Search<'s, 'c, 'a> {
     /// table's size: a clause first costed hashing a big table keeps that table's
     /// answer for a small join hashed later).
     buckets: std::cell::RefCell<std::collections::HashMap<(usize, bool), (f64, f64)>>,
+    /// The genetic optimizer is making the join relations (`geqo`): a class's clause is
+    /// first made by whichever tour joins its relations first, either way round.
+    in_geqo: bool,
     /// The group's joinlist when it has sub-lists (`JItem`; None: one list of every leaf).
     joinlist: Option<Vec<JItem>>,
     /// Per equivalence class with a constant that the restrictions of several items
@@ -4263,7 +4266,7 @@ impl Search<'_, '_, '_> {
                             && let (Some(x), Some(y)) = (self.mem_id(a), self.mem_id(b))
                         {
                             let (x, y) = if *al & s1 != 0 { (x, y) } else { (y, x) };
-                            self.note_derived(x, y, c.derived || semi);
+                            self.note_derived(x, y, c.derived || semi || self.in_geqo);
                         }
                     }
                 }
@@ -6453,7 +6456,28 @@ impl Search<'_, '_, '_> {
         if initial.len() == 1 {
             return initial.pop();
         }
+        // (make_rel_from_joinlist: a list of geqo_threshold relations or more is the
+        // genetic optimizer's with geqo on. A partitionwise child join's relations are
+        // made pair by pair, try_partitionwise_join: no search of its own.)
+        let (geqo, threshold) = geqo_settings(self.pl.ctx);
+        if geqo && initial.len() >= threshold && self.pw_rels.is_none() {
+            return self.geqo(&initial, top);
+        }
         self.join_search(initial, top)
+    }
+
+    /// have_relevant_joinclause || have_join_order_restriction of two relations of the
+    /// search.
+    fn has_join_clause(&self, a: u32, b: u32) -> bool {
+        if self.general {
+            self.relevant_clause(a, b) || self.order_restriction(a, b)
+        } else {
+            // have_relevant_joinclause: a clause over both, even one that needs more
+            // items before it can be checked (a parameterized path's).
+            !self.crossing(a, b).is_empty()
+                || self.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
+                || self.const_ec_relevant(a, b)
+        }
     }
 
     /// standard_join_search over a list's initial relations (base relations, or join
@@ -6464,17 +6488,7 @@ impl Search<'_, '_, '_> {
         // Rels of each level, in creation order.
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         levels[1] = initial;
-        let has_clause = |s: &Search, a: u32, b: u32| {
-            if s.general {
-                s.relevant_clause(a, b) || s.order_restriction(a, b)
-            } else {
-                // have_relevant_joinclause: a clause over both, even one that needs more
-                // items before it can be checked (a parameterized path's).
-                !s.crossing(a, b).is_empty()
-                    || s.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
-                    || s.const_ec_relevant(a, b)
-            }
-        };
+        let has_clause = |s: &Search, a: u32, b: u32| s.has_join_clause(a, b);
         for level in 2..=n {
             let before = self.rels.len();
             let prev = levels[level - 1].clone();
@@ -8981,7 +8995,7 @@ impl Planner<'_, '_> {
         // it records trees of its own, `note_bound_join_tree`.)
         let lifted = if self.lifting.get() != p as *const Plan as usize && !done {
             let bound = self.ctx.bound_trees.borrow();
-            lift::lift_group(p, &bound)
+            lift::lift_group(p, &bound, Limits::read(self.ctx).lowered())
         } else {
             None
         };
@@ -8993,7 +9007,7 @@ impl Planner<'_, '_> {
         if self.settle_laterals(p)
             && !done
             && self.lifting.get() != p as *const Plan as usize
-            && let Some(l) = lift::lift_group(p, &self.ctx.bound_trees.borrow())
+            && let Some(l) = lift::lift_group(p, &self.ctx.bound_trees.borrow(), Limits::read(self.ctx).lowered())
         {
             return self.plan_lifted(p, l, needed, order, sort_exprs);
         }
@@ -9347,16 +9361,6 @@ impl Planner<'_, '_> {
         if raw_leaves.len() == 1 {
             return self.single_leaf(p, raw_leaves, raw_clauses, &needed, &alias, width);
         }
-        // (A join problem of geqo_threshold items or more is the genetic optimizer's with
-        // geqo on, not this search's: left as written, as every group of more than eight
-        // items was.)
-        {
-            let widest = joinlist_widest(&joinlist);
-            let (geqo, threshold) = geqo_settings(self.ctx);
-            if geqo && widest >= threshold && widest > 8 {
-                return None;
-            }
-        }
         let needed = &needed[..];
         let mut leaf_of = vec![0usize; gw];
         let mut leaves = Vec::new();
@@ -9435,6 +9439,7 @@ impl Planner<'_, '_> {
             post: self.post_cost.take(),
             cur_sj: None,
             reduced_semi_classes: false,
+            in_geqo: false,
             param_stack: Default::default(),
             lateral_supplied: Default::default(),
             loop_rows: self.pw_loop_rows.take(),
