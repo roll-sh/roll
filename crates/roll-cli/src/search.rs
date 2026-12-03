@@ -216,6 +216,10 @@ pub enum BrowserKeys {
         /// Its requests per minute from all pages together (default 600).
         #[arg(long)]
         per_minute: Option<u64>,
+        /// Its requests per minute from one visitor's address (default 60: search as you type
+        /// sends one a keystroke, and an office shares one address).
+        #[arg(long)]
+        per_ip_per_minute: Option<u64>,
     },
     /// A browser key's requests, 429s by reason and other refusals over time, with a derived
     /// key's top users and the top refused origins.
@@ -1142,9 +1146,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     }
                     let app = s(&v["application"]);
                     println!("index        {index} (preset {preset}: push any JSON, no mapping)\napplication  {app}\n");
-                    println!("push         roll search index bulk {cluster} {index} @products.ndjson --refresh");
-                    println!("search       roll search request {cluster} POST /_application/search_application/{app}/_search '{{\"params\":{{\"q\":\"laptp\",\"facets\":[\"brand\"]}}}}'");
-                    println!("browser key  roll search browser-keys create {cluster} storefront --application {app}");
+                    println!("push         roll search index bulk {cluster} {index} @{index}.ndjson --refresh");
+                    println!("search       roll search request {cluster} POST /_application/search_application/{app}/_search '{{\"params\":{{\"q\":\"…\"}}}}'");
+                    println!("browser key  roll search browser-keys create {cluster} {index}-page --application {app}");
                     return Ok(());
                 }
                 Index::Create { cluster, index, body, preset: None } => index_call(api, as_json, Method::PUT, &cluster, &index, "", (vec![], body.map(json_body).transpose()?)).await,
@@ -1479,7 +1483,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
             }
         }
-        Search::BrowserKeys(BrowserKeys::Create { cluster, name, application, indices, expires_in, per_minute }) => {
+        Search::BrowserKeys(BrowserKeys::Create { cluster, name, application, indices, expires_in, per_minute, per_ip_per_minute }) => {
             let c = find(api, &cluster).await?;
             let mut body = json!({ "name": name });
             if let Some(a) = &application {
@@ -1490,13 +1494,14 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
             if let Some(e) = expires_in.as_deref() {
                 body["expires_in_s"] = json!(crate::storage::duration(e)?);
             }
-            if let Some(n) = per_minute {
-                body["rate_limit"] = json!({ "per_minute": n });
+            if per_minute.is_some() || per_ip_per_minute.is_some() {
+                body["rate_limit"] = json!({ "per_minute": per_minute, "per_ip_per_minute": per_ip_per_minute });
             }
             let v = api.post(&format!("/v1/search/clusters/{}/browser-keys", urlencoding::encode(&s(&c["id"]))), body).await?;
             if !as_json {
                 println!("browser key {} ({}) of {}", s(&v["id"]), s(&v["name"]), s(&c["name"]));
                 println!("api_key   {}   (shown once; safe in a page: read-only, rate limited)", s(&v["api_key"]));
+                println!("limits    {}/min in all, {}/min per visitor address", v["rate_limit"]["per_minute"], v["rate_limit"]["per_ip_per_minute"]);
                 if let Some(at) = v["expires_at"].as_i64() {
                     println!("expires   {}", key_time(at * 1000));
                 }

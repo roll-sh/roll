@@ -265,10 +265,16 @@ fn json_type(v: &Value) -> &'static str {
     }
 }
 
-/// A JSON schema check of the subset dictionaries use, with networknt's messages, in its
-/// order (validators sorted by keyword: `additionalProperties`, `enum`, `items`, `properties`,
-/// `required`, `type`).
+/// A JSON schema check of the keywords dictionaries use, with networknt's messages (as
+/// Elasticsearch 9.5.5 answers them). With several failures, Elasticsearch's order comes from
+/// hashed sets; this one checks a value's keywords in a fixed order that agrees with it on the
+/// cases compared: `additionalProperties`, `const`, `enum`, the exclusive bounds, `uniqueItems`,
+/// `items`, `maxItems`, `minItems`, the string checks, the property counts, `multipleOf`,
+/// `maximum`, `minimum`, `properties`, `required`, `type`. `format` isn't checked.
 fn validate(schema: &Value, v: &Value, path: &str, errors: &mut Vec<String>) {
+    let num = |k: &str| schema.get(k).and_then(Value::as_f64);
+    // A bound as the schema wrote it (`10`, `2.5`); `multipleOf` prints as a Java double.
+    let shown = |k: &str| schema.get(k).map(Value::to_es_string).unwrap_or_default();
     let props = schema.get("properties").and_then(Value::as_object);
     if let (Value::Obj(m), Some(Value::Bool(false))) = (v, schema.get("additionalProperties")) {
         for k in m.keys() {
@@ -277,16 +283,97 @@ fn validate(schema: &Value, v: &Value, path: &str, errors: &mut Vec<String>) {
             }
         }
     }
+    if let Some(c) = schema.get("const")
+        && c != v
+    {
+        errors.push(format!("{path}: must be a constant value {}", c.to_es_string()));
+    }
     if let Some(Value::Arr(options)) = schema.get("enum")
         && !options.contains(v)
     {
         let list: Vec<String> = options.iter().map(Value::to_es_string).collect();
         errors.push(format!("{path}: does not have a value in the enumeration [{}]", list.join(", ")));
     }
-    if let (Value::Arr(items), Some(item_schema @ Value::Obj(_))) = (v, schema.get("items")) {
-        for (i, it) in items.iter().enumerate() {
-            validate(item_schema, it, &format!("{path}[{i}]"), errors);
+    let x = match v {
+        Value::Num(n) => Some(n.as_f64()),
+        _ => None,
+    };
+    if let (Some(x), Some(b)) = (x, num("exclusiveMaximum"))
+        && x >= b
+    {
+        errors.push(format!("{path}: must have a exclusive maximum value of {}", shown("exclusiveMaximum")));
+    }
+    if let (Some(x), Some(b)) = (x, num("exclusiveMinimum"))
+        && x <= b
+    {
+        errors.push(format!("{path}: must have a exclusive minimum value of {}", shown("exclusiveMinimum")));
+    }
+    if let Value::Arr(items) = v {
+        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) && items.iter().enumerate().any(|(i, a)| items[..i].contains(a)) {
+            errors.push(format!("{path}: the items in the array must be unique"));
         }
+        if let Some(item_schema @ Value::Obj(_)) = schema.get("items") {
+            for (i, it) in items.iter().enumerate() {
+                validate(item_schema, it, &format!("{path}[{i}]"), errors);
+            }
+        }
+        if let Some(n) = num("maxItems")
+            && items.len() as f64 > n
+        {
+            errors.push(format!("{path}: there must be a maximum of {} items in the array", shown("maxItems")));
+        }
+        if let Some(n) = num("minItems")
+            && (items.len() as f64) < n
+        {
+            errors.push(format!("{path}: there must be a minimum of {} items in the array", shown("minItems")));
+        }
+    }
+    if let Value::Str(text) = v {
+        let chars = text.chars().count() as f64;
+        if let Some(n) = num("maxLength")
+            && chars > n
+        {
+            errors.push(format!("{path}: may only be {} characters long", shown("maxLength")));
+        }
+        if let Some(n) = num("minLength")
+            && chars < n
+        {
+            errors.push(format!("{path}: must be at least {} characters long", shown("minLength")));
+        }
+        // networknt finds the pattern anywhere in the string (`Matcher.find`).
+        if let Some(pat) = schema.get("pattern").and_then(Value::as_str)
+            && regex::Regex::new(pat).is_ok_and(|re| !re.is_match(text))
+        {
+            errors.push(format!("{path}: does not match the regex pattern {pat}"));
+        }
+    }
+    if let Value::Obj(m) = v {
+        if let Some(n) = num("maxProperties")
+            && m.len() as f64 > n
+        {
+            errors.push(format!("{path}: may only have a maximum of {} properties", shown("maxProperties")));
+        }
+        if let Some(n) = num("minProperties")
+            && (m.len() as f64) < n
+        {
+            errors.push(format!("{path}: should have a minimum of {} properties", shown("minProperties")));
+        }
+    }
+    if let (Some(x), Some(d)) = (x, num("multipleOf"))
+        && d > 0.0
+        && ((x / d) - (x / d).round()).abs() > 1e-9
+    {
+        errors.push(format!("{path}: must be multiple of {}", crate::json::write::java_double(d)));
+    }
+    if let (Some(x), Some(b)) = (x, num("maximum"))
+        && x > b
+    {
+        errors.push(format!("{path}: must have a maximum value of {}", shown("maximum")));
+    }
+    if let (Some(x), Some(b)) = (x, num("minimum"))
+        && x < b
+    {
+        errors.push(format!("{path}: must have a minimum value of {}", shown("minimum")));
     }
     if let (Value::Obj(m), Some(p)) = (v, props) {
         for (k, sub) in p {
@@ -344,10 +431,16 @@ pub(crate) fn render(ctx: &Ctx, app: &Value, req: &Map, validate_merged: bool) -
     tb.insert("params".into(), Value::Obj(params));
     // `SearchTemplateHelper.stripTrailingComma`: list sections may leave a comma before `]`.
     let text = strip_trailing_commas(&crate::search::misc::render_template_text(ctx, &tb, None)?);
-    match crate::json::parse(text.as_bytes()) {
+    // A key rendered twice keeps its last value (the body is read as a map); a parse error never
+    // shows the rendered body, which can hold the owner's own filters (Jackson 2.16's default).
+    match crate::json::parse::parse_with(text.as_bytes(), true) {
         Ok(Some(v)) => Ok(v),
         Ok(None) => Ok(Value::Obj(Map::new())),
-        Err(e) => Err(EsError::x_content_parse_bare(e.to_string())),
+        Err(e) => {
+            let msg = format!("{}\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: {}, column: {}]", e.message, e.line, e.column);
+            let kind = if e.eof { "json_e_o_f_exception" } else { "json_parse_exception" };
+            Err(EsError::x_content_parse(e.line, e.column, msg.clone()).caused_by(EsError::new(400, kind, msg)))
+        }
     }
 }
 

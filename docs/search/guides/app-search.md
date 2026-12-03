@@ -17,18 +17,24 @@ roll search index create store products --preset app
 ```text
 index        products (preset app: push any JSON, no mapping)
 application  products-search
+
+push         roll search index bulk store products @products.ndjson --refresh
+search       roll search request store POST /_application/search_application/products-search/_search '{"params":{"q":"…"}}'
+browser key  roll search browser-keys create store products-page --application products-search
 ```
 
 In the dashboard: the cluster's **Indices** tab, **New index**, **Start from: app search**. Through
 the API it's `POST /v1/search/clusters/{id}/indices/{index}/preset` with `{"preset": "app"}` (MCP:
-`search_create_app_index`).
+`search_create_app_index`). Running it again is safe: it answers the same, and finishes a preset
+that stopped half-way.
 
 This makes two things:
 
 - the index `products`, whose dynamic templates map each new field as it arrives: a string is
   `text` with a `keyword` subfield (facets, filters, sorting) and a `search_as_you_type` subfield,
-  `prefix` (prefix matching); a number, boolean or date keeps its type and gets a `keyword`
-  subfield, so it facets the same way;
+  `prefix` (prefix matching); every number is a `double` (a price first sent as `10` keeps the
+  decimals that come later), and a number, boolean or date gets a `keyword` subfield too, so it
+  facets the same way;
 - the search application `products-search` over it: the one call a page makes.
 
 ## 2. Push JSON
@@ -38,11 +44,11 @@ Any JSON, no schema. As NDJSON, one action line before each document:
 ```sh
 cat > products.ndjson <<'EOF'
 {"index":{"_id":"1"}}
-{"name":"Laptop Pro 14","brand":"Acme","category":"computers","price":1299.0,"in_stock":true}
+{"name":"Laptop Pro 14","brand":"Acme","category":"computers","price":1299,"in_stock":true}
 {"index":{"_id":"2"}}
 {"name":"Laptop sleeve","brand":"Kite","category":"accessories","price":29.5,"in_stock":false}
 {"index":{"_id":"3"}}
-{"name":"Mechanical keyboard","brand":"Acme","category":"accessories","price":89.0,"in_stock":true}
+{"name":"Mechanical keyboard","brand":"Acme","category":"accessories","price":89.9,"in_stock":true}
 EOF
 roll search index bulk store products @products.ndjson --refresh
 ```
@@ -54,7 +60,7 @@ mapped the same way when its first document arrives.
 
 ```sh
 roll search request store POST /_application/search_application/products-search/_search \
-  '{"params": {"q": "laptp", "facets": ["brand", "in_stock"]}}'
+  '{"params": {"q": "laptp", "facets": ["brand", "in_stock"], "highlight": ["name"]}}'
 ```
 
 `laptp` finds both laptops (one typo), with `<em>Laptop</em>` in each hit's `highlight.name`, and
@@ -68,12 +74,14 @@ is a prefix.
 | param | type | default | what it does |
 | --- | --- | --- | --- |
 | `q` | string | `""` | The user's words. Every word may have typos (one from 4 letters, two from 8; the first letter must match); the last word is also a prefix. Empty: every document, for browsing by facets. |
-| `filters` | object | none | One Elasticsearch query every hit must match, e.g. `{"term": {"brand.keyword": "Acme"}}`, `{"range": {"price": {"lt": 100}}}`, or a `bool` of several. Use `<field>.keyword` for exact string values. |
+| `filters` | object | none | One Elasticsearch query every hit must match, e.g. `{"term": {"brand.keyword": "Acme"}}`, `{"range": {"price": {"lt": 100}}}`, or a `bool` of several. Use `<field>.keyword` for exact string values. Leave it out when nothing is chosen: `{}` is a 400. |
 | `facets` | array of field names | none | Up to 20 fields to count values of (each a `terms` aggregation on `<field>.keyword`, 20 values). |
+| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included. Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents). |
 | `sort` | array | relevance | Elasticsearch sorts, e.g. `[{"price": "asc"}]`; strings sort on `<field>.keyword`. |
 | `from`, `size` | integers | 0, 10 | Paging. |
 
-Any other param, or a param of the wrong type, is a 400 (`validation_exception`): the
+Any other param, a param of the wrong type, or a list past its cap is a 400
+(`validation_exception`, e.g. `$.facets: there must be a maximum of 20 items in the array`): the
 application's dictionary checks them.
 
 ### The answer
@@ -95,9 +103,8 @@ Elasticsearch's search answer:
 }
 ```
 
-Each facet is under `aggregations.<field>.buckets`. Highlights mark matched words with `<em>` in
-any text field that matched, under the field's name (a facet field's `.keyword` too when the whole
-value matched).
+Each facet is under `aggregations.<field>.buckets`. Highlights mark matched words with `<em>`,
+under the field's name (a facet field's `.keyword` too when the whole value matched).
 
 ## 4. Search from the browser
 
@@ -110,21 +117,30 @@ roll search browser-keys create store storefront --application products-search
 ```text
 browser key … (storefront) of store
 api_key   …   (shown once; safe in a page: read-only, rate limited)
+limits    600/min in all, 60/min per visitor address
+
+curl -H 'Authorization: ApiKey …' -H 'content-type: application/json' https://store.search.…/_application/search_application/products-search/_search -d '{"params":{"q":"…"}}'
 ```
 
 In the dashboard: **Settings**, **Browser search**, **Browser keys**: keep **Application**, type
-`products-search`, and click **Create browser key**.
+`products-search`, and click **Create browser key** (after **New index → app search**, the
+**Make a browser key** button takes you there).
 
-The key is safe to ship in a page: it can't write, can't read the index any other way, can't see
-another index, and is rate limited (600 requests a minute by default; `--per-minute`). Allow your
-site's origin under **Settings**, **Browser search** (or `PATCH /v1/search/clusters/{id}` with
-`{"cors": {"allow_origin": ["https://shop.example.com"]}}`), then from the page:
+The key is safe to ship in a page. It can't write, can only run this application's search, and is
+rate limited: 600 requests a minute from all pages together (`--per-minute`) and 60 a minute from
+one visitor's address (`--per-ip-per-minute`). Search as you type sends one request a keystroke,
+and an office shares one address, so raise the second for a busy page. The key reads what the
+application's `indices` name: only the cluster's admins can change the application, and if one
+points it at another index, the key reads that one (revoke the application's keys before
+repointing it). Allow your site's origin under **Settings**, **Browser search** (or
+`PATCH /v1/search/clusters/{id}` with `{"cors": {"allow_origin": ["https://shop.example.com"]}}`),
+then from the page:
 
 ```js
 const res = await fetch(`${SEARCH_URL}/_application/search_application/products-search/_search`, {
   method: 'POST',
   headers: { Authorization: `ApiKey ${SEARCH_KEY}`, 'Content-Type': 'application/json' },
-  body: JSON.stringify({ params: { q: input.value, facets: ['brand', 'category'] } }),
+  body: JSON.stringify({ params: { q: input.value, facets: ['brand', 'category'], highlight: ['name'] } }),
 })
 const { hits, aggregations } = await res.json()
 ```
@@ -132,8 +148,19 @@ const { hits, aggregations } = await res.json()
 `SEARCH_URL` is the cluster's URL (`roll search clusters url store`). With the official client:
 `client.searchApplication.search({ name: 'products-search', params: { q } })`.
 
-More on browser keys (filters per key, keys derived per end customer, usage): the README's
-["Search from the browser"](../README.md).
+More on browser keys (filters per key, keys derived per end customer, usage, the highlight
+budget): the README's ["Search from the browser"](../README.md).
+
+## Limits
+
+- **Fields.** An index holds 1,000 mapped fields. A string field takes 3 (text, `keyword`,
+  `prefix`), a number, boolean or date 2, so about 330 string fields. Fields past that are kept
+  in `_source` and returned with the hit, but aren't searchable, facetable or sortable.
+- **One type per field.** A field's first value decides its type: after `"price": 10`,
+  `"price": "n/a"` fails that document (a 400 in the bulk answer). Send ids and codes as strings.
+- **Highlighting** a browser key's search is bounded (the key's `max_highlight_work`): a search
+  that would highlight too much is a 400 that says so. Name fewer fields in `highlight`, or ask
+  for fewer hits.
 
 ## Change it later
 

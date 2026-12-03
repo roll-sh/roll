@@ -293,24 +293,41 @@ allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addres
 **App search with no mapping** (the `app` preset; Algolia's, Typesense's and Meilisearch's first
 ten minutes; guides/app-search.md). `roll search index create <cluster> <index> --preset app`, the
 new-index editor's **Start from: app search**, or `POST …/indices/{index}/preset` with
-`{"preset": "app"}` (MCP `search_create_app_index`) makes the index with dynamic templates (a
-string is `text` with `keyword` and `search_as_you_type` (`prefix`) subfields; a number, boolean or
-date keeps its type with a `keyword` subfield) and the search application `<index>-search` over it.
-Its template takes `{"params": {"q", "filters", "facets", "sort", "from", "size"}}` (its dictionary
-refuses anything else): every word typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the
-last a prefix (`bool_prefix` on the `prefix` subfields), highlights on every text field (prefix
-matches too, through a `highlight_query`), no `q` for every document, `filters` as one query, and
-up to 20 `facets` as `terms` aggregations on `<field>.keyword` named after the field (rendered by
-position: Mustache can't tell a list's last item). A browser key made for the application
-(`roll search browser-keys create <cluster> <name> --application <index>-search`) runs only that
-search. Both are Elasticsearch's own objects, so a stock client calls them and the owner can edit
-them. The preset refuses an index or an `<index>-search` name that exists (409: putting the
-application would move an alias of that name), and OpenSearch-flavor clusters (400: no search
-applications); the index is deleted again if the application can't be put. `roll-access` classes
-the route as a write of the index. `search-es/tests/fixtures/xpack/app_preset.json` holds what
-Elasticsearch 9.5.5 answers for the preset's index and searches (and `app_preset.rs`'s unit test
-checks the fixture is the preset); `crates/search-control/tests/control.rs`
-`an_app_preset_index_searches_pushed_json_from_the_browser` and roll-cli's
+`{"preset": "app"}` (MCP `search_create_app_index`) makes the index and the search application
+`<index>-search` over it:
+- *the index*: dynamic templates (a string is `text` with `keyword` and `search_as_you_type`
+  (`prefix`) subfields; every number a `double`, so a price first sent as `10` keeps later
+  decimals; a number, boolean or date gets a `keyword` subfield too), and
+  `index.mapping.total_fields.ignore_dynamic_beyond_limit`, so fields past the 1,000-field limit
+  (about 330 string fields) stay unmapped in `_source` instead of failing the document;
+- *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
+  checked by its dictionary (an unknown param, a wrong type, more than 20 `facets` or 10
+  `highlight` fields, an empty `filters`: a 400 `validation_exception`). Every word is
+  typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix (`bool_prefix` on
+  the `prefix` subfields); no `q` matches every document; `filters` is one query; facets are
+  `terms` aggregations on `<field>.keyword` named after the field. Highlights mark the fields
+  `highlight` names, typos included; without it, every field the words match exactly or the last
+  word prefixes (a fuzzy query highlighted over every field took 14 s at 40 string fields on
+  Elasticsearch 9.5.5 and ran it out of heap at 150; this takes 0.3 s at 40). Lists render by
+  position (Mustache can't tell a list's last item), and the sort as `{{#sort.size}}`, so a field
+  named `sort` sorts.
+
+A browser key made for the application (`roll search browser-keys create <cluster> <name>
+--application <index>-search`, with `--per-minute` and `--per-ip-per-minute`) runs only that
+search, under the key's highlight budget (below). It reads what the application's `indices` name
+now: only the cluster's admins can change the application, and a repointed application takes its
+keys along (revoke them first). Both objects are Elasticsearch's own, so a stock client calls them
+and the owner can edit them. Making the preset again answers the same, and finishes one that
+stopped between the index and the application; an index the preset didn't make (no
+`_meta.roll_preset`), an `<index>-search` name an index or alias has, or an application of that
+name over other indices is a 409, and OpenSearch-flavor clusters a 400 (no search applications);
+the index is deleted again if this run made it and the application can't be put. `roll-access`
+classes the route as a write of the index (docs/permissions.md says why that's enough).
+`search-es/tests/fixtures/xpack/app_preset.json` holds what Elasticsearch 9.5.5 answers for the
+preset's index and searches, its refusals included (`app_preset.rs`'s unit test checks the fixture
+is the preset); `crates/search-control/tests/control.rs`
+`an_app_preset_index_searches_pushed_json_from_the_browser` (40 string fields too, and a
+hand-written fuzzy highlight refused by the budget) and roll-cli's
 `an_app_preset_index_is_searchable_from_a_browser_key` cover the flow.
 
 **Search from the browser** (Algolia's search-only and secured API keys, Typesense's scoped keys,
@@ -579,10 +596,11 @@ applications). A web page calls a cluster directly, with no backend of its own i
     request keeps its admission token as payment.
   - *Highlighting*: each highlighted field of each hit costs the query terms that can mark it
     (all of them without `require_field_match`; a fuzzy word or prefix counts 8) × its
-    `number_of_fragments` × the bytes analyzed (at least 256), against
-    `limits.max_highlight_work` (4,000,000) per request; past it, a 400 that says so. A wildcard
-    highlight (`"*"`) with a fuzzy `highlight_query` over every field costs the square of the
-    field count: 40 string fields took seconds a search before this bound.
+    `number_of_fragments` × the bytes analyzed (at least 64), against
+    `limits.max_highlight_work` (10,000,000) per request; past it, a 400 that says so. A wildcard
+    highlight (`"*"`) with a fuzzy query over every field costs the square of the field count
+    (40 string fields: 14 s a search on Elasticsearch 9.5.5, which runs out of heap at 150);
+    under this bound it costs some 80,000,000 a hit and is refused before the work.
   - *Body*: at most `limits.max_body_bytes` (1 MiB), under the cluster's own `max_body_bytes`:
     one token never buys a parse of the cluster's whole body limit.
 

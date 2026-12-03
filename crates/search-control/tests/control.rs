@@ -1760,11 +1760,14 @@ async fn browsers_search_with_browser_keys() {
     }
 }
 
-/// A request with a derived browser key (from `origin`, when given).
 /// The app preset (docs/search/guides/app-search.md): an index made through `/v1/search` with no
 /// mapping written takes any JSON, and a browser key made for its search application finds it
-/// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write. An
-/// index that exists is refused, and an OpenSearch-flavor cluster has no preset.
+/// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write,
+/// and a list past its cap is refused as Elasticsearch refuses it. Making it again is a no-op and
+/// finishes a half-made one; an index made otherwise is a 409, and an OpenSearch-flavor cluster
+/// has no preset. On 40 string fields the preset's search stays quick, and a hand-written
+/// template that highlights every field with a fuzzy query is refused by the key's highlight
+/// budget before the work.
 #[tokio::test]
 async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let e = env().await;
@@ -1773,41 +1776,75 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let made = e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await;
     assert_eq!(made["application"], "products-search", "{made}");
     let bulk = concat!(
-        "{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"Laptop Pro 14\",\"brand\":\"Acme\",\"price\":1299.0,\"in_stock\":true}\n",
+        "{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"Laptop Pro 14\",\"brand\":\"Acme\",\"price\":1299,\"in_stock\":true}\n",
         "{\"index\":{\"_id\":\"2\"}}\n{\"name\":\"Laptop sleeve\",\"brand\":\"Kite\",\"price\":29.5,\"in_stock\":false}\n",
-        "{\"index\":{\"_id\":\"3\"}}\n{\"name\":\"Mechanical keyboard\",\"brand\":\"Acme\",\"price\":89.0,\"in_stock\":true}\n",
+        "{\"index\":{\"_id\":\"3\"}}\n{\"name\":\"Mechanical keyboard\",\"brand\":\"Acme\",\"price\":89.9,\"in_stock\":true}\n",
     );
     let r = e.http.post(format!("{}{path}/indices/products/bulk?refresh=true", e.api)).header("content-type", "application/x-ndjson").body(bulk).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let key = e.post(&format!("{path}/browser-keys"), json!({"name": "storefront", "application": "products-search"})).await;
-    let search = |params: Value| {
-        e.http
-            .post(format!("{}/_application/search_application/products-search/_search", e.es))
-            .header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap()))
-            .json(&json!({ "params": params }))
-            .send()
-    };
+    let (keys, request) = (format!("{path}/browser-keys"), format!("{path}/request"));
+    let browser_key = |app: &'static str| e.post(&keys, json!({"name": app, "application": app}));
+    let key = browser_key("products-search").await;
+    let auth = format!("ApiKey {}", key["api_key"].as_str().unwrap());
+    let run = |app: &str, params: Value| e.http.post(format!("{}/_application/search_application/{app}/_search", e.es)).header("authorization", &auth).json(&json!({ "params": params })).send();
+    let search = |params: Value| run("products-search", params);
     let ids = |v: &Value| v["hits"]["hits"].as_array().unwrap().iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let typo: Value = search(json!({"q": "laptp"})).await.unwrap().json().await.unwrap();
+    let typo: Value = search(json!({"q": "laptp", "highlight": ["name"]})).await.unwrap().json().await.unwrap();
     assert_eq!(ids(&typo).len(), 2, "one typo: {typo}");
     assert!(typo["hits"]["hits"][0]["highlight"]["name"][0].as_str().unwrap().contains("<em>Laptop</em>"), "{typo}");
     let prefix: Value = search(json!({"q": "mech key", "facets": ["brand", "in_stock"]})).await.unwrap().json().await.unwrap();
     assert_eq!(ids(&prefix), ["3"], "the last word is a prefix: {prefix}");
+    assert!(prefix["hits"]["hits"][0]["highlight"]["name"][0].as_str().unwrap().contains("<em>keyboard</em>"), "{prefix}");
     assert_eq!(prefix["aggregations"]["brand"]["buckets"][0]["key"], "Acme", "{prefix}");
-    let all: Value = search(json!({"facets": ["brand"], "filters": {"range": {"price": {"lt": 100}}}, "sort": [{"price": "asc"}]})).await.unwrap().json().await.unwrap();
-    assert_eq!(ids(&all), ["2", "3"], "no q: every match of the filters, sorted: {all}");
-    assert_eq!(all["aggregations"]["brand"]["buckets"].as_array().unwrap().len(), 2, "{all}");
-    assert_eq!(search(json!({"q": "x", "page": 2})).await.unwrap().status().as_u16(), 400, "a param the template doesn't read");
-    let w = e.http.put(format!("{}/products/_doc/9", e.es)).header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap())).json(&json!({"name": "x"})).send().await.unwrap();
+    // `price` was first seen as an integer, and is a double: 89.9 stays above 89.5.
+    let all: Value = search(json!({"facets": ["brand"], "filters": {"range": {"price": {"gt": 89.5, "lt": 100}}}, "sort": [{"price": "asc"}]})).await.unwrap().json().await.unwrap();
+    assert_eq!(ids(&all), ["3"], "no q: every match of the filters, sorted: {all}");
+    let refused = search(json!({"facets": (0..21).map(|i| format!("f{i}")).collect::<Vec<_>>()})).await.unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert!(refused.text().await.unwrap().contains("$.facets: there must be a maximum of 20 items in the array"));
+    let w = e.http.put(format!("{}/products/_doc/9", e.es)).header("authorization", &auth).json(&json!({"name": "x"})).send().await.unwrap();
     assert_eq!(w.status().as_u16(), 403, "a browser key never writes");
 
-    let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/indices/products/preset"), Some(json!({"preset": "app"}))).await;
-    assert_eq!(s, 409, "{v}");
+    // Again: the same answer. A run that stopped before the application finishes it.
+    let console = |method: &str, p: &str, body: Value| e.post(&request, json!({"method": method, "path": p, "body": body}));
+    assert_eq!(e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await, made);
+    assert_eq!(console("DELETE", "/_application/search_application/products-search", Value::Null).await["status"], 200);
+    assert_eq!(e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await, made);
+    assert_eq!(console("GET", "/_application/search_application/products-search", Value::Null).await["status"], 200);
+    assert_eq!(console("PUT", "/plain", json!({})).await["status"], 200);
+    let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/indices/plain/preset"), Some(json!({"preset": "app"}))).await;
+    assert_eq!(s, 409, "an index the preset didn't make: {v}");
     let os = e.post("/v1/search/clusters", json!({"name": "osstore", "flavor": "opensearch"})).await;
     let (s, v) = e.call(reqwest::Method::POST, &format!("/v1/search/clusters/{}/indices/p/preset", os["id"].as_str().unwrap()), Some(json!({"preset": "app"}))).await;
     assert_eq!(s, 400, "{v}");
+
+    // 40 string fields, 10 documents.
+    e.post(&format!("{path}/indices/wide/preset"), json!({"preset": "app"})).await;
+    let words = ["laptop", "sleeve", "keyboard", "desk", "bag", "cable", "charger", "mouse", "screen", "stand"];
+    let wide: String = (0..10)
+        .map(|d| format!("{}\n{}\n", json!({"index": {"_id": d.to_string()}}), Value::Object((0..40).map(|i| (format!("f{i}"), json!(format!("{} {} item {i}", words[(d + i) % 10], words[(d * 3 + i) % 10])))).collect())))
+        .collect();
+    let r = e.http.post(format!("{}{path}/indices/wide/bulk?refresh=true", e.api)).header("content-type", "application/x-ndjson").body(wide).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let key = browser_key("wide-search").await;
+    let auth = format!("ApiKey {}", key["api_key"].as_str().unwrap());
+    let run = |app: &str, params: Value| e.http.post(format!("{}/_application/search_application/{app}/_search", e.es)).header("authorization", &auth).json(&json!({ "params": params })).send();
+    let started = std::time::Instant::now();
+    let r = run("wide-search", json!({"q": "laptp bag", "highlight": ["f0", "f1", "f2"]})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "two searches took {:?}", started.elapsed());
+    let fuzzy_everywhere = json!({"indices": ["wide"], "template": {"script": {"source": {
+        "query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}},
+        "highlight": {"require_field_match": false, "fields": {"*": {}}, "highlight_query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}}}}}}});
+    assert_eq!(console("PUT", "/_application/search_application/wide-search", fuzzy_everywhere).await["status"], 200);
+    let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("max_highlight_work"));
 }
 
+/// A request with a derived browser key (from `origin`, when given).
 async fn as_derived(e: &Env, key: &str, method: reqwest::Method, p: &str, origin: Option<&str>) -> (u16, Value) {
     let mut r = e.http.request(method.clone(), format!("{}{p}", e.es)).header("authorization", format!("ApiKey {key}"));
     if let Some(o) = origin {

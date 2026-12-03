@@ -1,4 +1,4 @@
-import { Plus, SquareTerminal, Trash2, X } from "lucide-react";
+import { KeyRound, Plus, SquareTerminal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { esJson, esRaw, indexPath, searchApi, type SearchCluster } from "@/lib/search-api";
 import { NEW_FIELD_TYPES, newIndexBody, newIndexProblem, type NewField, type NewFieldType } from "@/lib/search-docs";
@@ -39,7 +39,21 @@ function useEmbeddingEndpoints(cluster: string, wanted: boolean) {
  * searchable with typos, prefixes, facets and highlights, through the search application
  * `<name>-search` (docs/search/guides/app-search.md).
  */
-export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenConsole }: { cluster: SearchCluster; existing: string[]; onClose: () => void; onCreated: (index: string) => void; onOpenConsole: (text: string) => void }) {
+export function NewIndexPanel({
+  cluster,
+  existing,
+  onClose,
+  onCreated,
+  onOpenConsole,
+  onBrowserKeys,
+}: {
+  cluster: SearchCluster;
+  existing: string[];
+  onClose: () => void;
+  onCreated: (index: string) => void;
+  onOpenConsole: (text: string) => void;
+  onBrowserKeys: () => void;
+}) {
   const opensearch = cluster.flavor === "opensearch";
   const [name, setName] = useState("");
   const [fields, setFields] = useState<NewField[]>([
@@ -48,6 +62,8 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
   ]);
   const [dynamic, setDynamic] = useState<"true" | "strict">("true");
   const [start, setStart] = useState<"fields" | "app">("fields");
+  // An app preset index just made: its search application, for the next step.
+  const [made, setMade] = useState<{ index: string; application: string } | null>(null);
   const app = start === "app" && !opensearch;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,7 +77,7 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
 
   const body = useMemo(() => newIndexBody(fields, dynamic, opensearch), [fields, dynamic, opensearch]);
   const trimmed = name.trim();
-  const presetPath = `/v1/search/clusters/${cluster.name}/indices/${trimmed || "my-index"}/preset`;
+  const presetPath = `/v1/search/clusters/${cluster.id}/indices/${trimmed || "my-index"}/preset`;
   const presetBody = { preset: "app" };
   const request = app ? `POST ${presetPath}\n${JSON.stringify(presetBody, null, 2)}` : `PUT ${indexPath(trimmed || "my-index")}\n${JSON.stringify(body, null, 2)}`;
   const problem =
@@ -72,6 +88,42 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
   const set = (i: number, patch: Partial<NewField>) => setFields((fs) => fs.map((f, j) => (j === i ? { ...f, ...patch } : f)));
   const setType = (i: number, type: NewFieldType) =>
     set(i, type === "dense_vector" ? { type, dims: fields[i].dims ?? 384, similarity: fields[i].similarity ?? "cosine" } : type === "text" ? { type, keyword: fields[i].keyword ?? true } : { type });
+
+  if (made) {
+    return (
+      <Panel
+        title="New index"
+        className="rise"
+        aside={
+          <button onClick={() => onCreated(made.index)} className={btn} aria-label="Close new index">
+            <X className="size-3.5" />
+          </button>
+        }
+      >
+        <div className="space-y-3 px-5 py-4 text-[13px]">
+          <p>
+            <span className="font-mono">{made.index}</span> is ready: push any JSON to it. A page searches it through the search application{" "}
+            <span className="font-mono">{made.application}</span>:
+          </p>
+          <pre className="overflow-auto rounded-lg border border-line px-3 py-2 font-mono text-[12px] leading-relaxed">
+            {`POST /_application/search_application/${made.application}/_search
+{"params": {"q": "…", "facets": ["brand"], "highlight": ["name"]}}`}
+          </pre>
+          <p className="text-muted">
+            Give the page a browser key made for <span className="font-mono">{made.application}</span>: it can only run that search, never write, and is rate limited.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={onBrowserKeys} className={primary}>
+              <KeyRound className="size-3.5" /> Make a browser key
+            </button>
+            <button type="button" onClick={() => onCreated(made.index)} className={btn}>
+              Done
+            </button>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
 
   return (
     <Panel
@@ -90,8 +142,12 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
           setBusy(true);
           setError(null);
           try {
-            if (app) await searchApi.createPresetIndex(cluster.id, trimmed, "app");
-            else await esRaw(cluster.id, "PUT", indexPath(trimmed), body);
+            if (app) {
+              const r = await searchApi.createPresetIndex(cluster.id, trimmed, "app");
+              setMade({ index: r.index, application: r.application });
+              return;
+            }
+            await esRaw(cluster.id, "PUT", indexPath(trimmed), body);
             onCreated(trimmed);
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -136,7 +192,7 @@ export function NewIndexPanel({ cluster, existing, onClose, onCreated, onOpenCon
               No mapping to write: push any JSON and it&apos;s searchable at once, with typo tolerance, prefix matching as people type, highlights, and facets on every string, number and boolean.
             </p>
             <p>
-              A page searches it through the search application <span className="font-mono text-fg">{trimmed || "my-index"}-search</span> with one call, <span className="font-mono text-fg">{`{"params": {"q", "filters", "facets", "sort"}}`}</span>, and a browser key made for that application (Settings → Browser search).
+              A page searches it through the search application <span className="font-mono text-fg">{trimmed || "my-index"}-search</span> with one call, <span className="font-mono text-fg">{`{"params": {"q", "filters", "facets", "highlight", "sort"}}`}</span>, and a browser key made for that application (Settings → Browser search).
             </p>
           </div>
         ) : (

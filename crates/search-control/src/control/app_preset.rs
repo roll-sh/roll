@@ -1,25 +1,29 @@
 //! The `app` preset (docs/search/guides/app-search.md; the product review's gap 8, Algolia's,
 //! Typesense's and Meilisearch's first ten minutes): an index that makes any pushed JSON
 //! searchable with no mapping written, and a search application over it that a page calls with
-//! `{"params": {"q", "filters", "facets", "sort", "from", "size"}}`.
+//! `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`.
 //!
 //! Both are Elasticsearch's own objects, so a stock client works and the owner can change them:
 //!
 //! - the index's dynamic templates: a string is `text` with a `keyword` subfield (facets, filters
 //!   and sorting) and a `search_as_you_type` one (`prefix`: prefixes as you type, from the index,
-//!   not a query-time expansion); a number, a boolean or a date keeps its type (ranges and sorts
-//!   work on it) and gets a `keyword` too, so every field facets the same way;
+//!   not a query-time expansion); every number is a `double` (a price first sent as `10` keeps
+//!   later decimals), and a number, a boolean or a date keeps a `keyword` too, so every field
+//!   facets the same way. Past the index's field limit, new fields stay in `_source` unmapped
+//!   (`ignore_dynamic_beyond_limit`) rather than failing the document;
 //! - the application's template: every word typo-tolerant (`fuzziness: AUTO:4,8`, Algolia's 4 and
 //!   8 letters for one and two typos, the first letter exact), the last word also a prefix
-//!   (`bool_prefix` on the `prefix` subfields), highlights on every text field (a prefix match
-//!   too, through a `highlight_query`), and up to [`MAX_FACETS`] facets as `terms` aggregations
-//!   on `<field>.keyword`, named after the field. Mustache has no "not the last" test, so facets
+//!   (`bool_prefix` on the `prefix` subfields), and up to [`MAX_FACETS`] facets as `terms`
+//!   aggregations on `<field>.keyword`, named after the field. Highlights mark every field the
+//!   words match exactly or the last word prefixes, or, with typos too, up to [`MAX_HIGHLIGHT`]
+//!   fields the caller names (`highlight`): a fuzzy query highlighted over every field costs the
+//!   square of the field count. Mustache has no "not the last" test, so lists
 //!   are rendered by position (`facets.0` … `facets.19`); the dictionary refuses a param the
-//!   template doesn't read, and a wrong type.
+//!   template doesn't read, a wrong type and a list past its cap.
 //!
 //! The application is `<index>-search` ([`application_name`]); putting it points an alias of
-//! that name at the index, which [`Control::create_preset_index`] checks is free first: a put
-//! moves an existing alias of that name.
+//! that name at the index, so [`Control::create_preset_index`] checks the name is free first (a
+//! put moves an existing alias of that name).
 
 use super::{Control, ControlError, Result};
 use search_es::EsRequest;
@@ -31,6 +35,9 @@ pub const PRESETS: &[&str] = &["app"];
 /// The most facets one search asks for: the template renders facets by position.
 pub const MAX_FACETS: usize = 20;
 
+/// The most fields one search names to highlight.
+pub const MAX_HIGHLIGHT: usize = 10;
+
 /// The buckets each facet answers.
 const FACET_SIZE: usize = 20;
 
@@ -39,56 +46,75 @@ pub fn application_name(index: &str) -> String {
     format!("{index}-search")
 }
 
-/// `PUT /<index>`'s body: the dynamic templates.
+/// `PUT /<index>`'s body: the dynamic templates, and new fields past the limit left unmapped.
 pub fn index_body() -> Value {
     let keyword = json!({ "keyword": { "type": "keyword", "ignore_above": 256 } });
-    let typed = |t: &str| json!({ "match_mapping_type": t, "mapping": { "type": t, "fields": { "keyword": { "type": "keyword" } } } });
+    let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "fields": { "keyword": { "type": "keyword" } } } });
     json!({
+        "settings": { "index.mapping.total_fields.ignore_dynamic_beyond_limit": true },
         "mappings": {
             "_meta": { "roll_preset": "app" },
             "dynamic_templates": [
                 { "strings": { "match_mapping_type": "string", "mapping": { "type": "text", "fields": { "keyword": keyword["keyword"], "prefix": { "type": "search_as_you_type" } } } } },
-                { "longs": typed("long") },
-                { "doubles": typed("double") },
-                { "booleans": typed("boolean") },
-                { "dates": typed("date") },
+                { "longs": typed("long", "double") },
+                { "doubles": typed("double", "double") },
+                { "booleans": typed("boolean", "boolean") },
+                { "dates": typed("date", "date") },
             ]
         }
     })
 }
 
-/// The template's source: a Mustache string (its facets and optional parts aren't JSON until
+/// `{{#list.0}}…{{/list.0}}{{#list.1}},…{{/list.1}}…`: `item` for each of a list's first `n`
+/// items, comma-separated (Mustache can't tell the last item).
+fn by_position(list: &str, n: usize, item: &str) -> String {
+    (0..n).map(|i| format!("{{{{#{list}.{i}}}}}{}{item}{{{{/{list}.{i}}}}}", if i == 0 { "" } else { "," })).collect()
+}
+
+/// The template's source: a Mustache string (its lists and optional parts aren't JSON until
 /// rendered).
 pub fn template_source() -> String {
     let words = json!({ "multi_match": { "query": "{{q}}", "fuzziness": "AUTO:4,8", "prefix_length": 1, "lenient": true } });
     let prefix = json!({ "multi_match": { "query": "{{q}}", "type": "bool_prefix", "fields": ["*.prefix", "*.prefix._2gram", "*.prefix._3gram"] } });
-    // `bool_prefix` on the text fields themselves: a prefix query the highlighter can mark in
-    // `name` (the `prefix` subfield's matches are terms of its own index).
-    let marked = json!({ "multi_match": { "query": "{{q}}", "type": "bool_prefix", "lenient": true } });
-    let facets: String = (0..MAX_FACETS)
-        .map(|i| {
-            let terms = json!({ "terms": { "field": "{{.}}.keyword", "size": FACET_SIZE } });
-            format!("{{{{#facets.{i}}}}}{}\"{{{{.}}}}\":{terms}{{{{/facets.{i}}}}}", if i == 0 { "" } else { "," })
-        })
-        .collect();
+    let facets = by_position("facets", MAX_FACETS, &format!("\"{{{{.}}}}\":{}", json!({ "terms": { "field": "{{.}}.keyword", "size": FACET_SIZE } })));
+    // Named fields: marked by the words (typos too) and the last word as a prefix, on those
+    // fields only (a match in a field's `prefix` subfield marks the field itself).
+    let named = by_position("highlight", MAX_HIGHLIGHT, "\"{{.}}\":{}");
+    let names = by_position("highlight", MAX_HIGHLIGHT, "\"{{.}}\"");
+    let marks = format!(
+        r#"{{"bool":{{"should":[{{"multi_match":{{"query":"{{{{q}}}}","fields":[{names}],"fuzziness":"AUTO:4,8","prefix_length":1,"lenient":true}}}},{{"multi_match":{{"query":"{{{{q}}}}","type":"bool_prefix","fields":[{names}],"lenient":true}}}}]}}}}"#
+    );
     format!(
         concat!(
             r#"{{"query":{{"bool":{{"must":[{{{{#q}}}}{{"bool":{{"should":[{words},{prefix}]}}}}{{{{/q}}}}{{{{^q}}}}{{"match_all":{{}}}}{{{{/q}}}}]"#,
             r#"{{{{#filters}}}},"filter":[{{{{#toJson}}}}filters{{{{/toJson}}}}]{{{{/filters}}}}}}}},"#,
-            r#""highlight":{{"require_field_match":false,"fields":{{"*":{{}}}}{{{{#q}}}},"highlight_query":{{"bool":{{"should":[{words},{marked}]}}}}{{{{/q}}}}}},"#,
+            r#""highlight":{{"require_field_match":true,"#,
+            r#"{{{{#highlight.0}}}}"fields":{{ {named}}}{{{{#q}}}},"highlight_query":{marks}{{{{/q}}}}{{{{/highlight.0}}}}"#,
+            // Every field, marked by the words and the last word as a prefix, typos not: a fuzzy
+            // query highlighted over every field took 10 s at 40 fields (Elasticsearch 9.5.5).
+            r#"{{{{^highlight.0}}}}"fields":{{"*":{{}}}}{{{{#q}}}},"highlight_query":{{"multi_match":{{"query":"{{{{q}}}}","type":"bool_prefix","lenient":true}}}}{{{{/q}}}}{{{{/highlight.0}}}}}},"#,
             // The space keeps `{` and `{{#` apart: `{{{` opens an unescaped tag.
             r#""aggs":{{ {facets}}},"#,
-            r#""from":{{{{from}}}},"size":{{{{size}}}}{{{{#sort.0}}}},"sort":{{{{#toJson}}}}sort{{{{/toJson}}}}{{{{/sort.0}}}}}}"#,
+            // `sort.size`, not `sort.0`: inside `{{#sort.0}}` a sort on a field named `sort`
+            // would find that field's own key.
+            r#""from":{{{{from}}}},"size":{{{{size}}}}{{{{#sort.size}}}},"sort":{{{{#toJson}}}}sort{{{{/toJson}}}}{{{{/sort.size}}}}}}"#,
         ),
         words = words,
         prefix = prefix,
-        marked = marked,
+        named = named,
+        marks = marks,
         facets = facets,
     )
 }
 
 /// `PUT /_application/search_application/<name>`'s body.
 pub fn application_body(index: &str) -> Value {
+    let names = json!({ "type": "array", "items": { "type": "string" } });
+    let capped = |n: usize| {
+        let mut v = names.clone();
+        v["maxItems"] = json!(n);
+        v
+    };
     json!({
         "indices": [index],
         "template": {
@@ -97,11 +123,12 @@ pub fn application_body(index: &str) -> Value {
                 "type": "object",
                 "properties": {
                     "q": { "type": "string" },
-                    "filters": { "type": "object" },
-                    "facets": { "type": "array", "items": { "type": "string" } },
+                    "filters": { "type": "object", "minProperties": 1 },
+                    "facets": capped(MAX_FACETS),
+                    "highlight": capped(MAX_HIGHLIGHT),
                     "sort": { "type": "array" },
-                    "from": { "type": "integer" },
-                    "size": { "type": "integer" },
+                    "from": { "type": "integer", "minimum": 0 },
+                    "size": { "type": "integer", "minimum": 0 },
                 },
                 "additionalProperties": false,
             }
@@ -110,9 +137,12 @@ pub fn application_body(index: &str) -> Value {
 }
 
 impl Control {
-    /// `POST /v1/search/clusters/{id}/indices/{index}/preset`: index `index` made with `preset`
-    /// and its search application. Elasticsearch's refusal (the index exists, a bad name) is a 400
-    /// with its reason; the index is deleted again when the application can't be put.
+    /// `POST /v1/search/clusters/{id}/indices/{index}/preset`: index `index` made with `preset`,
+    /// and its search application. Idempotent: an index the preset made and the application over
+    /// it are kept, and a run that stopped between the two is finished. An index or
+    /// `<index>-search` name made otherwise is a 409; Elasticsearch's own refusal (a bad name) a
+    /// 400 with its reason. The index is deleted again when this run made it and the application
+    /// can't be put.
     pub async fn create_preset_index(&self, id: &str, index: &str, preset: &str) -> Result<Value> {
         if !PRESETS.contains(&preset) {
             return Err(ControlError::Invalid(format!("no preset [{preset}]: the presets are {}", PRESETS.join(", "))));
@@ -123,23 +153,50 @@ impl Control {
         }
         let app = application_name(index);
         let seg = urlencoding::encode(index).into_owned();
-        let app_seg = urlencoding::encode(&app).into_owned();
-        // A put points an alias named after the application at its indices, moving one of that
-        // name: refuse to take an alias (or index) that's already there.
-        let taken = self.call(&c, EsRequest::new("HEAD", &format!("/{app_seg}"))).await;
-        if taken.status != 404 {
-            return Err(ControlError::Conflict(format!("[{app}] is taken already (an index, alias or search application): the app preset's search application needs that name")));
-        }
-        let body = bytes::Bytes::from(serde_json::to_vec(&index_body()).unwrap_or_default());
-        let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}"), Some(index), Some("application/json"), body).await?;
-        if status != 200 {
-            return Err(refused(status, &answer));
-        }
-        let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
-        let resp = self.call(&c, EsRequest::json("PUT", &format!("/_application/search_application/{app_seg}?create=true"), put)).await;
-        if !(200..300).contains(&resp.status) {
-            self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
-            return Err(refused(resp.status, &resp.body));
+        let app_path = format!("/_application/search_application/{}", urlencoding::encode(&app));
+        let (status, _, mapping) = self.es(id, "GET", &format!("/{seg}/_mapping"), Some(index), None, bytes::Bytes::new()).await?;
+        let made_here = match status {
+            200 => {
+                let v: Value = serde_json::from_slice(&mapping).unwrap_or(Value::Null);
+                let ours = v.as_object().and_then(|m| m.values().next()).is_some_and(|m| m["mappings"]["_meta"]["roll_preset"] == preset);
+                if !ours {
+                    return Err(ControlError::Conflict(format!("index [{index}] exists already and wasn't made with the {preset} preset: pick another name, or delete it first")));
+                }
+                false
+            }
+            404 => {
+                self.check_application_name_free(&c, &app).await?;
+                let body = bytes::Bytes::from(serde_json::to_vec(&index_body()).unwrap_or_default());
+                let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}"), Some(index), Some("application/json"), body).await?;
+                if status != 200 {
+                    return Err(refused(status, &answer));
+                }
+                true
+            }
+            s => return Err(refused(s, &mapping)),
+        };
+        let existing = self.call(&c, EsRequest::new("GET", &app_path)).await;
+        match existing.status {
+            200 => {
+                let v: Value = serde_json::from_slice(&existing.body).unwrap_or(Value::Null);
+                if v["indices"] != json!([index]) {
+                    return Err(ControlError::Conflict(format!("search application [{app}] exists already over other indices: delete it, or pick another index name")));
+                }
+            }
+            404 => {
+                if !made_here {
+                    self.check_application_name_free(&c, &app).await?;
+                }
+                let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
+                let resp = self.call(&c, EsRequest::json("PUT", &format!("{app_path}?create=true"), put)).await;
+                if !(200..300).contains(&resp.status) {
+                    if made_here {
+                        self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
+                    }
+                    return Err(refused(resp.status, &resp.body));
+                }
+            }
+            s => return Err(refused(s, &existing.body)),
         }
         Ok(json!({
             "preset": preset,
@@ -147,6 +204,16 @@ impl Control {
             "application": app,
             "search": format!("POST /_application/search_application/{app}/_search"),
         }))
+    }
+
+    /// Refuses an application name an index or alias already has: putting the application would
+    /// move that alias.
+    async fn check_application_name_free(&self, c: &crate::store::SearchCluster, app: &str) -> Result<()> {
+        let taken = self.call(c, EsRequest::new("HEAD", &format!("/{}", urlencoding::encode(app)))).await;
+        if taken.status != 404 {
+            return Err(ControlError::Conflict(format!("[{app}] is taken already (an index or alias): the app preset's search application needs that name")));
+        }
+        Ok(())
     }
 }
 

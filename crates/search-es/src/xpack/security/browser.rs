@@ -86,7 +86,7 @@ pub const MULTI_TERM_WEIGHT: i64 = 8;
 
 /// The fewest bytes a highlighted field counts as against `max_highlight_work` (a short value
 /// still costs the query's rewrite for that field).
-pub const MIN_HIGHLIGHT_BYTES: i64 = 256;
+pub const MIN_HIGHLIGHT_BYTES: i64 = 64;
 
 /// A `text_similarity_reranker` costs a browser key one item per this many documents reranked.
 pub const RERANK_DOCS_PER_ITEM: i64 = 10;
@@ -175,7 +175,7 @@ impl Default for Policy {
             max_items: 100,
             max_inference: 4,
             max_rerank_window: 100,
-            max_highlight_work: 4_000_000,
+            max_highlight_work: 10_000_000,
             inference_endpoints: Vec::new(),
             allow_scripts: false,
             allow_expensive_queries: false,

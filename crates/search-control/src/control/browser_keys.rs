@@ -92,7 +92,7 @@ pub struct Limits {
     /// The most documents a `text_similarity_reranker` reranks (100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rerank_window: Option<u64>,
-    /// The highlighting work one request may do (4,000,000: each highlighted field of each hit
+    /// The highlighting work one request may do (10,000,000: each highlighted field of each hit
     /// costs its query terms × fragments × analyzed bytes; `search_es::xpack::security::browser`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_highlight_work: Option<u64>,

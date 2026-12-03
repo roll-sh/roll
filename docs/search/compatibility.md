@@ -2379,6 +2379,14 @@ the rest are skipped by the tests' own prerequisites.
 
 ## Known gaps in the document and search APIs
 
+- A search application's dictionary is checked with networknt's keywords and messages
+  (`type`, `enum`, `const`, `required`, `additionalProperties`, `properties`, `items`, `minItems`,
+  `maxItems`, `uniqueItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`,
+  `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minProperties`, `maxProperties`), but
+  not `format`, and `pattern` is Rust's regex rather than Java's. With several failures,
+  Elasticsearch lists them in an order its hashed sets decide; roll's order matches it on the
+  cases compared, and may differ on others.
+
 - A search application's `_render_query` renders the template, checks it and puts the query and
   sorts in their canonical form, but not aggregations or the highlight: Elasticsearch fills in a
   `terms` aggregation's defaults (`min_doc_count`, `order` …), and writes `highlight_query` in
