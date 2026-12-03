@@ -258,9 +258,29 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   its dynamic credentials renewed (its process comes back with them). Docker only: Fargate has
   no pause, so services there stop. Sleep asked for (`roll preview sleep`, the sheet's Sleep)
   stops at once. Otherwise a request to any URL of the preview wakes it. It's held for up to
-  60 s; after that the visitor gets a "starting" page that refreshes. Data products sleep on
-  their own and wake on connect. `scripts/preview-cost.sh` checks a frozen service thaws (the
-  same container, within 1.5 s).
+  60 s; after that the visitor gets the waking page ("What a visitor sees", below). Data
+  products sleep on their own and wake on connect. `scripts/preview-cost.sh` checks a frozen
+  service thaws (the same container, within 1.5 s).
+- **What a visitor sees** (Vercel's, Netlify's and Render's deploy states) when a preview's
+  service doesn't answer: roll's own page (the Horizon mark, dark or light as their system is),
+  only once the preview's gate let them in, so a private preview says nothing of its state to
+  anyone else.
+  - Deleted (still being torn down, or gone): "No preview here", a 404 that's the same, header for
+    header, as a host that never named a preview, before the gate too.
+  - Waiting for approval (a fork's head, `awaiting_approval`): it says a writer of the repo
+    approves it on the change, names nobody, starts nothing, and looks again every 30 s.
+  - Waking: each of the preview's services as it is on the node (the one asked for first, with
+    how long it has been starting), and its usual time to wake once that node has timed one (the
+    middle of the service's last 5 cold starts there; none are kept anywhere else). It looks
+    again every 2 s (`Retry-After: 2`); the busy service's accent dot breathes once a refresh and
+    stands still under reduced motion. About 2 KB.
+  - Didn't start (502): which service and at what step, in roll's words: its own start (its
+    command exited, it didn't answer in time, its container) and, when the preview's latest push
+    failed before it was up, the timeline step it stopped at (its data branches, setup, deploy,
+    the health check). Never its error or output, which can carry its code's secrets. A person
+    let in by a session of team access (signed in to roll, may open the project's previews) gets
+    a link to the preview's sheet, where its logs are; everyone else reads "Its team can read why
+    in roll". With link access roll can't tell who a visitor is, so nobody there gets the link.
 - **Reset**: `reset_every` (`0` off, or hours) re-branches every data resource from its parent's
   current state on a schedule. `POST /v1/previews/{id}/reset` does it now, for all resources or
   the ones named.
@@ -4673,26 +4693,75 @@ reaching someone through a `note` event and mail (#1612); subsetting (#1623); a 
 with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
 mailing its whole thread (#1719).
 
-Landed from the twenty-first review: CI's OIDC way in set up without hand work (its gap 5): the
-preview rules' switch for GitHub Actions in the project's repos with other issuers' rows and the
-workflow to copy, and `@roll/previews`' `bypass(page, baseURL, { oidc: true })` asking for the
-job's token and asking again before it expires.
+Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
+`roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
+takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
+`roll preview notes --post` and `--reply` (#1665); open notes holding a change (#1694: `notes:
+check | required`, shaped like `visual_review`); a masked key's rule carried to the columns whose
+foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
+network on a /26 of `10.253.0.0/16` through `roll_net::subnets`, shared with Postgres' and apps'
+ranges, instead of one of Docker's shared pools (#1676); and a subset that copies on the hosted fleet,
+as two short-lived roles of its own (one that only reads the parent, one that only writes the
+branch) pinned at connect, roll's superuser SQL in process, at most 10 million rows, a rule's
+error naming its table and code only, keys followed by their own equality, materialized views
+refreshed once masked (#1691: the twentieth review's first and its four smaller ones).
 
-1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
-   shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
-   pending while any note on the change's preview is open; `required` is also a `notes` blocker
-   until every one is resolved ("Open notes can hold a change", above).
-2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
-   the shared bypass secret (Vercel's Trusted Sources).
-3. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
-   consistency).
-4. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
+Landed from the twenty-first review: a project's `required` previews rules holding a change
+whose preview went (`[skip preview]`, the `no-preview` label, its TTL), from what its last
+preview said at its head, an admin's bypass the only way past (#1737); a subset's limits on the
+parent (60 s a statement, 15 minutes in all, its roles' sessions ended however it ends) and a
+carried mask refusing a key whose equality isn't byte equality (#1729); CI's default subject
+pinned to the repository's and owner's ids, only through a connected mirror, and sent to roll
+apps' gate as exact claims (#1710); @mentions on notes, replies mailing the whole thread
+(#1719); CI's OIDC way in set up without hand work, the settings' switch for GitHub Actions in the
+project's repos (other issuers' rows, the workflow to copy) and `@roll/previews`'
+`bypass(page, baseURL, { oidc: true })` asking for the job's token and asking again before it
+expires (#1743); and the visitor's waiting and failure pages saying what's happening ("What a
+visitor sees": deleted told apart from waiting for approval, the waking page's services and usual
+time, what didn't start, linked to the sheet for a signed-in member) (#1755); and the hosted
+fleet's path tested for real, a subset with a foreign key and a mask through a real
+`pg_control::Control` with `tenant_superuser` off (`Su::Internal`, the proxy refusing the
+superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762).
 
+Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
+#1652). Of them:
+- a subset that can't copy on roll's hosted fleet (with `tenant_superuser` off its connection string
+  has no login and the proxy refuses the superuser's), and its sessions not pinned
+  (`catalog_only`, no event triggers): item 1, with the subset's four smaller ones (every chosen
+  row id held in memory, a rule's error echoing a parent value, a `citext` key compared as text,
+  materialized views refreshed before masking, a stale role the owner granted to stopping every
+  later subset);
+- a page's uploads counted per visit id the page's own cookie names, so a new id each time got a
+  new hour's worth: capped per preview as well, 200 an hour (#1662; roll apps' `pv-` gate counts
+  as #1616 did);
+- refuted: a member's note authored `token:session` (previews drops a session's grant before its
+  handlers, `api.rs::scoped`);
+- decided, no change: a viewer reads a note's replay and crop, as they read its logs and
+  screenshot (docs/members.md: viewer reads); opening a team-access preview is `reveal` because
+  it's what a share link gives, the running app;
+- item 5: CI's default subject for GitHub is the mirror's `owner/name`, which a rename frees.
+
+Ranked again on 2026-12-03, morning, after a twenty-first review: everything since the
+twentieth, with #1704, #1710 and #1668, and the product against Vercel, Netlify, Neon, Render,
+Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its findings that are
+roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
+apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below).
+
+1. **roll search called in process** (#1668, after roll search's #1656).
+2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
+   settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
+   Neosync).
+3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
+    without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
+    virtual foreign keys).
 Blocked on other threads or unowned:
 
-1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
-   `log_statement = all` the masking statement is logged with its salt; pg-control's internal
-   session for it would turn that logging off.
+1. **The masks' salt kept out of a server that logs every statement or shows it** (after roll
+   apps' #1671): with `log_statement = all` the masking statement is logged with its salt, and a
+   running one shows in `pg_stat_activity`. It's to run through pg-control's
+   `query_internal_after(ep, QUIET, sql)`, QUIET (no activity tracking, no statement or error log,
+   no `pg_stat_statements` for it) a batch of its own on the same session before it, since a
+   `SET` inside the statement is logged with it, salt and all.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

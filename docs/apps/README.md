@@ -2858,7 +2858,7 @@ after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). 
 Elixir driver takes no `options` parameter from a URL, which a local endpoint needs, and Ghost and
 WordPress need MySQL, which roll doesn't have. Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's File tab, and listed at `/dashboard/deploy`.
+empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
 `/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
@@ -2868,7 +2868,7 @@ up (`min_instances = 1`): n8n's schedules, Uptime Kuma's checks and Metabase's a
 while it's awake.
 
 **Code starters** (Vercel's Clone, Render's and Railway's starter repos) are for code of your
-own rather than someone's image: New service's repository tab has "Or start from code". It
+own rather than someone's image: New service's sources have "Start from a starter". It
 offers Next.js, Astro, Hono, FastAPI and Go. Pick one, an owner and a name, and the dashboard
 makes a private roll code repo and lands the starter's files as its first commit (`POST …/land`
 with no base). The repo is then picked like any other, so the service follows its default branch
@@ -2909,7 +2909,7 @@ platform"; `import-compose` is the same command), with the converters the API's 
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
 what `depends_on` them, and what isn't carried over (volumes, networks, commands, health checks)
-is said. The dashboard does the same from New service's "A file" (Railway's templates, Render's
+is said. The dashboard does the same from New service's "A template or a file" (Railway's templates, Render's
 Blueprints): rolld reads the file (`POST /v1/apps/import`, the parser `roll up --all` uses, in
 `apps_build::project`; nothing is made), the dashboard plans it against the project with the
 same lines (`+`, `=`, `~`, `↑`, and `!` for a service of another kind of source, which stops it),
@@ -6290,7 +6290,7 @@ checks the settings and what instances are made with; `egress.rs`'s unit tests t
 ## A Git URL
 
 A service can build from any Git repository by its URL (a private one with its own login, below) (`{"kind": "git", "url":
-"https://github.com/acme/site"}`; "Or a Git URL" under Repository in New service; `roll apps
+"https://github.com/acme/site"}`; a Git URL pasted into New service's search ("Deploy this Git URL"); `roll apps
 create --git URL --branch main`; `git = "…"` in a project file), as Render's "public Git
 repository" and Railway's and Cloud Run's repo URLs are: a GitHub or GitLab repository with no
 app installed and no roll code mirror. `git_source.rs` is the whole of it:
@@ -6703,8 +6703,8 @@ dropped on it (or chosen), bundles it in the browser exactly as `roll up` does (
 the `roll-bundle-1` tar, gzipped with `CompressionStream`, `.git`, `node_modules`, build output
 and `.env` files left out, at most 256 MiB) and posts it to `…/deploys` as an upload: a static
 site is live seconds later, anything else builds as `roll up`'s would. Checked against a live
-rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "roll up"
-tab and an empty project's canvas take a folder too: the upload service is made from the folder's
+rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "A folder
+from this computer" and an empty project's canvas take a folder too: the upload service is made from the folder's
 name, then deployed, and its page opens on the first build (checked live: a folder dropped on an
 empty project was a service serving it 3.6 s later).
 

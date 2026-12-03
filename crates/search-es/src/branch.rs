@@ -212,6 +212,12 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
             // The parent's secrets: the stores' entries go, endpoints keep their settings.
             store::clear(st, crate::xpack::entsearch::connectors::SECRETS);
             store::clear(st, crate::xpack::fleet::SECRETS);
+            // Notification accounts' secure settings stay named (an action says which to set on
+            // the branch) but hold nothing of the parent's.
+            let secure: Vec<String> = st.metadata.xpack.iter(crate::notify::secure::FAMILY).map(|(k, _)| k.clone()).collect();
+            for k in secure {
+                store::put(st, crate::notify::secure::FAMILY, &k, Value::from(crate::seal::INHERITED), now)?;
+            }
             for family in crate::xpack::inference::SECRET_FAMILIES {
                 let keys: Vec<(String, Value)> = st.metadata.xpack.iter(family).map(|(k, v)| (k.clone(), v.clone())).collect();
                 for (id, rec) in keys {

@@ -84,12 +84,15 @@ export function SecretsPage({ id, search }: { id: string; search: Search }) {
   return <Surface key={project.id} project={project} search={search} />;
 }
 
-function Surface({ project, search }: { project: WorkspaceProject; search: Search }) {
-  const navigate = useNavigate();
+/**
+ * The project's secrets as every view of them reads it: the environments, what's required, what's
+ * wrong, and where a view goes next (`go`). The page keeps that in the URL; the canvas's panel
+ * keeps it to itself. `onWrite`: after each write, for whoever shows counts beside it.
+ */
+export function useSecretsScope(project: WorkspaceProject, search: Search, go: Ctx["go"], onWrite?: () => void) {
   const ws = useWorkspace();
   const api = useMemo(() => secretsApi(project.id), [project.id]);
   const overview = useLoad(() => api.overview(), [api]);
-  useWarm(VIEWS, !!overview.data);
   const required = useLoad(() => api.required(), [api]);
   const who = useLoad(() => secretsWhoami(), []);
   // Again after each write (`reloadEnvs`): findings follow writes. Not on the overview's first
@@ -109,12 +112,13 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
     reloadEnvs: () => {
       overview.reload();
       setWrites((n) => n + 1);
+      onWrite?.();
     },
     historyDays: overview.data?.history_days ?? null,
     validityChecks: overview.data?.validity_checks ?? "off",
     leakRotate: overview.data?.leaks?.rotate ?? "off",
     search,
-    go: (next, replace) => navigate({ href: secretsHref(project.id, next), replace }),
+    go,
     resourceName: (l) => ws.inventory.get(resourceKey({ kind: l.kind as never, ref: l.ref }))?.name ?? l.ref,
     required: required.data ?? [],
     reloadRequired: required.reload,
@@ -122,6 +126,23 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
     personal: who.data?.personal !== false,
     serious: toFix(health.data ?? []).length,
   };
+  return { ctx, overview };
+}
+
+/** Everything under it reads the project's secrets through `useSecrets`. */
+export function SecretsScope({ ctx, children }: { ctx: Ctx; children: ReactNode }) {
+  return (
+    <SecretsCtx.Provider value={ctx}>
+      <PeopleScope project={ctx.project.id}>{children}</PeopleScope>
+    </SecretsCtx.Provider>
+  );
+}
+
+function Surface({ project, search }: { project: WorkspaceProject; search: Search }) {
+  const navigate = useNavigate();
+  const { ctx, overview } = useSecretsScope(project, search, (next, replace) => navigate({ href: secretsHref(project.id, next), replace }));
+  useWarm(VIEWS, !!overview.data);
+  const { envs } = ctx;
 
   const env = search.env ? envs.find((e) => e.slug === search.env) : undefined;
   const view: View = (["health", "compare", "environments", "access", "syncs", "credentials", "keys", "events", "audit"] as const).find((v) => v === search.view) ?? "overview";
@@ -170,8 +191,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   else body = <OverviewGrid />;
 
   return (
-    <SecretsCtx.Provider value={ctx}>
-      <PeopleScope project={project.id}>
+    <SecretsScope ctx={ctx}>
       <AppShell
         bleed
         crumb={
@@ -200,8 +220,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
           <Shortcuts open={shortcuts} onClose={() => setShortcuts(false)} />
         </div>
       </AppShell>
-      </PeopleScope>
-    </SecretsCtx.Provider>
+    </SecretsScope>
   );
 }
 

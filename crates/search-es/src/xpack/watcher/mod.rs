@@ -5,8 +5,9 @@
 //! with its status bookkeeping (versions, sequence numbers, per-action ack, execution and
 //! throttle states). A watch runs for real ([`exec`]): inputs `simple`, `search`, `http`,
 //! `chain` and `transform`; conditions `always`, `never`, `compare`, `array_compare` and
-//! painless `script`s; transforms `search`, `script` and `chain`; actions `index`, `logging`
-//! and `webhook`, with throttling, acks, action conditions and transforms and `foreach`.
+//! painless `script`s; transforms `search`, `script` and `chain`; actions `index`, `logging`,
+//! `webhook`, `slack`, `pagerduty` and `email` ([`notify`]), with throttling, acks, action
+//! conditions and transforms and `foreach`.
 //!
 //! **Triggers** ([`schedule`]) run on the cluster's job scheduler
 //! ([`crate::opensearch::jobs`]): an active watch keeps the time it next fires in its stored
@@ -19,14 +20,16 @@
 //! that user (Elasticsearch's stored security headers): the user and roles are kept with the
 //! watch (never credentials) and its internal calls are authorized as them.
 //!
-//! **What is emulated:** `email`, `slack`, `pagerduty` and `jira` actions are simulated as
-//! Elasticsearch simulates them, but roll search sends no notifications: executing one fails
-//! as Elasticsearch does without an account. `http` inputs and `webhook` actions only reach
-//! public addresses ([`http`]).
+//! **Notifications** go through the cluster's accounts (`xpack.notification.*` settings, their
+//! secrets as sealed secure settings: [`crate::notify::secure`]): Slack and PagerDuty over HTTPS,
+//! email through the tenant's own SMTP server ([`notify`]). `jira` actions are simulated but never
+//! sent. `http` inputs and every action only reach public addresses ([`http`],
+//! [`crate::notify`]).
 
 mod compare;
 pub mod exec;
 pub mod http;
+mod notify;
 pub(crate) mod parse;
 pub mod schedule;
 
@@ -648,6 +651,8 @@ pub async fn execute_watch(ctx: &Ctx<'_>) -> EsResult<Reply> {
         metadata: watch.get("metadata").cloned(),
         modes,
         throttle_ms: watch.get("throttle_period_in_millis").and_then(Value::as_i64).unwrap_or(DEFAULT_THROTTLE_MS),
+        // A manual execution is bounded as a scheduled one is.
+        deadline: std::time::Instant::now() + RUN_MAX,
     };
     let ignore = body.get("ignore_condition").and_then(Value::as_bool).unwrap_or(false);
     let out = match internal::principal_refusal(ctx.cluster, owner.as_ref()) {
@@ -756,7 +761,19 @@ pub fn next_due(st: &crate::meta::ClusterState) -> Option<i64> {
     st.metadata.xpack.iter(WATCHES).filter_map(|(_, w)| due_at(w)).min()
 }
 
-/// Triggers every watch that is due (the job scheduler's turn). Returns how many ran.
+/// The longest an execution may take, scheduled or `_execute`d, whatever its watch's inputs and
+/// actions do (each request is bounded too, [`http::MAX_CONNECT_MS`] and [`http::MAX_READ_MS`]):
+/// no action (or `foreach` iteration) starts past it, and the execution is recorded with what it
+/// did ([`exec::Run::deadline`]). Monitors' runs share it.
+pub const RUN_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+/// A scheduled execution's hard stop: [`RUN_MAX`], plus the longest one request may take after it
+/// started in time, plus room to record.
+const RUN_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(300 + 90 + 30);
+
+/// Triggers every watch that is due (the job scheduler's turn), each on a task of its own (at
+/// most four at once, as monitors run): its next fire time is set first, so a run waiting on a
+/// slow server neither holds the scheduler (ISM, ILM, other watches) nor makes the watch due
+/// again. Returns how many started.
 pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
     let st = cluster.state();
     if state(&st).get("stopped").and_then(Value::as_bool) == Some(true) {
@@ -775,10 +792,67 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
     for id in &new {
         schedule(cluster, id, now).await;
     }
-    for (id, scheduled) in &due {
-        trigger(cluster, id, *scheduled).await;
+    let runs = &cluster.xpack.watcher_runs;
+    let mut started = 0;
+    for (id, scheduled) in due {
+        if !runs.begin(&id) {
+            continue;
+        }
+        if !advance(cluster, &id, scheduled, now).await {
+            runs.end(&id);
+            continue;
+        }
+        started += 1;
+        match cluster.handle() {
+            Some(c) => {
+                // The slot ends the run however its task ends: done, panicked, past
+                // [`RUN_MAX`], or aborted by an unload ([`crate::xpack::abort_runs`]).
+                struct Slot(std::sync::Arc<Cluster>, String);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0.xpack.watcher_runs.end(&self.1);
+                    }
+                }
+                let task = tokio::spawn({
+                    let id = id.clone();
+                    async move {
+                        let _slot = Slot(c.clone(), id.clone());
+                        let _ = tokio::time::timeout(RUN_BACKSTOP, trigger(&c, &id, scheduled)).await;
+                    }
+                });
+                runs.track(&id, task.abort_handle());
+            }
+            // A cluster not shared behind a handle (tests): run here.
+            None => {
+                trigger(cluster, &id, scheduled).await;
+                runs.end(&id);
+            }
+        }
     }
-    due.len()
+    started
+}
+
+/// Moves a due watch's next fire time on (unless an update moved it meanwhile): `false` when it
+/// isn't due at `scheduled` any more, or the store refused (it stays due, for the next pass).
+async fn advance(cluster: &Cluster, id: &str, scheduled: i64, now: i64) -> bool {
+    let id = id.to_string();
+    cluster
+        .update(move |st| {
+            let Some(Value::Obj(mut w)) = st.metadata.xpack.get(WATCHES, &id).cloned() else { return Ok(false) };
+            let mut roll = w.get("_roll").and_then(Value::as_object).cloned().unwrap_or_default();
+            if roll.get("next_run").and_then(Value::as_i64) != Some(scheduled) {
+                return Ok(false);
+            }
+            let activated = roll.get("activated").and_then(Value::as_i64).unwrap_or(scheduled);
+            roll.shift_remove("next_run");
+            if let Some(n) = next_run(w.get("watch").unwrap_or(&Value::Null), activated, now.max(scheduled)) {
+                roll.insert("next_run".into(), n.into());
+            }
+            w.insert("_roll".into(), Value::Obj(roll));
+            store::put(st, WATCHES, &id, Value::Obj(w), now).map(|_| true)
+        })
+        .await
+        .unwrap_or(false)
 }
 
 /// One scheduled execution of a watch: its status and next time stored, its record written.
@@ -802,6 +876,7 @@ async fn trigger(cluster: &Cluster, id: &str, scheduled_ms: i64) {
         metadata: watch.get("metadata").cloned(),
         modes: Map::new(),
         throttle_ms: watch.get("throttle_period_in_millis").and_then(Value::as_i64).unwrap_or(DEFAULT_THROTTLE_MS),
+        deadline: started + RUN_MAX,
     };
     // Unless that user or API key can no longer act: the execution fails without running.
     let out = match internal::principal_refusal(cluster, owner.as_ref()) {
@@ -817,11 +892,8 @@ async fn trigger(cluster: &Cluster, id: &str, scheduled_ms: i64) {
         started,
         debug: false,
     });
-    let activated = w.pointer(&["_roll", "activated"]).and_then(Value::as_i64).unwrap_or(scheduled_ms);
-    let next = next_run(&watch, activated, now.max(scheduled_ms));
-    // A store refusing the write (a cluster unloading) leaves the watch due: the scheduler
-    // runs it again.
-    if save_status(cluster, id, version, out.status.clone(), Some((scheduled_ms, next)), now).await.is_ok() {
+    // Its next fire time was set before it ran ([`advance`]).
+    if save_status(cluster, id, version, out.status.clone(), None, now).await.is_ok() {
         write_history(cluster, &record_id, now, &rec).await;
     }
 }
