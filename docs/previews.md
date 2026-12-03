@@ -4496,7 +4496,8 @@ with no change waking its preview at the next pass (#1600).
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
 takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
-`roll preview notes --post` and `--reply` (#1665); a masked key's rule carried to the columns whose
+`roll preview notes --post` and `--reply` (#1665); open notes holding a change (#1694: `notes:
+check | required`, shaped like `visual_review`); a masked key's rule carried to the columns whose
 foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
 network on a /26 of `10.253.0.0/16` through `roll_net::subnets`, shared with Postgres' and apps'
 ranges, instead of one of Docker's shared pools (#1676); and a subset that copies on the hosted fleet,
