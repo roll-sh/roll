@@ -125,7 +125,13 @@ pub fn application_body(index: &str) -> Value {
                     "q": { "type": "string" },
                     "filters": { "type": "object", "minProperties": 1 },
                     "facets": capped(MAX_FACETS),
-                    "highlight": capped(MAX_HIGHLIGHT),
+                    // Field names, never a pattern: `["*"]` would highlight every field with the
+                    // fuzzy query, which grows with the square of the field count.
+                    "highlight": {
+                        "type": "array",
+                        "items": { "type": "string", "pattern": "^[^*?]+$", "maxLength": 256 },
+                        "maxItems": MAX_HIGHLIGHT,
+                    },
                     "sort": { "type": "array" },
                     "from": { "type": "integer", "minimum": 0 },
                     "size": { "type": "integer", "minimum": 0 },
@@ -139,10 +145,10 @@ pub fn application_body(index: &str) -> Value {
 impl Control {
     /// `POST /v1/search/clusters/{id}/indices/{index}/preset`: index `index` made with `preset`,
     /// and its search application. Idempotent: an index the preset made and the application over
-    /// it are kept, and a run that stopped between the two is finished. An index or
-    /// `<index>-search` name made otherwise is a 409; Elasticsearch's own refusal (a bad name) a
-    /// 400 with its reason. The index is deleted again when this run made it and the application
-    /// can't be put.
+    /// it are kept, and a run that stopped between the two is finished; of two at once, both
+    /// answer the preset. An index or `<index>-search` name made otherwise is a 409;
+    /// Elasticsearch's own refusal (a bad name) a 400 with its reason. The index is deleted again
+    /// when this run made it, the application can't be put, and none of that name exists.
     pub async fn create_preset_index(&self, id: &str, index: &str, preset: &str) -> Result<Value> {
         if !PRESETS.contains(&preset) {
             return Err(ControlError::Invalid(format!("no preset [{preset}]: the presets are {}", PRESETS.join(", "))));
@@ -190,10 +196,17 @@ impl Control {
                 let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
                 let resp = self.call(&c, EsRequest::json("PUT", &format!("{app_path}?create=true"), put)).await;
                 if !(200..300).contains(&resp.status) {
-                    if made_here {
-                        self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
+                    // Another run may have put it meanwhile (a double submit): then the preset is
+                    // whole, and the index is that application's.
+                    let again = self.call(&c, EsRequest::new("GET", &app_path)).await;
+                    let v: Value = serde_json::from_slice(&again.body).unwrap_or(Value::Null);
+                    let ours = again.status == 200 && v["indices"] == json!([index]);
+                    if !ours {
+                        if made_here && again.status == 404 {
+                            self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
+                        }
+                        return Err(refused(resp.status, &resp.body));
                     }
-                    return Err(refused(resp.status, &resp.body));
                 }
             }
             s => return Err(refused(s, &existing.body)),

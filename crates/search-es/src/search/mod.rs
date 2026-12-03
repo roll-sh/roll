@@ -857,6 +857,7 @@ fn shard_query_knn(qctx: &QueryCtx, t: &Target, src: &SearchSource, knn: &[Query
             if b.clauses.len() == 1 { b.clauses[0].query.clone() } else { arc(b) }
         }
     };
+    highlight::check_clauses(qctx, &main)?;
     shard_query_main(qctx, t, main)
 }
 

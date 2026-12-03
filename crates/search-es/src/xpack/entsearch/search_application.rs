@@ -71,10 +71,17 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
         }
     }
     if let Some(d) = t.get("dictionary") {
+        let dict_error = |cause: EsError| wrap(EsError::x_content_parse(loc.0, loc.1, "[search_template] failed to parse field [dictionary]").caused_by(cause));
         let mut errors = Vec::new();
         meta_schema_errors(d, "$", &mut errors);
         if !errors.is_empty() {
-            return Err(wrap(EsError::x_content_parse(loc.0, loc.1, "[search_template] failed to parse field [dictionary]").caused_by(validation_exception(&errors))));
+            return Err(dict_error(validation_exception(&errors)));
+        }
+        // Every `pattern` compiles when the application is saved, so a search never meets one
+        // it can't run (an unsupported one fails closed here, not open there).
+        if let Some((pat, why)) = bad_pattern(d) {
+            let reason = format!("{why}\n{pat}");
+            return Err(dict_error(EsError::new(400, "json_schema_exception", format!("java.util.regex.PatternSyntaxException: {reason}")).caused_by(EsError::new(400, "pattern_syntax_exception", reason))));
         }
     }
     if !t.contains_key("script") {
@@ -116,6 +123,103 @@ fn meta_schema_errors(schema: &Value, path: &str, errors: &mut Vec<String>) {
     if let Some(items) = m.get("items") {
         meta_schema_errors(items, &format!("{path}.items"), errors);
     }
+    // Draft 7's `nonNegativeInteger` and `number` keywords.
+    for k in ["maxItems", "maxLength", "maxProperties", "minItems", "minLength", "minProperties"] {
+        match m.get(k) {
+            Some(v @ Value::Num(n)) if json_type(v) == "integer" => {
+                if n.as_f64() < 0.0 {
+                    errors.push(format!("{path}.{k}: must have a minimum value of 0"));
+                }
+            }
+            Some(v) => errors.push(format!("{path}.{k}: {} found, integer expected", json_type(v))),
+            None => {}
+        }
+    }
+    for k in ["exclusiveMaximum", "exclusiveMinimum", "maximum", "minimum", "multipleOf"] {
+        match m.get(k) {
+            Some(Value::Num(n)) => {
+                if k == "multipleOf" && n.as_f64() <= 0.0 {
+                    errors.push(format!("{path}.{k}: must have a exclusive minimum value of 0"));
+                }
+            }
+            Some(v) => errors.push(format!("{path}.{k}: {} found, number expected", json_type(v))),
+            None => {}
+        }
+    }
+    if let Some(v) = m.get("pattern").filter(|v| !matches!(v, Value::Str(_))) {
+        errors.push(format!("{path}.pattern: {} found, string expected", json_type(v)));
+    }
+}
+
+/// The first `pattern` of a dictionary that doesn't compile, and why. roll compiles them with
+/// Rust's `regex` (linear time): Java's lookaround, backreferences and possessive quantifiers
+/// are refused rather than skipped.
+fn bad_pattern(schema: &Value) -> Option<(String, String)> {
+    let Value::Obj(m) = schema else { return None };
+    if let Some(Value::Str(p)) = m.get("pattern")
+        && let Err(e) = pattern(p)
+    {
+        let why = e.lines().last().unwrap_or("invalid").trim().to_string();
+        return Some((p.clone(), format!("roll can't run this pattern ({why}; lookaround, backreferences and possessive quantifiers aren't supported)")));
+    }
+    let props = m.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values());
+    props.chain(m.get("items")).find_map(bad_pattern)
+}
+
+/// A dictionary pattern compiled, with Java's ASCII `\d`, `\w` and `\s` (cached: a search
+/// checks every value against it).
+fn pattern(p: &str) -> Result<regex::Regex, String> {
+    static CACHE: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Result<regex::Regex, String>>>> = std::sync::LazyLock::new(Default::default);
+    if let Some(r) = CACHE.lock().get(p) {
+        return r.clone();
+    }
+    let r = regex::Regex::new(&java_classes(p)).map_err(|e| e.to_string());
+    let mut c = CACHE.lock();
+    if c.len() >= 512 {
+        c.clear();
+    }
+    c.insert(p.to_string(), r.clone());
+    r
+}
+
+/// `\d`, `\w` and `\s` (and their negations) as Java reads them: ASCII only.
+fn java_classes(p: &str) -> String {
+    let (mut out, mut in_class, mut chars) = (String::with_capacity(p.len()), false, p.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(e @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
+                    let set = match e.to_ascii_lowercase() {
+                        'd' => "0-9",
+                        'w' => "0-9A-Za-z_",
+                        _ => " \\t\\n\\x0B\\f\\r",
+                    };
+                    match (in_class, e.is_ascii_uppercase()) {
+                        (true, false) => out.push_str(set),
+                        // A negated class inside a class: Rust's nested class.
+                        (true, true) => out.push_str(&format!("[^{set}]")),
+                        (false, false) => out.push_str(&format!("[{set}]")),
+                        (false, true) => out.push_str(&format!("[^{set}]")),
+                    }
+                }
+                Some(e) => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                None => out.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub async fn put(ctx: &Ctx<'_>) -> EsResult<Reply> {
@@ -340,9 +444,10 @@ fn validate(schema: &Value, v: &Value, path: &str, errors: &mut Vec<String>) {
         {
             errors.push(format!("{path}: must be at least {} characters long", shown("minLength")));
         }
-        // networknt finds the pattern anywhere in the string (`Matcher.find`).
+        // networknt finds the pattern anywhere in the string (`Matcher.find`). A pattern that
+        // doesn't compile (saved before patterns were checked) matches nothing.
         if let Some(pat) = schema.get("pattern").and_then(Value::as_str)
-            && regex::Regex::new(pat).is_ok_and(|re| !re.is_match(text))
+            && !pattern(pat).is_ok_and(|re| re.is_match(text))
         {
             errors.push(format!("{path}: does not match the regex pattern {pat}"));
         }
@@ -884,6 +989,19 @@ mod tests {
         e.clear();
         validate(&schema, &obj! {}, "$", &mut e);
         assert_eq!(e, ["$.f: is missing but it is required"]);
+    }
+
+    #[test]
+    fn patterns_fail_closed_and_read_classes_as_java() {
+        let schema = |p: &str| obj! { "properties" => obj! { "p" => obj! { "type" => "string", "pattern" => p } } };
+        for unsupported in ["^(?!admin).*$", "^(a)\\1$", "^a++$", "["] {
+            assert!(bad_pattern(&schema(unsupported)).is_some(), "{unsupported}");
+        }
+        assert!(bad_pattern(&schema("^[^*?]+$")).is_none());
+        let digits = pattern("^\\d+$").unwrap();
+        assert!(digits.is_match("123") && !digits.is_match("\u{663}"));
+        let word = pattern("^[\\w-]+$").unwrap();
+        assert!(word.is_match("a_b-1") && !word.is_match("é"));
     }
 
     #[test]

@@ -302,7 +302,9 @@ new-index editor's **Start from: app search**, or `POST …/indices/{index}/pres
   (about 330 string fields) stay unmapped in `_source` instead of failing the document;
 - *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
   checked by its dictionary (an unknown param, a wrong type, more than 20 `facets` or 10
-  `highlight` fields, an empty `filters`: a 400 `validation_exception`). Every word is
+  `highlight` fields, a `highlight` field with `*` or `?`, an empty `filters`: a 400
+  `validation_exception`; `["*"]` would highlight every field with the fuzzy query, 32 s at 40
+  string fields on Elasticsearch 9.5.5). Every word is
   typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix (`bool_prefix` on
   the `prefix` subfields); no `q` matches every document; `filters` is one query; facets are
   `terms` aggregations on `<field>.keyword` named after the field. Highlights mark the fields
@@ -594,13 +596,16 @@ applications). A web page calls a cluster directly, with no backend of its own i
     its lines first (a header and a body line per search): past the limit it's refused before
     any line is parsed, and its admission token goes back. Once a body was parsed, a refused
     request keeps its admission token as payment.
-  - *Highlighting*: each highlighted field of each hit costs the query terms that can mark it
-    (all of them without `require_field_match`; a fuzzy word or prefix counts 8) × its
-    `number_of_fragments` × the bytes analyzed (at least 64), against
-    `limits.max_highlight_work` (10,000,000) per request; past it, a 400 that says so. A wildcard
-    highlight (`"*"`) with a fuzzy query over every field costs the square of the field count
-    (40 string fields: 14 s a search on Elasticsearch 9.5.5, which runs out of heap at 150);
-    under this bound it costs some 80,000,000 a hit and is refused before the work.
+  - *Highlighting*: each highlighted field of each hit costs what the highlighter does, against
+    `limits.max_highlight_work` (10,000,000) per request: 64 per clause of the query it is
+    matched with (with `require_field_match`, only the field's own clauses, cut down once per
+    page), charged before the match, then its bytes × (1 + 8 × its prefix and fuzzy terms),
+    charged before the analysis; past it, a 400 that says so. A 20 KB article searched with five
+    words costs about 200,000 a hit. A fuzzy query highlighted on a pattern of fields (`"*"`) is
+    refused outright: it costs the square of the field count (40 string fields: 14–32 s a search
+    on Elasticsearch 9.5.5, which runs out of heap at 150). A browser key's query and highlight
+    query hold at most 1,024 clauses (`too_many_nested_clauses`), Elasticsearch's
+    `max_clause_count` at its smallest.
   - *Body*: at most `limits.max_body_bytes` (1 MiB), under the cluster's own `max_body_bytes`:
     one token never buys a parse of the cluster's whole body limit.
 

@@ -134,7 +134,9 @@
               "highlight": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "^[^*?]+$",
+                  "maxLength": 256
                 },
                 "maxItems": 10
               },
@@ -349,7 +351,7 @@
       },
       "status": 200,
       "response": {
-        "took": 16,
+        "took": 186,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -440,7 +442,7 @@
       },
       "status": 200,
       "response": {
-        "took": 14,
+        "took": 26,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -500,7 +502,7 @@
       },
       "status": 200,
       "response": {
-        "took": 44,
+        "took": 46,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -553,7 +555,7 @@
       },
       "status": 200,
       "response": {
-        "took": 11,
+        "took": 42,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -636,7 +638,7 @@
       },
       "status": 200,
       "response": {
-        "took": 11,
+        "took": 40,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -752,7 +754,7 @@
       },
       "status": 200,
       "response": {
-        "took": 12,
+        "took": 16,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -815,7 +817,7 @@
       },
       "status": 200,
       "response": {
-        "took": 6,
+        "took": 17,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -946,7 +948,7 @@
       },
       "status": 200,
       "response": {
-        "took": 8,
+        "took": 12,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1052,7 +1054,7 @@
       },
       "status": 200,
       "response": {
-        "took": 13,
+        "took": 6,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1135,7 +1137,7 @@
       },
       "status": 200,
       "response": {
-        "took": 8,
+        "took": 24,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -1271,6 +1273,57 @@
           ],
           "type": "validation_exception",
           "reason": "Validation Failed: 1: $.filters: should have a minimum of 1 properties;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "laptp bag",
+          "highlight": [
+            "*"
+          ]
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.highlight[0]: does not match the regex pattern ^[^*?]+$;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.highlight[0]: does not match the regex pattern ^[^*?]+$;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "lap",
+          "highlight": [
+            "name",
+            "f?"
+          ]
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.highlight[1]: does not match the regex pattern ^[^*?]+$;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.highlight[1]: does not match the regex pattern ^[^*?]+$;"
         },
         "status": 400
       }

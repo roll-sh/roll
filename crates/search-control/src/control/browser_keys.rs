@@ -93,7 +93,8 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rerank_window: Option<u64>,
     /// The highlighting work one request may do (10,000,000: each highlighted field of each hit
-    /// costs its query terms × fragments × analyzed bytes; `search_es::xpack::security::browser`).
+    /// costs 64 per clause of the query on it, plus its bytes × (1 + 8 × its prefix and fuzzy
+    /// terms); `search_es::xpack::security::browser`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_highlight_work: Option<u64>,
     /// The largest request body, in bytes (1 MiB; never past the cluster's `max_body_bytes`).

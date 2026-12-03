@@ -76,7 +76,7 @@ is a prefix.
 | `q` | string | `""` | The user's words. Every word may have typos (one from 4 letters, two from 8; the first letter must match); the last word is also a prefix. Empty: every document, for browsing by facets. |
 | `filters` | object | none | One Elasticsearch query every hit must match, e.g. `{"term": {"brand.keyword": "Acme"}}`, `{"range": {"price": {"lt": 100}}}`, or a `bool` of several. Use `<field>.keyword` for exact string values. Leave it out when nothing is chosen: `{}` is a 400. |
 | `facets` | array of field names | none | Up to 20 fields to count values of (each a `terms` aggregation on `<field>.keyword`, 20 values). |
-| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included. Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents). |
+| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included (names, no `*` or `?` patterns). Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents). |
 | `sort` | array | relevance | Elasticsearch sorts, e.g. `[{"price": "asc"}]`; strings sort on `<field>.keyword`. |
 | `from`, `size` | integers | 0, 10 | Paging. |
 

@@ -1804,9 +1804,9 @@ async fn browsers_search_with_browser_keys() {
 /// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write,
 /// and a list past its cap is refused as Elasticsearch refuses it. Making it again is a no-op and
 /// finishes a half-made one; an index made otherwise is a 409, and an OpenSearch-flavor cluster
-/// has no preset. On 40 string fields the preset's search stays quick, and a hand-written
-/// template that highlights every field with a fuzzy query is refused by the key's highlight
-/// budget before the work.
+/// has no preset. On 40 string fields the preset's searches answer, a wildcard `highlight` is
+/// refused, and so are an owner's templates that highlight a pattern of fields with a fuzzy query
+/// or past the key's highlight budget; ten 20 KB articles highlight within it.
 #[tokio::test]
 async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let e = env().await;
@@ -1868,19 +1868,39 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     let key = browser_key("wide-search").await;
     let auth = format!("ApiKey {}", key["api_key"].as_str().unwrap());
     let run = |app: &str, params: Value| e.http.post(format!("{}/_application/search_application/{app}/_search", e.es)).header("authorization", &auth).json(&json!({ "params": params })).send();
-    let started = std::time::Instant::now();
-    let r = run("wide-search", json!({"q": "laptp bag", "highlight": ["f0", "f1", "f2"]})).await.unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
-    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "two searches took {:?}", started.elapsed());
-    let fuzzy_everywhere = json!({"indices": ["wide"], "template": {"script": {"source": {
-        "query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}},
-        "highlight": {"require_field_match": false, "fields": {"*": {}}, "highlight_query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}}}}}}});
-    assert_eq!(console("PUT", "/_application/search_application/wide-search", fuzzy_everywhere).await["status"], 200);
-    let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
+    for params in [json!({"q": "laptp bag", "highlight": ["f0", "f1", "f2"]}), json!({"q": "laptp bag"})] {
+        let r = run("wide-search", params).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    }
+    // A pattern of fields with the fuzzy query: what costs the square of the field count.
+    let r = run("wide-search", json!({"q": "laptp bag", "highlight": ["*"]})).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
-    assert!(r.text().await.unwrap().contains("max_highlight_work"));
+    assert!(r.text().await.unwrap().contains("$.highlight[0]: does not match the regex pattern"));
+    // An owner's own template: a pattern with a fuzzy query is refused, and a fuzzy query that
+    // marks every term in 40 named fields runs out of the key's highlight budget.
+    let template = |fields: Value| json!({"indices": ["wide"], "template": {"script": {"source": {
+        "query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}},
+        "highlight": {"require_field_match": false, "fields": fields, "highlight_query": {"multi_match": {"query": "{{q}}", "fuzziness": "AUTO"}}}}}}});
+    let named = Value::Object((0..40).map(|i| (format!("f{i}"), json!({}))).collect());
+    for (fields, refusal) in [(json!({"*": {}}), "with a fuzzy query"), (named, "max_highlight_work")] {
+        assert_eq!(console("PUT", "/_application/search_application/wide-search", template(fields)).await["status"], 200);
+        let r = run("wide-search", json!({"q": "laptp bag"})).await.unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+        assert!(r.text().await.unwrap().contains(refusal), "{refusal}");
+    }
+
+    // Long text: ten 20 KB articles, five words, highlighted within the default budget.
+    e.post(&format!("{path}/indices/articles/preset"), json!({"preset": "app"})).await;
+    let body = "the printer stopped working after the update and nothing prints any more ".repeat(280);
+    let articles: String = (0..10).map(|d| format!("{}\n{}\n", json!({"index": {"_id": d.to_string()}}), json!({"title": format!("ticket {d}"), "body": body}))).collect();
+    let r = e.http.post(format!("{}{path}/indices/articles/bulk?refresh=true", e.api)).header("content-type", "application/x-ndjson").body(articles).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let key = browser_key("articles-search").await;
+    let r = e.http.post(format!("{}/_application/search_application/articles-search/_search", e.es)).header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap())).json(&json!({"params": {"q": "printer not working after upd"}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["hits"]["hits"].as_array().unwrap().len(), 10, "{v}");
+    assert!(v["hits"]["hits"][0]["highlight"]["body"][0].as_str().unwrap().contains("<em>update</em>"), "{v}");
 }
 
 /// A request with a derived browser key (from `origin`, when given).

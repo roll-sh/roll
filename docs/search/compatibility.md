@@ -2383,9 +2383,13 @@ the rest are skipped by the tests' own prerequisites.
   (`type`, `enum`, `const`, `required`, `additionalProperties`, `properties`, `items`, `minItems`,
   `maxItems`, `uniqueItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`,
   `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minProperties`, `maxProperties`), but
-  not `format`, and `pattern` is Rust's regex rather than Java's. With several failures,
-  Elasticsearch lists them in an order its hashed sets decide; roll's order matches it on the
-  cases compared, and may differ on others.
+  not `format`. Saving one checks it as Elasticsearch's meta-schema does (the length and count
+  keywords non-negative integers, the bounds numbers, `multipleOf` above 0, `pattern` a string
+  that compiles). `pattern` runs on Rust's linear-time `regex` with Java's ASCII `\d`, `\w` and
+  `\s`: a pattern with lookaround, backreferences or possessive quantifiers, which Java runs, is
+  refused when the application is saved (`pattern_syntax_exception`, roll's reason), never
+  skipped. With several failures, Elasticsearch lists them in an order its hashed sets decide;
+  roll's order matches it on the cases compared, and may differ on others.
 
 - A search application's `_render_query` renders the template, checks it and puts the query and
   sorts in their canonical form, but not aggregations or the highlight: Elasticsearch fills in a

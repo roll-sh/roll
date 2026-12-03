@@ -339,7 +339,7 @@ impl ReadSecurity {
         let Some(b) = &self.0.browser else { return Ok(()) };
         if self.0.highlight_left.fetch_sub(n, std::sync::atomic::Ordering::Relaxed) < n {
             return Err(crate::error::EsError::illegal_argument(format!(
-                "this much highlighting isn't available to a browser key: the request's highlights would take more than [{}] units of work (each highlighted field of each hit costs the query terms that can mark it x its fragments x the bytes analyzed; the key's max_highlight_work). Highlight fewer fields, or ask for fewer hits",
+                "this much highlighting isn't available to a browser key: the request's highlights would take more than [{}] units of work (each highlighted field of each hit costs the query's clauses on it, and its bytes x its prefix and fuzzy terms; the key's max_highlight_work). Highlight fewer fields, or ask for fewer hits",
                 b.max_highlight_work
             )));
         }
