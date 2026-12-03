@@ -93,9 +93,18 @@ pub(crate) fn check_clauses(qctx: &QueryCtx, q: &QueryRef) -> EsResult<()> {
     if qctx.browser().is_none() {
         return Ok(());
     }
-    let n = TermCost::of(q).leaves;
+    over_clause_cap(leaf_count(q))
+}
+
+/// A query's leaves.
+pub(crate) fn leaf_count(q: &QueryRef) -> i64 {
+    TermCost::of(q).leaves
+}
+
+/// Refuses `n` leaves past [`BROWSER_MAX_CLAUSES`].
+pub(crate) fn over_clause_cap(n: i64) -> EsResult<()> {
     if n > BROWSER_MAX_CLAUSES {
-        return Err(EsError::new(400, "too_many_nested_clauses", format!("Query contains too many nested clauses; maxClauseCount is set to {BROWSER_MAX_CLAUSES} for a browser key (this one has {n}): name fewer fields, or send fewer words")));
+        return Err(EsError::new(400, "too_many_nested_clauses", format!("Query contains too many nested clauses; maxClauseCount is set to {BROWSER_MAX_CLAUSES} for a browser key (at least {n} here): name fewer fields, or send fewer words")));
     }
     Ok(())
 }

@@ -158,6 +158,12 @@ budget): the README's ["Search from the browser"](../README.md).
   in `_source` and returned with the hit, but aren't searchable, facetable or sortable.
 - **One type per field.** A field's first value decides its type: after `"price": 10`,
   `"price": "n/a"` fails that document (a 400 in the bulk answer). Send ids and codes as strings.
+- **Wide records and long queries.** A browser key's search holds at most 1,024 clauses: about
+  3 to 4 per string field and word with typo tolerance and prefixes, so a two-word search spans
+  some 140 string fields and a five-word one some 60 (Elasticsearch's own limit is about the
+  same at a 1 GB heap). Past it, the search is a 400 `too_many_nested_clauses`. For wider
+  records, search fewer fields: copy the ones people search into one field with `copy_to`, or
+  edit the application's template to name them.
 - **Highlighting** a browser key's search is bounded (the key's `max_highlight_work`): a search
   that would highlight too much is a 400 that says so. Name fewer fields in `highlight`, or ask
   for fewer hits.
