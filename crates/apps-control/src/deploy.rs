@@ -51,6 +51,14 @@ impl Apps {
     /// `image` to deploy another image), or of `upload` (a `roll up` tree).
     /// With `key` (an `Idempotency-Key`), a retry answers the deployment the first call queued.
     pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>) -> Result<Deployment> {
+        self.deploy_as(service, env, body, by, upload, key, false).await
+    }
+
+    /// [`Self::deploy`]; one that `follows` its branch's head (a landing, a new service's first
+    /// deploy) answers the environment's newest queued, building or live deployment when that
+    /// one already has the revision, instead of building it again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deploy_as(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>, follows: bool) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -197,7 +205,12 @@ impl Apps {
         if no_traffic && (svc.run.kind != RunType::Web || svc.run.one_writer()) {
             return Err(Error::BadRequest("no_traffic is for a web service without a volume (its deployment runs next to the live one)".into()));
         }
-        let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
+        let (dep, made) = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await?;
+        if !made && follows {
+            let sha = dep.revision.as_deref().map_or("", |r| &r[..r.len().min(12)]);
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{sha} not deployed again: {} has it", dep.id));
+            return Ok(dep);
+        }
         self.changed(service);
         if let Some(up) = ours {
             let id = dep.id.clone();
@@ -3281,7 +3294,7 @@ impl Apps {
                     let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
-                    match self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await {
+                    match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
                         Ok(d) => {
                             // Who pushed it, as a deploy made in the webhook's call notes.
                             if let Some(id) = w.pusher {
@@ -3426,7 +3439,7 @@ impl Apps {
                 let body = hold.body(serde_json::json!({ "revision": l.revision.sha, "message": l.revision.message.lines().next().unwrap_or("") }));
                 // The owner queues it (it may be another node: the queue is in the store).
                 let key = format!("landing:{}", l.seq);
-                match self.deploy(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key)).await {
+                match self.deploy_as(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key), true).await {
                     Ok(_) => info!(service = %svc.id, env = %e.name, revision = %l.revision.sha, "apps: deploying a push"),
                     Err(err) => {
                         warn!(service = %svc.id, env = %e.name, error = %err, "apps: a push's deploy didn't queue");

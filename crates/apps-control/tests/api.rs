@@ -1571,6 +1571,40 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
+/// A landing read only after a service was connected to its repo (it landed just before): the
+/// service's own first deploy is of that revision, so the landing deploys nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_just_before_a_service_is_made_deploys_it_once() {
+    let w = world().await;
+    let deploys = |id: &str| format!("/v1/apps/services/{id}/environments/production/deploys");
+    let made = |name: &'static str| {
+        let w = &w;
+        async move {
+            let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            svc
+        }
+    };
+    // The landing follower is past its first look (it starts from the head then).
+    let a = made("a").await;
+    let a = a["id"].as_str().unwrap().to_string();
+    w.code.push("f0f0f0f0f0f0", "warm", &[]);
+    get_until(&w.api, &deploys(&a), |d| d.as_array().is_some_and(|d| d.iter().any(|x| x["revision"] == "f0f0f0f0f0f0"))).await;
+    // Landed, the service made, and only then the landing read.
+    let landing = w.code.landings.lock().len() as i64 + 1;
+    *w.code.head.lock() = ("e5e5e5e5e5e5".into(), "just landed".into());
+    let svc = made("b").await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let rev = |sha: &str| Revision { sha: sha.into(), message: "just landed".into() };
+    w.code.landings.lock().push(Landing { seq: landing, repo: "acme/site".into(), branch: "main".into(), revision: rev("e5e5e5e5e5e5"), author: None });
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    get_until(&w.api, &format!("{base}/logs?q=e5e5e5e5e5e5%20not%20deployed%20again"), |l| l.as_array().is_some_and(|a| !a.is_empty())).await;
+    let first = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((first["status"].as_str(), first["revision"].as_str()), (Some("active"), Some("e5e5e5e5e5e5")), "{first}");
+    let (_, all) = call(&w.api, "GET", &deploys(&id), None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1, "one deployment: {all}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -8680,12 +8714,18 @@ async fn a_tcp_service_answers_on_its_own_port() {
     client.connect(("127.0.0.1", ufree)).await.unwrap();
     let mut buf = [0u8; 512];
     let mut got = None;
-    // Sent until it's answered: the port is bound a moment after its address shows.
-    for _ in 0..200 {
+    // Sent until it's answered: the port is bound a moment after its address shows (until then
+    // a send is refused at once, so the wait is by the clock, not by tries).
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
         let _ = client.send(b"ping").await;
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
-            got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
-            break;
+        match tokio::time::timeout(Duration::from_millis(50), client.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                got = Some(String::from_utf8_lossy(&buf[..n]).into_owned());
+                break;
+            }
+            Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => {}
         }
     }
     let got = got.expect("an answer");

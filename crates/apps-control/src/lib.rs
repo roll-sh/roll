@@ -1235,7 +1235,9 @@ impl Apps {
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
         if !matches!(source, Source::Upload) && !await_connection {
-            self.deploy(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None).await?;
+            // Its branch's head, as a landing's deploy is: whichever of the two comes second
+            // answers the first's deployment.
+            self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
     }
