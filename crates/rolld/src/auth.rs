@@ -83,6 +83,9 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/apps/hooks", access: Access::Product("roll apps' deploy hooks: the secret in the URL") },
     // A mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
     // Its token is signed for one person and project (HMAC, 90 days); a bad one says only that.
+    // A person's own email from a project they're a member of (roll apps is otherwise the
+    // operator's for now): their session's grant decides it, read on the project, as members.md says.
+    Rule { route: "/v1/apps/projects/{project}/notifications/me", access: Access::User("roll apps: a person's own notification settings in the projects they're a member of") },
     Rule { route: "/v1/apps/unsubscribe", access: Access::Public("roll apps' one-click unsubscribe links: the signed token in the URL is the credential") },
     // Accounts: sign-in is public; the rest checks the session, an admin's, or the operator's
     // token (docs/accounts.md).

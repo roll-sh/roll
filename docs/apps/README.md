@@ -1174,7 +1174,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   notifications me`) takes `none`, or only some `events` and `environments`, and applies at each
   send to every email target that reaches them; it never widens what a target sends, and `{}` is
   everything again. "Me" is the signed-in person or the person whose own token it is: the operator
-  and a token that's no one's get a 400 (they get no project email to narrow). Every mail carries
+  and a token that's no one's get a 400 (they get no project email to narrow). It's the one roll
+  apps route a member who isn't an admin reaches with their session (rolld's `RULES`), decided by
+  their memberships' grant: read on the project. Every mail carries
   its person's own one-click unsubscribe (RFC 8058: `List-Unsubscribe` with
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
   for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any

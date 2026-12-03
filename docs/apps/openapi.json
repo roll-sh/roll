@@ -779,6 +779,72 @@
         "x-roll-action": "reveal for a webhook (its secret comes back), admin for email `to: \"admins\"` or `\"members\"` (it mails people, as a chat install posts as them), write for Slack, Discord, other email, PagerDuty and Opsgenie"
       }
     },
+    "/v1/apps/projects/{project}/notifications/me": {
+      "get": {
+        "description": "Answers `MyNotifications & { member: boolean; targets: NotifyTarget[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, and its email targets that reach them now (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
+        "operationId": "getProjectsProjectNotificationsMe",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`MyNotifications & { member: boolean; targets: NotifyTarget[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, and its email targets that reach them now (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get me",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      },
+      "put": {
+        "description": "Answers as `GET`.",
+        "operationId": "putProjectsProjectNotificationsMe",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ none?: boolean, events?: string[], environments?: string[] }` (replaces; `{}` is everything again: what the targets send; `events` some of a target's event names, `environments` names, each at most 50; `none` with either is a 400)"
+        },
+        "responses": {
+          "200": {
+            "description": "as `GET`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Set me",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read (it only narrows the project's email to the caller, never widens it)"
+      }
+    },
     "/v1/apps/projects/{project}/notifications/{nid}": {
       "delete": {
         "description": "Answers 204.",
@@ -6998,6 +7064,52 @@
           "transfers"
         ],
         "x-roll-action": "admin on the service or on either project"
+      }
+    },
+    "/v1/apps/unsubscribe": {
+      "get": {
+        "description": "Answers 200 `text/html`: what the link does and an Unsubscribe button, which POSTs it; it never acts (mail scanners open links). 400 `text/html` for a token roll didn't sign or that expired, said the same whatever is wrong: nothing is looked up before the signature checks.",
+        "operationId": "getUnsubscribe",
+        "responses": {
+          "200": {
+            "description": "200 `text/html`: what the link does and an Unsubscribe button, which POSTs it; it never acts (mail scanners open links). 400 `text/html` for a token roll didn't sign or that expired, said the same whatever is wrong: nothing is looked up before the signature checks"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get unsubscribe",
+        "tags": [
+          "unsubscribe"
+        ],
+        "x-roll-action": "none (the token)"
+      },
+      "post": {
+        "description": "Answers 200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` without that body or for a bad token (token and body read up to 1 KiB). Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL`, else `http://<public host>:<API port>`.",
+        "operationId": "postUnsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`application/x-www-form-urlencoded` `List-Unsubscribe=One-Click` (RFC 8058: what a mail program's one click sends; the page's button sends it too)"
+        },
+        "responses": {
+          "200": {
+            "description": "200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` without that body or for a bad token (token and body read up to 1 KiB). Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL`, else `http://<public host>:<API port>`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unsubscribe",
+        "tags": [
+          "unsubscribe"
+        ],
+        "x-roll-action": "none (the token)"
       }
     }
   },
