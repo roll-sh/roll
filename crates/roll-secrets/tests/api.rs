@@ -4322,7 +4322,8 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
 /// resource's credential rotates, even when the node that claimed it stopped; the old value then
 /// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
-/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing.
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing; one
+/// whose key was relinked to another resource meanwhile fails, on health: nothing rotated it.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4375,6 +4376,20 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
     api.secrets.sweep_rotations().unwrap();
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
+
+    // Queued, then the key relinked to another bucket: the leaked one's credential still works,
+    // so it isn't "already rotated", and the new bucket isn't rotated for it either.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=3")), Some(admin.as_str())).await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/media", api.project), Some(json!({ "x": 1, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "media", "field": "url", "mode": "live" } }))).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://media?pw=3", "nothing rotated");
+    let state: String = api.db.read(|c| c.query_row("SELECT state FROM leak_rotations WHERE credential LIKE 'live:bucket:assets:%' ORDER BY at DESC LIMIT 1", (), |r| r.get(0))).unwrap();
+    assert_eq!(state, "failed");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "BUCKET_URL"), "{health}");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -6196,6 +6211,9 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
         raw
     };
     let (k1, k2) = ([3u8; 32], [4u8; 32]);
+    // A key roll made takes no brought version: whoever brought it would know every later one.
+    assert_eq!(api.call(Method::POST, "/transit/cards/rotate", Some(json!({ "key": b64(&k1) }))).await.0, StatusCode::CONFLICT, "not into a key roll made");
+    assert_eq!(api.ok(Method::GET, "/transit", None).await[0]["latest_version"], 2, "and no version was added");
     assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&[1u8; 16]) }))).await.0, StatusCode::BAD_REQUEST, "not 32 bytes");
     let made = api.ok(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&k1), "vault_version": 1 }))).await;
     assert_eq!((made["versions"][0]["imported"].clone(), made["versions"][0]["vault_version"].clone()), (json!(true), json!(1)));
