@@ -751,6 +751,8 @@ fn subcommand_name() -> Option<String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     reset_sigpipe();
+    // A FIPS build refuses to run unless aws-lc's FIPS module is in FIPS mode (roll-tls).
+    roll_tls::require_fips().map_err(anyhow::Error::msg)?;
     // The local agent as a Windows service: its login, from the file only it and the
     // Administrators may open, before the flags read the environment.
     #[cfg(windows)]
