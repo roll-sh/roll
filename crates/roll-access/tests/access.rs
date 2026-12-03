@@ -4581,7 +4581,10 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     let group = g["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_dee"), None).await.0, StatusCode::NO_CONTENT);
     let policy = json!({ "enabled": true, "approvers": ["role:admin", "role:owner", format!("group:{group}")] });
-    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // Only a group the project gives a role, or one its admin is in, approves (another tenant's
+    // never): ada isn't in oncall, so roll's operator names it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
