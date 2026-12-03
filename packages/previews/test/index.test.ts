@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createServer, type IncomingMessage } from "node:http";
 import { test } from "node:test";
-import { BYPASS_HEADER, bypass, snapshot, type PageLike, type RouteLike } from "../src/index.js";
+import { BYPASS_HEADER, OIDC_HEADER, bypass, bypassHeaders, snapshot, type PageLike, type RouteLike } from "../src/index.js";
 
 /** A preview's host that keeps what it was sent. */
 async function preview(status = 201) {
@@ -63,4 +63,51 @@ test("the bypass is set on the preview's own origin only, keeping the request's 
   await handler!({ request: () => ({ headers: () => ({ accept: "text/html" }) }), continue: async (o) => { sent = o.headers; } });
   assert.deepEqual(sent, { accept: "text/html", [BYPASS_HEADER]: "rpb_s" });
   await assert.rejects(bypass(page, "https://x.test", ""), /no secret/);
+});
+
+test("in GitHub Actions the job's OIDC token is asked for its audience, kept, asked again a minute before it expires, and never logged", async () => {
+  // GitHub's token endpoint: each answer a new token that lasts an hour.
+  const asked: { audience: string | null; auth: string | undefined }[] = [];
+  const token = (n: number) => `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, n })).toString("base64url")}.sig`;
+  const server = createServer((req, res) => {
+    asked.push({ audience: new URL(req.url ?? "", "http://x").searchParams.get("audience"), auth: req.headers.authorization });
+    if (req.headers.authorization !== "bearer gh-request") return void res.writeHead(403).end("no");
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ value: token(asked.length) }));
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/token?api-version=2.0`;
+  Object.assign(process.env, { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "gh-request" });
+  const said: string[] = [];
+  const methods = ["log", "info", "warn", "error", "debug"] as const;
+  const kept = methods.map((m) => console[m]);
+  for (const m of methods) console[m] = (...a: unknown[]) => void said.push(a.map(String).join(" "));
+  const realNow = Date.now;
+  try {
+    const first = (await bypassHeaders({ oidc: true }))[OIDC_HEADER];
+    // A page's requests to the preview's origin carry it, from the same one ask.
+    let handler: ((r: RouteLike) => Promise<void> | void) | undefined;
+    const page: PageLike = { url: () => "", route: async (_u, h) => { handler = h; }, screenshot: async () => new Uint8Array() };
+    await bypass(page, "https://web-pr7.preview.roll.site", { oidc: true });
+    let sent: Record<string, string> = {};
+    await handler!({ request: () => ({ headers: () => ({}) }), continue: async (o) => { sent = o.headers; } });
+    assert.equal(sent[OIDC_HEADER], first);
+    assert.equal(sent[BYPASS_HEADER], undefined);
+    assert.deepEqual(asked, [{ audience: "roll-previews", auth: "bearer gh-request" }]);
+    // 59 minutes on: within a minute of its exp, so asked again.
+    Date.now = () => realNow() + 3541_000;
+    const second = (await bypassHeaders({ oidc: true }))[OIDC_HEADER];
+    assert.equal(asked.length, 2);
+    assert.notEqual(second, first);
+    // Another audience is another token; a refusal says GitHub's status, nothing it was sent.
+    process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "gh-wrong";
+    await assert.rejects(bypassHeaders({ oidc: true, audience: "other" }), (e: Error) => /403/.test(e.message) && !e.message.includes("gh-wrong"));
+    assert.equal(asked[2].audience, "other");
+    for (const t of [first, second, "gh-request", "gh-wrong"]) assert.ok(!said.some((l) => l.includes(t)), "a token was logged");
+  } finally {
+    Date.now = realNow;
+    methods.forEach((m, i) => (console[m] = kept[i]));
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    server.close();
+  }
 });

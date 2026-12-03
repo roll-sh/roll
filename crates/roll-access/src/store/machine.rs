@@ -94,7 +94,7 @@ impl Store {
         let client_id = new_id("mcl");
         let grant_id = new_id("tok");
         let (secret_hash, jwk, oidc, secret) = key.columns();
-        let client = Client { id: client_id.clone(), name: new.name.clone(), uri: None, redirect_uris: Vec::new(), created_at: 0, last_used_at: None };
+        let client = Client { id: client_id.clone(), name: new.name.clone(), uri: None, redirect_uris: Vec::new(), created_at: 0, last_used_at: None, facts: None };
         let now = code_sql::now_ms();
         self.db.write(|c| {
             insert_oauth_grant(c, &grant_id, &client, new, by, SignedIn::Machine, now)?;

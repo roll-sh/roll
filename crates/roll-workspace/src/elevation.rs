@@ -56,8 +56,11 @@ fn approvers() -> Vec<String> {
 fn max_for() -> String {
     LENGTHS.iter().find(|(_, ms)| *ms == decisions::ELEVATION_DEFAULT_MAX_MS).map_or("8h", |(n, _)| n).to_string()
 }
+/// The roles an elevation may be to: never `owner`.
+pub const ROLES: &[Role] = &[Role::Developer, Role::Admin];
+
 fn elevation_roles() -> Vec<Role> {
-    vec![Role::Developer, Role::Admin]
+    ROLES.to_vec()
 }
 
 impl Default for ElevationPolicy {
@@ -81,7 +84,7 @@ impl ElevationPolicy {
         if length_ms(&self.max_for).is_none_or(|ms| ms > decisions::ELEVATION_MAX_MS) {
             return Some(format!("max_for is one of {}", LENGTHS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
         }
-        if self.roles.is_empty() || self.roles.iter().any(|r| !matches!(r, Role::Developer | Role::Admin)) {
+        if self.roles.is_empty() || self.roles.iter().any(|r| !ROLES.contains(r)) {
             return Some("roles are developer and admin: an elevation is never to owner".into());
         }
         None
@@ -121,6 +124,18 @@ impl Workspace {
         self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
             let old = policy_of(c, project)?;
+            // A group named anew as approvers is one the project already gives a role, or one the
+            // admin naming it is in (D11's rule for giving a group a role): never another tenant's,
+            // whose members would then see and decide this project's elevations.
+            for g in policy.approvers.iter().filter_map(|a| a.strip_prefix("group:")).filter(|g| !old.approvers.iter().any(|x| x.strip_prefix("group:") == Some(*g))) {
+                if crate::groups::load(c, g)?.is_none() {
+                    return Err(Error::BadRequest(format!("no group {g}")));
+                }
+                let has_role = c.query_row("SELECT 1 FROM group_roles WHERE project_id = ? AND group_id = ?", [project, g], |r| r.get::<_, i64>(0)).optional()?.is_some();
+                if !has_role {
+                    crate::groups::may_assign(c, actor, g).map_err(|_| Error::Forbidden(format!("group {g} has no role on this project, and you aren't in it: only a group the project already gives a role, or one you're in, approves its elevations")))?;
+                }
+            }
             c.execute("UPDATE projects SET elevation = ? WHERE id = ?", params![text, project])?;
             record(c, now, "elevation.policy", project, actor, None, json!({ "old": old, "new": policy }))?;
             Ok::<_, Error>(())

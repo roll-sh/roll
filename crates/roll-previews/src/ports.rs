@@ -554,6 +554,16 @@ pub struct PageShot {
     pub report: crate::PageReport,
 }
 
+/// The GitHub repository a repo mirrors ([`Source::github_repo`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubRepo {
+    /// `owner/name`, which a rename hands on.
+    pub full_name: String,
+    /// GitHub's ids for the repository and its owner (`repository_id`, `repository_owner_id`),
+    /// which it never does: `None` on a link from before roll kept them.
+    pub ids: Option<(u64, u64)>,
+}
+
 /// roll code, as previews read it and report to it.
 #[async_trait]
 pub trait Source: Send + Sync {
@@ -666,9 +676,9 @@ pub trait Source: Send + Sync {
     async fn say(&self, _change: &str, _body: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    /// The GitHub repository `repo` mirrors (`owner/name`), if it does: whose Actions' OIDC
-    /// tokens a `bypass_issuers` rule with no subject lets into its previews.
-    async fn github_repo(&self, _repo: &str) -> anyhow::Result<Option<String>> {
+    /// The GitHub repository `repo` mirrors through a connected link, if it does: whose Actions'
+    /// OIDC tokens a `bypass_issuers` rule with no subject lets into its previews.
+    async fn github_repo(&self, _repo: &str) -> anyhow::Result<Option<GithubRepo>> {
         Ok(None)
     }
     /// The git commit of a changeset.
@@ -680,6 +690,14 @@ pub trait Source: Send + Sync {
     async fn report(&self, preview: &Preview, settings: &crate::Settings);
     /// The preview is gone; `teardown`: what the project's teardown said when it failed.
     async fn forget(&self, preview: &Preview, teardown: Option<&str>);
+    /// The project's rules that keep `change` from landing (`required`, [`Settings::required_rules`];
+    /// none: nothing does): they hold it whether it has a preview or not, so taking the preview
+    /// away never switches them off. Told once per change of them.
+    ///
+    /// [`Settings::required_rules`]: crate::Settings::required_rules
+    async fn hold(&self, _change: &str, _rules: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// What a Git URL service's preview (no roll code change) says on its repository: the
     /// `roll/preview` status and the pull request's comment, as a roll code change's preview
     /// says them (`None`: nothing, e.g. a preview being deleted's status). `deleted`: its last
@@ -1420,6 +1438,13 @@ pub trait Visitors: Send + Sync {
     /// not set up). An error is worth trying again. Called off the async workers.
     fn mail(&self, _handle: &str, _project: &str, _subject: &str, _text: &str) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// Whether roll handle `handle` names a person who may open `project`'s previews now (the
+    /// check [`Visitors::mail`] makes): whom a note's `@handle` mentions. A handle nobody has and
+    /// one whose person isn't on the project get the same no, so a mention never says whether an
+    /// account exists. A failed lookup is a no. Called off the async workers.
+    fn mentionable(&self, _handle: &str, _project: &str) -> bool {
+        false
     }
 }
 

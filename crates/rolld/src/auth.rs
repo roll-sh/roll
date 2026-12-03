@@ -23,7 +23,7 @@ pub const RULES: &[Rule] = &[
     // OAuth for MCP clients (docs/mcp.md, "Authorization"): discovery, registration, the token
     // endpoint and revocation are public by the spec; they're merged in front of the gate.
     Rule { route: "/.well-known", access: Access::Public("OAuth discovery for MCP clients, and the AI Catalog naming MCP's server card") },
-    Rule { route: "/v1/access/oauth/register", access: Access::Public("OAuth dynamic client registration (public clients, PKCE)") },
+    Rule { route: "/v1/access/oauth/register", access: Access::Public("OAuth dynamic client registration (public clients, PKCE), and a registered client's own registration (RFC 7592: its registration access token is the credential)") },
     Rule { route: "/v1/access/oauth/token", access: Access::Public("OAuth token endpoint: codes and refresh tokens are the credentials") },
     Rule { route: "/v1/access/oauth/revoke", access: Access::Public("OAuth token revocation") },
     Rule { route: "/v1/access/oauth/device_authorization", access: Access::Public("OAuth device authorization (RFC 8628): a device asks for the code its person enters") },

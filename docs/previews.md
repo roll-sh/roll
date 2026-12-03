@@ -90,6 +90,21 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     pull requests carry their title into the change, so the same words work there. So do labels:
     `no-preview` skips and `preview` asks (a GitHub pull request's, or a roll change's through
     `PATCH /v1/code/changes/{id} {labels}`); a skip, from the title or a label, wins.
+  - **A `required` rule holds a change with no preview.** `visual_review`, `notes`,
+    `release_checks`, `browser_checks` and `regressions` set to `required` are the project's
+    rules, never the change's, so taking the preview away doesn't switch them off. Each pass
+    roll previews tells roll code which of them are `required` for every open change of the
+    project (`Code::report_preview_rules`; a change no longer open there is told none). While the
+    change has a preview they read it, as below. Without one (never made: skipped from the start,
+    outside `branches` or `paths`, `manual`; or skipped later, past its TTL, deleted), each rule
+    holds the change unless the preview it last had passed it at the change's current head: what
+    that preview said when it went is kept on the change (`preview_hold`, off the API; its open
+    notes, visual review, rehearsal, browser checks and regressions). The blocker says what to
+    do: take `[skip preview]` out of the title or the `no-preview` label off, put `[preview]` in
+    the title, push again after a deletion, or have an admin land it over the rule (`bypass`,
+    audited as `preview_bypass`; on a queue repo the queue's own bypass). A visual review counts
+    only with `github.screenshot` on, a release check only with a `release`. Turning a rule off
+    frees the changes it held on the next pass.
   - `roll preview create --repo acme/web --branch feat-x` (or `POST /v1/previews`) makes one for a
     branch with no change. It lives until it is deleted or its TTL passes.
 - **One voice per pull request**: a Git URL service can be on two projects' canvases, the
@@ -1313,6 +1328,20 @@ thirty-fourth review found them in the clear.
     copied). A rule that fails says the table and Postgres's SQLSTATE, never its message, which
     can carry a row's values (`invalid input syntax for type integer: "…"`) to whoever sees the
     preview.
+  - **Limits on the parent.** The parent is the project's main branch, and the reading role's
+    open snapshot holds back its vacuum, so a subset's time there is bounded. Each statement the
+    role runs stops after 60 s (`statement_timeout`, set on the role): a `where`, and each batch
+    of 20,000 rows a foreign key is followed with (a key whose columns have no index scans its
+    table once a batch). One that stops fails the subset with SQLSTATE 57014, saying the limit.
+    Choosing and copying the rows take 15 minutes at most in all; past that the subset fails,
+    naming the deadline (roll's own `COPY`s of the chosen rows run none of the project's code,
+    so only the deadline bounds them). However a subset ends, its role's sessions on the parent
+    are ended (`pg_terminate_backend`, as roll's own superuser SQL, waiting up to 5 s each) before
+    the role is dropped, so a statement rolld gave up on doesn't run on. If rolld itself goes, the
+    session notices within 10 s (`client_connection_check_interval`, set on the role) and ends,
+    and an idle one ends after 5 minutes (`idle_in_transaction_session_timeout`). A database that
+    needs more: give its tables smaller shares or cheaper rules, index the foreign keys a subset
+    follows, or branch it.
   - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
     nothing else of the parent is read or copied. The branch is written by a second login role
     made for this subset alone, on the branch: `pg_write_all_data` (and `pg_read_all_data`, for
@@ -1524,6 +1553,18 @@ thirty-fourth review found them in the clear.
         with different rules fails the mask, naming it. `CASCADE`, `SET NULL` and `SET DEFAULT`
         are Postgres's own to carry (above), and a rule for a path inside a key's JSON isn't
         carried.
+        - **Only keys whose equality is byte equality.** The rules hash a value's text, so two
+          values the key calls equal must be the same bytes, or they mask to two values and the
+          foreign key fails: under `citext` `PERSON1` references `Person1`, and `numeric` has
+          `1.0` and `1.00`. The catalog says which keys qualify: the B-tree operator class of the
+          key's index (`equalimage`, support function 4, what deduplication asks), where only
+          pg_catalog's `btequalimage` and `btvarstrequalimage` under a deterministic collation
+          count (neither is called; anything else, an extension's included, is a no). A rule
+          that would be carried along any other key is refused, naming the column, the key's
+          column and the foreign key, and suggestions offer no rule for such a key (`takes`
+          `nothing`). Normalising instead (`lower()` for `citext`) isn't done: `citext`'s
+          equality follows the database's collation, and nothing says `lower()` matches it
+          everywhere.
         - **Write order.** A key and the columns that reference it are written by separate
           statements, so in between one side holds values the other doesn't. Each foreign key a
           rule is carried along is made `DEFERRABLE INITIALLY DEFERRED` for the masking's
@@ -2000,11 +2041,27 @@ thirty-fourth review found them in the clear.
     every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
-    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret. Services on
+    preview opens only to its own repo's jobs. A name moves when a repo or its owner is renamed,
+    and someone else can then take the old one, so that default is also pinned to GitHub's ids:
+    the token's `repository_id` and `repository_owner_id` must be those of the repository the
+    mirror reaches, which roll code keeps when the repo is connected (and, for a link connected
+    before it kept them, from GitHub's next delivery about it from the link's own installation,
+    such as a push). Only a connected mirror counts: a repo whose mirror is disconnected, or
+    that doesn't mirror GitHub, opens to none, and neither does one whose ids roll doesn't know
+    yet; a token GitHub signed that's refused for one of those says why in the preview's
+    activity, once. A fork's preview never opens to a token, as it never does to the secret. Services on
     roll apps take it at roll apps' gate: each trusted private preview's environment gets the
-    rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
+    rules resolved as roll's own gate resolves them (`access.bypass_issuers`: the subject, and
+    under GitHub's default the two ids as exact claims, `/repository_id` and
+    `/repository_owner_id`; a rule that opens nothing isn't sent), and a change to them deploys
     its services' access again.
+
+    In the dashboard it's one switch beside the secret (the preview rules' "CI's own token":
+    "GitHub Actions in this project's repos", the rule below), with "Other issuer" rows for an
+    issuer URL, an audience (`roll-previews` by default), a subject and claims as `name = pattern`
+    pairs; roll's word on a rule is said beside them, and the workflow's lines below are there to
+    copy (`previews-api.test.ts`, "builds bypass_issuers from the GitHub switch…"). The API's
+    `PUT …/settings` and Terraform's `roll_preview_settings` take the same rules.
 
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
@@ -2020,18 +2077,26 @@ thirty-fourth review found them in the clear.
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v4
-          - run: |
-              ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
-              echo "::add-mask::$ROLL_PREVIEW_OIDC"
-              ROLL_PREVIEW_OIDC=$ROLL_PREVIEW_OIDC npx playwright test
+          - run: npx playwright test
             env:
               BASE_URL: ${{ github.event.deployment_status.environment_url }}
-              # in a fixture: page.route(new URL(baseURL).origin + '/**', r => r.continue({
-              #   headers: { ...r.request().headers(), 'x-roll-preview-oidc': process.env.ROLL_PREVIEW_OIDC } }))
+              # in a fixture, with @roll/previews: bypass(page, baseURL, { oidc: true })
     ```
 
-    GitHub's tokens are short-lived: a suite that runs longer than one lasts asks for another.
+    `@roll/previews`' `bypass(page, baseURL, { oidc: true })` (and `snapshot`'s and
+    `bypassHeaders`' same option) asks GitHub for the job's token
+    (`ACTIONS_ID_TOKEN_REQUEST_URL` with `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `audience=roll-previews`
+    or `audience:`), keeps it, and asks again a minute before its `exp` (read without verifying,
+    only to know when), so a suite that runs longer than a token lasts keeps getting in; outside
+    GitHub Actions it sends `ROLL_PREVIEW_OIDC` (GitLab's `id_tokens:`) as it is. The token is
+    never logged, nor put in an error (`packages/previews/test/index.test.ts`). Without the
+    package, a step asks for it itself:
+
+    ```sh
+    ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+      "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
+    echo "::add-mask::$ROLL_PREVIEW_OIDC"   # then send it as the x-roll-preview-oidc header
+    ```
     **This retires the shared secret without removing it**: the secret keeps working beside the
     rule (a request with either gets in), so a project moves CI to its token, then deletes the
     secret (`DELETE …/bypass`, `roll preview bypass <project> --off`, or Terraform's
@@ -2659,8 +2724,9 @@ service's: "Notes on every preview", below).
     webhooks follow them. Mail: a new note tells the branch's last pusher, as roll code's `push`
     events said (a person's push, never an agent machine's; kept 90 days a branch), or else the
     person who made the preview (main's and discovered ones have none, nor a Git URL service's: a
-    new note there tells nobody yet); a reply or a resolve tells the note's author, as on a
-    change. A guest is never mailed (a share link asks no address). roll code's automations
+    new note there tells nobody yet); a reply tells its thread and a resolve the note's author,
+    and either tells whom it mentions, as on a change ("Mentions", "The whole thread" below). A
+    guest is never mailed (a share link asks no address). roll code's automations
     (`slack.note`) and repo webhooks hear a change's notes only, as `review` events: a branch's
     preview's note isn't a repo's event yet (a `preview_note` event of roll code's, its thread's
     to add).
@@ -3127,6 +3193,31 @@ service's: "Notes on every preview", below).
   per review and person) and its loop sends it, each claimed first so one node does, tried
   again after 1 and 5 minutes when it couldn't go. GitHub tells a mirrored pull request's
   people already; this is for a roll-only change. `a_notes_people_are_told_by_mail`.
+- **Mentions** (Vercel's comments). `@handle` in a note's or a reply's words names a person: a
+  roll account whose role on the preview's project opens its previews (an admin or owner, a
+  developer whose environments take in `preview`; never a viewer), the check a share link's maker
+  passes (`Visitors::mentionable`). Each one mentioned is mailed ("carol mentioned you in a
+  note"), and the `note` event's `mentions` names them. Only a note's own words count (not the
+  page's errors or requests under it), only an `@` that starts a word (`ada@example.com` names
+  nobody), and only its first 10 handles (`notes::MENTIONS_MAX`); the rest stay text. A handle
+  that names nobody, and one whose person isn't on the project, get the same answer: plain text,
+  no mail, nothing in the event and no error, so a mention never says whether an account
+  exists. Words from outside the team mention nobody: a share link's guest isn't the project's,
+  and neither is a reader who can't push; a guest's note still mails whom it always did (the
+  change's author, the branch's person). The dashboard's note and reply boxes suggest the
+  project's members who can open previews as `@` is typed (`GET
+  /v1/workspace/projects/{id}/members`, filtered by role), and show a member's `@handle` in a note
+  in the accent colour, as text: a note is never rendered as HTML.
+- **The whole thread.** A reply mails everyone in its note's thread: the note's author,
+  everyone who replied under it, and everyone mentioned in the note or a reply (from the team:
+  a guest's words name nobody), plus whom the reply itself mentions. Never the person replying,
+  and each person once a reply (`note_tells` is keyed by review and person). A resolve still
+  tells the note's author only. A guest's reply tells the note's author only, never the thread.
+  Membership is checked again when each mail goes (`Visitors::mail`), so someone removed from the
+  project, or whose role no longer opens previews, stops getting mail at once, whatever the
+  thread said when it was queued. There is no per-person mute or unsubscribe yet: `note_mail` is
+  the project's one switch. `mentions_and_replies_mail_the_thread`,
+  `notes::tests::mentions_are_handles_after_an_at_the_first_ten_once_each`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -3243,7 +3334,7 @@ every route rolld serves under `/v1/previews` with one.
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
-| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -3418,7 +3509,7 @@ type Settings = {
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
-  note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply or resolve to the note's (true)
+  note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
@@ -3910,7 +4001,8 @@ type Settings = {
 
     `@roll/previews` (`packages/previews`, no dependencies) does both for a team's tests:
     `bypass(page, baseURL)` sets the project's secret on the preview's own origin only (a header
-    set for the whole browser a page could send anywhere), `snapshot(page, name)` sends the
+    set for the whole browser a page could send anywhere), or with `{ oidc: true }` CI's own
+    token ("By CI's own OIDC token instead", above), `snapshot(page, name)` sends the
     page's picture (whole, animations stopped) with the head the test ran against
     (`ROLL_PREVIEW_HEAD`, else a pull request event's head commit, since on `pull_request`
     workflows `GITHUB_SHA` is GitHub's merge commit and every picture would be refused, else
@@ -4594,8 +4686,14 @@ foreign keys, and runs as the superuser it is (`SET ROLE NONE`, `row_security = 
 `NO_TRIGGERS` guard from roll MCP's #1605) (#1609); write and admin answers redacting credentials as
 reads do, the hand-off and URL grants taken on a top-level navigation only, `__Host-` cookies, and
 page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
-reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
-with no change waking its preview at the next pass (#1600).
+reaching someone through a `note` event and mail (#1612); subsetting (#1623); a branch that moved
+with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
+mailing its whole thread (#1719).
+
+Landed from the twenty-first review: CI's OIDC way in set up without hand work (its gap 5): the
+preview rules' switch for GitHub Actions in the project's repos with other issuers' rows and the
+workflow to copy, and `@roll/previews`' `bypass(page, baseURL, { oidc: true })` asking for the
+job's token and asking again before it expires.
 
 Landed from the twenty-first review (its gap 6): the visitor's waiting and failure pages say
 what's happening ("What a visitor sees": deleted apart from waiting for approval, the waking
@@ -4608,10 +4706,9 @@ member).
    until every one is resolved ("Open notes can hold a change", above).
 2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
-3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-4. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
+3. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
    consistency).
-5. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
+4. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 

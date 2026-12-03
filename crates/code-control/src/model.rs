@@ -484,6 +484,68 @@ impl PreviewOpenNotes {
     }
 }
 
+/// The project's previews rules that can hold a change (`required`), by their blockers' kinds,
+/// in the order the blockers say them.
+pub const PREVIEW_RULES: [&str; 5] = ["visual", "notes", "release", "browser", "regressions"];
+
+impl PreviewEnvironment {
+    /// The project's previews rules this environment carries as `required` ([`PREVIEW_RULES`]).
+    pub fn required_rules(&self) -> Vec<String> {
+        let on = |rule: &str| match rule {
+            "visual" => self.visual_review.as_ref().is_some_and(|v| v.required),
+            "notes" => self.open_notes.as_ref().is_some_and(|n| n.required),
+            "release" => self.release_checks.as_deref() == Some("required"),
+            "browser" => self.browser_checks_rule.as_deref() == Some("required"),
+            _ => self.regressions.as_deref() == Some("required"),
+        };
+        PREVIEW_RULES.iter().filter(|r| on(r)).map(|r| r.to_string()).collect()
+    }
+}
+
+/// What holds a change that has no preview environment under its project's previews rules
+/// (docs/previews.md, "When a change has no preview"): the rules that are `required`, as roll
+/// previews last told roll code, and what its last environment said when it went. The project's
+/// rules, never the change's: `[skip preview]`, the `no-preview` label, a TTL or a delete take the
+/// preview away, not the rule. Kept off the API (its blockers say it).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewHold {
+    /// [`PREVIEW_RULES`] that hold it.
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// Its last environment as the rules read it (links and untrusted text left out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<PreviewEnvironment>,
+}
+
+impl PreviewHold {
+    /// The hold once the change's preview `gone` went: what it said (and the rules it held to,
+    /// with those already told), or nothing when no rule is `required`.
+    pub fn after(old: Option<PreviewHold>, gone: &PreviewEnvironment) -> Option<PreviewHold> {
+        let mut rules = old.map(|h| h.rules).unwrap_or_default();
+        for r in gone.required_rules() {
+            if !rules.contains(&r) {
+                rules.push(r);
+            }
+        }
+        rules.sort_by_key(|r| PREVIEW_RULES.iter().position(|k| k == r));
+        let last = PreviewEnvironment {
+            services: Vec::new(),
+            resources: Vec::new(),
+            screenshot_url: None,
+            diff_url: None,
+            earlier: Vec::new(),
+            pages: Vec::new(),
+            notes: Vec::new(),
+            served_secrets: Vec::new(),
+            schema_changes: None,
+            schema_risks: Vec::new(),
+            schema_overlaps: Vec::new(),
+            ..gone.clone()
+        };
+        (!rules.is_empty()).then_some(PreviewHold { rules, last: Some(last) })
+    }
+}
+
 /// A note on a preview's page, as roll code's surfaces show it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreviewNoteLink {
@@ -1035,6 +1097,9 @@ pub struct Change {
     pub labels: Vec<String>,
     pub checks: Vec<Check>,
     pub preview: Option<Preview>,
+    /// What holds it under its project's previews rules while it has no preview environment.
+    #[serde(skip)]
+    pub preview_hold: Option<PreviewHold>,
     pub landed_as: Option<String>,
     pub conflict: Option<ConflictInfo>,
     pub queue: Option<QueueInfo>,
