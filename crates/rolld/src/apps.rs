@@ -1194,6 +1194,9 @@ pub async fn start(
     };
     let apps = Apps::new(cfg, store, deps);
     apps.set_dns_writer(Arc::new(CloudflareDns));
+    // The issuers whose CI tokens open a preview (roll previews' `bypass_issuers`): their keys
+    // through the guarded client roll secrets' identities use, as roll previews' runtime's are.
+    apps.set_oidc_fetch(crate::secrets::oidc_fetch(args, open));
     if let Some(c) = code {
         apps.set_github_app(Arc::new(CodeGitHub(c.clone())));
         apps.set_explainer(Arc::new(CodeExplainer(c.clone())));
