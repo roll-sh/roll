@@ -206,6 +206,13 @@ impl Drop for Cleanup {
 
 /// The build proxy's relay of the runtime on `scratch`, on the node's build network (which stays:
 /// every rolld on the host shares it).
+/// A network a test makes itself, on a /27 of apps' range like the runtime's own: a host's Docker
+/// address pools may be full (other runs' networks).
+async fn test_network(name: &str, label: &str) -> anyhow::Result<()> {
+    use apps_control::runtime::subnets;
+    subnets::create(&subnets::NETWORKS, subnets::SMALL, subnets::used, |subnet| async move { apps_control::runtime::docker::docker(&["network", "create", "--subnet", &subnet, "--label", label, name]).await.map(drop) }).await
+}
+
 fn drop_build_relay(scratch: &std::path::Path) {
     let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let ours = apps_control::runtime::docker::open_build_relay_prefix(scratch);
@@ -747,7 +754,7 @@ async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_
 
     // What a rolld stopped mid-probe leaves: its labelled network and container.
     let left = format!("roll-apps-probe-lefttest-{}", std::process::id());
-    docker(&["network", "create", "--label", "sh.roll.apps=probe", &left]).await.unwrap();
+    test_network(&left, "sh.roll.apps=probe").await.unwrap();
     docker(&["create", "--name", &left, "--label", "sh.roll.apps=probe", "--network", &left, "busybox:1.37", "true"]).await.unwrap();
     w.apps.deps.runtime.check_node().await.unwrap();
     let still = |kind: &'static str| {
@@ -853,7 +860,7 @@ async fn private_network_on_docker(closed: bool) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let out = format!("roll-apps-peer-{}-staging-out", id.trim_start_matches("svc_"));
-        assert!(docker(&["network", "create", "--label", "sh.roll.apps=test", &out]).0);
+        test_network(&out, "sh.roll.apps=test").await.unwrap();
         out
     } else {
         apps_control::network_name(&w.project, "production")
