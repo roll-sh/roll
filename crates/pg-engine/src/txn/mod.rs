@@ -3107,8 +3107,7 @@ impl TxnState {
     /// The deferred deletes go in as a run once they hold half the write buffer's bytes (at
     /// most 32 MB).
     fn entry_deletes_due(&mut self) -> Result<()> {
-        let run_bytes = (self.db.store.txn_spill_bytes() / 2).min(32 << 20);
-        if self.entry_deletes_bytes >= run_bytes {
+        if self.entry_deletes_bytes >= self.entry_deletes_run_bytes() {
             self.put_entry_deletes()?;
         }
         Ok(())
@@ -3243,6 +3242,34 @@ impl TxnState {
         }
         let mut keys: Vec<&[u8]> = owned.iter().map(Vec::as_slice).chain(keys.iter().map(|r| &buf[r.0 as usize..r.1 as usize])).collect();
         sort_by_key_after(&mut keys, 0, |k| k);
+        self.put_deletes_sorted(keys)
+    }
+
+    /// The bytes of deferred deletes (`defer_entry_delete`'s count) that go in as a run.
+    pub fn entry_deletes_run_bytes(&self) -> usize {
+        (self.db.store.txn_spill_bytes() / 2).min(32 << 20)
+    }
+
+    /// Deletes a statement deferred itself (a bulk DELETE's, `exec::dml::BulkDels`), `keys`
+    /// sorted (each 8-byte prefix's together: a table's rows, then each index's entries),
+    /// `bytes` as `defer_entry_delete` counts them: what `put_entry_deletes` makes of the
+    /// deferred deletes, without their copy into its list and its sort.
+    pub fn put_sorted_deletes(&mut self, keys: Vec<&[u8]>, bytes: usize) -> Result<()> {
+        debug_assert!(keys.is_sorted());
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if self.read_only || !self.savepoints.is_empty() || (bytes < (self.db.store.txn_spill_bytes() / 64).min(1 << 20) && self.entry_deletes_direct.is_none()) {
+            for k in keys {
+                self.delete(k.to_vec())?;
+            }
+            return Ok(());
+        }
+        self.put_deletes_sorted(keys)
+    }
+
+    /// `put_entry_deletes_of` of its keys sorted.
+    fn put_deletes_sorted(&mut self, keys: Vec<&[u8]>) -> Result<()> {
         // (A table's rewrite an earlier statement left, `keep_rewrite`: more of the table's
         // rows go now, which its files hold. Given up.)
         if let Some(p) = &self.rewrite {
@@ -5376,7 +5403,7 @@ type SpilledWrites = Box<dyn Iterator<Item = Result<(Vec<u8>, Option<Bytes>)>>>;
 /// Items are grouped by those bytes' first 8 first (a few groups: a statement's deleted rows
 /// and each index's entries, each 8-byte prefix one), keeping their order, and a group that
 /// came in order (a table's rows as its scan read them) isn't sorted again.
-fn sort_by_key_after<T>(items: &mut Vec<T>, skip: usize, key: impl Fn(&T) -> &[u8]) {
+pub(crate) fn sort_by_key_after<T>(items: &mut Vec<T>, skip: usize, key: impl Fn(&T) -> &[u8]) {
     // (Three words, not a u64 and a u128: its 16-byte alignment made an item 48 bytes.)
     let word = |k: &[u8]| {
         let mut b = [0u8; 24];
