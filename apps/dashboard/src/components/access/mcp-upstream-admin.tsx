@@ -1,6 +1,8 @@
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
+  constraintsField,
+  constraintsText,
   curationChange,
   definitionText,
   diffLines,
@@ -612,6 +614,11 @@ function ToolRow({
             by <span className="font-mono">{r.curation.resource_arg}</span>
           </span>
         )}
+        {r.curation?.constraints && Object.keys(r.curation.constraints).length > 0 && (
+          <span className="text-subtle">
+            within <span className="font-mono">{Object.keys(r.curation.constraints).join(", ")}</span>
+          </span>
+        )}
         {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
@@ -629,7 +636,8 @@ function ToolRow({
  * hidden. A tool also takes a description in their own words beside the server's, a stricter
  * action than its annotations gave it (never a looser one: only stricter ones are offered), or
  * one of its string arguments marked as what a call is about, so a token's rule can name the
- * values it may be called for. It's kept beside the pin, so saving it neither unpins it nor reads
+ * values it may be called for, or named sets of constraints on its arguments, so a rule can reach
+ * only the calls within one. It's kept beside the pin, so saving it neither unpins it nor reads
  * the server again, and rules and calls still name it by its own name.
  */
 function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (c: CuratedTool | CuratedItem) => void }) {
@@ -639,9 +647,12 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
   const [hidden, setHidden] = useState(was.hidden);
   const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
   const [resourceArg, setResourceArg] = useState<string | null>(was.resource_arg ?? null);
+  const [constraints, setConstraints] = useState(constraintsText(was.constraints));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const change = curationChange(was, { alias, description, hidden, action, resourceArg });
+  // Not JSON: nothing is sent until it is (roll checks the sets against the pinned schema).
+  const sets = constraintsField(constraints);
+  const change = sets === undefined ? null : curationChange(was, { alias, description, hidden, action, resourceArg, constraints: sets });
   // The string arguments roll read from the pinned schema, and the one marked now if a later
   // review dropped it (so it can still be seen and cleared).
   const args = r.resourceArgs ?? [];
@@ -716,6 +727,27 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
           </Field>
         )}
       </div>
+      {r.kind === "tool" && (
+        <Field
+          label="Argument constraints"
+          hint={
+            sets === undefined
+              ? "This isn't a JSON object of sets yet."
+              : `Named sets on its top-level arguments, each one_of, min, max, glob or absent: true. A token's rule "within": "<set>" reaches only calls that meet every constraint of the set (others fall to its other rules), and a guardrail "outside": "<set>" refuses the ones that don't. Empty is none.`
+          }
+        >
+          <textarea
+            value={constraints}
+            onChange={(e) => setConstraints(e.target.value)}
+            rows={constraints ? 5 : 2}
+            placeholder={'{"small": {"amount": {"max": 500}}}'}
+            aria-label={`Argument constraints for ${r.name}`}
+            aria-invalid={sets === undefined}
+            className={`${mono} resize-y leading-5`}
+            spellCheck={false}
+          />
+        </Field>
+      )}
       {r.kind === "tool" && (
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">

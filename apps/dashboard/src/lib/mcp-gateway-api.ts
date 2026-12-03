@@ -70,9 +70,50 @@ export interface Curation {
    * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
    */
   resource_arg?: string | null;
+  /**
+   * Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument constraints"):
+   * a token's rule `within` a set reaches only calls that meet it. Absent from a rolld that
+   * didn't constrain arguments yet.
+   */
+  constraints?: Constraints;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
+/** One argument's constraint: every field given must hold; `absent` stands alone. */
+export interface ArgumentConstraint {
+  one_of?: (string | number)[];
+  min?: number;
+  max?: number;
+  glob?: string;
+  absent?: boolean;
+}
+
+/** A tool's constraint sets: set name → argument → its constraint. */
+export type Constraints = Record<string, Record<string, ArgumentConstraint>>;
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null, constraints: {} };
+
+/** A constraints field's text as sets: empty is none. `undefined`: not a JSON object (roll checks the rest). */
+export function constraintsField(text: string): Constraints | undefined {
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Constraints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Sets as a constraints field shows them: empty when there are none. */
+export function constraintsText(c: Constraints | undefined): string {
+  return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
+}
+
+/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -406,7 +447,7 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
  * What a curation form changes, as the body the route takes: only the fields that moved, an
  * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -415,6 +456,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
   if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
+  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
   return Object.keys(change).length ? change : null;
 }
 
