@@ -46,6 +46,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
 pub mod upstreams;
@@ -201,6 +202,9 @@ mod policy_tests {
                 consented: false,
                 taint: Default::default(),
                 client_changed: None,
+                sponsor: None,
+                suspended: None,
+                reviewed_at: None,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -1218,7 +1222,7 @@ impl Access {
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {
-            for f in r["findings"].as_array().into_iter().flatten() {
+            for f in r["findings"].as_array().into_iter().flatten().filter(|f| !checkup::NOT_NEWS.contains(&f["kind"].as_str().unwrap_or_default())) {
                 let key = format!("{}:{}", r["grant"]["id"].as_str().unwrap_or_default(), f["kind"].as_str().unwrap_or_default());
                 current.insert(key.clone());
                 found.push((key, r, f));
@@ -1777,11 +1781,15 @@ impl Access {
 /// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
 /// list of grants, `crate::reach`).
 pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
-    if !g.usable(now) {
+    if !g.started(now) {
         return Standing::Unusable;
     }
     if g.decoy {
         return Standing::Decoy;
+    }
+    // Before every rule (docs/permissions.md, "Suspending a grant"): kept whole, refused.
+    if g.suspended.is_some() {
+        return Standing::Suspended;
     }
     let policy = policy();
     let policy = policy.borrow();
@@ -1804,6 +1812,9 @@ pub enum Standing {
     Unusable,
     /// A decoy token: never honoured, and its use is reported.
     Decoy,
+    /// Suspended (by a person, a missed access review, or its sponsor's offboarding): refused with
+    /// 401 `suspended` until someone resumes it.
+    Suspended,
     /// Unused longer than the policy's `max_idle_days`.
     Idle,
     /// An OAuth connection whose client the policy no longer lets connect.
@@ -1883,6 +1894,34 @@ pub struct Policy {
     /// Off: guardrails bind admins (decided 2026-12-01, reversible).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exempt_admins: bool,
+    /// Access reviews (docs/permissions.md, "Access reviews"): each sponsor confirms the grants
+    /// they sponsor every `every_days`; one not confirmed within a quarter of that after it's due
+    /// is suspended. Off when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Reviews>,
+}
+
+/// The policy's access reviews ([`Policy::reviews`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reviews {
+    /// 1 to 365 days between confirmations.
+    pub every_days: u32,
+    /// When reviews were turned on (unix ms; set by roll, whatever is sent): no clock starts
+    /// before it, so turning reviews on finds nothing overdue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+}
+
+impl Reviews {
+    pub fn every_ms(&self) -> i64 {
+        i64::from(self.every_days) * 86_400_000
+    }
+
+    /// A review missed: suspended once this long past due (a quarter of the period).
+    pub fn grace_ms(&self) -> i64 {
+        self.every_ms() / 4
+    }
 }
 
 /// The longest a request waits for its people: a day.
@@ -2102,6 +2141,9 @@ impl Policy {
     pub fn problems(&self) -> Option<String> {
         if self.max_days == Some(0) || self.max_idle_days == Some(0) {
             return Some("max_days and max_idle_days are at least 1 (or null for no limit)".into());
+        }
+        if self.reviews.as_ref().is_some_and(|r| !(1..=365).contains(&r.every_days)) {
+            return Some("reviews.every_days is 1 to 365".into());
         }
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
