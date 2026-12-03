@@ -1068,8 +1068,10 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
     }
     if p.os().is_some() {
         // A scroll's next page and its clearing are the plugin's cluster actions
-        // (`isClusterPerm`): a role's index permissions don't grant them.
-        if let Some(scroll) = match ctx.api.name() {
+        // (`isClusterPerm`): a role's index permissions don't grant them. A linked cluster's
+        // user is held to its link's ceiling instead (its scrolls are its link's own).
+        if p.os().is_some_and(|id| id.link.is_none())
+            && let Some(scroll) = match ctx.api.name() {
             "scroll" => Some("indices:data/read/scroll"),
             "clear_scroll" => Some("indices:data/read/scroll/clear"),
             _ => None,
