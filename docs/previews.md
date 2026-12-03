@@ -2639,8 +2639,9 @@ service's: "Notes on every preview", below).
     webhooks follow them. Mail: a new note tells the branch's last pusher, as roll code's `push`
     events said (a person's push, never an agent machine's; kept 90 days a branch), or else the
     person who made the preview (main's and discovered ones have none, nor a Git URL service's: a
-    new note there tells nobody yet); a reply or a resolve tells the note's author, as on a
-    change. A guest is never mailed (a share link asks no address). roll code's automations
+    new note there tells nobody yet); a reply tells its thread and a resolve the note's author,
+    and either tells whom it mentions, as on a change ("Mentions", "The whole thread" below). A
+    guest is never mailed (a share link asks no address). roll code's automations
     (`slack.note`) and repo webhooks hear a change's notes only, as `review` events: a branch's
     preview's note isn't a repo's event yet (a `preview_note` event of roll code's, its thread's
     to add).
@@ -3095,6 +3096,31 @@ service's: "Notes on every preview", below).
   per review and person) and its loop sends it, each claimed first so one node does, tried
   again after 1 and 5 minutes when it couldn't go. GitHub tells a mirrored pull request's
   people already; this is for a roll-only change. `a_notes_people_are_told_by_mail`.
+- **Mentions** (Vercel's comments). `@handle` in a note's or a reply's words names a person: a
+  roll account whose role on the preview's project opens its previews (an admin or owner, a
+  developer whose environments take in `preview`; never a viewer), the check a share link's maker
+  passes (`Visitors::mentionable`). Each one mentioned is mailed ("carol mentioned you in a
+  note"), and the `note` event's `mentions` names them. Only a note's own words count (not the
+  page's errors or requests under it), only an `@` that starts a word (`ada@example.com` names
+  nobody), and only its first 10 handles (`notes::MENTIONS_MAX`); the rest stay text. A handle
+  that names nobody, and one whose person isn't on the project, get the same answer: plain text,
+  no mail, nothing in the event and no error, so a mention never says whether an account
+  exists. Words from outside the team mention nobody: a share link's guest isn't the project's,
+  and neither is a reader who can't push; a guest's note still mails whom it always did (the
+  change's author, the branch's person). The dashboard's note and reply boxes suggest the
+  project's members who can open previews as `@` is typed (`GET
+  /v1/workspace/projects/{id}/members`, filtered by role), and show a member's `@handle` in a note
+  in the accent colour, as text: a note is never rendered as HTML.
+- **The whole thread.** A reply mails everyone in its note's thread: the note's author,
+  everyone who replied under it, and everyone mentioned in the note or a reply (from the team:
+  a guest's words name nobody), plus whom the reply itself mentions. Never the person replying,
+  and each person once a reply (`note_tells` is keyed by review and person). A resolve still
+  tells the note's author only. A guest's reply tells the note's author only, never the thread.
+  Membership is checked again when each mail goes (`Visitors::mail`), so someone removed from the
+  project, or whose role no longer opens previews, stops getting mail at once, whatever the
+  thread said when it was queued. There is no per-person mute or unsubscribe yet: `note_mail` is
+  the project's one switch. `mentions_and_replies_mail_the_thread`,
+  `notes::tests::mentions_are_handles_after_an_at_the_first_ten_once_each`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -3211,7 +3237,7 @@ every route rolld serves under `/v1/previews` with one.
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
-| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -3386,7 +3412,7 @@ type Settings = {
   access: "link" | "team" | "public"; // "link": a preview's URLs need its link; "team": a person signed in to roll who may open the project
   visual_review: "off" | "check" | "required";   // the roll/visual review; required also blocks landing in roll ("off")
   feedback: boolean;                  // a feedback button on its pages for people who came in through roll (true)
-  note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply or resolve to the note's (true)
+  note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply to its thread, a resolve to the note's author, either to whom it mentions (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
   bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview

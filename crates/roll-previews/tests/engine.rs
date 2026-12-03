@@ -2089,6 +2089,70 @@ async fn a_note_on_a_branch_preview_reaches_someone() {
     assert!(sent.iter().all(|(_, subject)| subject.contains("operator left a note")), "{sent:?}");
 }
 
+/// `@mentions` and the whole thread (Vercel's comments): a note mails whom it mentions when they
+/// can open the project's previews (never a viewer, never a handle nobody has, and the `note`
+/// event names only them); a reply mails the note's author, everyone who replied and everyone
+/// mentioned under it, each once and never the replier; a guest's words mention nobody.
+#[tokio::test]
+async fn mentions_and_replies_mail_the_thread() {
+    use tower::ServiceExt;
+    // The project's people who open its previews; `vic` is a viewer, `nobody` has no account.
+    const OPEN: [&str; 6] = ["ada", "bob", "carol", "dan", "erin", "fay"];
+    struct Mailbox(parking_lot::Mutex<Vec<(String, String)>>);
+    impl roll_previews::ports::Visitors for Mailbox {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn mentionable(&self, handle: &str, _project: &str) -> bool {
+            OPEN.contains(&handle)
+        }
+        // As rolld's: only to someone who can open the project's previews when it goes.
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str) -> anyhow::Result<bool> {
+            if !OPEN.contains(&handle) {
+                return Ok(false);
+            }
+            self.0.lock().push((handle.into(), subject.into()));
+            Ok(true)
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let mailbox = Arc::new(Mailbox(Default::default()));
+    let _ = e.engine.visitors.set(mailbox.clone());
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let sent = || async {
+        e.engine.tend_tells().await;
+        let mut sent = std::mem::take(&mut *mailbox.0.lock());
+        sent.sort();
+        sent
+    };
+    let to = |sent: &[(String, String)]| sent.iter().map(|(to, _)| to.clone()).collect::<Vec<_>>();
+
+    let note = e.engine.post_note(&x.id, "**Feedback on the preview** · `/cart`\n\n@bob @vic @nobody the total is cut off (ada@example.com saw it too)", "carol").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["ada", "bob"], "the preview's maker and the member mentioned: {mail:?}");
+    assert!(mail[1].1.contains("carol mentioned you in a note"), "{mail:?}");
+    let router = roll_previews::api::router(e.engine.clone());
+    let resp = router.oneshot(axum::http::Request::get("/v1/previews/events").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let feed: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let ev = feed["events"].as_array().unwrap().iter().find(|ev| ev["data"]["id"] == note.as_str()).unwrap();
+    assert_eq!(ev["data"]["mentions"], json!(["bob"]), "{ev}");
+
+    let reply = |text: &str| format!("**Reply on the preview** · `{note}`\n\n{text}");
+    e.engine.post_note(&x.id, &reply("On it, @erin can check"), "dan").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["bob", "carol", "erin"], "the note's author, the reply's mention, the note's mention; not the replier: {mail:?}");
+    e.engine.post_note(&x.id, &reply("Thanks @dan"), "bob").await.unwrap();
+    assert_eq!(to(&sent().await), ["carol", "dan", "erin"], "dan replied and is mentioned, mailed once; bob wrote it");
+
+    // A guest's note on a change mentions nobody (they aren't the project's); its author still hears.
+    e.code.open(change("chg_m", 3));
+    e.engine.pass().await.unwrap();
+    let guest = "**Feedback on the preview** · `/`\n\n@fay this is broken";
+    e.engine.heard_review("chg_m", "rv_g", "guest:Eve", guest, None, "carol", None, true).await.unwrap();
+    assert_eq!(to(&sent().await), ["carol"]);
+}
+
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
 /// words inert for a pull request, the link's label said; a link that takes none refuses; ten an
 /// hour per link; a guest sees only their link's notes.
