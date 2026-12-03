@@ -1135,7 +1135,7 @@ function SubsetSize({ projectId, resource, rule }: { projectId: string; resource
           <p className="text-soft">{subsetEstimateLine(e)}</p>
           {(e.over_cap || e.over_deadline) && (
             <p role="status" className="flex gap-1.5 text-soft">
-              <AlertTriangle className="mt-px size-3 shrink-0" strokeWidth={1.5} />
+              <AlertTriangle className="mt-px size-3.5 shrink-0" strokeWidth={1.5} />
               {e.over_cap
                 ? "Likely over the cap, where the subset stops: give its tables smaller shares or cheaper rules, or branch it."
                 : "Likely past the deadline, where the subset stops: give its tables smaller shares, or index the keys it follows down."}
