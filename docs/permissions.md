@@ -1340,6 +1340,8 @@ type Approval = {
   created_at: number; decided_at: number | null; decided_by: string | null;
   expires_at: number;    // pending: created_at + the policy's wait (10 minutes by default); decided: 10 minutes after
   flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
+  fresh_factor_required?: true;               // pending: approving takes a fresh passkey or code ("A fresh second factor")
+  fresh_factors?: Record<string, "passkey" | "totp">; // the factor each approver proved, never a code
 };
 ```
 
@@ -1454,6 +1456,55 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
 - The approvals page and chat cards say who has approved and how many more are needed, and the
   product hears everyone who approved (`Approved.by`).
 
+### A fresh second factor
+
+Approving what matters most takes a fresh proof from the person approving, bound to that one
+approval, as Teleport's per-session MFA does for its access requests: a stolen session cookie or
+chat account alone can't approve it.
+
+- **Which:** an `ask` (or an access request) for `delete`, `deploy`, `reveal` or `admin` in a
+  protected environment. Protected is what the product says now (roll secrets' environments,
+  search's protected clusters): an environment it can't say about, or a request naming no resource
+  or environment (it reaches every one), counts as protected; a product with no protected
+  environments has none. The approval says so while it's pending (`fresh_factor_required: true`).
+  Elevations are decided by their own policy ("Time-boxed elevation for people").
+- **How:** `POST /v1/access/approvals/{id}/factor` (whoever may decide it) answers
+  `{"factor": "passkey", "passkey": {id, publicKey}}`, a WebAuthn challenge derived from the
+  approval's id and the hash of the request it decides (SHA-256 of both and a random nonce), or
+  `{"factor": "totp"}` for a person with no passkey, or 403 `no_second_factor` for one with neither
+  ("add one on your account's security page"). Then `POST …/approve {"proof": {"passkey": {id,
+  credential}}}` or `{"proof": {"totp": "123456"}}` (with `remember` as ever). Without one it's 403
+  `fresh_factor_required`, naming the approvals page; a proof that doesn't hold is 403
+  `fresh_factor_refused` and decides nothing. Under two-person rules each approver proves their own.
+- The approval keeps which factor each approver proved (`fresh_factors: {"usr_…": "passkey" |
+  "totp"}`), and the audit row of the approve says `fresh_factor: passkey|totp`, never a code.
+- The approvals page asks for the passkey (or the code) when Approve is pressed; the header's list
+  sends such a request to that page.
+
+Decided 2026-12-03, each the safest option (`roll_auth::roles::decisions::FRESH_FACTOR_*`):
+
+- **Exactly those four actions, in protected environments** (`FRESH_FACTOR_ACTIONS`): they
+  destroy, ship, expose a credential or change who may do what, where it counts; asking for the
+  rest would train people to approve without reading.
+- **The operator's token never approves one:** a token has no person to prove a factor. Its 403
+  names the dashboard's page. `roll mcp approve` uses a token (a person's own token never decides
+  a request), so it can't either: it prints that refusal. It doesn't take a code on stdin, since
+  the token it runs with isn't a person's.
+- **Admins too:** roll's admin accounts prove one; being the operator doesn't skip it.
+- **A passkey when they have one, else TOTP:** a passkey can't be phished, a code can, so someone
+  with a passkey uses it. A recovery code never approves (it's for getting back in), and an email
+  code doesn't either (a stolen mailbox is what it would stand against).
+- **Proof lifetime:** a passkey challenge is good for its one approval, used once, for 5 minutes
+  (`FRESH_FACTOR_TTL_MS`); a TOTP code is checked when approving, its step used once (accounts'
+  last step, on every node), counting against accounts' limit of wrong codes.
+- **Bound to its own approval:** a proof for one approval never decides another. A remembered
+  rule (`remember`) applies, set by the approval that had the proof: the requests it lets through
+  later ask nobody, so remembering stays the approver's informed choice.
+- **Not from chat** (`FRESH_FACTOR_FROM_CHAT`): a Slack or Discord button for such an approval
+  decides nothing and answers, to the person who pressed it only, with the approvals page's link
+  ("Approvals in chat"). Other approvals are decided there as before. GitHub carries no access
+  approvals.
+
 ### Access requests
 
 A token can ask up front for one more rule for a while, saying why, as Teleport's access requests
@@ -1545,7 +1596,9 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
   `code-control/src/chatops/access.rs`). roll-access decides it only when it came from the install
   approvals go to and from one of the approvers: not whoever else can see the channel (a Slack
   Connect guest, an install open to anyone), and not the install's member list, which the roll
-  code owner manages rather than the operator. Anyone else is told so. `decided_by` is the
+  code owner manages rather than the operator. Anyone else is told so. An approval that takes a
+  fresh second factor ("A fresh second factor") is never approved from chat: the press is answered,
+  to whoever pressed, with the approvals page's link (denying still works). `decided_by` is the
   person (`slack:U123`, `discord:123…`), or the roll account the operator linked them to
   (`"people": {"U123": "usr_…"}`, `--approver U123=usr_…`, `U123=usr_…` on the approvals page):
   a linked approver decides as that person, so they count toward the policy's approval rules
