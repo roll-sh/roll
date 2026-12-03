@@ -2039,7 +2039,8 @@ pub enum TransitCmd {
     },
     /// Bring a key from outside: 32 bytes, base64, on stdin (from Vault: `vault read
     /// transit/export/encryption-key/NAME/<n>`, with --vault-version <n>, so Vault's own
-    /// ciphertexts decrypt and rewrap). Makes the key, or adds it as its newest version.
+    /// ciphertexts decrypt and rewrap). Makes the key, or adds it as its newest version (only to a
+    /// key every version of which was brought).
     Import {
         name: String,
         #[arg(long)]

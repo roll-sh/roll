@@ -1690,9 +1690,11 @@ A link is `{kind, ref, field, mode, options}`:
     already running (the leaked value may be the password it set): it fails with a 409, and the
     leak's `rotation.failed` says so.
   - **Recorded when its node stopped.** The node running a rotation says so every minute while
-    its product works (`live_rotations.seen_at`), so a slow one (roll apps' redeploys) never
-    lapses. A claim lapses 20 minutes after its node went quiet: it stopped between asking the
-    product and recording the answer, so the credential may have changed. The sweeper for these
+    its product works (`live_rotations.seen_at`), for 45 minutes at most, so a slow one (roll
+    apps' redeploys, 15 minutes) doesn't lapse and a hung one doesn't hold the resource, or its
+    project's leak queue, for good. A claim lapses 20 minutes after its node went quiet, or after
+    those 45 minutes: it stopped between asking the product and recording the answer, or the
+    product never answered, so the credential may have changed. The sweeper for these
     (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
     records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
     rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
@@ -4009,8 +4011,12 @@ numbers, tokens, notes) in its own database without holding a key.
   malformed one a 400. Signing is `write` on the project, as encrypting is: a grant can't yet be
   narrowed to one key, so anyone who may write the project's secrets may sign with its keys.
 - A key can be brought from outside, as Vault's and Infisical's KMS imports: `POST …/transit {name,
-  key, vault_version?}` or `…/rotate {key, vault_version?}` (admin; `roll secrets transit import NAME
-  [--vault-version N]` with the key on stdin) takes 32 bytes (base64) as the first or newest version.
+  key, vault_version?}` or `…/rotate {key, vault_version?}` (admin and reveal on the key; `roll
+  secrets transit import NAME [--vault-version N]` with the key on stdin) takes 32 bytes (base64) as
+  the first or newest version. Bringing a key is reveal: whoever knows a version computes everything
+  encrypted, signed or HMACed under it from then on, with no decrypt to audit. So `…/rotate {key}`
+  takes a key only into one whose versions were all brought (409 once roll has made one: bring a key
+  as a new key), as Vault and AWS KMS import only into imported keys.
   From Vault's transit (an exportable `aes256-gcm96` key, `vault read
   transit/export/encryption-key/NAME/<n>`), name each version's Vault number: Vault's own
   ciphertexts, `vault:v<n>:…`, then decrypt under it (Vault's AAD is empty, so no context; derived
@@ -4639,10 +4645,13 @@ webhook design do.
     minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
     merge queue, a land, a push scan) never waits for it. The queue goes oldest first, four at a
     time on each node, and a project has at most one in flight across the fleet, so one project's
-    slow redeploys hold up no other's. The claim checks that the key still holds the leaked
-    credential: one rotated by hand or relinked since rotates nothing (`outcome`: "already rotated
-    (on another credential since the leak)"). Its `rotation.succeeded` or `rotation.failed` follows
-    the `secret.leaked` event.
+    slow redeploys hold up no other's (nor one resource linked from two projects: it rotates in
+    one, and the other then finds it rotated). The claim checks that the key still holds the leaked
+    credential: one whose resource was rotated since (by hand, say) rotates nothing (`outcome`:
+    "already rotated (on another credential since the leak)"); one relinked since to another
+    resource, or to none, is `failed`, and the key is failing on health (`rotation_failing`):
+    nothing rotated the leaked resource, so rotate it where it lives. Its `rotation.succeeded` or
+    `rotation.failed` follows the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
   `leaked: true`), or a push let through with break glass, rotates a key only where the reporter
@@ -5275,8 +5284,11 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   - It holds the forms of each value swapped into the request: as is, base64 (standard and URL-safe,
     padded or not), percent-encoded (upper and lower case hex), and inside a JSON string: serde's
     escapes (`"`, `\`, control characters), that with `/` as `\/` (PHP's `json_encode` default), and
-    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), each only where it
-    differs from the others. A value under 8 bytes isn't looked for: it would match ordinary bytes,
+    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), .NET's
+    `System.Text.Json` default (`"`, `&`, `'`, `+`, `<`, `>`, `` ` `` and everything past ASCII as
+    `\u002B`…, upper case hex), and Python's `json.dumps` (everything past ASCII as `\u00e9`…); and
+    standard base64 with PHP's `\/` and .NET's `\u002B`. Each only where it differs from the others,
+    16 at most. A value under 8 bytes isn't looked for: it would match ordinary bytes,
     and every match ends the placeholder.
   - `headers(&HeaderMap)` looks at each response header's name and value; `chunk(&[u8])` at the body
     as it arrives, carrying the last (longest form − 1) bytes over, so a value split between two
@@ -8161,10 +8173,10 @@ isn't in the workspace is 404.
 | `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?}` | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |
 | `GET /transit` | | `TransitKey[]` (`read`; versions and dates, never key material) |
-| `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64) |
+| `POST /transit` | `{name, key?, vault_version?}` | 201 `TransitKey` (`admin`; `key`: one brought, 32 bytes base64, and `reveal` too) |
 | `PATCH /transit/{name}` | `{min_decrypt_version}` | `TransitKey` (`admin`) |
 | `DELETE /transit/{name}?confirm=` | | 204; 400 unless `confirm` repeats the name (`admin`) |
-| `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`); 409 for a Vault version it has |
+| `POST /transit/{name}/rotate` | `{key, vault_version?}` or nothing | `TransitKey` (`admin`; with `key`, `reveal` too); 409 for a Vault version it has, or a `key` into a key with a version roll made |
 | `POST /transit/{name}/encrypt` | `{plaintext, context?}` or `{items: […]}` | `{ciphertext}` or `{items: [{ciphertext}]}` (`write`) |
 | `POST /transit/{name}/rewrap` | `{ciphertext, context?}` or `{items: […]}` | `{ciphertext}` or `{items}` (`write`) |
 | `POST /transit/{name}/decrypt` | `{ciphertext, context?}` or `{items: […]}` | `{plaintext}` or `{items}` (`reveal`, audited) |

@@ -16,8 +16,9 @@
 //! the caller could rotate itself through `…/rotate` (`admin` for a live link's resource), checked
 //! again, as the reporter is then, when the sweeper takes the rotation: reading a value is never
 //! the power to cut it. A claimed rotation whose node stopped goes back to the queue
-//! ([`Secrets::requeue_lapsed_leaks`]), and a queued one whose key moved off the leaked credential
-//! meanwhile rotates nothing.
+//! ([`Secrets::requeue_lapsed_leaks`]), and a queued one whose key's resource was rotated meanwhile
+//! rotates nothing; one whose key links another resource now fails, kept on the key for health:
+//! nothing rotated the leaked one.
 
 use crate::access::{Action, Caller, Scope};
 use crate::events::{Event, Kind};
@@ -46,6 +47,9 @@ const LEAK_ATTEMPTS: i64 = 3;
 const NOT_THEIRS: &str = "the reporter may not rotate it";
 /// A queued leak rotation whose key moved off the leaked credential before it ran (`outcome`).
 const SUPERSEDED: &str = "already rotated (on another credential since the leak): nothing rotated";
+/// A queued leak rotation whose key links another resource now: the leaked resource's credential
+/// still works (`outcome`, and the key's failing rotation on health).
+const RELINKED: &str = "the key links another resource now, or none: the leaked resource's credential wasn't rotated (rotate it there)";
 /// A queued leak rotation whose reporter may no longer rotate it when it ran (`outcome`, and the
 /// key's failing rotation on health).
 const REPORTER_GONE: &str = "the reporter may no longer rotate it (admin at its folder, as …/rotate asks): rotate it yourself";
@@ -1122,20 +1126,23 @@ impl Secrets {
     /// so one node rotates it, once however many environments link it, and every claim told how it
     /// went. Before the claim, each reporter is asked again as they are now (`admin` at the
     /// folder, as `…/rotate` asks; roll code's own finds need nobody's say-so). In the claim, the
-    /// key must still hold the leaked credential: one rotated or relinked since rotates nothing.
+    /// key must still hold the leaked credential: one whose resource rotated since rotates nothing,
+    /// and one relinked to another resource fails (nothing rotated the leaked one).
     fn rotate_next_leak(&self) -> Result<Next> {
-        // The queued rows of a credential: project, environment's slug, folder, key, environment
-        // id, reporter.
+        // The queued rows of a credential in one project: project, environment's slug, folder,
+        // key, environment id, reporter. A resource linked from two projects is claimed in each
+        // apart; the second then finds it rotated.
         type Queued = (String, Option<String>, Option<String>, Option<String>, String, Option<String>);
-        const ROWS: &str = "SELECT l.project_id, e.slug, l.path, l.key, l.env_id, l.by FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.state = 'queued'";
+        const ROWS: &str = "SELECT l.project_id, e.slug, l.path, l.key, l.env_id, l.by FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.project_id = ? AND l.state = 'queued'";
         // In flight: a live rotation claimed and not yet told how it went (one whose node stopped
-        // goes back to the queue, `requeue_lapsed_leaks`).
-        const NEXT: &str = "SELECT l.credential FROM leak_rotations l WHERE l.state = 'queued'
-             AND NOT EXISTS (SELECT 1 FROM leak_rotations b WHERE b.project_id = l.project_id AND b.state = 'claimed' AND b.credential LIKE 'live:%')
+        // goes back to the queue, `requeue_lapsed_leaks`), in the project or of the credential.
+        const BUSY: &str = "SELECT 1 FROM leak_rotations b WHERE (b.project_id = ? OR b.credential = ?) AND b.state = 'claimed' AND b.credential LIKE 'live:%' LIMIT 1";
+        const NEXT: &str = "SELECT l.credential, l.project_id FROM leak_rotations l WHERE l.state = 'queued'
+             AND NOT EXISTS (SELECT 1 FROM leak_rotations b WHERE (b.project_id = l.project_id OR b.credential = l.credential) AND b.state = 'claimed' AND b.credential LIKE 'live:%')
              ORDER BY l.at LIMIT 1";
         let row = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?));
-        let Some(cred) = self.db.read(|c| c.query_row(NEXT, (), |r| r.get::<_, String>(0)).optional())? else { return Ok(Next::Empty) };
-        let rows: Vec<Queued> = self.db.read(|c| c.query(ROWS, [&cred], row))?;
+        let Some((cred, project)) = self.db.read(|c| c.query_row(NEXT, (), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional())? else { return Ok(Next::Empty) };
+        let rows: Vec<Queued> = self.db.read(|c| c.query(ROWS, [&cred, &project], row))?;
         // Asked outside the write (it looks grants up): the environments whose reporter still may.
         let mut may: BTreeSet<String> = BTreeSet::new();
         for (project, slug, path, _, env_id, by) in &rows {
@@ -1150,16 +1157,16 @@ impl Secrets {
         }
         let now = self.db.now_ms()?;
         let (claimed, rows, outcome) = self.db.write(|c| {
-            let rows: Vec<Queued> = c.query(ROWS, [&cred], row)?;
-            let Some(first) = rows.first() else { return Ok((None, rows, None)) };
-            let busy = c.query_row("SELECT 1 FROM leak_rotations WHERE project_id = ? AND state = 'claimed' AND credential LIKE 'live:%' LIMIT 1", [&first.0], |r| r.get::<_, i64>(0)).optional()?;
-            if busy.is_some() {
+            let rows: Vec<Queued> = c.query(ROWS, [&cred, &project], row)?;
+            if rows.is_empty() || c.query_row(BUSY, [&project, &cred], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Ok((None, vec![], None));
             }
             // The place to rotate from: one whose reporter may, whose key still holds the leaked
-            // credential.
+            // credential. `moved`: a key links the leaked resource at a later generation (it was
+            // rotated); `relinked`: one links another resource now (nothing rotated this one).
             let mut place: Option<(String, String, String, String)> = None;
-            let mut moved = false;
+            let (mut moved, mut relinked) = (false, false);
+            let resource = cred.rsplit_once(':').map(|(r, _)| r);
             for (project, slug, path, key, env_id, _) in rows.iter().filter(|r| may.contains(&r.4)) {
                 let (Some(slug), Some(path), Some(key)) = (slug, path, key) else { continue };
                 let now_row: Option<(Option<String>, Option<String>)> = c.query_row("SELECT link, link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env_id, path, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -1169,11 +1176,16 @@ impl Secrets {
                     place = Some((project.clone(), slug.clone(), path.clone(), key.clone()));
                     break;
                 }
-                moved = true;
+                if now_cred.as_deref().and_then(|n| n.rsplit_once(':')).map(|(r, _)| r) == resource {
+                    moved = true;
+                } else {
+                    relinked = true;
+                }
             }
             let (state, outcome) = match &place {
                 Some(_) => ("claimed", None),
                 None if moved => ("rotated", Some(SUPERSEDED)),
+                None if relinked => ("failed", Some(RELINKED)),
                 None if may.is_empty() => ("failed", Some(REPORTER_GONE)),
                 None => ("failed", Some("the leaked key is gone, or doesn't link it any more")),
             };
