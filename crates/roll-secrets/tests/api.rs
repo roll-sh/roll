@@ -3978,6 +3978,60 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     assert_eq!(detail, Some(json!("NEXT_PUBLIC_ keys go into the browser bundle (Next.js), and this one holds a server credential")));
 }
 
+/// A reported leak is a lasting alert on Health and on its key's row, saying where it was found
+/// and how to replace the value; it can be dismissed with a reason (audited, still listed, no
+/// longer counted) and reopened, and it resolves on its own once the value changes.
+#[tokio::test]
+async fn a_leak_is_an_alert_until_its_value_changes() {
+    let api = Api::new().await;
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-7f3k2q9").await;
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-7f3k2q9"))).await;
+    let leaked = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().find(|f| f["issue"] == "leaked").cloned();
+    let f = leaked().await.expect("a leaked finding");
+    assert_eq!((f["level"].as_str(), f["environment"].as_str(), f["key"].as_str(), f["leak"]["rotatable"].as_bool()), (Some("critical"), Some("staging"), Some("WEBHOOK_SECRET"), Some(false)), "{f}");
+    assert!(f["leak"]["found"].as_str().unwrap().contains("reported published") && f["detail"].as_str().unwrap().contains("set a new value"), "{f}");
+    let row = async || api.ok(Method::GET, "/environments/staging/insights", None).await["keys"][0]["leak"].clone();
+    assert!(row().await.is_object());
+    // Dismissed: still listed, saying why, audited, and off the row.
+    let at = json!({ "issue": "leaked", "environment": "staging", "path": "/", "key": "WEBHOOK_SECRET" });
+    let mut dismiss = at.clone();
+    dismiss["reason"] = json!("revoked");
+    dismiss["comment"] = json!("revoked at the vendor");
+    assert_eq!(api.ok(Method::POST, "/health/dismiss", Some(dismiss)).await["reason"], "revoked");
+    assert_eq!(leaked().await.unwrap()["dismissed"]["reason"], "revoked");
+    assert!(row().await.is_null());
+    let audit = api.ok(Method::GET, "/audit?action=health.dismiss", None).await;
+    assert_eq!(audit[0]["keys"], json!(["WEBHOOK_SECRET"]), "{audit}");
+    // Reopened, it counts again.
+    api.ok(Method::POST, "/health/reopen", Some(at)).await;
+    assert!(leaked().await.unwrap()["dismissed"].is_null());
+    // A new value resolves it; that value leaking is a new alert.
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-new-8r2m").await;
+    assert!(leaked().await.is_none() && row().await.is_null());
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-new-8r2m"))).await;
+    assert!(leaked().await.is_some());
+}
+
+/// A plain key (configuration) isn't exposed or weak when production's value is also staging's,
+/// a leak scan never matches it, and reads name it in `plain`; it's never also sensitive.
+#[tokio::test]
+async fn a_plain_key_is_not_exposed() {
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/APP_NAME"), Some(json!({ "value": "acme-shop-demo", "tags": ["plain"] }))).await;
+        api.set(env, "DB_PASSWORD", "FAKE-DEMO-ONLY-db-k29xq").await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
+    let found = api.ok(Method::GET, "/health", None).await;
+    let flagged: Vec<(&str, &str)> = found.as_array().unwrap().iter().filter(|f| f["environment"] == "production").map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(flagged, [("exposed", "DB_PASSWORD")]);
+    assert_eq!(api.ok(Method::POST, "/leaks", Some(json!({ "candidates": ["acme-shop-demo"] }))).await, json!([]));
+    assert_eq!(api.values("staging", "/").await["plain"], json!(["APP_NAME"]));
+    let (s, _) = api.call(Method::PUT, "/environments/staging/secrets/APP_NAME", Some(json!({ "tags": ["plain", "sensitive"] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn health_flags_a_public_repository_whose_project_does_not_rotate_leaked_values() {
     // roll code's visibility is a fake here: every repository below is public.
