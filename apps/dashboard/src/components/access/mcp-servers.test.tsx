@@ -172,8 +172,13 @@ describe("the MCP servers panel", () => {
     await userEvent.selectOptions(screen.getByLabelText("Action for search"), "write");
     // One of its string arguments is marked as what a call is about.
     await userEvent.selectOptions(screen.getByLabelText("Resource argument for search"), "q");
+    // Its arguments' constraint sets are JSON, sent as sets; nothing is sent while it isn't JSON.
+    const sets = screen.getByLabelText("Argument constraints for search");
+    await userEvent.type(sets, '{{"open": {{"q": {{"glob": "is:open *"}}');
+    expect(screen.getByRole("button", { name: "Save how it's offered" })).toBeDisabled();
+    await userEvent.type(sets, "}");
     await userEvent.click(screen.getByRole("button", { name: "Save how it's offered" }));
-    await waitFor(() => expect(fake.curate).toHaveBeenCalledWith("mcpu_github", "search", { alias: "find", action: "write", resource_arg: "q" }));
+    await waitFor(() => expect(fake.curate).toHaveBeenCalledWith("mcpu_github", "search", { alias: "find", action: "write", resource_arg: "q", constraints: { open: { q: { glob: "is:open *" } } } }));
     expect(await screen.findByRole("checkbox", { name: "Offer github__find" })).toBeChecked();
 
     // Its health is beside its limits (a failure's reason is the server's words: text, nothing

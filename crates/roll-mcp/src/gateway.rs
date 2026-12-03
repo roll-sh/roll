@@ -479,7 +479,8 @@ fn grant_allows(ext: &Extensions, up: &Upstream, action: Action) -> bool {
 /// with a resource argument (`valued`) is one the grant reaches for any value of it at all
 /// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
 pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, ..resource(upstream, project) };
+    // Any arguments: a rule within one of its constraint sets reaches it, since some calls meet it.
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) };
     grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
 }
 
@@ -971,11 +972,16 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     // The value of its resource argument in the arguments that go out, read as the gate read it.
     let value = pin.resource_value(&arguments);
-    // A review, or the operator holding it at another action or marking another resource
-    // argument, between the gate's decision and here: never run at an action nobody decided,
-    // nor for a value nobody decided.
+    // A review, or the operator holding it at another action, marking another resource
+    // argument or changing its constraints, between the gate's decision and here: never run at
+    // an action nobody decided, for a value nobody decided, nor against constraints the
+    // arguments weren't checked by. The arguments are the ones the gate checked (its parse).
     if let Some(d) = decided
-        && (d.action != pin.action() || d.hash != pin.hash || d.resource.as_ref().map(|(arg, _)| arg) != pin.curation.resource_arg.as_ref() || d.resource.as_ref().map(|(_, v)| v) != value.as_ref().ok().and_then(Option::as_ref))
+        && (d.action != pin.action()
+            || d.hash != pin.hash
+            || d.resource.as_ref().map(|(arg, _)| arg) != pin.curation.resource_arg.as_ref()
+            || d.resource.as_ref().map(|(_, v)| v) != value.as_ref().ok().and_then(Option::as_ref)
+            || d.constraints != pin.curation.constraints)
     {
         return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed or curated again while the call was being decided: call it again"));
     }
@@ -1069,12 +1075,14 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
 }
 
 /// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?,
-/// resource_arg?}`: how one pinned tool is offered. `alias` lists it under another name,
+/// resource_arg?, constraints?}`: how one pinned tool is offered. `alias` lists it under another name,
 /// `description` replaces what a model is told it does, `hidden` keeps it pinned and neither
 /// listed nor callable, `action` holds it at a stricter action than its annotations gave it (one
 /// looser than the pin's own is a 400), and `resource_arg` marks one string argument of it as
-/// its resource: a call is then about that argument's value, which rules can name. A field left
-/// out stays as it is, and `null` clears it. Nothing is asked of
+/// its resource: a call is then about that argument's value, which rules can name.
+/// `constraints` replaces its argument constraint sets (`{}` or `null` clears them): a rule
+/// `within` one reaches only calls that meet it. A field left out stays as it is, and `null`
+/// clears it. Nothing is asked of
 /// the upstream, and the pin (its definition, hash and the action its annotations gave it)
 /// doesn't move: `tool` is always the upstream's own name for it.
 async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
@@ -1082,9 +1090,9 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
     // upstream's: its admins').
     g.must_manage(&id, &ext).await?;
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action or resource_arg".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden, action and resource_arg")));
+    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action, resource_arg or constraints".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg" | "constraints")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden, action, resource_arg and constraints")));
     }
     let text = |name: &str| match fields.get(name) {
         None => Ok(None),
@@ -1110,11 +1118,25 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
             },
         },
         resource_arg: text("resource_arg")?,
+        constraints: match fields.get("constraints") {
+            None => None,
+            Some(Value::Null) => Some(Default::default()),
+            Some(c) => Some(serde_json::from_value(c.clone()).map_err(|e| {
+                Error::BadRequest(format!("constraints is {{\"<set>\": {{\"<argument>\": {{one_of?, min?, max?, glob?, absent?}}}}}} ({e})"))
+            })?),
+        },
     };
     let a = g.access.clone();
+    let by_whom = by(&ext);
     let (up, pin) = blocking(move || {
         let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        let before = a.pinned_tool(&up.id, &tool)?.map(|p| p.curation.constraints);
         let pin = a.curate(&up.id, &tool, &change)?;
+        // Constraints are part of the review: a change to them is the operator's, in the audit
+        // log with what they are now (the operator's own words; never a call's values).
+        if before.as_ref() != Some(&pin.curation.constraints) {
+            a.tool_event("constraints", &up.id, &pin.name, &by_whom, json!({ "constraints": pin.curation.constraints }));
+        }
         Ok((up, pin))
     })
     .await?;
