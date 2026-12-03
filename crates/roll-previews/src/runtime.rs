@@ -685,12 +685,13 @@ impl Runtime {
         live.waking.lock().take();
         match started {
             Ok(Ok(addr)) => {
-                let mut wakes = live.wakes.lock();
-                wakes.push_back(asked.elapsed());
-                if wakes.len() > WAKES_KEPT {
-                    wakes.pop_front();
+                {
+                    let mut wakes = live.wakes.lock();
+                    wakes.push_back(asked.elapsed());
+                    if wakes.len() > WAKES_KEPT {
+                        wakes.pop_front();
+                    }
                 }
-                drop(wakes);
                 *live.started.lock() = Some(Instant::now());
                 live.phase.send_replace(Phase::Running { addr });
                 if let Ok(e) = self.engine() {
