@@ -391,6 +391,8 @@ pub enum KeySource {
     /// `ROLL_SECRET_KEY_VAULT_TRANSIT`: decrypted by Vault's (or OpenBao's) Transit at startup.
     #[serde(rename = "vault-transit")]
     VaultTransit,
+    /// `ROLL_SECRET_KEY_PKCS11`: unwrapped by a PKCS#11 HSM at startup.
+    Pkcs11,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,

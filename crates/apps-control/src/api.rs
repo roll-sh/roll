@@ -178,6 +178,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/runs/{{run}}/logs"), get(run_logs))
         .route(&format!("{env}/runs/{{run}}/cancel"), post(cancel_run))
         .route(&format!("{env}/shell"), get(shell))
+        .route(&format!("{env}/exec"), get(exec))
         .route(&format!("{env}/tunnel"), get(tunnel))
         .route(&format!("{env}/shell/sessions"), post(open_session))
         .route(&format!("{env}/shell/sessions/{{sh}}"), axum::routing::delete(close_session))
@@ -206,6 +207,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps", get(overview))
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
+        .route("/v1/apps/ssh", get(ssh_info))
         .route("/v1/apps/import", post(import))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
         // token the only credential.
@@ -2219,6 +2221,46 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
     Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
+}
+
+/// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
+/// `known_hosts` (`roll apps ssh-keyscan`).
+async fn ssh_info(State(apps): S) -> R {
+    let key = apps.ssh_host_key().await?;
+    ok(crate::ssh::info(&apps, &key))
+}
+
+#[derive(Deserialize)]
+struct ExecQuery {
+    instance: Option<String>,
+}
+
+/// `GET …/exec` (a WebSocket): a command or a shell streamed in a running instance, with its exit
+/// code (roll apps' SSH listener runs `ssh`, `scp`, `sftp` and `rsync` through it); see
+/// `Apps::bridge_exec`. Admin, behind roll secrets' reveal rule, as a shell is; each one is
+/// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
+/// which can hold a credential).
+async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let gone = apps.open_stream(&id).await?;
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    let slot = apps.shell_slot(&id, &env)?;
+    // A person's own share of them: one person's SSH sessions can't take every place.
+    let mine = ext.get::<roll_auth::SignedIn>().map(|u| apps.person_exec_slot(&id, &env, &u.user)).transpose()?;
+    let target = apps.shell_target(&id, &env, q.instance.as_deref()).await?;
+    let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
+    // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
+    let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            let instance = target.instance.clone();
+            // Opened now, ended below: a session cut short (the node going) still left a trail.
+            apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
+            let end = apps.clone().bridge_exec(socket, target, gone).await;
+            drop((slot, mine));
+            let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
+            apps.audit("exec.session", &id, &env, who, detail).await;
+        })
+        .into_response())
 }
 
 #[derive(Deserialize)]

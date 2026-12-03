@@ -889,7 +889,6 @@ pub async fn follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // With `wait_for_active_shards` the answer waits for the follower's first read of its
     // leader; without, the index follows all the same (the storage's own schedule), and the
     // answer says so as Elasticsearch's does.
-    storage.restarted(&uuid);
     let wait = ctx.query("wait_for_active_shards").is_some_and(|w| w != "0");
     if wait {
         storage.settle(ctx.cluster, Some(&uuid)).await?;
@@ -1089,7 +1088,7 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     };
     let answer = ask_leader(ctx, &links, &remote.alias, &target, &rec.leader_index).await?;
     let text = |k: &str| answer.get(k).and_then(Value::as_str).map(str::to_string);
-    let (Some(leader_id), Some(leader_uuid)) = (text("cluster_id"), text("index_uuid")) else {
+    let (Some(leader_name), Some(leader_id), Some(leader_uuid)) = (text("cluster"), text("cluster_id"), text("index_uuid")) else {
         return Err(EsError::illegal_state(format!("remote cluster [{}] didn't answer the resume request", remote.alias)));
     };
     if leader_id != rec.leader_cluster || leader_uuid != rec.leader_index_uuid {
@@ -1103,6 +1102,23 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
             rec.leader_index_uuid
         )));
     }
+    // A paused follower copies nothing of its leader, and Elasticsearch resumes one only while
+    // the settings both must share still match (observed: a leader that changed one while the
+    // follower was paused gets 400 "… must be identical"; unfollow and follow again then).
+    let state = storage.leader_state(&leader_name, &rec.leader_index_uuid).await?;
+    if let Some(leader) = index_in_state(&state.json, &rec.leader_index_uuid, ctx.cluster.dialect)? {
+        let (l, f) = (shared_settings(&leader), shared_settings(&idx));
+        if l != f {
+            return Err(EsError::illegal_argument(format!(
+                "the leader index settings [{}] and follower index settings [{}] must be identical",
+                Value::Obj(l).to_json(),
+                Value::Obj(f).to_json()
+            )));
+        }
+    }
+    // A new follow task, as Elasticsearch's resume starts one: its counters begin at 0 (before
+    // the record says following, so no look of the new task is counted away).
+    storage.restarted(&idx.uuid);
     let uuid = idx.uuid.clone();
     ctx.cluster
         .update(move |st| {
@@ -1112,12 +1128,28 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
             })
         })
         .await?;
-    // A new follow task, as Elasticsearch's resume starts one: its counters begin at 0.
-    storage.restarted(&idx.uuid);
     // Following from here: the first look's failure (a read, a stuck operation) is the stats'
     // and `_ccr/info`'s to show, and a retry of the resume would only meet "already following".
     let _ = storage.settle(ctx.cluster, Some(&idx.uuid)).await;
+    // Unless that look stopped it again (its grant went between the leader's yes and the look):
+    // the answer says so rather than acknowledging a follower that isn't following.
+    if let Some(r) = record(&ctx.state(), &idx.uuid).filter(|r| r.status != FollowStatus::Following) {
+        let why = r.reason.unwrap_or_default();
+        return Err(match why.strip_prefix("security_exception: ") {
+            Some(why) => EsError::security(403, why.to_string()),
+            None => EsError::new(409, "illegal_state_exception", format!("follower index [{name}] stopped following at once: {why}")),
+        });
+    }
     Reply::ok(obj! { "acknowledged" => true })
+}
+
+/// The settings a follower and its leader must share for a resume (Elasticsearch's check, as
+/// observed: the replicated ones, the analysis and the shard count), as `{key: value}` in key
+/// order, the form its 400 prints.
+fn shared_settings(idx: &IndexMeta) -> Map {
+    let mut keys: Vec<&String> = idx.settings.keys().filter(|k| replicated_setting(k) || k.as_str() == "index.number_of_shards" || k.starts_with("index.analysis.")).collect();
+    keys.sort();
+    keys.into_iter().filter_map(|k| idx.settings.get_value(k).map(|v| (k.clone(), Value::from(v.display())))).collect()
 }
 
 /// The follower indices `_ccr/stats` shows: those with a follow task (following, closed or

@@ -493,6 +493,22 @@ pub trait Explainer: Send + Sync {
     async fn ask(&self, repo: &str, system: &str, user: &str, schema: &serde_json::Value) -> crate::Result<Option<(serde_json::Value, String)>>;
 }
 
+/// People's SSH keys, for roll apps' SSH listener (docs/apps/README.md, "Plain SSH, scp and
+/// rsync"): rolld fills it with roll accounts' keys and its durable sign-in throttle. Unset: the
+/// listener takes nobody.
+#[async_trait]
+pub trait SshKeys: Send + Sync {
+    /// The person (`usr_…`) whose roll account holds the public key with this fingerprint
+    /// (OpenSSH's `SHA256:…`), if one does and they can still sign in. Looked up every time, and
+    /// marked used when `used`.
+    async fn person(&self, fingerprint: &str, used: bool) -> anyhow::Result<Option<String>>;
+    /// One failed sign-in from `ip` counted, durably and for every node: whether `ip` is still
+    /// within the limit.
+    async fn failed(&self, ip: std::net::IpAddr) -> bool;
+    /// Whether `ip` is within the limit now (nothing counted).
+    async fn allowed(&self, ip: std::net::IpAddr) -> bool;
+}
+
 /// roll code's chat ops, for a project's `chat` targets (docs/apps/README.md, "Answering from
 /// Slack or Discord"): rolld fills it with roll code's installs. Unset: no chat targets.
 #[async_trait]
