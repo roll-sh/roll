@@ -1,9 +1,10 @@
 //! Which rule decided a request (docs/permissions.md, "Which rule decided"): what an audit row and
 //! `POST /v1/access/check` name for an allow or an ask, as the evaluator found it while deciding
-//! (`Scope::decide`), never by deciding again. A denial names none (no rule refuses), but a
-//! guardrail's refusal names its entry.
+//! (`Scope::decide`), never by deciding again. A denial names no rule (no rule refuses), but a
+//! guardrail's refusal names its entry, and a call whose arguments missed a rule's constraint set
+//! names the set and the constraint ([`Decided::Unmet`]).
 
-use roll_auth::scope::{Rule, Scope};
+use roll_auth::scope::{Action, Args, Outcome, Rule, Scope, Target, Unmet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +39,9 @@ pub enum Decided {
         text: crate::guardrails::Never,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_by: Option<Box<Decided>>,
+        /// An entry `outside` a constraint set: the set's constraint the call's arguments missed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unmet: Option<Unmet>,
     },
     /// Asked because the rule that allowed it had used its daily quota for the action
     /// (docs/permissions.md, "Quotas"): the quota, the day's use, and the rule. `grant` names the
@@ -50,6 +54,40 @@ pub enum Decided {
         grant: Option<String>,
         rule: Box<Decided>,
     },
+    /// A call of an upstream's tool whose arguments didn't meet the constraint sets of rules
+    /// that would have decided it otherwise (docs/mcp.md, "Argument constraints"): each set's
+    /// first failed constraint, by argument and constraint, never the value, and what decided
+    /// instead (an `ask` rule, "ask for anything else"; none for a denial).
+    Unmet {
+        unmet: Vec<Unmet>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<Box<Decided>>,
+    },
+}
+
+/// The constraint sets the call's arguments didn't meet, of the rules `within` one that would
+/// otherwise have decided `action` more permissively than `outcome` did: what kept them from
+/// deciding. Each set once. Empty for anything but a call of a tool.
+pub fn unmet(scope: &Scope, target: &Target, action: Action, outcome: Outcome) -> Vec<Unmet> {
+    let Target::One(r) = target else { return Vec::new() };
+    let Args::Checked(met) = &r.args else { return Vec::new() };
+    let tool = r.index.as_deref().map_or("", |ix| ix.split(roll_auth::scope::VALUE_SEPARATOR).next().unwrap_or(ix));
+    let mut out: Vec<Unmet> = Vec::new();
+    for rule in &scope.0 {
+        let (Some(set), Some(effect)) = (&rule.within, rule.actions.get(&action)) else { continue };
+        if Outcome::from(*effect) > outcome && !met.holds(set) && !out.iter().any(|u| u.set == *set) && rule.matches_but_for_args(target) {
+            out.push(met.why(tool, set));
+        }
+    }
+    out
+}
+
+/// What decided, with the constraint sets that kept stronger rules from deciding ([`unmet`]).
+pub fn with_unmet(decided: Option<Decided>, unmet: &[Unmet]) -> Option<Decided> {
+    if unmet.is_empty() {
+        return decided;
+    }
+    Some(Decided::Unmet { unmet: unmet.to_vec(), rule: decided.map(Box::new) })
 }
 
 /// A short hash of a grant's rules (the first 12 hex digits of the SHA-256 of their JSON, as

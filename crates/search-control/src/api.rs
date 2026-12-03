@@ -1656,8 +1656,10 @@ async fn prune_parent_browser_keys(State(c): State<AppState>, Path(id): Path<Str
 }
 
 /// `POST /v1/search/clusters/{id}/browser-keys/{key}/rotate`: a derivable browser key's new
-/// signing secret, in this answer only; keys derived under the old one stop working at once.
-async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>) -> ApiResult<Value> {
+/// signing secret, in this answer only; keys derived under the old one stop working at once:
+/// `admin` (the catalogue's row), and `reveal` too for the answer.
+async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>, ext: Extensions) -> ApiResult<Value> {
+    answers_credential(&ext, || format!("a new signing secret of browser key {key} of cluster {id}"))?;
     Ok(Json(c.rotate_browser_key_secret(&id, &key).await?))
 }
 
