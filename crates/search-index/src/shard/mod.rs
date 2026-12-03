@@ -827,7 +827,7 @@ pub struct Shard {
     inner: Arc<Inner>,
     /// Shared by the handles [`Shard::open`] gave out (not by the shard's own merge and flush
     /// threads): when the last of them drops, the shard's merges stop ([`Shard::stop_merges`]).
-    handle: Option<Arc<Handle>>,
+    _handle: Option<Arc<Handle>>,
 }
 
 struct Handle(Weak<Inner>);
@@ -835,7 +835,7 @@ struct Handle(Weak<Inner>);
 impl Drop for Handle {
     fn drop(&mut self) {
         if let Some(inner) = self.0.upgrade() {
-            Shard { inner, handle: None }.stop_merges();
+            Shard { inner, _handle: None }.stop_merges();
         }
     }
 }
@@ -965,7 +965,7 @@ impl Shard {
         });
         *inner.weak.lock() = Arc::downgrade(&inner);
         let handle = Some(Arc::new(Handle(Arc::downgrade(&inner))));
-        Ok(Shard { inner, handle })
+        Ok(Shard { inner, _handle: handle })
     }
 
     /// A new empty in-memory shard.
@@ -1635,7 +1635,7 @@ impl Shard {
                     let weak = self.inner.weak.lock().clone();
                     let spawned = std::thread::Builder::new().name("search-flush".into()).spawn(move || {
                         if let Some(inner) = weak.upgrade() {
-                            let shard = Shard { inner, handle: None };
+                            let shard = Shard { inner, _handle: None };
                             let _ = shard.convert(false, false);
                             shard.inner.converting.store(false, Ordering::Release);
                         }
@@ -2793,7 +2793,7 @@ fn claim(segs: &[Arc<SegEntry>]) -> bool {
 fn merge_worker(weak: Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
-        let shard = Shard { inner, handle: None };
+        let shard = Shard { inner, _handle: None };
         let share = shard.inner.cfg.merge_share.as_ref();
         let job = {
             let mut m = shard.inner.merges.lock();
@@ -2842,7 +2842,7 @@ fn merge_worker(weak: Weak<Inner>) {
 /// A shard the node budget refused an own thread: one freed up.
 fn wake_merges(weak: Weak<Inner>) {
     if let Some(inner) = weak.upgrade() {
-        let shard = Shard { inner, handle: None };
+        let shard = Shard { inner, _handle: None };
         let mut m = shard.inner.merges.lock();
         m.waiting = false;
         let _ = shard.start_workers(&mut m);
