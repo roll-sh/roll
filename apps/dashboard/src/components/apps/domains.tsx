@@ -426,13 +426,13 @@ function AtProvider({ service, env, host, runner }: { service: string; env: stri
   );
 }
 
-/** DNS records to add, scrolling sideways (with the fade) when a name or a token is wider than
- *  the screen. */
+/** DNS records to add, each on one line (a name broken at its hyphens misreads), scrolling
+ *  sideways with the fade when wider than the screen. */
 export function Records({ children }: { children: ReactNode }) {
   return (
     <div className="overflow-hidden rounded-lg border border-line">
       <div className="scroll-fade-x overflow-x-auto">
-        <table className="w-full font-mono text-[12px]">
+        <table className="w-full whitespace-nowrap font-mono text-[12px]">
           <tbody>{children}</tbody>
         </table>
       </div>

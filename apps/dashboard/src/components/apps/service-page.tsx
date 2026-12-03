@@ -370,7 +370,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     appsApi.overview().then(setOverview, () => {});
   }, []);
   useDeployMark(data ? [data.service] : null);
-  // Its name in the tab (the route's head only knows "Service" before the service is read).
+  // Its name in the tab when the route's loader couldn't give it (a first load the server
+  // rendered, or rolld slower than the navigation waits).
   const named = data?.service.name;
   useEffect(() => {
     if (named) document.title = titled(named);
