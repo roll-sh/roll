@@ -581,7 +581,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let preview_hosts = match &code {
         Some(c) => {
             let on_products = previews::Products {
-                postgres: postgres.is_some(),
+                postgres: postgres.as_ref().map(|p| p.control.clone()),
                 redis: redis.is_some(),
                 nosql: nosql.is_some(),
                 storage: storage_svc.is_some(),
