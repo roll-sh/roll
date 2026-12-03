@@ -842,6 +842,8 @@ struct SearchMemo {
     crossing: std::cell::RefCell<hashbrown::HashMap<(u32, u32), Rc<Vec<usize>>>>,
     /// Per clause (NaN: not asked yet).
     sel: std::cell::RefCell<Vec<f64>>,
+    /// The columns each clause and PlaceHolderVar reads (`width_of`).
+    reads: std::cell::RefCell<Option<Rc<Reads>>>,
     /// `clause_ec` per clause (None: not asked yet).
     ecs: std::cell::RefCell<Vec<Option<Option<usize>>>>,
     /// A hash clause's inner side's bucket statistics for a table of so many buckets, as
@@ -857,6 +859,7 @@ impl SearchMemo {
         self.sel.borrow_mut().clear();
         self.ecs.borrow_mut().clear();
         self.buckets.borrow_mut().clear();
+        *self.reads.borrow_mut() = None;
     }
 }
 
@@ -2119,10 +2122,19 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     fn width_of(&self, set: u32) -> u32 {
         // (The columns each clause and PlaceHolderVar reads, once: every column of the set
         // asks about all of them.)
-        let reads = Reads {
-            clauses: self.clauses.iter().map(|c| c.expr.columns()).collect(),
-            phvs: self.phvs.iter().map(|p| p.expr.columns()).collect(),
+        let fresh = || {
+            Rc::new(Reads {
+                clauses: self.clauses.iter().map(|c| c.expr.columns()).collect(),
+                phvs: self.phvs.iter().map(|p| p.expr.columns()).collect(),
+            })
         };
+        // (While the search runs they stay as they are: made once.)
+        let reads = if self.memo.on.get() {
+            self.memo.reads.borrow_mut().get_or_insert_with(fresh).clone()
+        } else {
+            fresh()
+        };
+        let reads = &*reads;
         let mut w = 0;
         for (l, leaf) in self.leaves.iter().enumerate() {
             if set & (1 << l) == 0 {
@@ -2130,7 +2142,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
             }
             for k in 0..leaf.ncols {
                 let g = leaf.off + k;
-                if self.needed_above_in(g, set, Some(&reads)) {
+                if self.needed_above_in(g, set, Some(reads)) {
                     w += leaf.cols[k].0;
                 }
             }
@@ -2138,7 +2150,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         }
         // (The PlaceHolderVars it computes that are needed above it: build_joinrel_tlist.)
         for p in &self.phvs {
-            if p.eval_at & !set == 0 && self.needed_above_in(p.col, set, Some(&reads)) {
+            if p.eval_at & !set == 0 && self.needed_above_in(p.col, set, Some(reads)) {
                 w += costs::type_width(&p.expr.ty());
             }
         }
@@ -5275,7 +5287,7 @@ impl Search<'_, '_, '_> {
     /// build_join_pathkeys: the outer path's order, as far as it is still useful (to the
     /// rest of the search or the query).
     fn join_pathkeys(&self, jt: Jt, set: u32, outer_set: u32, outer_keys: &[GKey]) -> Vec<GKey> {
-        if matches!(jt, Jt::Full | Jt::Right) {
+        if matches!(jt, Jt::Full | Jt::Right) || outer_keys.is_empty() {
             return Vec::new();
         }
         // (An outer side sorted by an expression has the class of the column a clause
