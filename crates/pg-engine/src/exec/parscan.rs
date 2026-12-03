@@ -2404,6 +2404,9 @@ impl Decode {
     /// give them all; else the row as `row` makes it (the executor's thread evaluates them).
     /// `row` was decoded without the `raw` columns when `need_raw` is set: their distances
     /// come from the stored bytes (an out-of-line value's read through `lazy`'s reader).
+    /// (Inlined in each caller: `run_rows`' code as before format 5's `run_rows_cols` called
+    /// it too, which left it out of line: TPC-H q14 +0.5% with the switch off.)
+    #[inline(always)]
     fn with_extra(&self, key: &[u8], bytes: &[u8], mut row: Row, done: bool, lazy: &LazyBuf) -> Result<Row> {
         let data = match self.need_raw {
             Some(_) => Some(super::scan::row_data(bytes)?),
