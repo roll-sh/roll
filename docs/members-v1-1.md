@@ -1,10 +1,10 @@
 # Members v1.1: groups, SCIM groups and time-boxed elevation (design)
 
 Status: **phase 1 built** (groups, group roles and SCIM `Groups`, with D10–D12 and D18 as option
-(a)); **phase 2's API and enforcement built** (time-boxed elevation, D13–D17 as option (a):
-docs/permissions.md, "Time-boxed elevation for people"). Still to come: the dashboard (request
-sheet, approvals inbox, policy settings), the CLI, mail to approvers, roll secrets' chain rows and
-lease clamp, and the MCP tools (part 4). This is item 6 of roll secrets' thirty-fourth product review
+(a)); **phase 2 built** (time-boxed elevation, D13–D17 and D19 as option (a): the API and
+enforcement, mail to approvers, roll secrets' chain rows and lease clamp, the dashboard and the
+CLI; docs/permissions.md, "Time-boxed elevation for people"). Still to come: the MCP tools
+(part 4) and the "Request access" offer on a 403. This is item 6 of roll secrets' thirty-fourth product review
 (docs/secrets-next.md, "Next"), and it builds on members v1 ([members.md](members.md), on main since
 #501). members.md's v1.1 also covers apps, previews and search becoming member products (previews
 is built, #524). This document is the other half: who holds a role, besides a person.
@@ -467,8 +467,13 @@ role's product rules (no workspace rule), narrowed to the environment. Then:
   would refuse it), it sets `roll_auth::Approved {id: <apr_…>, by: approved_by, until: Some(until)}`.
   That is what a rule remembered for a while sets today. roll secrets' audit, timeline and reach
   then say "revealed by ada, approved by ben until 14:00" with no new code.
-- The person's tokens and MCP clients act `Within` the session, so they reach the elevation too,
-  inside their own rules. A token whose rules don't name production still doesn't reach production.
+- **Who it reaches (D19).** The person's sessions, and `roll login`'s connection (roll's own CLI,
+  OAuth client `roll-cli`), within its own rules. Their other tokens (`rlt_…`, other `rlo_…`
+  clients, an agent's) act `Within` their standing rules only: an approver approves a person
+  doing a job, not every credential that person handed out. An agent that needs more asks with
+  its own token's access request, as before. A token whose rules don't name production still
+  doesn't reach production. (`roll_auth::roles::decisions::ELEVATION_REACHES_OTHER_TOKENS`,
+  decided by roll-access through `Grants::try_within`.)
 
 **What it never does: decide for others (D16).** These read `Grant::standing` (or a `.standing()`
 catalogue row):
@@ -692,7 +697,7 @@ One per flow, in the files the repo already uses for each:
 
 These are the user's to make. The design uses option (a) of each.
 
-**Decided 2026-12-02:** D13 to D17 are option (a), as docs/secrets.md ("Time-boxed elevation for people") explains. D10 to D12 and D18 were built as (a) in phase 1.
+**Decided 2026-12-02:** D13 to D17 are option (a), as docs/secrets.md ("Time-boxed elevation for people") explains. D10 to D12 and D18 were built as (a) in phase 1. **Decided 2026-12-03:** D19 is option (a), raised by roll MCP while reviewing #1669.
 
 - **D10. Groups holding `owner`.** (a) Never: owners stay people, so an IdP can't widen what a
   project trusts; (b) yes, and trust then counts every group owner's repos.
@@ -712,6 +717,10 @@ These are the user's to make. The design uses option (a) of each.
 - **D17. The longest elevation.** (a) 8 hours by default, up to a day; (b) up to 7 days by policy.
 - **D18. SCIM groups per connection.** (a) Opt-in per connection; (b) on for every connection that
   has SCIM.
+- **D19. Which of the person's credentials an elevation reaches.** (a) Their sessions and `roll
+  login`'s connection only: an approver approves a person doing a job, not every credential that
+  person handed out (D16's "doing the work only", least privilege); an agent that needs the reach
+  gets its own `ask` approved; (b) every token of theirs, within its rules.
 
 Later, not v1.1: elevation to one folder or key (Infisical's secret paths); approval chains in
 sequence (step 1 a team lead, step 2 security); elevations posted to chat; custom roles; a project

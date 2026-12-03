@@ -458,7 +458,8 @@ them. `?apikey=` works too. Tokens are never logged or echoed in errors.
 - The keys themselves are kept AES-256-GCM-sealed in `api_projects` (the session tokens'
   scheme) under another derived key, so the dashboard can show them again.
 - **Rotation** (`POST /v1/storage/api/keys/rotate`) bumps the project's generation. The keys
-  carry it, so old keys stop working at once.
+  carry it, so old keys stop working at once. A scoped token needs `admin` on storage for it,
+  and `reveal` too for the new keys in the answer (docs/permissions.md).
 - A project key in `Authorization`, or alone in `apikey`, makes the request the project's anon
   role or service role.
 - **The service key acts as the account's root user.** Like Supabase's `service_role`, it gets
@@ -725,7 +726,7 @@ GET    /v1/storage/api
   → { account_id, endpoint, cdn_endpoint /* <CDN>/storage/v1, when it's routed */, anon_key, service_key, key_generation, keys_issued_at,
       auth: { jwt_secret_set, jwt_issuer, jwt_audience, oidc: [OidcProvider] },
       presets: [{ id, name, description }] }
-POST   /v1/storage/api/keys/rotate                         → the same view, new keys
+POST   /v1/storage/api/keys/rotate                         → the same view, new keys (a grant: admin, and reveal)
 PUT    /v1/storage/api/auth  { jwt_secret?, jwt_issuer?, jwt_audience?, oidc? }   → the view
        omitted: unchanged; null: removed; oidc replaces the list
        OidcProvider = { issuer /* the tokens' iss, exactly */, audiences: [string] (1–20), subject? /* * ? pattern */, jwks_uri? }

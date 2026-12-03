@@ -16,6 +16,7 @@ pub mod audit_chain;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
+pub mod constraints;
 pub mod decided;
 pub mod elevation;
 pub mod evaluate;
@@ -542,6 +543,9 @@ pub struct DecoyUse {
 }
 
 type DecoyHook = Box<dyn Fn(&DecoyUse) + Send + Sync>;
+/// What follows an elevation's start (`false`) or end (`true`), from its outbox
+/// ([`Access::on_elevation`]); an error has it told again.
+type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
 type EnvFn = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// A name a person or a client chose, fit for a chat message: letters, digits, spaces and plain
@@ -691,6 +695,7 @@ pub struct Access {
     revokers: std::sync::RwLock<Vec<(&'static str, Revoker)>>,
     /// Who else hears a decoy's use ([`Access::on_decoy`]).
     decoy_hooks: std::sync::RwLock<Vec<DecoyHook>>,
+    pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// Delivers audit sinks, when rolld can (it needs `ROLL_SECRET_KEY`).
@@ -747,7 +752,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -863,7 +868,7 @@ impl Access {
             return None;
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
     }
 }
 
@@ -886,7 +891,7 @@ impl Access {
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions })
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions })
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -957,6 +962,13 @@ impl Access {
 
     /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
     /// audit row and the mail. `f` is called on the request's task: it hands any blocking work off.
+    /// Run `f` after every elevation's start (`false`) and end (`true`), from a durable outbox
+    /// (rolld: roll secrets' chain rows and its member re-check): at least once each; an `Err`
+    /// has it run again on the next round.
+    pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
+        self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
     pub fn on_decoy(&self, f: impl Fn(&DecoyUse) + Send + Sync + 'static) {
         self.decoy_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
@@ -2178,7 +2190,7 @@ impl Access {
         roll_auth::scope::PRODUCTS
             .iter()
             .filter_map(|p| {
-                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
+                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
                 cap(&roll_auth::scope::Scope(vec![rule])).map(|(d, why)| (*p, d, why))
             })
             .collect()
@@ -2261,6 +2273,17 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] for a person's token (D19): elevated only for `roll
+    /// login`'s connection.
+    fn try_within(&self, grant: &roll_auth::Grant) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(user) = grant.user.as_deref() else { return Ok(None) };
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.within_grant(&grant.id, user).map(Some).map_err(|e| e.to_string())
     }
 
     /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).

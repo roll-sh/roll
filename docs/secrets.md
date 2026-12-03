@@ -829,6 +829,26 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `ROLL_SECRET_KEY_GCP_KMS_PREVIOUS`. If Cloud KMS can't decrypt it, every route answers 503 with
   Google's status (`403 PERMISSION_DENIED`, never key material), and health reports
   `"key": "gcp-kms"`.
+- **The deployment key from Azure Key Vault.** The same with a key in Key Vault or a Managed HSM:
+  `ROLL_SECRET_KEY_AZURE_KV` holds the key's id, with its version, and the wrapped key,
+  `https://<vault>.vault.azure.net/keys/<name>/<version>:<base64url>`, as
+  `roll secrets key wrap --azure https://<vault>.vault.azure.net/keys/<name> --file key` prints it
+  (no az needed). On Key Vault (an RSA key) rolld calls `unwrapkey` with RSA-OAEP-256. That takes no
+  associated data, so `roll=secrets` is sealed inside what's wrapped, in front of the key, and
+  checked when it's unwrapped: a key wrapped for anything else doesn't open as the deployment key.
+  On a Managed HSM (`https://<hsm>.managedhsm.azure.net/keys/<name>`, an AES-256 key) it calls
+  `decrypt` with A256GCM, `roll=secrets` as the additional authenticated data, and the setting's
+  payload is `<iv>.<tag>.<ciphertext>`. Key ids are only Azure's own vault and HSM domains (Azure
+  China's and US Government's too). Credentials are Azure's standard ones: a service principal
+  (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` or
+  `AZURE_CLIENT_CERTIFICATE_PATH`, a PEM with its key), AKS workload identity
+  (`AZURE_FEDERATED_TOKEN_FILE`), else the managed identity (App Service's and Container Apps'
+  `IDENTITY_ENDPOINT`, else the instance metadata service; `AZURE_CLIENT_ID` picks a user-assigned
+  one). rolld's identity needs the key's unwrap or decrypt permission (Key Vault Crypto Service
+  Encryption User, or Managed HSM Crypto User), and whoever wraps it wrap or encrypt. Rotation
+  works the same with `ROLL_SECRET_KEY_AZURE_KV_PREVIOUS`. If Azure can't unwrap it, every route
+  answers 503 with Azure's codes (`403 Forbidden (ForbiddenByRbac)`, never key material), and
+  health reports `"key": "azure-kv"`.
 - **One KMS at a time.** rolld refuses to start with the settings of two (a `_PREVIOUS` counts),
   and names them. Moving the key to another KMS doesn't change the key: wrap the same key with the
   new one, set its setting and drop the old one's. The key shares (next section) stay the recovery
@@ -882,7 +902,7 @@ roll secrets key combine --out key                                 # shares on s
 - **Recovering.** Any threshold of the holders run `combine` on one machine, each typing or pasting
   their share when asked (nothing echoes; a bad share is refused and asked for again). The key goes
   to stdout or `--out` (0600), from where it's set as `ROLL_SECRET_KEY` (or wrapped for
-  `ROLL_SECRET_KEY_KMS` or `ROLL_SECRET_KEY_GCP_KMS`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS` or `ROLL_SECRET_KEY_AZURE_KV`) as usual: `ROLL_SECRET_KEY="$(roll secrets key combine)" rolld …`. Or
   rolld starts sealed and holders give it their shares themselves (next section).
 - **Rotating.** Shares follow the key: after a rotation (see "Encryption"), split the new key and
   have holders destroy the old shares once health reports `"resealed": all` and the previous key is
@@ -910,7 +930,8 @@ roll secrets unseal                                   # each holder: their share
   `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
   split means only its shares count, and naming the key means only its shares unseal, whoever
   posts first. It can't be set beside `ROLL_SECRET_KEY`,
-  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
+  `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV` or their
+  `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
@@ -965,13 +986,15 @@ roll secrets unseal                                   # each holder: their share
 - **A restart starts sealed again.** Nothing of the key or the shares outlives the process, so
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, a KMS (`ROLL_SECRET_KEY_KMS`,
-  `ROLL_SECRET_KEY_GCP_KMS`) is the unattended choice, with the shares kept for recovery.
-- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the first step built).** AWS KMS and Google
-  Cloud KMS are the outside roots of trust today. These come next, in this order:
+  `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`) is the unattended choice, with the shares
+  kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02; the first two steps built).** AWS KMS, Google
+  Cloud KMS and Azure Key Vault are the outside roots of trust today. These come next, in this
+  order:
   - **One wrapper interface for the deployment key** (built: `crates/roll-secrets-wrap`). AWS KMS
     is one implementation of it, and Google Cloud KMS (`ROLL_SECRET_KEY_GCP_KMS`, built) another.
-    Then Azure Key Vault (Managed HSM where the customer has it), so a deployment on any of the
-    three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
+    Then Azure Key Vault (built: `ROLL_SECRET_KEY_AZURE_KV`, Managed HSM where the customer has
+    it), so a deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS CloudHSM, Thales Luna,
     YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware. Then Vault/OpenBao
     Transit, for teams moving from Vault.
   - **One wrapper at a time,** with `_PREVIOUS` for rotation (built: rolld refuses to start with
@@ -4739,7 +4762,9 @@ AWS access keys, GitHub, Slack, Stripe live, Google, Anthropic and OpenAI keys, 
   ```
 
   An admin `bypass` lands over it, as over `secret_leak`, audited as `secret_unstored_bypass`.
-  Blocking fails closed: while roll secrets can't say which values it holds, every credential
+  A credential its provider said is revoked or invalid (a fresh answer of the validity checks
+  below, on the repo's own change) doesn't block: it stays a notice that says so. One not tried
+  yet, not tried at all, or live blocks. Blocking fails closed: while roll secrets can't say which values it holds, every credential
   counts as unstored (tried again at the next look), and a change whose diff can't be read is
   blocked with "couldn't check this change for credentials".
 - **The placeholder rule** (`credentials::placeholder`). With the match's known prefix (`sk_live_`,
@@ -5966,17 +5991,20 @@ open it.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
   one. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
-  in the project, and where it came from (`registration_reaches`: a person's token stands for its
-  person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  where it came from, or in the project for one without `from` (`registration_reaches`: a
+  person's token stands for its person). One whose maker was removed, demoted or disabled ends
+  unopened (404, a `share.revoke` audit row). An admin account's session is recorded as the person (their `usr_…`, not
   `operator`); open shares an admin's session made before this are `operator`, which always
   passes, and health flags them (`operator_made`). A member removed or an account disabled ends
   their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
-  there (a `key` that isn't a key's name is a 400: it would never meet a key's cut-off). The server can't see that the ciphertext holds that value; it records the claim so an
-  incident's cut-off of that key or folder expires the share ([Reach](#reach)). A share without
-  `from` (a value typed or piped in) is counted by reach as `unattributed_shares`.
+  there, and only there (rolld's gate decides it in that environment and folder too, so a token
+  limited to `development` shares from there and never from `production`). A `key` that isn't a
+  key's name is a 400: it would never meet a key's cut-off. The server can't see that the
+  ciphertext holds that value; it records the claim so an incident's cut-off of that key or folder
+  expires the share ([Reach](#reach)). A share without `from` (a value typed or piped in) is
+  counted by reach as `unattributed_shares`.
 
 ### Asking for a value
 
@@ -7479,8 +7507,7 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
-**Time-boxed elevation for people (decided 2026-12-02; the API and enforcement are built, the
-dashboard and CLI next).** This is the design in docs/members-v1-1.md, with option (a) of each of
+**Time-boxed elevation for people (decided 2026-12-02, built).** This is the design in docs/members-v1-1.md, with option (a) of each of
 its open decisions (docs/permissions.md, "Time-boxed elevation for people", has the routes):
 - **D13, off by default:** a project admin enables an elevation policy per project.
 - **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
@@ -7489,6 +7516,10 @@ its open decisions (docs/permissions.md, "Time-boxed elevation for people", has 
 - **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
   accepts, `approve-run`, approvers, members, tokens, decoys).
 - **D17, length:** 8 hours by default, at most a day.
+- **D19, who it reaches (decided 2026-12-03):** the person's sessions and `roll login`; their other
+  tokens (CI tokens, agents' connections) act within their standing role. What roll secrets issues
+  under one (a dynamic lease, a one-time share) ends by its `until`, and each start and end is an
+  `elevation.start` / `elevation.end` row in the project's chain.
 
 Why: least privilege until someone asks for more, the same approval count as change requests, and
 no way for an elevation to approve its own escalations. These are Infisical's access requests',
@@ -7952,7 +7983,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |

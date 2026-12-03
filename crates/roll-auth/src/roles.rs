@@ -58,6 +58,11 @@ pub mod decisions {
     /// D17: an elevation's default and longest length, in milliseconds.
     pub const ELEVATION_DEFAULT_MAX_MS: i64 = 8 * 3_600_000;
     pub const ELEVATION_MAX_MS: i64 = 24 * 3_600_000;
+    /// D19: a live elevation reaches the person's sessions and `roll login`'s OAuth connection
+    /// (roll's own CLI) only. Their other tokens (`rlt_…`, other `rlo_…` clients, an agent's) act
+    /// within their standing rules: an approver approves a person doing a job, not every
+    /// credential that person handed out. An agent that needs more asks with its own token.
+    pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
 
     // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
     // each the safest option (decided 2026-12-03).
@@ -167,7 +172,7 @@ fn allow(actions: &[Action]) -> BTreeMap<Action, Effect> {
 }
 
 fn on(product: &str, project: &str, actions: &[Action]) -> Rule {
-    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: allow(actions) }
+    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: allow(actions) }
 }
 
 /// The rules of one membership: the project itself, and each member product in it.

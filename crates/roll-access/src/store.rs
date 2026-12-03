@@ -699,7 +699,8 @@ pub struct AuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
     /// The rule that allowed it or asked (docs/permissions.md, "Which rule decided"): a request's
-    /// allow or ask only. A denial, and every other kind of row, has none.
+    /// allow or ask. A denial has one only for a guardrail's refusal, or for a call whose
+    /// arguments missed a rule's constraint set (`Decided::Unmet`); other kinds of row have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<crate::decided::Decided>,
 }
@@ -1143,6 +1144,9 @@ impl Store {
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;
+        // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
+        db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("elevations", "told_end", "INTEGER NOT NULL DEFAULT 0")?;
         crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.

@@ -70,9 +70,50 @@ export interface Curation {
    * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
    */
   resource_arg?: string | null;
+  /**
+   * Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument constraints"):
+   * a token's rule `within` a set reaches only calls that meet it. Absent from a rolld that
+   * didn't constrain arguments yet.
+   */
+  constraints?: Constraints;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
+/** One argument's constraint: every field given must hold; `absent` stands alone. */
+export interface ArgumentConstraint {
+  one_of?: (string | number)[];
+  min?: number;
+  max?: number;
+  glob?: string;
+  absent?: boolean;
+}
+
+/** A tool's constraint sets: set name → argument → its constraint. */
+export type Constraints = Record<string, Record<string, ArgumentConstraint>>;
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null, constraints: {} };
+
+/** A constraints field's text as sets: empty is none. `undefined`: not a JSON object (roll checks the rest). */
+export function constraintsField(text: string): Constraints | undefined {
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Constraints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Sets as a constraints field shows them: empty when there are none. */
+export function constraintsText(c: Constraints | undefined): string {
+  return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
+}
+
+/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -171,7 +212,24 @@ export interface CuratedItem extends OfferedItem {
 /** A tool's, prompt's or resource's definition as an upstream lists it: text from outside roll, only ever shown as text. */
 export type Definition = Record<string, unknown>;
 
-export interface PinnedTool extends OfferedTool {
+/** What roll's scan of a tool's definition finds (docs/mcp.md, "Scanned before pinning"). */
+export type FindingKind = "hidden_characters" | "instructions" | "shadowing" | "links" | "asks_for_context" | "outsized";
+
+/** One finding: its kind, where in the definition, and the span (escaped by roll; still only ever shown as text). */
+export interface Finding {
+  kind: FindingKind;
+  field: string;
+  span: string;
+}
+
+/** A tool's findings, of what pinning it now would pin. Absent from a rolld before the scan. */
+interface Scanned {
+  findings?: Finding[];
+  /** Their digest, which an acknowledgement names; absent when there are none. */
+  findings_digest?: string;
+}
+
+export interface PinnedTool extends OfferedTool, Scanned {
   /** What its annotations said at its review; `action` is the stricter of this and the curation's. Absent from a rolld that didn't tighten yet. */
   pinned_action?: ToolAction;
   hash: string;
@@ -200,7 +258,7 @@ export interface PinnedItem extends OfferedItem {
 }
 
 /** A tool, prompt or resource the upstream lists that isn't pinned: new, or one that can't be (`reason` says why). */
-export interface UnpinnedTool {
+export interface UnpinnedTool extends Scanned {
   name: string;
   reason: string;
   now?: Definition;
@@ -255,7 +313,7 @@ export const gatewayApi = {
   },
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
-  /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since. */
+  /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since, `unacknowledged` for a tool whose findings weren't acknowledged by their digest, `hidden_characters` for one that can't be pinned. */
   review: (id: string, body: ReviewBody) => call<UpstreamDetail>("POST", `${at(id)}/review`, body),
   /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
   curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
@@ -378,19 +436,31 @@ export interface ReviewRow {
   pinnedAction?: ToolAction;
   /** A pinned tool's: the arguments that can be marked as its resource. */
   resourceArgs?: string[];
+  /** A tool's: what roll's scan found in what pinning it now would pin, and their digest. */
+  findings?: Finding[];
+  findingsDigest?: string;
 }
 
 /** A row's key in a review: names are only unique within a kind. */
 export const rowKey = (r: Pick<ReviewRow, "kind" | "name">): string => `${r.kind}:${r.name}`;
 
+const scanned = (t: Scanned): Pick<ReviewRow, "findings" | "findingsDigest"> => (t.findings?.length ? { findings: t.findings, findingsDigest: t.findings_digest } : {});
+
 function pinnedRow(kind: ReviewKind, t: PinnedTool | PinnedItem, curated: Pick<ReviewRow, "action" | "curation" | "listedAs" | "pinnedAction" | "resourceArgs">): ReviewRow {
-  if (t.state === "offered") return { kind, name: t.name, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
+  const found = "findings" in t ? scanned(t) : {};
+  if (t.state === "offered") return { kind, name: t.name, state: "offered", hash: t.hash, pinned: t.pinned, ...curated, ...found };
   const state = t.held ?? "unreachable";
-  return { kind, name: t.name, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
+  return { kind, name: t.name, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated, ...found };
 }
 
 const unpinnedRow = (kind: ReviewKind, t: UnpinnedTool): ReviewRow =>
-  t.reason === "new" && t.now_hash ? { kind, name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { kind, name: t.name, action: null, state: "skipped", reason: t.reason };
+  t.reason === "new" && t.now_hash ? { kind, name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now, ...scanned(t) } : { kind, name: t.name, action: null, state: "skipped", reason: t.reason };
+
+/** A row roll refuses to pin: its definition holds characters a reviewer can't see, so there's nothing to acknowledge. */
+export const refusedRow = (r: ReviewRow): boolean => (r.findings ?? []).some((f) => f.kind === "hidden_characters");
+
+/** A row pinned only with its findings acknowledged: one with findings that changed or is new (one pinned as it is now was read then). */
+export const needsAcknowledgement = (r: ReviewRow): boolean => Boolean(r.findings?.length) && r.state !== "offered" && !refusedRow(r);
 
 /** A review's rows: tools, then prompts, then resources, each pinned ones first. */
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
@@ -406,7 +476,7 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
  * What a curation form changes, as the body the route takes: only the fields that moved, an
  * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -415,6 +485,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
   if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
+  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
   return Object.keys(change).length ? change : null;
 }
 
@@ -443,8 +514,8 @@ export function limitsChange(was: Limits, form: { all: string; each: string }): 
 /** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
 export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
-/** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. */
-export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map(rowKey);
+/** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. One roll refuses to pin again (hidden characters) starts unticked. */
+export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered" && !refusedRow(r)).map(rowKey);
 
 /** Whether pinning `picked` (by `rowKey`) would change what's offered. */
 export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): boolean {
@@ -452,21 +523,29 @@ export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): b
   return pinnedNow.some((r) => r.state !== "offered" || !picked.has(rowKey(r))) || rows.some((r) => r.state === "new" && picked.has(rowKey(r)));
 }
 
-/** What a review pins: each name with the hash it was read with. */
+/** What a review pins: each name with the hash it was read with, and each tool whose findings were acknowledged with their digest. */
 export interface ReviewBody {
   tools: Record<string, string>;
   prompts: Record<string, string>;
   resources: Record<string, string>;
+  acknowledge?: Record<string, string>;
 }
 
 /**
  * The body of a review: each ticked row with the hash it was read with, by kind. Every kind is
- * sent, empty or not: a kind left out would pin none of it.
+ * sent, empty or not: a kind left out would pin none of it. A ticked tool whose findings the
+ * reviewer acknowledged (`acknowledged`, by `rowKey`) is sent with their digest.
  */
-export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>): ReviewBody {
-  const of = (kind: ReviewKind) => Object.fromEntries(rows.filter((r) => r.kind === kind && r.hash && picked.has(rowKey(r))).map((r) => [r.name, r.hash as string]));
-  return { tools: of("tool"), prompts: of("prompt"), resources: of("resource") };
+export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>, acknowledged: ReadonlySet<string> = new Set()): ReviewBody {
+  const ticked = rows.filter((r) => r.hash && picked.has(rowKey(r)));
+  const of = (kind: ReviewKind) => Object.fromEntries(ticked.filter((r) => r.kind === kind).map((r) => [r.name, r.hash as string]));
+  const acks = ticked.filter((r) => needsAcknowledgement(r) && r.findingsDigest && acknowledged.has(rowKey(r))).map((r) => [r.name, r.findingsDigest as string]);
+  return { tools: of("tool"), prompts: of("prompt"), resources: of("resource"), ...(acks.length ? { acknowledge: Object.fromEntries(acks) } : {}) };
 }
+
+/** The ticked rows that can't be pinned yet: findings nobody acknowledged, or characters nobody can see. */
+export const blockedRows = (rows: ReviewRow[], picked: ReadonlySet<string>, acknowledged: ReadonlySet<string>): ReviewRow[] =>
+  rows.filter((r) => r.hash && picked.has(rowKey(r)) && (refusedRow(r) || (needsAcknowledgement(r) && !acknowledged.has(rowKey(r)))));
 
 // Characters a reader can't see, or that reorder what they see: controls, zero-width and
 // bidirectional marks, and Unicode's tag block (text hidden from people and read by models).

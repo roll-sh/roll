@@ -169,7 +169,7 @@ pub(crate) async fn witness(access: Arc<Access>, req: Request, next: Next, refus
         };
         let action = (!row.needs_body() && matches!(row.act, catalog::Act::Is(_) | catalog::Act::ByMethod | catalog::Act::ProductionIf(_))).then(|| row.action_with(&method, &params, None, &parts.headers).as_str());
         let (a, path, query, headers) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone());
-        let resource = tokio::task::spawn_blocking(move || describe(&target(&a, row, &path, &params, query.as_deref(), &headers, false))).await.ok().flatten();
+        let resource = tokio::task::spawn_blocking(move || describe(&target(&a, row, &path, &params, query.as_deref(), &headers, None, false))).await.ok().flatten();
         about = (Some(row.product), action, resource);
     }
     // Sent on to another node, it's logged here: that node writes no row of its own.

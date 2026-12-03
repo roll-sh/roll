@@ -419,7 +419,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // An admin signed in acts as the operator, held by the guardrails all the same: decided as
         // every rule allowed, then the guardrails.
         (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
-            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
+            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
             (Scope(vec![all]), false, None, None)
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
@@ -466,8 +466,8 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         }
     }
     let (a2, q, h, path) = (a.clone(), uri.query().map(str::to_string), headers.clone(), uri.path().to_string());
-    let params2 = params.clone();
-    let mut target = tokio::task::spawn_blocking(move || crate::evaluate::target(&a2, row, &path, &params2, q.as_deref(), &h, person))
+    let (params2, body_env) = (params.clone(), row.env_in_body(c.body.as_ref()));
+    let mut target = tokio::task::spawn_blocking(move || crate::evaluate::target(&a2, row, &path, &params2, q.as_deref(), &h, body_env, person))
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
     crate::evaluate::project_from_body(row, &mut target, c.body.as_ref()).map_err(Error::BadRequest)?;
@@ -484,11 +484,14 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         let (upstream, t) = (r.id.clone().unwrap_or_default(), tool.clone());
         if let Some(pin) = blocking(a.clone(), move |a| a.pinned_tool(&upstream, &t)).await? {
             action = pin.action();
-            match pin.resource_value(c.body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+            let arguments = c.body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
+            match pin.resource_value(arguments) {
                 Ok(Some(value)) => r.index = Some(roll_auth::scope::valued_part(&tool, &value)),
                 Ok(None) => {}
                 Err(why) => return Ok(Json(json!({ "decision": "deny", "why": why }))),
             }
+            // Which of its constraint sets the arguments meet, as the gate hands it on.
+            r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
         }
     }
     let asked = action;
@@ -530,8 +533,11 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
     {
         let product = row.product;
+        // D19: with their elevations only for `roll login`'s connection.
+        let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
         let session = blocking(a.clone(), move |a| {
-            let mut scope = (*a.session_grant(&u, None)?.scope).clone();
+            let s = a.session(&u, None)?;
+            let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
             scope.0.extend(a.own_rule(product, &u));
             Ok(scope)
         })
@@ -544,16 +550,24 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         }
     }
     let mut decided = rule.filter(|_| outcome != Outcome::Deny).and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&scope, temps, i)));
+    // The constraint sets the call's arguments missed that kept a stronger rule from deciding.
+    let unmet = crate::decided::unmet(&scope, &target, action, outcome);
     if let Some((index, n)) = guard.hit() {
+        let outside = crate::guardrails::outside(n, &target);
+        let missed = outside.as_ref().map(|u| format!(": {}", u.words())).unwrap_or_default();
+        let mut guardrail = json!({ "index": index, "text": n.text(), "entry": n });
+        if let Some(u) = &outside {
+            guardrail["unmet"] = json!(u);
+        }
         return Ok(Json(json!({
             "decision": "deny",
             "code": "policy_never",
-            "why": format!("roll's policy refuses this for everyone (guardrail never[{index}], {})", n.text()),
-            "guardrail": { "index": index, "text": n.text(), "entry": n },
+            "why": format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}", n.text()),
+            "guardrail": guardrail,
             "product": about.0,
             "action": action,
             "route": format!("{} {}", row.method, row.route),
-            "rule": crate::guardrails::decided(index, n, decided),
+            "rule": crate::guardrails::decided(index, n, decided, outside),
         })));
     }
     // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a
@@ -594,9 +608,13 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         "resource": resource,
         "route": format!("{} {}", row.method, row.route),
         // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
-        // denial.
-        "rule": decided,
+        // denial. A call whose arguments missed a rule's constraint set names the set and the
+        // constraint (`kind: "unmet"`), never the values.
+        "rule": crate::decided::with_unmet(decided, &unmet),
     });
+    if !unmet.is_empty() && outcome != Outcome::Allow {
+        out["why"] = json!(format!("within the token's rules but for the call's arguments: {}", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
+    }
     if let Some((why, q)) = quota {
         out["why"] = json!(why);
         out["quota"] = q;
@@ -1459,6 +1477,18 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
         };
         return Err(Error::BadRequest(format!("{why}: approve it once")));
     }
+    // A call of a tool the operator gave argument constraints: a rule from it would name the
+    // tool, so it would reach every argument, past every constraint set the token's rules keep
+    // to (docs/mcp.md, "Argument constraints"). Approved once.
+    if catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| matches!(f.row.act, catalog::Act::Pinned(_)))
+        && let Some((upstream, part)) = found.resource.as_deref().and_then(|r| r.split_once('/'))
+    {
+        let (upstream, tool) = (upstream.to_string(), part.split(roll_auth::scope::VALUE_SEPARATOR).next().unwrap_or(part).to_string());
+        let constrained = blocking(a.clone(), move |a| a.pinned_tool(&upstream, &tool)).await?.is_some_and(|p| !p.curation.constraints.is_empty());
+        if constrained {
+            return Err(Error::BadRequest("the operator constrains this tool's arguments, and a rule remembered from one call would reach every argument: approve it once".into()));
+        }
+    }
     // A secret lent to another product's route (apps' DNS token, search's rotated password) at an
     // environment's root, naming no key: remembered, every later call would reveal every key
     // there, so it's approved once; one naming its key is remembered for that key (`keys`, 8 hours
@@ -1540,6 +1570,7 @@ pub(crate) fn rule_of(found: &crate::store::Approval) -> crate::Result<roll_auth
         keys: (found.product == "secrets").then(|| found.scope_key.clone().or_else(|| catalog::secret_key_in(&found.path))).flatten().map(|k| vec![k]),
         hours: None,
         quota: None,
+        within: None,
         actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
     })
 }

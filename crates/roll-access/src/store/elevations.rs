@@ -238,8 +238,9 @@ impl Store {
                 None => (None, None, None),
             };
             c.execute(
-                &format!("INSERT INTO elevations ({COLUMNS}, noticed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-                params![id, user, project.unwrap_or_default(), role, environment, args["reason"].as_str().unwrap_or(""), list, now, until, ended_at, ended_by, ended_why, i64::from(not_member.is_some())],
+                &format!("INSERT INTO elevations ({COLUMNS}, noticed, told_start, told_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+                // One that never started has nothing to tell.
+                params![id, user, project.unwrap_or_default(), role, environment, args["reason"].as_str().unwrap_or(""), list, now, until, ended_at, ended_by, ended_why, i64::from(not_member.is_some()), i64::from(not_member.is_some()), i64::from(not_member.is_some())],
             )?;
             Ok(true)
         })?;
@@ -286,6 +287,31 @@ impl Store {
             }
             Ok::<_, Error>(rows)
         })
+    }
+
+    /// The outbox of what follows a start or an end (roll secrets' chain rows): up to 100 starts
+    /// and 100 ends nobody has told yet, claimed in one write so one node tells each. `false`: a
+    /// start, `true`: an end (ended early, or past `until`).
+    pub fn claim_untold_elevations(&self, now: i64) -> Result<Vec<(ElevationRow, bool)>> {
+        self.db.write(|c| {
+            let mut out = Vec::new();
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_start = 0 ORDER BY granted_at LIMIT 100"), (), row)? {
+                c.execute("UPDATE elevations SET told_start = 1 WHERE id = ?", [&r.id])?;
+                out.push((r, false));
+            }
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_end = 0 AND (ended_at IS NOT NULL OR until <= ?) ORDER BY until LIMIT 100"), [now], row)? {
+                c.execute("UPDATE elevations SET told_end = 1 WHERE id = ?", [&r.id])?;
+                out.push((r, true));
+            }
+            Ok::<_, Error>(out)
+        })
+    }
+
+    /// A claimed start or end whose telling failed: told again on the next round.
+    pub fn untell_elevation(&self, id: &str, end: bool) -> Result<()> {
+        let col = if end { "told_end" } else { "told_start" };
+        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = 0 WHERE id = ?"), [id]))?;
+        Ok(())
     }
 
     /// Every live elevation (for the sweep that ends those whose person left the project).
