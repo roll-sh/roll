@@ -25,7 +25,8 @@ import {
   type UsageRow,
   type WireFormat,
 } from "./agents-api";
-import { checkSettings, loopbackUrl, memberEndpointName, type GatewayApi } from "./agents-gateway";
+import { checkSettings, loopbackUrl, memberEndpointName } from "./agents-gateway";
+import type { GatewayApi } from "./agents-gateway-api";
 import { sealKey } from "./agents-seal";
 import { ApiError } from "./code-api";
 

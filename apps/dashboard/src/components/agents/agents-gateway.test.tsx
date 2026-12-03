@@ -6,7 +6,8 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Command, EndpointInfo, EndpointSpec, GatewayPlan, LogEntry, Machine, Reply, UsageReport } from "@/lib/agents-api";
-import type { GatewayApi, GatewayCommands } from "@/lib/agents-gateway";
+import type { GatewayCommands } from "@/lib/agents-gateway";
+import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { macClick } from "@/test/mac-click";
