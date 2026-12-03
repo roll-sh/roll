@@ -2,7 +2,7 @@
 -- (a hash clause's bucket statistics are the first hash path's over it, RestrictInfo's cache), JOIN syntax
 -- and subqueries' FROM lists kept as sub-lists by join_collapse_limit / from_collapse_limit (their
 -- relations still members of the query's equivalence classes; every join type but FULL), more than eight
--- items in one list. The plans, the rows in the plan's order, EXPLAIN ANALYZE's rows and loops, and the
+-- items in one list, and the genetic optimizer's plans. The plans, the rows in the plan's order, EXPLAIN ANALYZE's rows and loops, and the
 -- index scans counted.
 -- golden: raw-order
 CREATE TABLE a361_f (id int NOT NULL, k int, v text) WITH (autovacuum_enabled = off);
@@ -127,7 +127,17 @@ SELECT count(*) FROM a361_e e0, (SELECT b.a, b.d FROM a361_b b, a361_d d WHERE d
 SET from_collapse_limit = 3;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d, a361_a a JOIN a361_c c ON c.id = a.b, a361_e e WHERE a.id = b.a AND e.id = c.e AND e.g = 1;
+-- a subquery written with JOIN syntax keeps it when it is pulled up: a sub-list of the query's list
+-- (from_collapse_limit), and sub-lists of its own (join_collapse_limit)
+SET from_collapse_limit = 2;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_b b, (SELECT a.id FROM a361_a a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1) s WHERE s.id = b.a;
 RESET from_collapse_limit;
+SET join_collapse_limit = 1;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_b b, (SELECT a.id FROM a361_a a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1) s, a361_d d WHERE s.id = b.a AND d.id = b.d;
+SELECT count(*) FROM a361_b b, (SELECT a.id FROM a361_a a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1) s, a361_d d WHERE s.id = b.a AND d.id = b.d;
+RESET join_collapse_limit;
 
 -- nine and twelve items in one list: every order searched below geqo_threshold, and past it with geqo off
 EXPLAIN (COSTS OFF)
@@ -140,3 +150,40 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3, a361_c c3, a361_d d3, a361_e e4
 WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND c3.e = e3.id AND d3.id = c3.id AND e4.id = d3.f AND e4.g = 1;
 RESET geqo;
+
+-- The genetic optimizer (a list of geqo_threshold items or more): PostgreSQL's tours, from its generator
+-- seeded by geqo_seed, so the plan is the same every time. Twelve items; five at threshold 2 with costs
+-- and with another seed; nine at geqo_effort 1; outer joins; a sub-list of three under
+-- join_collapse_limit; a class's clause as its first tour made it (c.id = a.b).
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3, a361_c c3, a361_d d3, a361_e e4
+WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND c3.e = e3.id AND d3.id = c3.id AND e4.id = d3.f AND e4.g = 1;
+SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3, a361_c c3, a361_d d3, a361_e e4
+WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND c3.e = e3.id AND d3.id = c3.id AND e4.id = d3.f AND e4.g = 1;
+SET geqo_threshold = 2;
+EXPLAIN
+SELECT count(*) FROM a361_b b, a361_d d, a361_a a, a361_c c, a361_e e WHERE d.id = b.d AND a.id = b.a AND c.id = a.b AND e.id = c.e AND e.g = 1;
+SET geqo_seed = 0.5;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_b b, a361_d d, a361_a a, a361_c c, a361_e e WHERE d.id = b.d AND a.id = b.a AND c.id = a.b AND e.id = c.e AND e.g = 1;
+RESET geqo_seed;
+SET geqo_effort = 1;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_e e1, a361_c c1, a361_a a1, a361_b b1, a361_d d1, a361_e e2, a361_c c2, a361_a a2, a361_e e3
+WHERE c1.e = e1.id AND a1.b = c1.id AND b1.a = a1.id AND d1.id = b1.d AND e2.id = d1.f AND c2.e = e2.id AND a2.b = c2.id AND e3.id = a2.c AND e3.g = 1;
+RESET geqo_effort;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_e e LEFT JOIN a361_c c ON c.e = e.id LEFT JOIN a361_a a ON a.b = c.id LEFT JOIN a361_b b ON b.a = a.id WHERE e.g = 1;
+SELECT count(*) FROM a361_e e LEFT JOIN a361_c c ON c.e = e.id LEFT JOIN a361_a a ON a.b = c.id LEFT JOIN a361_b b ON b.a = a.id WHERE e.g = 1;
+SET geqo_threshold = 3;
+SET join_collapse_limit = 3;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_b b JOIN a361_d d ON d.id = b.d JOIN a361_a a ON a.id = b.a JOIN a361_c c ON c.id = a.b JOIN a361_e e ON e.id = c.e WHERE e.g = 1;
+RESET join_collapse_limit;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM a361_b b, a361_a a, a361_c c, a361_e e WHERE a.id = b.a AND c.id = a.b AND e.id = c.e AND e.g = 1;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET geqo_threshold;

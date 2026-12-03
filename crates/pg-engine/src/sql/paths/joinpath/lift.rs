@@ -2543,7 +2543,7 @@ fn copy_moved_subselects(plan: &mut Plan, map: &mut [Expr], moved: &[usize]) {
 
 /// The join tree at `p` with its subqueries' liftable outputs taken out of their scans;
 /// None when nothing moves.
-pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree]) -> Option<Lifted> {
+pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree], as_written: bool) -> Option<Lifted> {
     if !matches!(p, Plan::Join { .. }) {
         return None;
     }
@@ -2557,7 +2557,7 @@ pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree]) -> Op
         moved: Vec::new(),
         bound: bound.to_vec(),
         semi: false,
-        unbind: false,
+        unbind: as_written,
         frame: None,
     };
     let (mut plan, map, _) = lift(p, 0, 0, None, &mut cx);
