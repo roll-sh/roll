@@ -3382,7 +3382,7 @@ the labels are for an operator's `kubectl delete -l roll.sh/lease=…`.
 ### Certificates
 A project's own certificate authority, as Vault's PKI engine and Infisical's PKI give: short-lived
 TLS certificates for services (mTLS between them), with no CA to run.
-- `POST …/cas {name, domains, allow_ip?, max_days?}` (admin; `roll secrets cas add NAME --domain
+- `POST …/cas {name, domains, allow_ip?, max_days?, environments?}` (admin; `roll secrets cas add NAME --domain
   svc.internal`, the Keys & certificates tab) makes an ECDSA P-256 key and a self-signed certificate for ten
   years. The key is sealed with the project's data key, bound to the CA, and never leaves roll; the
   certificate (`GET …/cas`, `roll secrets cas cert NAME`) is what clients trust. It carries name
@@ -3397,6 +3397,14 @@ TLS certificates for services (mTLS between them), with no CA to run.
   `rotate_days` (required, and at most half the CA's `max_days`; the Link dialog asks), valid for
   twice that, so a rotation always comes first. Both are at most `max_days` (90 by default, 397 at
   most) and never past the CA's own end. A link's names and rotation are checked when it's written.
+  Linking a CA takes what `…/sign` takes, `write` on the whole project (a certificate for
+  `api.svc.internal` is good wherever that name is served, so an admin of `development` alone can't
+  mint production's), unless the CA lists `environments` (`--environment`): it then links only in
+  those (any other is a 400), each by whoever may write that environment (and, as every link,
+  administer the key's folder). A change to a key that
+  keeps such a link asks the same (its writer vouches for the link), and each dynamic issue asks it
+  again of whoever wrote the link, as they are now (`maker_reaches`): someone removed or demoted
+  stops issuing at once.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
 - `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?}` (`write`, audited; `roll secrets cas
@@ -3908,7 +3916,7 @@ the names with dns-01, renews them, and keys link to the result.
 A project's own SSH CA, as Vault's SSH engine signs them: short-lived user certificates instead of
 long-lived public keys on every server. Servers trust one CA key (`TrustedUserCAKeys`).
 
-- `POST …/ssh-cas {name, principals, max_hours?, host_domains?, max_host_days?}` (admin; `roll secrets ssh-cas add NAME --principal
+- `POST …/ssh-cas {name, principals, max_hours?, host_domains?, max_host_days?, environments?}` (admin; `roll secrets ssh-cas add NAME --principal
   deploy`, the Keys & certificates tab) makes an Ed25519 key, sealed with the project's data key and bound to
   the CA. Its public key (`ssh-ed25519 …`, `roll secrets ssh-cas key NAME`) is what servers trust.
   `principals` are the logins it signs for; `max_hours` (24 by default, a week at most) is the longest
@@ -3919,6 +3927,16 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   user certificate (`permit-pty`, `permit-port-forwarding`; the key id names the lease) for its TTL
   plus five minutes, at most `max_hours`. Links are `dynamic` only: a certificate lives hours, and a
   managed rotation counts in days.
+- **Who links it:** linking an SSH CA takes what `sign-user` takes, `reveal` and `write` on the whole
+  project (besides `admin` on the key's folder, as every link), since every resolve of the link is a login as its principals (`root`, `deploy`) on each
+  server that trusts the CA, production's too. An admin who wants a CA linked by one environment's
+  writers lists it in `environments` (`--environment development`): the CA then links only there
+  (another environment is a 400), by whoever may reveal and write that environment (and, as every
+  link, administer the key's folder), so a CA made
+  for production never issues in development. A change to a key that keeps such a link (its
+  comment, its tags) asks the same, since the row's writer vouches for the link, and each issue
+  asks it again of whoever wrote the link, as they are now (`maker_reaches`). Code nobody vetted
+  (a check, a sandbox, a fork's preview) never gets a dynamic credential, so never a certificate.
 - The certificate and key formats are OpenSSH's (`PROTOCOL.certkeys`, `PROTOCOL.key`), written by roll
   and checked against OpenSSH 10: `ssh-keygen -L` reads them, and `sshd` with `TrustedUserCAKeys`
   takes the certificate for its principal and nobody else's. A certificate can't be taken back, so
@@ -3934,7 +3952,7 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   `<path>.pub`, and anything else is refused before it leaves the machine.
 - **A key you already have** (in an agent, on a hardware token): `POST …/ssh-cas/{id}/sign-user
   {public_key, principals, ttl_minutes?}` (`reveal`, as resolving an SSH link is, since a certificate
-  is a login, and `write`, since otherwise a principal comes only from a link a writer made;
+  is a login, and `write`, both on the whole project, as linking the CA asks;
   audited, and refused if the audit row can't be written; `roll secrets ssh-cas sign-user NAME ~/.ssh/id_ed25519.pub --principal
   deploy`) certifies its public key for logins the CA allows, 60 minutes by default and the CA's
   `max_hours` at most; only the public key comes to roll. `roll ssh --key ~/.ssh/id_ed25519.pub
@@ -8182,7 +8200,7 @@ isn't in the workspace is 404.
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |
-| `POST /cas` | `{name, domains, allow_ip?, max_days?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
+| `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
 | `PUT /cas/{id}/chain` | `{certificate, chain?, unconstrained?}` | `Ca`, now `active` with `ca_chain` (`admin`, audited); 400 for a certificate that isn't for the CA's key, isn't a CA's (`keyCertSign`, `cRLSign`), isn't valid now, doesn't chain to a self-signed root, or has no critical name constraints within the CA's domains (in it or below the root) without `unconstrained: true`; 409 for a root CA |
 | `DELETE /cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /cas/{id}/certificates` | | `CaCertificate[]`: `{serial, names, source, not_after, issued_at, issued_by, revoked_at?}`, what it signed that hasn't expired, newest first (`read`) |
@@ -8209,7 +8227,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
-| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?}` | 201 `SshCa` (`admin`) |
+| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?}` | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |

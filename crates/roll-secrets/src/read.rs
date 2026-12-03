@@ -2439,6 +2439,12 @@ impl<'a> Resolver<'a> {
             }
             Some(l) if l.mode == Mode::Dynamic && self.no_dynamic => Err(format!("{} {} is dynamic: short-lived credentials aren't issued to a sync or a read with dynamic=false", l.kind, l.r#ref)),
             Some(l) if l.mode == Mode::Dynamic => {
+                // A link that asks more than writing the key (a CA's) issues only while whoever
+                // wrote it still reaches that, as they are now.
+                let needs = self.s.link_needs(&e.row.project_id, &e.env, l).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))?;
+                if !needs.is_empty() && !self.s.maker_reaches(&e.row.updated_by, &needs).map_err(|err| err.to_string())? {
+                    return Err(format!("{} {}: {} wrote this link and may no longer link it: someone who may links it again", l.kind, l.r#ref, e.row.updated_by));
+                }
                 let cred = self.s.links.credential(l).unwrap_or("default").to_string();
                 let group = (e.row.env_id.clone(), l.kind.clone(), l.r#ref.clone(), format!("{cred}:{}", json(&l.options)));
                 if !self.issued.contains_key(&group) {

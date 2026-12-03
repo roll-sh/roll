@@ -6079,6 +6079,21 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let public = ed25519_dalek::VerifyingKey::from_bytes(ca_key[ca_key.len() - 32..].try_into().unwrap()).unwrap();
     public.verify(&blob[..signed_to], &ed25519_dalek::Signature::from_slice(&sig[sig.len() - 64..]).unwrap()).expect("the CA's signature");
     assert_eq!(api.call(Method::DELETE, &format!("/ssh-cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
+    // Linking the CA asks what sign-user does, on the whole project: an admin of development alone
+    // (a token, an elevation to one environment) can't mint production's logins through a link of
+    // their own, nor take over the project admin's link by editing its key.
+    let dev = api.token(json!({ "name": "dev", "environments": ["development"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") })), Some(&dev)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
+    api.ok(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") }))).await;
+    assert_eq!(api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "comment": "mine now" })), Some(&dev)).await.0, StatusCode::FORBIDDEN);
+    // A CA its admin names development for: linked there by development's writers, and nowhere else.
+    let dev_ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "dev-boxes", "principals": ["ubuntu"], "environments": ["development"] }))).await;
+    let dev_link = json!({ "kind": "ssh", "ref": dev_ca["id"], "field": "private_key", "mode": "dynamic", "options": { "principals": ["ubuntu"] } });
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/BOX_KEY", Some(json!({ "link": dev_link })), Some(&dev)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BOX_KEY", Some(json!({ "link": dev_link }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("links only in development"), "{e}");
     // Host certificates: a server's own key signed for names under the CA's host domains, and the
     // known_hosts line that trusts them.
     for public in ["com", "co.uk"] {
