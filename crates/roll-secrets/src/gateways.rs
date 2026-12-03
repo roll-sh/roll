@@ -55,6 +55,19 @@ pub fn rule(gateway: &str) -> roll_auth::scope::Rule {
     }
 }
 
+/// Whether one of `g`'s rules names gateway `id` itself, with `write` (what [`rule`] mints, for its
+/// token and an identity's logins): a rule on every resource (`*`), or on a project, reaches no
+/// gateway's link, so no broad grant (an admin's agent, an operator's scoped token) takes a
+/// project's private network over.
+fn names_gateway(g: &roll_auth::Grant, id: &str) -> bool {
+    use roll_auth::scope;
+    g.scope.0.iter().any(|r| {
+        (r.product == "secrets" || r.product == "*")
+            && r.actions.get(&scope::Action::Write) == Some(&scope::Effect::Allow)
+            && matches!(&r.resources, scope::Resources::Some(s) if s.iter().any(|s| matches!(s, scope::Selector::Id { id: x, index: None } if x == id)))
+    })
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Gateway {
     pub id: String,
@@ -283,7 +296,7 @@ impl Secrets {
             Some(g) => {
                 use roll_auth::scope;
                 let r = scope::Resource { product: "secrets".into(), id: Some(id.into()), ..Default::default() };
-                if g.allows(&r, scope::Action::Write) != scope::Outcome::Allow {
+                if g.allows(&r, scope::Action::Write) != scope::Outcome::Allow || !names_gateway(g, id) {
                     return Err(denied());
                 }
                 None

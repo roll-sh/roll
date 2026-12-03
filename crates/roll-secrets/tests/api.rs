@@ -1579,6 +1579,9 @@ impl roll_secrets::aws::Sts for FakeSts {
 #[derive(Default)]
 struct Gate {
     tokens: Mutex<BTreeMap<String, roll_auth::Grant>>,
+    /// People's live time-boxed elevations' rules, as roll-access adds them to their session grant
+    /// (docs/members-v1-1.md); `Grants::try_standing` leaves them out.
+    elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1694,6 +1697,16 @@ fn session_of(ws: &roll_workspace::Workspace, user: &str) -> roll_auth::Grant {
     roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(user.into()), ask_otherwise: false, consented: false }
 }
 
+impl Gate {
+    /// A session grant with its person's live elevations' rules, as roll-access builds it.
+    fn elevate(&self, mut g: roll_auth::Grant) -> roll_auth::Grant {
+        if let Some(more) = g.user.as_deref().and_then(|u| self.elevated.lock().unwrap().get(u).cloned()) {
+            g.scope = Arc::new(roll_auth::scope::Scope(g.scope.0.iter().cloned().chain(more).collect()));
+        }
+        g
+    }
+}
+
 impl roll_auth::Grants for Granted {
     fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
         if self.gate.decoys.lock().unwrap().contains(id) {
@@ -1713,7 +1726,14 @@ impl roll_auth::Grants for Granted {
 
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
-        Some(session_of(&self.ws, user))
+        Some(self.gate.elevate(session_of(&self.ws, user)))
+    }
+
+    fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
+        if self.gate.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("access database: it didn't answer".into());
+        }
+        Ok(roll_secrets::People::person(&*self.people, user).ok().flatten().map(|_| session_of(&self.ws, user)))
     }
 
     fn try_grant(&self, id: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -1934,7 +1954,7 @@ impl Api {
             req.extensions_mut().insert(roll_auth::Operator);
         } else {
             // What rolld's gate adds for a person: their memberships as their session's grant.
-            req.extensions_mut().insert(session_of(&self.ws, &format!("usr_{handle}")));
+            req.extensions_mut().insert(self.gate.elevate(session_of(&self.ws, &format!("usr_{handle}"))));
         }
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
@@ -3958,6 +3978,60 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     assert_eq!(detail, Some(json!("NEXT_PUBLIC_ keys go into the browser bundle (Next.js), and this one holds a server credential")));
 }
 
+/// A reported leak is a lasting alert on Health and on its key's row, saying where it was found
+/// and how to replace the value; it can be dismissed with a reason (audited, still listed, no
+/// longer counted) and reopened, and it resolves on its own once the value changes.
+#[tokio::test]
+async fn a_leak_is_an_alert_until_its_value_changes() {
+    let api = Api::new().await;
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-7f3k2q9").await;
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-7f3k2q9"))).await;
+    let leaked = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().find(|f| f["issue"] == "leaked").cloned();
+    let f = leaked().await.expect("a leaked finding");
+    assert_eq!((f["level"].as_str(), f["environment"].as_str(), f["key"].as_str(), f["leak"]["rotatable"].as_bool()), (Some("critical"), Some("staging"), Some("WEBHOOK_SECRET"), Some(false)), "{f}");
+    assert!(f["leak"]["found"].as_str().unwrap().contains("reported published") && f["detail"].as_str().unwrap().contains("set a new value"), "{f}");
+    let row = async || api.ok(Method::GET, "/environments/staging/insights", None).await["keys"][0]["leak"].clone();
+    assert!(row().await.is_object());
+    // Dismissed: still listed, saying why, audited, and off the row.
+    let at = json!({ "issue": "leaked", "environment": "staging", "path": "/", "key": "WEBHOOK_SECRET" });
+    let mut dismiss = at.clone();
+    dismiss["reason"] = json!("revoked");
+    dismiss["comment"] = json!("revoked at the vendor");
+    assert_eq!(api.ok(Method::POST, "/health/dismiss", Some(dismiss)).await["reason"], "revoked");
+    assert_eq!(leaked().await.unwrap()["dismissed"]["reason"], "revoked");
+    assert!(row().await.is_null());
+    let audit = api.ok(Method::GET, "/audit?action=health.dismiss", None).await;
+    assert_eq!(audit[0]["keys"], json!(["WEBHOOK_SECRET"]), "{audit}");
+    // Reopened, it counts again.
+    api.ok(Method::POST, "/health/reopen", Some(at)).await;
+    assert!(leaked().await.unwrap()["dismissed"].is_null());
+    // A new value resolves it; that value leaking is a new alert.
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-new-8r2m").await;
+    assert!(leaked().await.is_none() && row().await.is_null());
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-new-8r2m"))).await;
+    assert!(leaked().await.is_some());
+}
+
+/// A plain key (configuration) isn't exposed or weak when production's value is also staging's,
+/// a leak scan never matches it, and reads name it in `plain`; it's never also sensitive.
+#[tokio::test]
+async fn a_plain_key_is_not_exposed() {
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/APP_NAME"), Some(json!({ "value": "acme-shop-demo", "tags": ["plain"] }))).await;
+        api.set(env, "DB_PASSWORD", "FAKE-DEMO-ONLY-db-k29xq").await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
+    let found = api.ok(Method::GET, "/health", None).await;
+    let flagged: Vec<(&str, &str)> = found.as_array().unwrap().iter().filter(|f| f["environment"] == "production").map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(flagged, [("exposed", "DB_PASSWORD")]);
+    assert_eq!(api.ok(Method::POST, "/leaks", Some(json!({ "candidates": ["acme-shop-demo"] }))).await, json!([]));
+    assert_eq!(api.values("staging", "/").await["plain"], json!(["APP_NAME"]));
+    let (s, _) = api.call(Method::PUT, "/environments/staging/secrets/APP_NAME", Some(json!({ "tags": ["plain", "sensitive"] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn health_flags_a_public_repository_whose_project_does_not_rotate_leaked_values() {
     // roll code's visibility is a fake here: every repository below is public.
@@ -4320,7 +4394,10 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 
 /// A live link stores no value, but its value as a digest last read it from the product is
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
-/// resource's credential rotates; the old value then matches nothing.
+/// resource's credential rotates, even when the node that claimed it stopped; the old value then
+/// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing; one
+/// whose key was relinked to another resource meanwhile fails, on health: nothing rotated it.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4336,10 +4413,57 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
     assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
     go.0.send(()).unwrap();
+    // The node that claimed it stopped (21 minutes ago, before its product was asked): the
+    // sweeper puts it back and rotates it.
+    api.db.write(|c| c.execute("UPDATE leak_rotations SET state = 'claimed', at = at - 1260000 WHERE state = 'queued'", ())).unwrap();
     api.secrets.sweep_rotations().unwrap();
     drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
+
+    // Reported published by a writer that isn't an admin: reported, not rotated, and it's told why.
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    let past_the_cap = |api: &Api| api.db.write(|c| c.execute("UPDATE leak_rotations SET at = at - 7200000", ())).unwrap();
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
+    let writer = api.token(json!({ "name": "deploy", "actions": ["read", "reveal", "write"] }));
+    let (s, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(writer.as_str())).await;
+    assert!(s == StatusCode::OK && found[0]["not_rotated"].as_str().is_some_and(|w| w.contains("`admin`")), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1", "a writer's report rotates no live link's resource");
+    let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
+    let data = &leaked["events"][0]["data"];
+    assert_eq!((&data["rotatable"], &data["rotating"], &data["reason"]), (&json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
+    // An admin's report rotates it.
+    past_the_cap(&api);
+    let admin = api.token(json!({ "name": "ops", "actions": ["read", "reveal", "write", "admin"] }));
+    let (_, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(admin.as_str())).await;
+    assert!(found[0]["not_rotated"].is_null(), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=2");
+
+    // Queued, then rotated by hand before the sweeper takes it: the leaked credential is gone
+    // already, so nothing rotates twice.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=2")), Some(admin.as_str())).await;
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
+
+    // Queued, then the key relinked to another bucket: the leaked one's credential still works,
+    // so it isn't "already rotated", and the new bucket isn't rotated for it either.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=3")), Some(admin.as_str())).await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/media", api.project), Some(json!({ "x": 1, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "media", "field": "url", "mode": "live" } }))).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://media?pw=3", "nothing rotated");
+    let state: String = api.db.read(|c| c.query_row("SELECT state FROM leak_rotations WHERE credential LIKE 'live:bucket:assets:%' ORDER BY at DESC LIMIT 1", (), |r| r.get(0))).unwrap();
+    assert_eq!(state, "failed");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "BUCKET_URL"), "{health}");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -4370,7 +4494,7 @@ async fn a_reported_leak_rotates_only_for_a_writer_and_once_an_hour() {
     let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
     let data: Vec<&Value> = leaked["events"].as_array().unwrap().iter().map(|e| &e["data"]).collect();
     assert_eq!(data.len(), 3, "{leaked}");
-    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"]), (&json!(true), &json!(true), &Value::Null), "{leaked}");
+    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"], &data[0]["reason"]), (&json!(true), &json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
     assert_eq!(data[1]["rotating"], json!(["SENDGRID_API_KEY"]));
     assert_eq!((&data[2]["rotating"], &data[2]["reason"]), (&json!(false), &json!("rotated within the hour")), "{leaked}");
 }
@@ -6161,6 +6285,9 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
         raw
     };
     let (k1, k2) = ([3u8; 32], [4u8; 32]);
+    // A key roll made takes no brought version: whoever brought it would know every later one.
+    assert_eq!(api.call(Method::POST, "/transit/cards/rotate", Some(json!({ "key": b64(&k1) }))).await.0, StatusCode::CONFLICT, "not into a key roll made");
+    assert_eq!(api.ok(Method::GET, "/transit", None).await[0]["latest_version"], 2, "and no version was added");
     assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&[1u8; 16]) }))).await.0, StatusCode::BAD_REQUEST, "not 32 bytes");
     let made = api.ok(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&k1), "vault_version": 1 }))).await;
     assert_eq!((made["versions"][0]["imported"].clone(), made["versions"][0]["vault_version"].clone()), (json!(true), json!(1)));
@@ -6899,10 +7026,25 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // GitHub signs for every repo: an identity of its names one.
     let (s, _) = api.call(Method::POST, "/identities", Some(identity("repo:*"))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    // Google's ID tokens carry the scheme-less `accounts.google.com`: Google's still, refused alike.
+    let google = |subject: &str| json!({ "name": "google", "issuer": "accounts.google.com", "audience": "roll", "subject": subject, "environments": ["staging"], "actions": ["read", "reveal"], "jwks": issuer.jwks().to_string() });
+    let (s, e) = api.call(Method::POST, "/identities", Some(google("1*"))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("signs for everyone"), "{e}");
+    // One saved that way before the rule knew the spelling never logs in, and health lists it.
+    let g = api.ok(Method::POST, "/identities", Some(google("112233445566778899000"))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE identities SET subject = '*' WHERE id = ?", [gid.as_str()])).unwrap();
+    let token = issuer.sign(json!({ "iss": "accounts.google.com", "aud": "roll", "sub": "998877665544332211000", "exp": now + 300, "iat": now }));
+    let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": gid, "token": token }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("too broad for a shared issuer") && !e.to_string().contains("998877665544332211000"), "{e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_refused" && f["key"] == gid.as_str()), "{health}");
+    api.ok(Method::DELETE, &format!("/identities/{gid}"), None).await;
+
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;
@@ -10674,4 +10816,50 @@ async fn every_due_subscription_is_served_within_two_passes() {
     let p = team.clone();
     let starved: i64 = api.db.read(move |c| c.query_row("SELECT COUNT(*) FROM notifications WHERE project_id = ? AND delivered = 0", [&p], |r| r.get(0))).unwrap();
     assert_eq!(starved, 0, "every subscription told within two passes ({} mails)", fake.mails.lock().unwrap().len());
+}
+
+/// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation
+/// does the work and never decides for others. Vic, a developer elevated to admin on production
+/// (roll-access's live elevation, faked here beside their role), reveals production; she sees no
+/// decoys, can't review a change request or apply one without approval, and the operator's apply
+/// doesn't count an approval of hers. As a standing admin she does all of it.
+#[tokio::test]
+async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
+    let api = Api::new().await;
+    let p = api.project.clone();
+    let base = format!("/v1/secrets/projects/{p}");
+    api.set("production", "KEY", "old").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let (s, planted) = api.signed_in("root", true, Method::POST, &format!("{base}/environments/production/decoys"), Some(json!({ "key": "BACKUP_DB_TOKEN", "kind": "rlt" }))).await;
+    assert!(s.is_success(), "{s} {planted}");
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    let vic = |m: Method, path: &str, body: Option<Value>| {
+        let (api, path) = (&api, format!("{base}{path}"));
+        async move { api.signed_in("vic", false, m, &path, body).await }
+    };
+    assert_eq!(vic(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
+
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    let (s, values) = vic(Method::GET, "/environments/production/values", None).await;
+    assert_eq!((s, &values["values"]["KEY"]), (StatusCode::OK, &json!("old")), "elevated: she does the work");
+    let decoy_shown = |listed: &Value| listed.as_array().unwrap().iter().find(|s| s["key"] == "BACKUP_DB_TOKEN").unwrap().get("decoy").is_some();
+    assert!(!decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1), "an elevated admin sees no decoys");
+    let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
+    let req = format!("/environments/production/requests/{}", r["id"].as_str().unwrap());
+    assert_eq!(vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN, "never reviews");
+    let (s, e) = vic(Method::POST, &format!("{req}/apply"), Some(json!({ "bypass": true, "reason": "incident" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "never bypasses: {e}");
+
+    // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses.
+    api.gate.elevated.lock().unwrap().clear();
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    assert!(decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1));
+    let (s, reviewed) = vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, reviewed["state"].as_str()), (StatusCode::OK, Some("approved")), "{reviewed}");
+    // Her approval stands while her role does: elevated back down to it, it no longer counts.
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
 }

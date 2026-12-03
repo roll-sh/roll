@@ -8910,6 +8910,13 @@ async fn evaluate_scores_configurations_on_judged_queries() {
         assert_eq!(s, 409, "{v}");
         let (s, v) = e.call(Method::GET, &format!("/v1/search/clusters/{id}/judgments"), None).await;
         assert_eq!((s, v["lists"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // A grant limited to some lists sees only those.
+        for (reach, lists) in [("roll-judgments-couch*", 1), ("roll-judgments-sofa*,goods", 0)] {
+            let grant = json!([{"product": "search", "resources": [{"id": id, "index": reach}], "actions": {"read": "allow"}}]).to_string();
+            let r = e.http.get(format!("{}/v1/search/clusters/{id}/judgments", e.api)).header("x-test-grant", &grant).header("x-test-index-scope", reach).send().await.unwrap();
+            let v: Value = r.json().await.unwrap();
+            assert_eq!(v["lists"].as_array().map(Vec::len), Some(lists), "{reach}: {v}");
+        }
         assert_eq!(e.call(Method::DELETE, &list, None).await.0, 200);
         assert_eq!(e.call(Method::POST, &path, Some(json!({"judgments_list": "couches", "configurations": configs}))).await.0, 404);
     }
@@ -9007,6 +9014,10 @@ async fn judgments_are_built_from_clicks() {
     let build = |body: Value| e.call(Method::POST, &from_clicks, Some(body));
     let (s, v) = build(json!({"index": "products"})).await;
     assert!(s == 400 && v.to_string().contains("index.roll.analytics.enabled"), "{s} {v}");
+    // The gate decided the list's index; the clicks are another's, which the grant must read too.
+    let lists_only = json!([{"product": "search", "resources": [{"id": id, "index": "roll-judgments-*"}], "actions": {"write": "allow"}}]).to_string();
+    let r = e.http.post(format!("{}{from_clicks}", e.api)).header("x-test-grant", &lists_only).json(&json!({"index": "products"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "{}", r.text().await.unwrap_or_default());
     es(Method::PUT, "/products/_settings", Some(json!({"index.roll.analytics.enabled": true}))).await;
     es(Method::PUT, "/_application/analytics/web", None).await;
     // Each search shows its documents in a fixed order: "red shoe" 1 to 4, "model 3" 3 then 1.
