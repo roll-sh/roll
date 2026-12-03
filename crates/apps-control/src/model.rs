@@ -1016,6 +1016,12 @@ pub struct Run {
     pub restart: Restart,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_tries: Option<u32>,
+    /// Replace each instance once it's this many hours old (Heroku's daily dyno cycling), so a
+    /// slow leak never builds to a crash: 6–168, unset never. Staggered (a stable jitter of up to
+    /// a tenth of it per instance) and one at a time, as the restart route replaces one
+    /// ([`crate::Apps::restart_every_pass`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_every_h: Option<u32>,
     /// A visitor keeps going to the same instance while it's up and has room (Cloud Run's
     /// session affinity: a cookie), for apps that keep sessions in memory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1796,6 +1802,7 @@ impl Default for Run {
             memory_target: None,
             restart: Restart::Always,
             restart_tries: None,
+            restart_every_h: None,
             affinity: false,
             tcp: false,
             udp: false,
@@ -2140,6 +2147,14 @@ impl Run {
             }
             if !(1..=100).contains(&t) {
                 return bad("restart_tries is 1–100");
+            }
+        }
+        if let Some(h) = self.restart_every_h {
+            if !(6..=168).contains(&h) {
+                return bad("restart_every_h is 6–168 (hours)");
+            }
+            if self.kind == RunType::Cron {
+                return bad("restart_every_h is for a web service or a worker (each cron run is a fresh instance)");
             }
         }
         if let Some(t) = self.cpu_target {

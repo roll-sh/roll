@@ -3804,6 +3804,7 @@ impl Apps {
         self.heartbeats_pass(&services, now).await;
         self.rescan_pass(&services, now).await;
         self.pause_pass(&services, now).await;
+        self.restart_every_pass(now).await;
         if now - self.logs_expired.load(std::sync::atomic::Ordering::Relaxed) >= 3_600_000 {
             self.logs_expired.store(now, std::sync::atomic::Ordering::Relaxed);
             self.expire_logs_pass(&services, now).await;

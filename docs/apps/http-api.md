@@ -467,6 +467,15 @@ type Run = {
    *  deploy or `…/restart`. 400 on another type. */
   restart?: "always" | "on_failure" | "never";
   restart_tries?: number;
+  /** Replace each instance once it's this many hours old (Heroku's daily dyno cycling), so a
+   *  slow leak never builds to a crash: 6–168, unset never. Each goes after its age plus a
+   *  stable jitter of up to a tenth of it (by its name), one instance of an environment at a
+   *  time, as `…/instances/{name}/restart` replaces one (a fresh one answering first where it
+   *  can; a worker, a one-writer volume's or one with `rollout.overlap: false` stops first). Never while
+   *  a deploy or a gradual rollout goes, in maintenance, frozen, paused or scaled to zero. Each
+   *  is `audit.instance.restarted` with `scheduled: true` (actor `roll`). 400 outside 6–168 or on
+   *  a cron service. */
+  restart_every_h?: number;
   /** A web service keeps each visitor on one instance while it's up with room (Cloud Run's
    *  session affinity): a `roll_instance` cookie (a digest of the instance, never shown to the
    *  app), moved when another instance answers. 400 on another type. */

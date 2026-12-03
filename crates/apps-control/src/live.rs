@@ -73,6 +73,16 @@ enum Phase {
     Crashed,
 }
 
+/// How long past `every` (ms) an instance is replaced by `run.restart_every_h`: up to a tenth of
+/// it, the same for the same name on every node (a digest of it), so an environment's instances,
+/// started together, go one after another rather than all at once.
+pub fn restart_jitter(name: &str, every: i64) -> i64 {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(name.as_bytes());
+    let n = u64::from_be_bytes(d[..8].try_into().expect("8 bytes"));
+    (n % (every / 10).max(1) as u64) as i64
+}
+
 pub struct Inst {
     pub name: String,
     pub deployment: String,
@@ -2085,7 +2095,7 @@ impl EnvLive {
     }
 
     /// Replace one instance (a stuck one, its pool leaked). A web service's, of the live
-    /// deployment, without a volume and below `max_instances`: a fresh one is started (outside
+    /// deployment, without a volume or `rollout.overlap: false` and below `max_instances`: a fresh one is started (outside
     /// the wake lock, as a deploy's are) and answering first, then the two swap under the lock and
     /// this one drains. Otherwise (a volume, a worker, an old deployment's or a canary's, at its
     /// most) it stops first, as a volume rollout does, and the reaper or the next request starts
@@ -2098,6 +2108,7 @@ impl EnvLive {
             let inst = self.instances().into_iter().find(|i| i.name == name).ok_or_else(|| format!("no instance {name} here"))?;
             let replace = tpl.run.kind == RunType::Web
                 && !tpl.run.one_writer()
+                && tpl.run.rollout.overlap
                 && inst.awake()
                 && inst.deployment == tpl.deployment
                 && self.canary.lock().is_none()
@@ -2138,6 +2149,34 @@ impl EnvLive {
         self.log.stream(Stream::System).line(format!("restarting {name}: a fresh instance answers in its place"));
         self.drain(vec![inst], self.drain_of(&tpl.run));
         Ok(())
+    }
+
+    /// The instance `run.restart_every_h` replaces next at `now` (unix ms): the live
+    /// deployment's running one most overdue, once its age passes the cadence plus its jitter.
+    /// None while a gradual rollout goes or nothing runs (scaled to zero).
+    pub fn due_restart(&self, now: i64) -> Option<String> {
+        let tpl = self.template()?;
+        let every = i64::from(tpl.run.restart_every_h?) * 3_600_000;
+        if self.closed.load(Ordering::SeqCst) || self.canary.lock().is_some() {
+            return None;
+        }
+        self.instances()
+            .into_iter()
+            .filter(|i| i.deployment == tpl.deployment && matches!(i.phase(), Phase::Running(_)))
+            .filter_map(|i| Some((i.started_at()? + every + restart_jitter(&i.name, every), i.name.clone())))
+            .filter(|(due, _)| *due <= now)
+            .min()
+            .map(|(_, name)| name)
+    }
+
+    /// Make every instance look started `d` earlier than it was (tests drive
+    /// `run.restart_every_h` with this instead of waiting hours).
+    pub fn age(&self, d: Duration) {
+        for i in self.instances() {
+            if let Some(t) = i.started_at.lock().as_mut() {
+                *t -= d.as_millis() as i64;
+            }
+        }
     }
 
     /// Make every instance look idle for `d` longer than it is (tests drive the reaper with
