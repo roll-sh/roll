@@ -1,8 +1,7 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
-import { ApiError } from "@/lib/roll-api";
-import { appsApi, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, since, SureButton, type Runner } from "./shared";
 
@@ -76,7 +75,9 @@ const EMAIL_TO: { value: NotifyEmailTo; label: string; hint: string }[] = [
 ];
 
 /** A project's notification targets: where its services' failed deploys and crash loops go. */
-export function NotificationsPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
+/** `ownOnly`: the caller isn't roll's admin (`ProjectApps` asked), so only their own settings are
+ *  read: the project's targets, services and alerts would each be a 403. */
+export function NotificationsPanel({ project, projectName, runner, ownOnly = false }: { project: string; projectName: string; runner: Runner; ownOnly?: boolean }) {
   const [targets, setTargets] = useState<NotifyTarget[] | null>(null);
   const [kind, setKind] = useState<NotifyTarget["kind"]>("slack");
   const [url, setUrl] = useState("");
@@ -90,8 +91,9 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const [all, setAll] = useState<{ id: string; name: string }[]>([]);
   const [only, setOnly] = useState<string[]>([]);
   useEffect(() => {
+    if (ownOnly) return;
     appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name }))), () => setAll([]));
-  }, [project]);
+  }, [project, ownOnly]);
   const [secret, setSecret] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   // The target whose events are being changed (in place: its URL and secret stay).
@@ -101,22 +103,25 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
-  // A member who isn't roll's admin reads none of the project's targets (403): only their own.
-  const [own, setOwn] = useState(false);
+  // A member who isn't roll's admin reads none of the project's targets (403 operator_only): only
+  // their own. Any other refusal is said as an error.
+  const [own, setOwn] = useState(ownOnly);
   const load = useCallback(
     () =>
-      appsApi.notifyTargets(project).then(
-        (t) => {
-          setTargets(t);
-          setFailed(null);
-          setOwn(false);
-        },
-        (e: unknown) => {
-          if (e instanceof ApiError && e.status === 403) setOwn(true);
-          else setFailed(e instanceof Error ? e.message : String(e));
-        },
-      ),
-    [project],
+      ownOnly
+        ? Promise.resolve()
+        : appsApi.notifyTargets(project).then(
+            (t) => {
+              setTargets(t);
+              setFailed(null);
+              setOwn(false);
+            },
+            (e: unknown) => {
+              if (isOperatorOnly(e)) setOwn(true);
+              else setFailed(e instanceof Error ? e.message : String(e));
+            },
+          ),
+    [project, ownOnly],
   );
   useEffect(() => {
     void load();

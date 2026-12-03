@@ -1017,9 +1017,9 @@ impl Apps {
         still
     }
 
-    /// The leader's deployment a push's deploy goes live after (`run.release_after`): one made
-    /// for the same push (its revision, a push too) in the same environment, which it waits for
-    /// at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
+    /// The leader's deployment a push's deploy goes live after (`run.release_after`): its newest
+    /// of the same revision in the same environment, whatever made it (a push, or a manual or
+    /// API deploy the landing matched), which it waits for at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
     /// (a deploy of its own, a rollback): it goes live as it would.
     async fn leader_of(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, run: &Run, log: &LogSink) -> anyhow::Result<Option<Release>> {
         let Some(name) = run.release_after.clone() else { return Ok(None) };
@@ -1033,7 +1033,7 @@ impl Apps {
                     return Ok(None);
                 }
                 let Some(leader) = s.services(Some(&project))?.into_iter().find(|x| x.name == n && x.id != sid) else { return Ok(Some(Err(()))) };
-                Ok(Some(Ok((leader.clone(), s.push_deployment(&leader.id, &env, &rev)?, s.now()?))))
+                Ok(Some(Ok((leader.clone(), s.leader_deployment(&leader.id, &env, &rev)?, s.now()?))))
             })
             .await?;
         let sys = log.stream(Stream::System);

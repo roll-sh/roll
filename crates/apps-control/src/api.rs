@@ -928,13 +928,11 @@ async fn unsubscribe_page(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> 
     unsubscribe_html(StatusCode::OK, "Unsubscribe from this project's email?", "You won't get roll apps' email notifications from this project. Your notification settings in roll turn them back on.", Some(&q.t))
 }
 
-/// `POST /v1/apps/unsubscribe?t=…` with `List-Unsubscribe=One-Click` (RFC 8058; a mail program's
-/// one click, or the page's button): the link's person gets none of the project's email now.
-async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>, b: Bytes) -> Response {
-    let one_click = b.len() <= crate::notify::UNSUBSCRIBE_MAX && b.split(|c| *c == b'&').any(|kv| kv == b"List-Unsubscribe=One-Click");
-    if !one_click {
-        return unsubscribe_html(StatusCode::BAD_REQUEST, "Nothing was changed", "An unsubscribe is a POST of List-Unsubscribe=One-Click.", None);
-    }
+/// `POST /v1/apps/unsubscribe?t=…` (RFC 8058; a mail program's one click, or the page's button):
+/// the link's person gets none of the project's email now. The token is the credential and a POST
+/// is never a scanner's, so the body isn't read: mail programs send `List-Unsubscribe=One-Click`
+/// urlencoded or as `multipart/form-data` (RFC 8058's own example).
+async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match apps.unsubscribe(&q.t).await {
         Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "This project's roll apps email won't reach you. Your notification settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),

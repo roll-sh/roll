@@ -708,6 +708,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let ws = workspace.clone();
         offboarding.on_offboarded(Box::new(move |user| ws.person_deactivated(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // A sponsor who can't sign in any more: every grant they answer for is suspended until an admin
+    // names a new sponsor or resumes it (docs/permissions.md, "Sponsors, suspending and access
+    // reviews").
+    {
+        let a = access.clone();
+        offboarding.on_offboarded(Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));

@@ -757,8 +757,9 @@ whole. The environment's log
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
   its project as its leader, so a worker never goes live on new code before web's migration ran.
-  When one landing or Git push deploys both, the follower's deploy (a push's, made for the same
-  commit in the same environment as one of the leader's) builds as before, then waits at `ready`
+  When one landing or Git push deploys both, the follower's deploy (a push's) waits for the
+  leader's newest deployment of that commit in the same environment, whatever made it (the push,
+  or a manual or API deploy of the same commit the landing matched). It builds as before, then waits at `ready`
   (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
   deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
   live; only then does it switch, through the same compare-and-swap, with the image it built (no
@@ -1220,7 +1221,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
   for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any
   node checks it) that a mail program POSTs with no session to `/v1/apps/unsubscribe`, which sets
-  their `none`. A GET of the link shows a button and never acts (mail scanners open links), and a
+  their `none`. The link is there only when `ROLL_CODE_PUBLIC_URL` is `https://` (RFC 8058). A GET of the link shows a button and never acts (mail scanners open links), and a
   bad or expired token says only that, before anything is looked up
   (`api.rs::each_person_narrows_their_own_email_and_unsubscribes_in_one_click`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
@@ -4035,7 +4036,15 @@ copy as above, then the target keeps taking the source's changes until a cutover
   7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
 
   A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
-  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`). The
+  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`).
+  Each cutover is named in the follow's record, with what it's about to stop written there before
+  it stops it, and every step is a compare-and-swap on that name: a cutover that lost the follow
+  (another process took it over) puts back nothing that's now another cutover's. When the process
+  running a cutover stops, the minute's pass on the service's owner finishes it from the record:
+  before `ended`, what it stopped is put back and the copy follows again; after, it drops what's
+  left, then redeploys and serves the environment as steps 6 and 7 would. Either is a
+  `data.copy_cutover_recovered` event in the timeline
+  (`api.rs::a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot`). The
   cutover only stops what this environment writes: another app writing to the source (the old
   platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
   `source_quiet` refuses. It's
@@ -6511,7 +6520,9 @@ on the node that wrote it (the service's owner): a `system` line whose text is t
 never a value), its environment `""` when the entry is the service's own (`audit.deleted`,
 `audit.git_login.set`). It's a drain, so it's best effort. A notification target that asks for the
 `audit` event gets the same entries through the event log, durably (retries, the delivery log),
-as a webhook's JSON or a chat message ("alice@… did variables {…}"). PagerDuty and Opsgenie
+as a webhook's JSON or a chat message or mail that names what changed and never its values
+("alice@… did settings (allow_ips, routes). What changed is in the audit log.": an email target
+can reach members the audit log answers 403). PagerDuty and Opsgenie
 never get them: nobody gets paged for a change. `a_log_drain_gets_the_runtime_output_signed`.
 
 A preview's services that roll's own runtime runs (roll previews' `roll.toml` services, not
