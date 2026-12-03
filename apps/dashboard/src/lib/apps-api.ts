@@ -1660,6 +1660,8 @@ export interface MyNotifications {
   member: boolean;
   /** Its email targets that reach them now. */
   targets: NotifyTarget[];
+  /** The names of its services' environments, previews left out: what there is to pick from. */
+  project_environments: string[];
 }
 
 /** Who an email target mails: the project's owners, its admins (and owners), everyone with a

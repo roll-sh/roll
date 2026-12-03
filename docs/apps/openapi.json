@@ -781,7 +781,7 @@
     },
     "/v1/apps/projects/{project}/notifications/me": {
       "get": {
-        "description": "Answers `MyNotifications & { member: boolean; targets: NotifyTarget[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, and its email targets that reach them now (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
+        "description": "Answers `MyNotifications & { member: boolean; targets: NotifyTarget[]; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
         "operationId": "getProjectsProjectNotificationsMe",
         "parameters": [
           {
@@ -795,7 +795,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`MyNotifications & { member: boolean; targets: NotifyTarget[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, and its email targets that reach them now (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
+            "description": "`MyNotifications & { member: boolean; targets: NotifyTarget[]; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

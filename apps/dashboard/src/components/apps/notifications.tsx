@@ -1,6 +1,7 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
+import { ApiError } from "@/lib/roll-api";
 import { appsApi, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, since, SureButton, type Runner } from "./shared";
@@ -84,10 +85,10 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const [envs, setEnvs] = useState("");
   const [previews, setPreviews] = useState(false);
   // Only some of the project's services (none chosen: every one).
-  const [all, setAll] = useState<{ id: string; name: string; envs: string[] }[]>([]);
+  const [all, setAll] = useState<{ id: string; name: string }[]>([]);
   const [only, setOnly] = useState<string[]>([]);
   useEffect(() => {
-    appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name, envs: x.environments.map((e) => e.name) }))), () => setAll([]));
+    appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name }))), () => setAll([]));
   }, [project]);
   const [secret, setSecret] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -98,14 +99,20 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
+  // A member who isn't roll's admin reads none of the project's targets (403): only their own.
+  const [own, setOwn] = useState(false);
   const load = useCallback(
     () =>
       appsApi.notifyTargets(project).then(
         (t) => {
           setTargets(t);
           setFailed(null);
+          setOwn(false);
         },
-        (e: unknown) => setFailed(e instanceof Error ? e.message : String(e)),
+        (e: unknown) => {
+          if (e instanceof ApiError && e.status === 403) setOwn(true);
+          else setFailed(e instanceof Error ? e.message : String(e));
+        },
       ),
     [project],
   );
@@ -126,10 +133,17 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
     }
   };
 
+  const mine = <YourNotifications project={project} reload={targets} runner={runner} />;
+  if (own)
+    return (
+      <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">yours</span>}>
+        {mine}
+      </Panel>
+    );
   return (
     <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">the project's services</span>}>
       {failed && <p className="border-b border-line px-5 py-3 text-[12.5px] text-danger">Its targets couldn't be read: {failed}</p>}
-      <YourNotifications project={project} envs={[...new Set(all.flatMap((s) => s.envs))].sort()} reload={targets} runner={runner} />
+      {mine}
       <OpenAlerts project={project} runner={runner} />
       <AlertHistory project={project} />
       {targets && targets.length > 0 && (
@@ -283,7 +297,7 @@ type Mine = "all" | "some" | "none";
 /** The signed-in person's own email from the project (Vercel's, Netlify's, Render's and Railway's
  *  per-person settings): everything its email targets send them, only some events and
  *  environments, or none. It narrows what a target sends, never widens it; the operator has none. */
-function YourNotifications({ project, envs, reload, runner }: { project: string; envs: string[]; reload: unknown; runner: Runner }) {
+function YourNotifications({ project, reload, runner }: { project: string; reload: unknown; runner: Runner }) {
   const signedIn = useSession().status === "signed_in";
   const [mine, setMine] = useState<MyNotifications | null>(null);
   const [mode, setMode] = useState<Mine>("all");
@@ -304,7 +318,7 @@ function YourNotifications({ project, envs, reload, runner }: { project: string;
   if (!signedIn || !mine) return null;
   // What there is to narrow: the events of the targets that reach them.
   const offered = EVENTS.filter((e) => mine.targets.some((t) => t.events.includes(e.value)));
-  const shown = [...new Set([...envs, ...environments])];
+  const shown = [...new Set([...mine.project_environments, ...environments])].sort();
   const toggle = <T,>(set: (f: (v: T[]) => T[]) => void, v: T, on: boolean) => set((vs) => (on ? [...vs, v] : vs.filter((x) => x !== v)));
   const save = async () => {
     const body = mode === "none" ? { none: true } : mode === "some" ? { events, environments } : {};
@@ -316,7 +330,7 @@ function YourNotifications({ project, envs, reload, runner }: { project: string;
     }
   };
   return (
-    <div className="border-b border-line px-5 py-4">
+    <div className="border-b border-line px-5 py-4 last:border-b-0">
       <p className="text-[12px] font-medium text-muted">
         Your notifications <span className="font-normal text-subtle">· the project's email to you, at your account's address</span>
       </p>

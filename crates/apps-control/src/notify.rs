@@ -428,9 +428,22 @@ impl Apps {
                 })
                 .collect(),
         };
+        // What there is to pick from: the names of the project's environments, previews left out
+        // (a member who isn't an admin can't list its services).
+        let p = project.to_string();
+        let names: std::collections::BTreeSet<String> = self
+            .db(move |s| {
+                let mut names = std::collections::BTreeSet::new();
+                for svc in s.services(Some(&p))? {
+                    names.extend(s.environments(&svc.id)?.into_iter().filter(|e| !e.ephemeral).map(|e| e.name));
+                }
+                Ok(names)
+            })
+            .await?;
         let mut v = serde_json::to_value(&mine).expect("JSON");
         v["member"] = json!(role.is_some());
         v["targets"] = serde_json::to_value(&reaching).expect("JSON");
+        v["project_environments"] = json!(names);
         Ok(v)
     }
 

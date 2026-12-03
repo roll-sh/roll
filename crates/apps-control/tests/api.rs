@@ -9715,7 +9715,7 @@ async fn each_person_narrows_their_own_email_and_unsubscribes_in_one_click() {
     assert_eq!(anon("POST", tampered, "List-Unsubscribe=One-Click").await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert_eq!(anon("POST", path.to_string(), "List-Unsubscribe=One-Click").await.unwrap().status(), StatusCode::OK);
     let (_, bob) = as_person("usr_bob", "GET", None).await;
-    assert_eq!((&bob["none"], &bob["events"]), (&json!(true), &json!([])), "{bob}");
+    assert_eq!((&bob["none"], &bob["events"], &bob["project_environments"]), (&json!(true), &json!([]), &json!(["production"])), "{bob}");
 }
 
 /// Any service runs a command on a schedule (Heroku Scheduler, Vercel crons): a job of its live
