@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { appsApi, atLeast, followLog, PRODUCTION, type LogLevel, type LogLine, type Service } from "@/lib/apps-api";
+import { appsApi, atLeast, followLog, isOperatorOnly, PRODUCTION, type LogLevel, type LogLine, type Service } from "@/lib/apps-api";
 import { matchesTerms, splitFilter } from "@/lib/log-where";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { Link } from "../link";
-import { btn, Connecting, input, panel } from "../ui";
-import { clock, lineTone } from "./shared";
+import { btn, Connecting, input, LoadError, panel } from "../ui";
+import { clock, lineTone, message } from "./shared";
 import { usePageVisible } from "./live";
 
 /** Lines kept on screen, newest last. */
@@ -29,8 +29,18 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
   pausedRef.current = paused;
   const seq = useRef(0);
 
+  // A person who isn't roll's admin sees the project's empty state, as before; any other failure says so.
+  const [servicesError, setServicesError] = useState<string | null>(null);
+  const loadServices = () =>
+    appsApi.services(project.id).then(
+      (s) => {
+        setServices(s);
+        setServicesError(null);
+      },
+      (e: unknown) => (isOperatorOnly(e) ? setServices([]) : setServicesError(message(e))),
+    );
   useEffect(() => {
-    appsApi.services(project.id).then(setServices, () => setServices([]));
+    void loadServices();
   }, [project.id]);
   const envs = useMemo(() => [...new Set((services ?? []).flatMap((s) => s.environments.map((e) => e.name)))].sort((a, b) => (a === PRODUCTION ? -1 : b === PRODUCTION ? 1 : a.localeCompare(b))), [services]);
   const following = useMemo(() => (services ?? []).filter((s) => s.environments.some((e) => e.name === envName)), [services, envName]);
@@ -78,6 +88,7 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
     if (stuck && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [shown, stuck]);
 
+  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="p-6" />;
   if (services === null) return <div className="p-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading services…" /></div>;
   if (services.length === 0) return <NoServices project={project} title="Logs">When this project runs a service, its logs show here, together with the others&apos;.</NoServices>;
 

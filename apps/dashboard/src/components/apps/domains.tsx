@@ -1,5 +1,5 @@
 import { ExternalLink, Globe, Lock, Pencil, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { appsApi, refused, type DnsAt, type DnsProvider, type Domain, type Environment } from "@/lib/apps-api";
 import { btn, CopyButton, input, panel, primary, useCopy } from "../ui";
 import { SureButton, type Runner } from "./shared";
@@ -313,11 +313,9 @@ function ClaimDomain({ service, env, host, runner, copied, copy, onDone }: { ser
         {host} is another environment's. If its DNS is yours, prove it with a TXT record and take it: it stops answering there.
       </p>
       {txt && (
-        <table className="w-full overflow-hidden rounded-lg border border-line font-mono text-[12px]">
-          <tbody>
-            <Record type="TXT" name={txt.name} value={txt.value} copied={copied} copy={copy} />
-          </tbody>
-        </table>
+        <Records>
+          <Record type="TXT" name={txt.name} value={txt.value} copied={copied} copy={copy} />
+        </Records>
       )}
       <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void ask()}>
         {txt ? "Check it and take the domain" : "Claim it"}
@@ -425,6 +423,20 @@ function AtProvider({ service, env, host, runner }: { service: string; env: stri
         {provider !== "cloudflare" && " A zone's apex takes no CNAME there: use a name under it."}
       </span>
     </form>
+  );
+}
+
+/** DNS records to add, each on one line (a name broken at its hyphens misreads), scrolling
+ *  sideways with the fade when wider than the screen. */
+export function Records({ children }: { children: ReactNode }) {
+  return (
+    <div className="overflow-hidden rounded-lg border border-line">
+      <div className="scroll-fade-x overflow-x-auto">
+        <table className="w-full whitespace-nowrap font-mono text-[12px]">
+          <tbody>{children}</tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 

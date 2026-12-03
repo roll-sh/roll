@@ -1,9 +1,17 @@
 import { ArrowDown, Pause, Play, Search, X } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, useMemo } from "react";
 import { deployStatus, instanceStateLabel, instanceTone, type AccessLine, type DeployStatus, type InstanceState, type LogLine, type Tone } from "@/lib/apps-api";
+import { ApiError } from "@/lib/roll-api";
 import { useMarkState } from "../mark-state";
 
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A read's rejection handler for something that may not be there: a 404 is `null` (none), any
+ *  other failure stays one (`.catch(absent)`). */
+export function absent(e: unknown): null {
+  if (e instanceof ApiError && e.status === 404) return null;
+  throw e;
+}
 
 const TONE_DOT: Record<Tone, string> = {
   busy: "bg-accent pulse-dot",

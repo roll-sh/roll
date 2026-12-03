@@ -28,7 +28,7 @@ export function ChecksPanel({ service, tcp, env, runner }: { service: string; tc
   const busy = runner.busy !== null;
   // A failure's file, opened (the screenshot) or saved (the trace) from a blob: the routes need the session.
   const open = async (check: string, which: "screenshot" | "trace") => {
-    const blob = await appsApi.checkFailure(service, env.name, check, which).catch(() => null);
+    const blob = await runner.run(`check-${which}`, () => appsApi.checkFailure(service, env.name, check, which));
     if (!blob) return;
     const url = URL.createObjectURL(blob);
     if (which === "screenshot") window.open(url, "_blank", "noopener");
