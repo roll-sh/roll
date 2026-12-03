@@ -115,6 +115,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   return (
     <form
       className="rise @container space-y-4 border-b border-line bg-panel-2 px-5 py-4 text-[12px]"
+      onKeyDown={(e) => e.key === "Escape" && !busy && onCancel()}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
