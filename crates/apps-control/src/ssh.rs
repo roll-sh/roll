@@ -620,11 +620,19 @@ impl Conn {
     }
 
     /// Start a session channel: `command` (none: a login shell) through the gated exec route,
-    /// on its own task.
-    fn start(&mut self, id: ChannelId, command: Option<String>, session: &mut Session) -> std::result::Result<(), russh::Error> {
+    /// on its own task. The key is looked up again first, as when a channel opens: a channel
+    /// opened before it was removed starts nothing.
+    async fn start(&mut self, id: ChannelId, command: Option<String>, session: &mut Session) -> std::result::Result<(), russh::Error> {
         let (Some(w), Some((person, _)), Some(dest)) = (self.waiting.remove(&id), self.person.as_ref(), self.dest.clone()) else {
             return session.channel_failure(id);
         };
+        let signed = self.signed.lock().clone();
+        if let (Some(signed), Some(keys)) = (signed, self.apps.ssh_keys())
+            && signed.removed(keys.as_ref()).await == Some(true)
+        {
+            session.channel_failure(id)?;
+            return session.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account", "en");
+        }
         session.channel_success(id)?;
         let (apps, spill, person, ip) = (self.apps.clone(), self.limits.spill_of(person), person.clone(), self.ip);
         tokio::spawn(async move { bridge(apps, person, spill, ip, dest, w, command).await });
@@ -749,12 +757,12 @@ impl russh::server::Handler for Conn {
     }
 
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> std::result::Result<(), Self::Error> {
-        self.start(id, None, session)
+        self.start(id, None, session).await
     }
 
     async fn exec_request(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> std::result::Result<(), Self::Error> {
         match std::str::from_utf8(data) {
-            Ok(c) if !c.trim().is_empty() => self.start(id, Some(c.to_string()), session),
+            Ok(c) if !c.trim().is_empty() => self.start(id, Some(c.to_string()), session).await,
             _ => session.channel_failure(id),
         }
     }
@@ -767,7 +775,7 @@ impl russh::server::Handler for Conn {
         if let Some(w) = self.waiting.get_mut(&id) {
             w.pty = None;
         }
-        self.start(id, Some(SFTP.to_string()), session)
+        self.start(id, Some(SFTP.to_string()), session).await
     }
 }
 
