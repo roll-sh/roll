@@ -55,8 +55,9 @@ pub enum Upstream {
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
     /// your own words, hide it, decide its calls as a stricter action than its annotations
-    /// gave it, or mark one of its arguments as its resource (a token's rule can then name the
-    /// values it may be called for). Rules and calls still name the tool as the upstream does.
+    /// gave it, mark one of its arguments as its resource (a token's rule can then name the
+    /// values it may be called for), or give it argument constraint sets (a rule `within` one
+    /// reaches only calls that meet it). Rules and calls still name the tool as the upstream does.
     Curate(Curate),
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
@@ -224,6 +225,16 @@ pub struct Curate {
     /// A call is about the tool alone again: rules that name values of it reach nothing.
     #[arg(long)]
     no_resource_arg: bool,
+    /// Its argument constraint sets, as JSON, replacing the ones it has:
+    /// `{"small": {"amount": {"max": 500}, "currency": {"one_of": ["usd"]}}}` (each argument
+    /// `one_of`, `min`, `max`, `glob` or `absent: true`; top-level arguments only). A token's
+    /// rule `"within": "small"` then reaches only calls that meet it, and a guardrail
+    /// `"outside": "small"` refuses the ones that don't.
+    #[arg(long, value_name = "JSON", conflicts_with = "no_constraints")]
+    constraints: Option<String>,
+    /// Take its constraint sets away: rules within one of them reach nothing.
+    #[arg(long)]
+    no_constraints: bool,
 }
 
 #[derive(Args)]
@@ -392,6 +403,9 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     if let Some(arg) = c["resource_arg"].as_str() {
         out.push(format!("    resource: {}", about(arg, &r.name)));
     }
+    if let Some(sets) = c["constraints"].as_object().filter(|s| !s.is_empty()) {
+        out.push(format!("    constraints: {}", constraint_sets(sets)));
+    }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
         out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
@@ -542,10 +556,29 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     } else if c.no_resource_arg {
         body.insert("resource_arg".into(), Value::Null);
     }
+    if let Some(text) = &c.constraints {
+        let sets: Value = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("--constraints is JSON: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}} ({e})"))?;
+        if !sets.is_object() {
+            bail!("--constraints is a JSON object of sets: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}}");
+        }
+        body.insert("constraints".into(), sets);
+    } else if c.no_constraints {
+        body.insert("constraints".into(), json!({}));
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg, --constraints JSON or --no-constraints");
     }
     Ok(Value::Object(body))
+}
+
+/// A tool's constraint sets in one line: each set and the arguments it constrains, as the
+/// operator wrote them (`small: amount {"max":500}; eu: currency {"one_of":["eur"]}`).
+fn constraint_sets(sets: &serde_json::Map<String, Value>) -> String {
+    let set = |(name, args): (&String, &Value)| {
+        let args: Vec<String> = args.as_object().into_iter().flatten().map(|(a, c)| format!("{} {}", line(a), line(&c.to_string()))).collect();
+        format!("{}: {}", line(name), args.join(", "))
+    };
+    sets.iter().map(set).collect::<Vec<_>>().join("; ")
 }
 
 fn new_upstream(a: Add) -> anyhow::Result<Value> {
@@ -829,6 +862,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
             if let Some(arg) = now["resource_arg"].as_str() {
                 how.push(about(arg, &s(&done["name"])));
+            }
+            if let Some(sets) = now["constraints"].as_object().filter(|s| !s.is_empty()) {
+                how.push(format!("constrained ({})", constraint_sets(sets)));
             }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }

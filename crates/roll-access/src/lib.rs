@@ -16,6 +16,7 @@ pub mod audit_chain;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
+pub mod constraints;
 pub mod decided;
 pub mod elevation;
 pub mod evaluate;
@@ -863,7 +864,7 @@ impl Access {
             return None;
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
     }
 }
 
@@ -886,7 +887,7 @@ impl Access {
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions })
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions })
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -2133,7 +2134,7 @@ impl Access {
         roll_auth::scope::PRODUCTS
             .iter()
             .filter_map(|p| {
-                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
+                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
                 cap(&roll_auth::scope::Scope(vec![rule])).map(|(d, why)| (*p, d, why))
             })
             .collect()

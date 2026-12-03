@@ -7291,6 +7291,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "code-review",
  "code-sql",
  "crc32fast",
  "ed25519-dalek",

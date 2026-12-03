@@ -442,7 +442,89 @@ pub struct Rule {
     /// past it, the rule asks a person instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<Quota>,
+    /// MCP only: only calls of an upstream's tool whose arguments meet the operator's constraint
+    /// set of this name on that tool (docs/mcp.md, "Argument constraints"; [`Args`]). A call
+    /// outside it is decided as if this rule didn't match, and so is anything that isn't a call
+    /// (reading or managing the upstream). It only narrows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
     pub actions: BTreeMap<Action, Effect>,
+}
+
+/// What a constraint set is called: what a rule's `within` and a guardrail's `outside` name.
+pub fn constraint_set_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 32 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// What a request is, as far as an upstream tool's argument constraints go (docs/mcp.md,
+/// "Argument constraints"): what a rule's [`Rule::within`] and a guardrail's `outside` read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Args {
+    /// Not a call of a tool (reading or managing an upstream, a prompt, anything else): a rule
+    /// with `within` reaches nothing here, unless the product answers item by item
+    /// ([`Resource::filters_index`]).
+    #[default]
+    None,
+    /// What a grant may call at all (`tools/list`, the upstreams' list): a rule with `within`
+    /// reaches the tool, since some arguments may meet its set.
+    Any,
+    /// One call's arguments, checked against each of its tool's constraint sets.
+    Checked(std::sync::Arc<Met>),
+}
+
+/// Which of a tool's constraint sets one call's arguments meet: every constraint of the set holds.
+/// A set the tool doesn't have is met by nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Met {
+    pub held: Vec<String>,
+    /// Each set that didn't hold, with the first of its constraints that failed.
+    pub unmet: Vec<Unmet>,
+}
+
+impl Met {
+    pub fn holds(&self, set: &str) -> bool {
+        self.held.iter().any(|h| h == set)
+    }
+
+    /// Why `set` didn't hold for this call: its first failed constraint, or that the tool has no
+    /// such set.
+    pub fn why(&self, tool: &str, set: &str) -> Unmet {
+        self.unmet.iter().find(|u| u.set == set).cloned().unwrap_or_else(|| Unmet { tool: tool.to_string(), set: set.to_string(), argument: None, constraint: None, failed: "no_such_set".into() })
+    }
+}
+
+/// A constraint that a call's arguments didn't meet: the tool, the set, the argument and the
+/// constraint as the operator wrote it (`{"max": 500}`), and how it failed (`missing`,
+/// `wrong_type`, `given` for an argument that must be absent, `outside` for a value that isn't
+/// within it, `no_such_set`). Never the value: it's the caller's, and can be anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unmet {
+    pub tool: String,
+    pub set: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<serde_json::Value>,
+    pub failed: String,
+}
+
+impl Unmet {
+    /// In words, for a refusal: "create_refund's set small: amount must be at most 500 (it's outside)".
+    pub fn words(&self) -> String {
+        let what = match (&self.argument, &self.constraint) {
+            (Some(a), Some(c)) => format!("{a} must meet {c}"),
+            (Some(a), None) => format!("{a} is constrained"),
+            _ => "the tool has no such constraint set".to_string(),
+        };
+        let how = match self.failed.as_str() {
+            "missing" => "it wasn't given",
+            "wrong_type" => "it isn't of the type the constraint reads",
+            "given" => "it was given",
+            "outside" => "it doesn't",
+            _ => "it can't be met",
+        };
+        format!("{}'s constraint set {}: {what}, and {how}", self.tool, self.set)
+    }
 }
 
 /// The most a quota allows a day for one action.
@@ -619,6 +701,9 @@ pub struct Resource {
     /// with each one's key): a rule limited to some keys matches it though the request names none.
     /// Environments and folders still match as they do. A folder's list and values.
     pub filters_keys: bool,
+    /// A call of an upstream's tool: which of the tool's constraint sets its arguments meet
+    /// ([`Rule::within`]).
+    pub args: Args,
 }
 
 impl Resource {
@@ -715,6 +800,23 @@ impl Rule {
         }
     }
 
+    /// A rule `within` a constraint set reaches a call whose arguments meet it, and what a grant
+    /// may call at all; nothing else.
+    fn args_match(&self, r: &Resource) -> bool {
+        match (&self.within, &r.args) {
+            (None, _) => true,
+            (Some(set), Args::Checked(met)) => met.holds(set),
+            (Some(_), Args::Any) => true,
+            (Some(_), Args::None) => r.filters_index,
+        }
+    }
+
+    /// This rule without its `within`: whether it would be about `target` but for the call's
+    /// arguments (what `/v1/access/check` and an audit row name when they didn't meet its set).
+    pub fn matches_but_for_args(&self, target: &Target) -> bool {
+        Rule { within: None, ..self.clone() }.matches(target)
+    }
+
     /// Whether this rule is about `target` at all (whatever its actions). A rule with hours is
     /// only when [`Scope::at`] found its window open.
     pub fn matches(&self, target: &Target) -> bool {
@@ -730,6 +832,7 @@ impl Rule {
                 let unprotected = !self.unprotected || (r.protected == Some(false) && r.environment.as_deref() != Some(PRODUCTION));
                 resource
                     && self.key_matches(r)
+                    && self.args_match(r)
                     && (r.filters_itself || (self.environment_matches(r.environment.as_deref()) && unprotected && self.path_matches(r.path.as_deref())))
             }
             // A list's items are each checked as one resource, but a rule with keys names no
@@ -740,9 +843,9 @@ impl Rule {
                     Resources::All => true,
                     Resources::Some(sel) => project.as_ref().is_some_and(|p| sel.iter().any(|s| matches!(s, Selector::Project { project } if project == p))),
                 };
-                resource && self.environment_matches(environment.as_deref()) && self.paths.is_none() && !self.unprotected && self.keys.is_none()
+                resource && self.environment_matches(environment.as_deref()) && self.paths.is_none() && !self.unprotected && self.keys.is_none() && self.within.is_none()
             }
-            Target::Product { .. } => self.resources == Resources::All && self.environments.is_none() && self.paths.is_none() && !self.unprotected && self.keys.is_none(),
+            Target::Product { .. } => self.resources == Resources::All && self.environments.is_none() && self.paths.is_none() && !self.unprotected && self.keys.is_none() && self.within.is_none(),
         }
     }
 
@@ -783,7 +886,9 @@ impl Rule {
             mine.per_day.iter().all(|(a, n)| other.actions.get(a) != Some(&Effect::Allow) || other.quota_for(*a).is_some_and(|m| m <= *n))
         });
         let actions = other.actions.iter().all(|(a, e)| self.actions.get(a).is_some_and(|mine| mine >= e));
-        product && resources && environments && paths && unprotected && keys && hours && quota && actions
+        // `within` narrows: a rule with it covers only rules within the same set.
+        let within = self.within.is_none() || self.within == other.within;
+        product && resources && environments && paths && unprotected && keys && hours && quota && within && actions
     }
 
     /// Its quota for `action` (requests a day), if it has one.
@@ -1012,6 +1117,13 @@ impl Scope {
                     } else if !(1..=QUOTA_MAX).contains(n) {
                         out.push(format!("{at}: quota: {a} is 1 to {QUOTA_MAX} requests a day"));
                     }
+                }
+            }
+            if let Some(set) = &r.within {
+                if r.product != "mcp" {
+                    out.push(format!("{at}: only mcp rules are within a tool's constraint set"));
+                } else if !constraint_set_name(set) {
+                    out.push(format!("{at}: within names a constraint set: 1-32 of a-z, 0-9, _ and -"));
                 }
             }
             if let Some(keys) = &r.keys {

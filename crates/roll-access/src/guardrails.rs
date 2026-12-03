@@ -33,6 +33,12 @@ pub struct Never {
     /// Only requests made through roll's MCP server (agents), as `agents_ask` holds them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agents_only: bool,
+    /// MCP only: only calls of an upstream's tool whose arguments don't meet the operator's
+    /// constraint set of this name on that tool (docs/mcp.md, "Argument constraints"): "never
+    /// refund more than 10,000". A call whose arguments are missing or of the wrong type isn't
+    /// within the set, so it's refused too. Anything that isn't a call isn't about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
     /// Why, in the operator's words: the refusal says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -55,6 +61,7 @@ impl Never {
             keys: self.keys.clone(),
             hours: None,
             quota: None,
+            within: None,
             actions: self.actions.iter().map(|a| (*a, Effect::Allow)).collect(),
         }
     }
@@ -80,10 +87,22 @@ impl Never {
                 s.push_str(&format!(" {word} {}", l.join(", ")));
             }
         }
+        if let Some(set) = &self.outside {
+            s.push_str(&format!(" outside constraint set {set}"));
+        }
         if self.agents_only {
             s.push_str(" (agents only)");
         }
         s
+    }
+
+    /// Whether it's about `target`'s arguments (none to say: every request it matches).
+    fn args_match(&self, target: &Target) -> bool {
+        match (&self.outside, target) {
+            (None, _) => true,
+            (Some(set), Target::One(r)) => matches!(&r.args, roll_auth::scope::Args::Checked(met) if !met.holds(set)),
+            (Some(_), _) => false,
+        }
     }
 
     /// What's wrong with it, if anything: the checks a rule gets, so the shapes are the same.
@@ -93,6 +112,14 @@ impl Never {
         }
         if self.reason.as_ref().is_some_and(|r| r.trim().is_empty() || r.chars().count() > 200 || r.chars().any(char::is_control)) {
             return Some(format!("{at}: reason is one line of 1-200 characters"));
+        }
+        if let Some(set) = &self.outside {
+            if self.product != "mcp" {
+                return Some(format!("{at}: only mcp entries are outside a tool's constraint set"));
+            }
+            if !roll_auth::scope::constraint_set_name(set) {
+                return Some(format!("{at}: outside names a constraint set: 1-32 of a-z, 0-9, _ and -"));
+            }
         }
         Scope(vec![self.rule()]).problems().into_iter().next().map(|p| format!("{at}: {}", p.trim_start_matches("rule 1: ")))
     }
@@ -126,7 +153,7 @@ impl Guard {
             }
             t => t,
         };
-        self.entries.iter().find(|(_, _, r)| r.actions.contains_key(&action) && r.matches(target)).map(|(i, _, _)| *i)
+        self.entries.iter().find(|(_, n, r)| r.actions.contains_key(&action) && r.matches(target) && n.args_match(target)).map(|(i, _, _)| *i)
     }
 
     /// [`Guard::refuses`], remembered: the request it's for is refused naming the first entry
@@ -163,22 +190,38 @@ impl Guard {
     }
 }
 
-/// The refusal: 403 `policy_never`, naming the entry by its index in `never` and in words.
-pub fn refusal(index: usize, n: &Never) -> Response {
+/// The refusal: 403 `policy_never`, naming the entry by its index in `never` and in words, and
+/// for an entry `outside` a constraint set, how the call's arguments missed it (never their
+/// values).
+pub fn refusal(index: usize, n: &Never, outside: Option<&roll_auth::scope::Unmet>) -> Response {
     let text = n.text();
     let why = n.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
-    let body = json!({
-        "error": format!("roll's policy refuses this for everyone, whatever their token or role allows (guardrail never[{index}], {text}){why}"),
+    let missed = outside.map(|u| format!(" ({})", u.words())).unwrap_or_default();
+    let mut body = json!({
+        "error": format!("roll's policy refuses this for everyone, whatever their token or role allows (guardrail never[{index}], {text}){missed}{why}"),
         "code": "policy_never",
         "guardrail": { "index": index, "text": text, "entry": n },
     });
+    if let Some(u) = outside {
+        body["guardrail"]["unmet"] = json!(u);
+    }
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
 }
 
-/// What an audit row names for a guardrail's refusal: the entry, and the grant's rule that had
-/// allowed or asked, when one had.
-pub fn decided(index: usize, n: &Never, allowed_by: Option<crate::decided::Decided>) -> crate::decided::Decided {
-    crate::decided::Decided::Never { index, text: n.clone(), allowed_by: allowed_by.map(Box::new) }
+/// For an entry `outside` a constraint set that refused a call: the set's first constraint the
+/// call's arguments missed.
+pub fn outside(n: &Never, target: &Target) -> Option<roll_auth::scope::Unmet> {
+    let set = n.outside.as_ref()?;
+    let Target::One(r) = target else { return None };
+    let roll_auth::scope::Args::Checked(met) = &r.args else { return None };
+    let tool = r.index.as_deref().map_or("", |ix| ix.split(roll_auth::scope::VALUE_SEPARATOR).next().unwrap_or(ix));
+    Some(met.why(tool, set))
+}
+
+/// What an audit row names for a guardrail's refusal: the entry, the grant's rule that had
+/// allowed or asked, when one had, and the constraint an entry `outside` a set found unmet.
+pub fn decided(index: usize, n: &Never, allowed_by: Option<crate::decided::Decided>, outside: Option<roll_auth::scope::Unmet>) -> crate::decided::Decided {
+    crate::decided::Decided::Never { index, text: n.clone(), allowed_by: allowed_by.map(Box::new), unmet: outside }
 }
 
 /// An admin's request with their session (`roll_auth::Authorizer::handle_admin`): admins act as
@@ -225,12 +268,28 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     } else {
         (body, None)
     };
-    let action = row.action_with(&method, &params, json_body.as_ref(), &parts.headers);
-    let needs: Vec<Action> = std::iter::once(action).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
+    let mut action = row.action_with(&method, &params, json_body.as_ref(), &parts.headers);
     let (a, path, query, headers, params2) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone(), params.clone());
     let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, false)).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": "checking roll's policy failed" }))).into_response();
     };
+    // A call of an upstream's pinned tool is held as a token's is: at the pin's action, about the
+    // value of its resource argument, with what its arguments met of its constraint sets.
+    if let catalog::Act::Pinned(tool_param) = row.act
+        && let Target::One(r) = &mut target
+    {
+        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (a, up, t) = (access.clone(), r.id.clone().unwrap_or_default(), tool.clone());
+        if let Ok(Ok(Some(pin))) = tokio::task::spawn_blocking(move || a.pinned_tool(&up, &t)).await {
+            action = pin.action();
+            let arguments = json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
+            if let Ok(Some(value)) = pin.resource_value(arguments) {
+                r.index = Some(roll_auth::scope::valued_part(&tool, &value));
+            }
+            r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
+        }
+    }
+    let needs: Vec<Action> = std::iter::once(action).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
     let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());
     let _ = crate::evaluate::folder_from_body(row, &mut target, json_body.as_ref());
     for need in &needs {
@@ -249,7 +308,8 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         }
         return redacted(pass(access, req, next).await, row.reveals).await;
     };
-    let refused = refusal(index, n);
+    let outside = outside(n, &target);
+    let refused = refusal(index, n, outside.as_ref());
     let person = req.extensions().get::<roll_auth::SignedIn>().cloned();
     if let Some(p) = person {
         let by = crate::audit::By { user: p.user.clone(), handle: Some(p.handle.clone()).filter(|h| !h.is_empty()), session: Some(p.session.clone()).filter(|s| s.starts_with("ses_")) };
@@ -267,7 +327,7 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
             started: std::time::Instant::now(),
             client: None,
         };
-        crate::audit::write(&access, crate::store::AuditEvent { rule: Some(decided(index, n, None)), ..row_.event() });
+        crate::audit::write(&access, crate::store::AuditEvent { rule: Some(decided(index, n, None, outside)), ..row_.event() });
     }
     refused
 }

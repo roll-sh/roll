@@ -77,6 +77,10 @@ pub struct DecidedPin {
     /// The call's body as the gate parsed it, when it's JSON. The handler takes its `arguments`
     /// from here, never from a second parse of the bytes: what was decided is what's sent.
     pub body: Option<Arc<Value>>,
+    /// The pin's argument constraint sets then (`upstreams::Curation::constraints`), which the
+    /// call's arguments in `body` were checked against: the handler runs it only while they're
+    /// still these.
+    pub constraints: crate::constraints::Constraints,
 }
 
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
@@ -871,8 +875,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     // reaches the tool for some value, as any other tool it can't call otherwise.
                     None => r.filters_index = no_value.is_some(),
                 }
+                // Which of its constraint sets the arguments meet, from the same parse: a rule
+                // within a set reaches the call only when they do (docs/mcp.md, "Argument
+                // constraints").
+                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]))));
             }
-            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new) });
+            let constraints = p.curation.constraints.clone();
+            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new), constraints });
         }
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
@@ -912,6 +921,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // Which rule decided the request's own action (its index in `scope`): its audit row names it.
     let (mut outcome, mut action, mut own_rule) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0], None) } else { weakest(&needs, &scope, &target) };
+    // The constraint sets a call's arguments didn't meet that kept a stronger rule from
+    // deciding: its refusal, approval and audit row name them (never the values).
+    let unmet = crate::decided::unmet(&scope, &target, action, outcome);
     for need in &needs {
         guard.check(&target, *need);
     }
@@ -1021,6 +1033,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(own.0, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 }),
                 _ => None,
@@ -1143,8 +1156,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // no approval, remembered or not, gets past it (docs/permissions.md, "Guardrails").
     if let Some((index, n)) = guard.hit() {
         let allowed_by = if outcome == Outcome::Deny { None } else { decided(rule) };
-        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by)));
-        return crate::guardrails::refusal(index, n);
+        let outside = crate::guardrails::outside(n, &target);
+        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by, outside.clone())));
+        return crate::guardrails::refusal(index, n, outside.as_ref());
     }
     // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
     // private data in the last hour asks before a call that sends data out. It only ever turns an
@@ -1185,7 +1199,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
     match outcome {
         Outcome::Deny => {
-            ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
+            ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, crate::decided::with_unmet(None, &unmet));
             let what = resource.as_deref().map_or_else(|| about.to_string(), |r| format!("{about} {r}"));
             // Where a person can allow it: the token's page with this rule proposed (they decide;
             // nothing widens by itself). Not for a workload's token, which is fixed.
@@ -1251,6 +1265,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 };
                 let mut wider = (*scope).clone();
@@ -1264,16 +1279,20 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             } else {
                 None
             };
-            let message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
+            let mut message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
                 Some(m) => m,
                 None => format!("this token can't {action} {what}"),
             };
-            return deny(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                message,
-                json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up }),
-            );
+            // A rule would have allowed it within the operator's constraints: which, and how the
+            // arguments missed them (never their values).
+            if !unmet.is_empty() {
+                message.push_str(&format!(" with these arguments ({})", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
+            }
+            let mut extra = json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up });
+            if !unmet.is_empty() {
+                extra["unmet"] = json!(unmet);
+            }
+            return deny(StatusCode::FORBIDDEN, "forbidden", message, extra);
         }
         Outcome::Ask if decided_before => {}
         Outcome::Ask => {
@@ -1319,7 +1338,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: quota_decided.clone().or_else(|| decided(rule)), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -1530,7 +1549,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
-        ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), quota_decided.clone().or_else(|| decided(own_rule)));
+        ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {
@@ -1683,6 +1702,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     keys: l.key.clone().map(|k| vec![k]),
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(l.action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1699,6 +1719,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
