@@ -241,7 +241,7 @@ function BucketList({ buckets, info, mtd }: { buckets: Bucket[]; info: StorageIn
                     </span>
                   )}
                 </p>
-                <p className="truncate font-mono text-[11px] text-subtle">
+                <p title={`${b.id} · ${b.region}`} className="font-mono text-[11px] text-subtle sm:truncate">
                   {b.id} · {b.region} · created {agoMs(b.created_at)}
                 </p>
               </div>
