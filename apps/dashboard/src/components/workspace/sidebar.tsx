@@ -191,12 +191,12 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
             <Link
               href={base}
               onClick={() => hideAgents()}
-              className={`${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
+              className={`group/proj ${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
             >
               <ProjectIcon project={p} className="size-6" />
               <span className="min-w-0 flex-1 leading-tight">
                 <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
-                <span className="flex items-center gap-1 truncate text-[10.5px] text-subtle">
+                <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
                   {working > 0 ? (
                     <>
                       <i className="pulse-dot size-1.5 rounded-full bg-accent" />
@@ -213,7 +213,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
                   )}
                 </span>
               </span>
-              <span className="font-mono text-[10.5px] text-subtle">{p.resources.length ? usd(spend.usd) : ""}</span>
+              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
             </Link>
             {inside && (
               <Link
