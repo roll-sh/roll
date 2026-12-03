@@ -6,7 +6,6 @@ export type ProjectView = "canvas" | "secrets" | "previews" | "logs" | "metrics"
 
 const VIEWS: { view: ProjectView; label: string }[] = [
   { view: "canvas", label: "Canvas" },
-  { view: "secrets", label: "Secrets" },
   { view: "previews", label: "Previews" },
   { view: "logs", label: "Logs" },
   { view: "metrics", label: "Metrics" },
@@ -15,9 +14,9 @@ const VIEWS: { view: ProjectView; label: string }[] = [
 
 /**
  * A project's views, the same in every one of them (the canvas's header and the secrets page's).
- * Below `xl` they're one select showing the current view (the device's own picker): the six tabs
- * and the header's buttons only fit side by side from 1280 px (at 820 Add and the gear were cut off,
- * at 1024 the gear).
+ * Secrets aren't one: they're a card on the canvas, edited there (the page is behind its
+ * "Everything"). Below `xl` the views are one select showing the current one (the device's own
+ * picker): the tabs and the header's buttons only fit side by side from 1280 px.
  */
 export function ProjectTabs({ project, current }: { project: string; current: ProjectView }) {
   const navigate = useNavigate();
@@ -40,10 +39,11 @@ export function ProjectTabs({ project, current }: { project: string; current: Pr
       <label className="relative flex h-7 shrink-0 items-center xl:hidden">
         <span className="sr-only">Project view</span>
         <select
-          value={current}
+          value={current === "secrets" ? "" : current}
           onChange={(e) => void navigate({ href: href(e.target.value as ProjectView) })}
           className="h-full appearance-none rounded-md border border-line-2 bg-canvas pr-6 pl-2 text-[12px] font-medium text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
         >
+          {current === "secrets" && <option value="" disabled>Secrets</option>}
           {VIEWS.map(({ view, label }) => (
             <option key={view} value={view}>
               {label}

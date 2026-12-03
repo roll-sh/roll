@@ -6,7 +6,7 @@
 
 import { formatLatency, formatRate } from "./search-performance";
 
-export type AlertMetric = "p99_ms" | "p95_ms" | "error_rate" | "throttle_rate" | "request_rate" | "month_cost_usd";
+export type AlertMetric = "p99_ms" | "p95_ms" | "error_rate" | "throttle_rate" | "request_rate" | "month_cost_usd" | "spend_cap_pct";
 
 export type AlertTarget = { type: "webhook"; url: string } | { type: "slack" | "discord"; install: string; channel: string };
 
@@ -16,7 +16,7 @@ export interface AlertRule {
   metric: AlertMetric;
   op: ">" | ">=" | "<" | "<=";
   threshold: number;
-  /** `5m`, `2h`; null for `month_cost_usd` (the month so far). */
+  /** `5m`, `2h`; null for `month_cost_usd` and `spend_cap_pct` (the month so far). */
   window: string | null;
   /** A webhook shows its origin only, never its path or secret. */
   targets: AlertTarget[];
@@ -82,6 +82,8 @@ export function formatAlertValue(m: AlertMetric, v: number | null): string {
       return `${formatRate(v)}/s`;
     case "month_cost_usd":
       return `$${v.toFixed(2)}`;
+    case "spend_cap_pct":
+      return `${Math.round(v)}% of the cap`;
   }
 }
 
@@ -92,6 +94,7 @@ const LABELS: Record<AlertMetric, string> = {
   throttle_rate: "429s",
   request_rate: "requests",
   month_cost_usd: "this month's cost",
+  spend_cap_pct: "this month's cost",
 };
 
 /** `p99 > 500 ms over 5m`, `this month's cost > $50.00`. */

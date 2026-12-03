@@ -827,7 +827,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   an external account's (workload identity federation, Google's advice off Google Cloud: no key
   file to leak). An external account reads its subject token from a file (`credential_source.file`,
   text or a JSON field: a workload's OIDC token) or from AWS (`environment_id: aws1`: a signed
-  `GetCallerIdentity`, with keys from the environment, then the ECS task role, then the instance's
+  `GetCallerIdentity`, with keys from the environment, then an EKS pod's identity
+  (`AWS_CONTAINER_CREDENTIALS_FULL_URI` with `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, only on AWS's
+  own agent: 169.254.170.23, fd00:ec2::23 or ECS's 169.254.170.2), then the ECS task role, then an
+  EKS service account's web identity (IRSA: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`,
+  exchanged at the region's own STS with `AssumeRoleWithWebIdentity`), then the instance's
   metadata server, IMDSv2 when the file names its token URL), exchanges it at Google's STS, then,
   with `service_account_impersonation_url`, for the service account's own token. The calls go to
   Google's own hosts whatever the file says (its `token_url` isn't used, and impersonation only
@@ -876,7 +880,10 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
   itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
   route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`.
+  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
+  refusing another context, a rotated key still opening the old version's ciphertext, and
+  `roll secrets key wrap --vault`.
 - **The deployment key from a PKCS#11 HSM.** The same with a key that never leaves a hardware
   security module: AWS CloudHSM, Thales Luna, YubiHSM 2, or SoftHSM for trying it.
   `ROLL_SECRET_KEY_PKCS11` holds the key's RFC 7512 URI and the wrapped key,
@@ -889,7 +896,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   `CKM_RSA_PKCS_OAEP` and SHA-256 (the public key wraps, the private key unwraps); OAEP takes no
   associated data, so `roll=secrets` is sealed in front of the key and checked when it's unwrapped.
   A token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256, and then the setting says
-  `rsa-oaep-sha1:`. Make the key on the HSM with its own tools, sensitive and not extractable.
+  `rsa-oaep-sha1:` (a FIPS build refuses that: "A FIPS build"). Make the key on the HSM with its own tools, sensitive and not extractable.
   Rotation works the same with `ROLL_SECRET_KEY_PKCS11_PREVIOUS`. If the token can't unwrap it,
   every route answers 503 with the PKCS#11 function and return value (`C_Decrypt:
   EncryptedDataInvalid`, never key material), and health reports `"key": "pkcs11"`. `roll` on
@@ -1050,10 +1057,58 @@ roll secrets unseal                                   # each holder: their share
     aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
     and TLS goes through rustls on that module. What the module can't do is refused, never done
     another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
-    the clients learn that from the answer.
+    the clients learn that from the answer. (Step 1 built: TLS, roll secrets' own keys and the
+    startup check; see "A FIPS build" below for what's left and the open questions.)
   - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
     each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
     a packaging choice that changes no format for anyone who doesn't use it.
+
+### A FIPS build
+
+`--features fips` on rolld and roll (`cargo build --release -p rolld -p roll-cli --features
+rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) and puts this on it:
+
+- **TLS.** Every TLS config rolld and roll make or take gets its provider from
+  `crates/roll-tls`: each caller's own (ring, or aws-lc-rs) in an ordinary build, rustls' FIPS
+  provider in a FIPS build. Cargo turns roll-tls's `fips` on across the whole build, so no product
+  can stay behind, and a test in roll-tls fails on any TLS config that makes its own provider. The
+  FIPS provider is also the process's default, which reqwest, tungstenite and the MySQL and SQL
+  Server links take theirs from.
+- **roll secrets' own keys.** The deployment key's derivations (HKDF-SHA256), the key-encryption
+  key and the data keys (AES-256-GCM, its nonce made inside the module, as FIPS 140-3 requires),
+  values, fingerprints and the audit head's MAC (HMAC-SHA256) go through the module. It's the same
+  algorithms and layout as an ordinary build: either opens the other's data, and a test opens an
+  ordinary build's vectors in both.
+- **The startup check.** rolld (and roll) installs the FIPS provider before anything else and
+  refuses to start unless aws-lc's module is in FIPS mode (its power-on self-tests passed) and the
+  process's TLS provider is FIPS end to end. `GET /v1/secrets/health` then answers `"fips": true`
+  (`false` in an ordinary build).
+- **PKCS#11 without SHA-1.** A token whose RSA-OAEP knows only SHA-1 (SoftHSM 2.6) gets
+  `rsa-oaep-sha1:` in an ordinary build; a FIPS build refuses to wrap with it (naming the token's
+  limitation) and refuses an `rsa-oaep-sha1:` setting at startup. Wrap the key again with an AES key,
+  or an RSA key on a token whose OAEP does SHA-256.
+- **Building it** needs CMake, Go and a C compiler; an ordinary build needs none of them and never
+  builds the module. CI builds the ordinary build only; the FIPS build is gated locally (Go from
+  the `golang:1.25` image).
+
+**Not covered yet.** Everything else's cryptography. Of the crates rolld and roll link, `sha2` is
+used directly by 40, `hmac` by 22, `ring` by 14, `aes-gcm` by 10, `rsa` by 9, `jsonwebtoken` and
+`hkdf` by 5, `p256` and `pbkdf2` by 3, `blake2` and `ed25519-dalek` by 2, `crypto_box` by 1. The
+AWS SDK also makes its own TLS config (aws-lc-rs, the FIPS module in a FIPS build but its own cipher
+suites). Moving these is the next steps' work, except where an open question below decides it.
+
+**Open questions** (for the user; nothing changes for them until they're decided):
+- **MD5 and SHA-1, which protocols require.** S3's `Content-MD5` and ETags need MD5 (`md-5` in 7
+  crates: s3-api, s3-proto, s3-server, s3-store, mq-stomp, nosql-engine, search-es). git object ids,
+  Redis scripts and Painless need SHA-1 (`sha1` in 8). FIPS usually allows them for non-security
+  uses. Does a FIPS build keep them there, or refuse those features?
+- **argon2 password hashes** (roll-accounts, S3 IAM users, roll apps): argon2 isn't approved. Does a
+  FIPS build hash new passwords with PBKDF2 and still verify argon2, or refuse argon2 hashes?
+- **Ed25519** (roll-access, roll-secrets): FIPS 186-5 approves it. Does a FIPS build keep it, or move
+  to ECDSA P-256?
+- **The X25519 sealed box** (`roll-seal-v1`: roll-secrets, roll-cli, agent-proto, agent-host, and
+  the six runtime clients): the decision above says a P-256 ECDH box in a FIPS build. Do all six
+  clients get it in the same step?
 
 ## Model
 
@@ -1581,8 +1636,8 @@ A plain key ("Plain keys") is never `exposed`, `weak` or `public`.
 
 **Levels.** Each finding carries its issue's `level`: `critical` (`leaked`, `decoy_used`),
 `serious` (`expired`, `missing`, `exposed`, `public`) or `warning` (everything else). Open
-`critical` and `serious` findings are the ones to fix now: the Health tab's count, the sidebar's
-badge, Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
+`critical` and `serious` findings are the ones to fix now: the Health tab's count, the
+canvas card's "N to fix", Home's "Secrets to fix" and `roll secrets health`'s exit code count those, and nothing a
 person dismissed.
 
 **Leak alerts.** A leak ("When a value leaks") is a lasting alert, as GitHub's secret scanning
@@ -1646,7 +1701,7 @@ dashboard each finding fixes where it's listed: a weak key's "New value" (48 ran
 made in the browser) and an expired or expiring key's new date, each one change, or a change
 request where the environment is protected. "New values for all N in Staging" does every weak key
 of one environment at once: one change (or one change request) with a random value for each. The
-Health tab and the sidebar's Secrets entry carry
+Health tab and the project canvas's Secrets card carry
 the count of findings to fix now (open `critical` and `serious` ones, "Levels"), and Home lists them
 across every project (`GET /v1/secrets/findings`, `roll secrets health --all`). A leak's row has
 Rotate where roll can rotate it, and every finding has Dismiss (Reopen once dismissed).
@@ -3449,9 +3504,12 @@ TLS certificates for services (mTLS between them), with no CA to run.
   mint production's), unless the CA lists `environments` (`--environment`): it then links only in
   those (any other is a 400), each by whoever may write that environment (and, as every link,
   administer the key's folder). A change to a key that
-  keeps such a link asks the same (its writer vouches for the link), and each dynamic issue asks it
-  again of whoever wrote the link, as they are now (`maker_reaches`): someone removed or demoted
-  stops issuing at once.
+  keeps such a link asks the same (its writer vouches for the link). Each issue asks it again of
+  whoever wrote the link (`linked_by`, kept through later changes and rotations), as they are now
+  (`maker_reaches`): a dynamic lease's, and a managed certificate's at every rotation, scheduled or
+  asked with `…/rotate`. Someone removed or demoted stops issuing at once: a refused rotation
+  issues nothing, and stays on Health as a failing rotation (`rotation_failing`) until someone
+  who may links the key again.
   Certificates are for servers and clients both (`serverAuth`, `clientAuth`; the key only signs),
   with a random 128-bit serial.
 - `POST …/cas/{id}/sign {csr (PEM), days? | ttl_minutes?}` (`write`, audited; `roll secrets cas
@@ -3976,7 +4034,13 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   managed rotation counts in days. Critical options narrow it, as Vault's SSH roles' do:
   `options.source_address` (the addresses it logs in from, CIDRs, a list or comma-separated; 32 at
   most) and `options.force_command` (the one command it runs). sshd refuses a certificate whose
-  options it can't honour; an address that isn't one is refused when it's linked.
+  options it can't honour; an address that isn't one is refused when it's linked. A CA can insist
+  on them, as Vault's `default_critical_options` and `allowed_critical_options` do together: its own
+  `source_address` and `force_command` (`--source-address`, `--force-command` on `ssh-cas add`) go
+  on every user certificate it signs. A link or `sign-user` without them gets the CA's; its own
+  `source_address` must lie within the CA's (each a network inside one of them), and its
+  `force_command` must be the CA's own; anything else is refused (400) when it's linked or signed,
+  so a CA made for CI never signs a login from anywhere or for a shell.
 - **Who links it:** linking an SSH CA takes what `sign-user` takes, `reveal` and `write` on the whole
   project (besides `admin` on the key's folder, as every link), since every resolve of the link is a login as its principals (`root`, `deploy`) on each
   server that trusts the CA, production's too. An admin who wants a CA linked by one environment's
@@ -6923,6 +6987,10 @@ and the operator always pass):
   fails on a maker column bound from a caller's `principal` in the statement that writes it. It
   reads text and follows no call, so a principal handed to a function that does the write is
   read by hand (`maker-not-did.txt` lists those known);
+- a link to a CA (a TLS or an SSH CA) issues only while whoever wrote it (`linked_by`) may still
+  link it: each dynamic lease, and each rotation of a managed certificate, scheduled or asked (a
+  refused one stays on Health, `rotation_failing`). Other managed links keep rotating after their
+  writer leaves: their credential is the resource's own, and stopping would only leave it stale;
 - a workload identity logs in only while its maker's session allows every action of its rule in
   each of its environments and folders, and the token it gets runs within that session too (it's
   the maker's, so `Within` caps it on each request);
@@ -8061,7 +8129,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
+| `GET /v1/secrets/health` | | `{ok, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -8277,7 +8345,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
-| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks) |
+| `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `POST /ssh-cas/{id}/sign-user` | `{public_key, principals, ttl_minutes?, source_address?, force_command?}` (critical options, as a link's) | `{certificate, serial, principals, valid_before}` (`reveal`, audited) |
 | `POST /ssh-cas/{id}/sign-host` | `{public_key, hosts, days?}` | `{certificate, known_hosts, serial, hosts, valid_before}` (`admin`, audited); 400 for a name outside `host_domains` or a weak key |

@@ -852,6 +852,29 @@ pub enum Mcp {
         #[command(subcommand)]
         cmd: crate::mcp_upstream::Upstream,
     },
+    /// The MCP gateway as a file (docs/mcp.md, "As code"): its upstreams, pins, curation, argument
+    /// constraints, hooks and recording, as JSON on stdout. It holds no secret (no credential, no
+    /// URL's path, no hook's secret) and no recorded call.
+    Export {
+        /// Only this upstream (its id or name; repeat it).
+        #[arg(long = "upstream", value_name = "ID")]
+        upstreams: Vec<String>,
+    },
+    /// What `roll mcp apply FILE` would change, and what it would refuse (a pin whose hash isn't
+    /// what the upstream lists now, findings the file doesn't acknowledge).
+    Plan {
+        /// The gateway file (JSON, or TOML when it ends .toml).
+        file: std::path::PathBuf,
+    },
+    /// Make roll's gateway what the file says, through the same routes, one change at a time,
+    /// stopping at the first refusal. Applying it twice changes nothing. A credential is read only
+    /// from the environment variable or stdin the file names, when an upstream is registered.
+    Apply {
+        file: std::path::PathBuf,
+        /// Remove the upstreams the file marks `"removed": true` (nothing else removes one).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Where the audit log streams to (a SIEM): list them, or add, retry or remove one.
     Sinks {
         #[command(subcommand)]
@@ -1913,6 +1936,9 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("denied: {}", s(&a["summary"])) }
         }
         Mcp::Upstream { cmd } => return crate::mcp_upstream::upstream(api, json_out, cmd).await,
+        Mcp::Export { upstreams } => return crate::mcp_code::export(api, &upstreams).await,
+        Mcp::Plan { file } => return crate::mcp_code::plan(api, json_out, &file).await,
+        Mcp::Apply { file, yes } => return crate::mcp_code::apply(api, json_out, &file, yes).await,
         Mcp::Sinks { what } => {
             let out = match what {
                 Some(SinkCmd::Add { url, from_start }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,

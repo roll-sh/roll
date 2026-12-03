@@ -620,13 +620,14 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
         let dek = self.project(project)?;
-        let (env, link, state) = self.db.read(|c| {
+        let (env, link, state, linked_by) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            let row: Option<(Option<String>, Option<String>)> =
-                c.query_row("SELECT link, link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let (link, state) = row.ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
+            let row: Option<(Option<String>, Option<String>, String)> = c
+                .query_row("SELECT link, link_state, COALESCE(linked_by, updated_by) FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let (link, state, linked_by) = row.ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
             let link: Link = link.and_then(|l| serde_json::from_str(&l).ok()).ok_or_else(|| Error::BadRequest(format!("{key} isn't linked: nothing to rotate")))?;
-            Ok::<_, Error>((env, link, state.and_then(|s| serde_json::from_str::<Json>(&s).ok())))
+            Ok::<_, Error>((env, link, state.and_then(|s| serde_json::from_str::<Json>(&s).ok()), linked_by))
         })?;
         if !self.members(project)?.contains(&(link.kind.clone(), link.r#ref.clone())) {
             return Err(Error::BadRequest(format!("{} {} isn't in this project any more", link.kind, link.r#ref)));
@@ -733,6 +734,16 @@ impl Secrets {
                 Ok(Applied { change: None, items: vec![], warnings, request: None, pending: None })
             }
             Mode::Managed => {
+                // A link that asks more than writing the key (a CA's certificate) is re-issued only
+                // while whoever wrote it still reaches that, as they are now: a scheduled run or a
+                // writer's `…/rotate` never stands in for them. Refused before anything's issued,
+                // and kept for health as a failing rotation until the link is written again.
+                let needs = self.link_needs(project, slug, &link)?;
+                if !needs.is_empty() && !self.maker_reaches(&linked_by, &needs)? {
+                    let why = format!("{linked_by} linked {key} to {} {} and may no longer link it: no new certificate is issued until someone who may links it again", link.kind, link.r#ref);
+                    self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                    return Err(Error::Conflict("relink", why));
+                }
                 let cred = self.links.credential(&link).unwrap_or("default").to_string();
                 let old = state.as_ref().and_then(|s| s.get("credential")).and_then(Json::as_str).map(String::from);
                 // A leak's rotation is asked with no grace: a vendor that ends the old credential
