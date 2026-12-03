@@ -27,6 +27,7 @@ mod places;
 pub mod policy;
 pub mod recovery;
 mod sudo;
+pub mod ssh_keys;
 pub mod scim;
 pub mod scim_groups;
 pub mod sso;
@@ -143,6 +144,16 @@ CREATE TABLE IF NOT EXISTS passkeys (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ssh_keys_user ON ssh_keys (user_id);
 CREATE TABLE IF NOT EXISTS reset_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -503,6 +514,8 @@ pub struct Accounts {
     sso_grant_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sudo mode's window (`sudo::SUDO_MS`; shorter in tests).
     sudo_ms: std::sync::atomic::AtomicI64,
+    /// When [`Accounts::ssh_failed`] last removed stale SSH throttle rows (unix ms).
+    ssh_pruned: std::sync::atomic::AtomicI64,
     /// Where SCIM's groups are kept (rolld: the workspace); none until it's set, and `/Groups`
     /// stays a SCIM 404 until then.
     directory: std::sync::RwLock<Option<Arc<dyn scim_groups::Directory>>>,
@@ -604,7 +617,7 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), directory: Default::default(), visit_gate: Default::default() })
+        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), ssh_pruned: Default::default(), directory: Default::default(), visit_gate: Default::default() })
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).
@@ -1483,6 +1496,16 @@ impl roll_auth::Sessions for Resolver {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || accounts.fresh_for(&user, &session).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
         })
+    }
+
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> roll_auth::BoxFuture<'a, Result<roll_auth::FreshFactor, String>> {
+        let (accounts, user, binding) = (self.0.clone(), user.to_string(), binding.to_string());
+        Box::pin(async move { tokio::task::spawn_blocking(move || accounts.fresh_factor(&user, &binding).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
+    }
+
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a roll_auth::FactorProof) -> roll_auth::BoxFuture<'a, Result<Result<roll_auth::Factor, String>, String>> {
+        let (accounts, user, binding, proof) = (self.0.clone(), user.to_string(), binding.to_string(), proof.clone());
+        Box::pin(async move { tokio::task::spawn_blocking(move || accounts.check_fresh_factor(&user, &binding, &proof).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())? })
     }
 
     fn missing<'a>(&'a self, user: &'a str, session: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Missing>, String>> {

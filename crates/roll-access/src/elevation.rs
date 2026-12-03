@@ -165,8 +165,9 @@ impl Access {
         if by == requester || by == "operator" {
             return false;
         }
+        // One of roll's own rules: who counts is the one decision ordinary approvals make too.
         if let Some(r) = &gate.roll {
-            return r.may_approve(by);
+            return self.rule_counts(r, by);
         }
         let Some(people) = self.people.get() else { return false };
         // Someone who can't sign in counts for nothing.
@@ -194,15 +195,27 @@ impl Access {
             .collect()
     }
 
-    /// Whether `user` may approve this elevation now.
+    /// Whether `user` may approve this elevation now: it's waiting, and they count for a gate.
     pub(crate) fn may_approve_elevation(&self, a: &Approval, user: &str) -> bool {
-        self.elevation_gates(a).iter().any(|g| self.elevation_counts(a, g, user))
+        a.state == "pending" && self.elevation_gates(a).iter().any(|g| self.elevation_counts(a, g, user))
     }
 
     /// Decide an elevation's approval as `by`. Approving: `by` counts for one of its gates (never
     /// its requester: 403 `own_request`; else 403 `not_approver`), and once every gate has its
     /// approvals, counted again now, it starts in the same write. Denying: anyone who may decide.
     pub(crate) fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
+        // Counted and started in one write over the approvals as they were read: another one
+        // landing in between has the count taken again, never short.
+        for _ in 0..5 {
+            match self.decide_elevation_once(id, approve, by, reason) {
+                Err(Error::Code(_, "moved", _)) => continue,
+                r => return r,
+            }
+        }
+        Err(Error::Conflict("the elevation's approvals kept changing: try again".into()))
+    }
+
+    fn decide_elevation_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
         let found = self.store.approval(id)?;
         let requester = found.grant_id.strip_prefix("session:").unwrap_or(&found.grant_id).to_string();
         let gates = self.elevation_gates(&found);
@@ -215,14 +228,15 @@ impl Access {
                 return Err(Error::Code(403, "not_approver", why.into()));
             }
         }
-        // Who counts, read now for each approval so far and this one.
+        // Who counts, read now for each approval so far and this one, by name: the write takes
+        // them only over the same approvals (else "moved", and it's counted again).
         let mut who = found.approved_by.clone();
         who.push(by.to_string());
-        let counted: Vec<Vec<bool>> = gates.iter().map(|g| who.iter().map(|w| self.elevation_counts(&found, g, w)).collect()).collect();
-        let enough = |list: &[String]| gates.iter().zip(&counted).all(|(g, c)| list.iter().enumerate().filter(|(i, _)| c.get(*i).copied().unwrap_or(false)).count() >= usize::from(g.approvals));
+        let counted: std::collections::HashMap<String, Vec<bool>> = who.iter().map(|w| (w.clone(), gates.iter().map(|g| self.elevation_counts(&found, g, w)).collect())).collect();
+        let enough = |list: &[String]| gates.iter().enumerate().all(|(i, g)| list.iter().filter(|w| counted.get(*w).is_some_and(|c| c[i])).count() >= usize::from(g.approvals));
         let project = found.resource.clone().unwrap_or_default();
         let member = self.workspace.get().is_some_and(|ws| ws.reaches(&project, &requester).unwrap_or(false));
-        let decided = self.store.decide_elevation(id, approve, by, reason, &enough, (!member).then_some("not a member of the project"))?;
+        let decided = self.store.decide_elevation(id, approve, by, reason, &found.approved_by, &enough, (!member).then_some("not a member of the project"))?;
         self.elevation_audit(if approve { "elevation.approve" } else { "elevation.deny" }, &decided, None, by, reason);
         if decided.state == "approved"
             && let Ok(Some(row)) = self.store.elevation_row(id)
@@ -265,7 +279,7 @@ impl Access {
             let project = a.resource.as_deref().unwrap_or_default();
             if !ws.reaches(project, requester).map_err(|e| Error::Internal(e.to_string()))? {
                 let why = "not a member of the project any more";
-                if let Ok(d) = self.store.decide_elevation(&a.id, false, "roll", Some(why), &|_| false, None) {
+                if let Ok(d) = self.store.decide_elevation(&a.id, false, "roll", Some(why), &a.approved_by, &|_| false, None) {
                     self.elevation_audit("elevation.deny", &d, None, "roll", Some(why));
                     n += 1;
                 }
@@ -288,9 +302,18 @@ impl Access {
         };
         let hooks = self.elevation_hooks.read().unwrap_or_else(|e| e.into_inner());
         for (row, end) in rows {
-            if let Some(e) = hooks.iter().find_map(|h| h(&row, end).err()) {
-                tracing::warn!(error = %e, elevation = %row.id, "telling an elevation's start or end; told again next round");
-                let _ = self.store.untell_elevation(&row.id, end);
+            // Told only once every hook has run: a node that stops in between leaves the claim to
+            // lapse (`CLAIM_MS`), and another tells it again (the hooks are idempotent).
+            match hooks.iter().find_map(|h| h(&row, end).err()) {
+                None => {
+                    if let Err(e) = self.store.told_elevation(&row.id, end) {
+                        tracing::warn!(error = %e, elevation = %row.id, "marking an elevation's start or end told; told again later");
+                    }
+                }
+                Some(e) => {
+                    tracing::warn!(error = %e, elevation = %row.id, "telling an elevation's start or end; told again next round");
+                    let _ = self.store.untell_elevation(&row.id, end);
+                }
             }
         }
     }
@@ -414,10 +437,12 @@ impl Access {
     /// admin of its project.
     fn sees_elevation(&self, a: &Approval, user: &str) -> bool {
         let requester = a.grant_id.strip_prefix("session:").unwrap_or(&a.grant_id);
-        user == requester
-            || a.approved_by.iter().any(|b| b == user)
-            || self.may_approve_elevation(a, user)
-            || self.workspace.get().is_some_and(|ws| ws.role_in(a.resource.as_deref().unwrap_or_default(), user).ok().flatten().is_some_and(|r| r >= Role::Admin))
+        user == requester || a.approved_by.iter().any(|b| b == user) || self.may_approve_elevation(a, user) || self.standing_admin_of(a, user)
+    }
+
+    /// Whether `user` is a standing admin (or owner) of elevation `a`'s project.
+    fn standing_admin_of(&self, a: &Approval, user: &str) -> bool {
+        self.workspace.get().is_some_and(|ws| ws.role_in(a.resource.as_deref().unwrap_or_default(), user).ok().flatten().is_some_and(|r| r >= Role::Admin))
     }
 }
 
@@ -611,14 +636,19 @@ pub(crate) async fn end(State(a): S, ext: Extensions, Path(id): Path<String>, bo
             Asker::Operator(by) => by.clone(),
             Asker::Session(u, _) | Asker::Token(u, _) => u.clone(),
         };
+        let mine = found.grant_id == session_of(&by) || matches!(asker, Asker::Operator(_));
         if found.state == "pending" {
-            if found.grant_id != session_of(&by) && !matches!(asker, Asker::Operator(_)) && !a.may_approve_elevation(&found, &by) {
+            // Withdrawn by its requester, the operator, or someone who may decide it.
+            if !mine && !a.may_approve_elevation(&found, &by) {
                 return Err(Error::NotFound(format!("no elevation {id}")));
             }
             if a.store.withdraw_elevation(&id, &by, why.as_deref())? {
                 a.elevation_audit("elevation.deny", &a.store.approval(&id)?, None, &by, why.as_deref().or(Some("withdrawn")));
                 return Ok(());
             }
+        } else if !mine && !a.standing_admin_of(&found, &by) {
+            // A live one is ended by its requester, a standing admin of its project, or the operator.
+            return Err(Error::Code(403, "forbidden", format!("elevation {id} is ended by its requester, a standing admin of its project, or the operator")));
         }
         match a.store.end_elevation(&id, &by, why.as_deref())? {
             Some(row) => {

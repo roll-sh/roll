@@ -3,7 +3,7 @@
 //! code's GitHub outbox turns into the pull request's comment, commit status and deployment).
 
 use crate::engine::Engine;
-use crate::ports::{ChangeInfo, ServiceSpec, Source};
+use crate::ports::{ChangeInfo, GithubRepo, ServiceSpec, Source};
 use crate::runtime::Trees;
 use crate::settings::Settings;
 use crate::{Kind, Preview, State};
@@ -346,6 +346,10 @@ impl CodeSource {
                 }),
                 visual_change: p.visual_change.as_ref().map(|v| code_control::model::PreviewVisualChange { since: v.since.clone(), percent: v.percent, phone_percent: v.phone_percent }),
                 browser_checks_rule: p.browser_checks_rule.clone(),
+                open_notes: match s.notes {
+                    crate::settings::NotesRule::Off => None,
+                    rule => p.open_notes.map(|(open, outside)| code_control::model::PreviewOpenNotes { required: rule == crate::settings::NotesRule::Required, open, outside }),
+                },
                 browser_checks: p
                     .browser_checks
                     .iter()
@@ -439,12 +443,12 @@ impl Source for CodeSource {
         Ok(Some(self.info(&r, &c)))
     }
 
-    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
+    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<GithubRepo>> {
         if repo.starts_with("git:") {
             return Ok(None);
         }
         let link = self.repo(repo)?.github.and_then(|v| serde_json::from_value::<code_control::github::Link>(v).ok());
-        Ok(link.map(|l| l.full_name()))
+        Ok(link.filter(|l| l.connected).map(|l| GithubRepo { full_name: l.full_name(), ids: l.github_ids() }))
     }
 
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -719,6 +723,10 @@ impl PreviewBackend for Backend {
         }
         if let Err(e) = engine.tell_on_review(&change.id, &review.id, &review.reviewer.name, &review.body, change_author, note_author.as_deref(), review.outside) {
             tracing::warn!(change = %change.id, error = %e, "previews: queueing mail about a note");
+        }
+        // A note or a reply: the project's `notes` rule counts it now (`roll/notes`, the blocker).
+        if code_control::review::preview_note::parse(&review.body).is_some() || code_control::review::preview_note::parse_reply(&review.body).is_some() {
+            engine.note_said(&change.id).await;
         }
         self.inner.reviewed(change, review).await;
     }

@@ -1980,10 +1980,19 @@ thirty-fourth review found them in the clear.
     every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
-    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret. Services on
+    preview opens only to its own repo's jobs. A name moves when a repo or its owner is renamed,
+    and someone else can then take the old one, so that default is also pinned to GitHub's ids:
+    the token's `repository_id` and `repository_owner_id` must be those of the repository the
+    mirror reaches, which roll code keeps when the repo is connected (and, for a link connected
+    before it kept them, from GitHub's next delivery about it from the link's own installation,
+    such as a push). Only a connected mirror counts: a repo whose mirror is disconnected, or
+    that doesn't mirror GitHub, opens to none, and neither does one whose ids roll doesn't know
+    yet; a token GitHub signed that's refused for one of those says why in the preview's
+    activity, once. A fork's preview never opens to a token, as it never does to the secret. Services on
     roll apps take it at roll apps' gate: each trusted private preview's environment gets the
-    rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
+    rules resolved as roll's own gate resolves them (`access.bypass_issuers`: the subject, and
+    under GitHub's default the two ids as exact claims, `/repository_id` and
+    `/repository_owner_id`; a rule that opens nothing isn't sent), and a change to them deploys
     its services' access again.
 
     ```json
@@ -2904,6 +2913,18 @@ service's: "Notes on every preview", below).
   dismissed; from a terminal `roll preview notes` lists the open ones and `--resolve <id>`
   resolves one), so the button stops listing it. The page holds no credential for this either
   (live: a resolved note folds away).
+- **Open notes can hold a change** (Vercel's check for unresolved comments): the project's
+  `notes` rule. `off` (the default) only lists them; `check` posts `roll/notes` on the change's
+  head, pending while any note on its preview is open ("2 open notes (1 from outside the team) on
+  the preview: resolve them there") and passing once every one is resolved, for GitHub's branch
+  protection; `required` also keeps the change from landing in roll (a `notes` blocker in
+  `Code::blockers`, from the project's rule, never the change's) until then. Every open note
+  counts, the team's and guests' alike, with a reply or not; those from outside the team (a share
+  link's guest, any note on a fork's preview) are counted as such in the status and the blocker,
+  counts only (a status is public). The count moves when a note is said, answered or resolved
+  (roll's Resolve, a work item or a tracker's issue closing it): the preview reports again then,
+  with no poll (`PreviewEnvironment.open_notes`: `{required, open, outside}`). A note left on a
+  preview of no change holds nothing. `open_notes_hold_a_change_until_they_are_resolved`.
 - A note shows what it's about (Vercel's comments carry a picture): the next screenshot run of
   the change's preview crops each open note's element from its page by its selector, in the
   screenshot's own container at the desktop width (scrolled into view, a 24 px margin, at most
@@ -3398,6 +3419,7 @@ type Settings = {
   crons: boolean;                     // roll apps' crons and scheduled commands run on their schedule in previews (false)
   regressions: "off" | "check" | "required";   // roll/regressions against main's preview: posted (check), or a blocker (required) ("off")
   browser_checks: "report" | "check" | "required"; // production's browser checks: shown; a roll/browser-checks status; also a blocker
+  notes: "off" | "check" | "required";   // open notes on a change's preview: a roll/notes status (check), and also a blocker (required) ("off")
   mail: "catch" | "deliver";          // services' mail to roll's catcher, never delivered ("catch")
   traces: boolean;                    // roll.toml services get the OpenTelemetry SDK's variables (false)
   data_at: string | null;             // branch the data as of then: "-24h", "-30m", "-7d" or an RFC 3339 time (null: now)
@@ -4564,8 +4586,10 @@ page uploads counted per visit (#1616, roll apps' gate the same in #1608); a not
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
 with no change waking its preview at the next pass (#1600).
 
-1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
-   (Vercel's check for unresolved comments).
+1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
+   shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
+   pending while any note on the change's preview is open; `required` is also a `notes` blocker
+   until every one is resolved ("Open notes can hold a change", above).
 2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
 3. **@mentions on notes and mail to the whole thread** (Vercel's comments).

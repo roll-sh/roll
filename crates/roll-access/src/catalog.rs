@@ -526,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
     ("/v1/access/notify", "where approvals go is the operator's choice"),
@@ -1366,6 +1367,11 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Its hook (docs/mcp.md, "Hooks"): managing it, as a review is. The route takes it only from
+    // the operator or a person in their own session (never a token: a token choosing where every
+    // call is sent would be a way out), so the secret its PUT answers once reaches no token.
+    row("PUT", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -2104,6 +2110,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
+    // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
+    // read the project may narrow what its email targets send them, never widen it; roll apps
+    // answers 400 to a caller that isn't a person (the operator, a token that's no one's).
+    row("GET", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
+    row("PUT", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     // Making one or changing it to mail the project's admins or members is admin.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
@@ -2229,6 +2240,8 @@ static ROWS: &[Row] = &[
     // admin in every environment, as an agent's shell is: its WebSocket, and all of a session
     // (opening, keys, screen, resizing, closing: what may close an admin's shell is admin too).
     row("GET", "/v1/apps/services/{id}/environments/{env}/shell", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A command streamed in an instance (the SSH listener's ssh, scp, sftp and rsync): a shell.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/exec", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // A tunnel reaches the service's port past its allow list, access token and maintenance
     // (a private service's admin page, say): admin, as a shell is.
     row("GET", "/v1/apps/services/{id}/environments/{env}/tunnel", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2267,6 +2280,8 @@ static ROWS: &[Row] = &[
     // A plan or an import of a roll code repo reads it: read there too.
     row("POST", "/v1/apps/plan", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
+    // The SSH listener's address and host key: public, for anyone's known_hosts.
+    row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),

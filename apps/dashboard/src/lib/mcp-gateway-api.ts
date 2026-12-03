@@ -70,9 +70,50 @@ export interface Curation {
    * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
    */
   resource_arg?: string | null;
+  /**
+   * Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument constraints"):
+   * a token's rule `within` a set reaches only calls that meet it. Absent from a rolld that
+   * didn't constrain arguments yet.
+   */
+  constraints?: Constraints;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
+/** One argument's constraint: every field given must hold; `absent` stands alone. */
+export interface ArgumentConstraint {
+  one_of?: (string | number)[];
+  min?: number;
+  max?: number;
+  glob?: string;
+  absent?: boolean;
+}
+
+/** A tool's constraint sets: set name → argument → its constraint. */
+export type Constraints = Record<string, Record<string, ArgumentConstraint>>;
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null, constraints: {} };
+
+/** A constraints field's text as sets: empty is none. `undefined`: not a JSON object (roll checks the rest). */
+export function constraintsField(text: string): Constraints | undefined {
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Constraints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Sets as a constraints field shows them: empty when there are none. */
+export function constraintsText(c: Constraints | undefined): string {
+  return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
+}
+
+/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -117,6 +158,43 @@ export interface UpstreamStats {
   /** People's enterprise sign-ins that got no token there since the node started, and the last (they got the Connect prompt). Absent from a rolld before it. */
   ema_refusals?: number;
   last_ema_refusal?: { at: number; text: string } | null;
+  /** What its hook decided since the node started: calls it refused, calls refused because it failed, answers it redacted; and its last failure, in roll's words. Absent from a rolld before hooks. */
+  hook_denied?: number;
+  hook_failed?: number;
+  hook_redacted?: number;
+  last_hook_failure?: { at: number; text: string } | null;
+}
+
+/**
+ * An upstream's hook (docs/mcp.md, "Hooks"): an https endpoint roll asks before each call is sent
+ * and about its answer, which may only allow, refuse or redact. Its origin alone (a path can hold
+ * a key), never its secret.
+ */
+export interface UpstreamHook {
+  origin: string;
+  set_at: number;
+  set_by: string;
+}
+
+/** Setting a hook answers its signing secret, this once. */
+export interface HookSet {
+  upstream: string;
+  name: string;
+  hook: UpstreamHook;
+  secret: string;
+}
+
+/** Why `url` can't be a hook, before it's sent (rolld checks it again, and refuses private addresses). `null`: it can. */
+export function hookUrlProblem(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    return "A hook is an https URL.";
+  }
+  if (u.protocol !== "https:") return "A hook is an https URL.";
+  if (u.username || u.password) return "A hook's URL holds no credentials: roll signs what it sends.";
+  return null;
 }
 
 export interface Upstream {
@@ -145,6 +223,8 @@ export interface Upstream {
   resources?: OfferedItem[];
   /** The workspace project it's at home in (`prj_…`): its members reach it as their roles there allow. `null`: the deployment's. Absent from a rolld before projects. */
   project?: string | null;
+  /** Its hook, or `null`: off. Absent from a rolld before hooks. */
+  hook?: UpstreamHook | null;
 }
 
 /** A pinned prompt or resource, as the list names it. */
@@ -282,6 +362,10 @@ export const gatewayApi = {
   limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
   /** Turns an `oauth` upstream's enterprise-managed authorization on through an SSO connection, or off (`null`): the operator's. Off drops every token it made. */
   setEma: (id: string, connection: string | null) => call<Upstream>("PATCH", at(id), { ema: connection === null ? null : { connection } }),
+  /** Sets its hook (or replaces it, with a new secret): the operator's, or a project admin's in their session, never a token's. The secret is answered this once. */
+  setHook: (id: string, url: string) => call<HookSet>("PUT", `${at(id)}/hook`, { url }),
+  /** Takes its hook off: calls go unhooked from the next one. */
+  removeHook: (id: string) => call<null>("DELETE", `${at(id)}/hook`),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -435,7 +519,7 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
  * What a curation form changes, as the body the route takes: only the fields that moved, an
  * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -444,6 +528,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
   if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
+  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
   return Object.keys(change).length ? change : null;
 }
 

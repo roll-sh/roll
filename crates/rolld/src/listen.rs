@@ -45,6 +45,7 @@ fn named(a: &mut Args) -> Vec<(&'static str, &mut SocketAddr)> {
         ("nosql-cql-shard-aware-tls", &mut n.nosql_cql_shard_aware_tls),
         ("nosql-metrics", &mut n.nosql_metrics),
         ("edge-http", &mut e.http_listen),
+        ("apps-ssh-listen", &mut apps.ssh_listen),
     ];
     l.extend(optional.into_iter().filter_map(|(name, v)| v.as_mut().map(|v| (name, v))));
     l.extend([("search-http", &mut search.search_http), ("apps-listen", &mut apps.listen), ("previews-smtp", previews_smtp)]);

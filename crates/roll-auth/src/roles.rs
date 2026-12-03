@@ -68,6 +68,19 @@ pub mod decisions {
     /// elevation never reaches that token, so asking gains it nothing; their session and `roll
     /// login` get it once someone else approves. `false`: asking takes their session only.
     pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
+
+    // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
+    // each the safest option (decided 2026-12-03).
+
+    /// Approving an `ask` for one of these actions in a protected environment needs a fresh
+    /// passkey (or, without one, TOTP) proof bound to that one approval.
+    pub const FRESH_FACTOR_ACTIONS: &[crate::scope::Action] = &[crate::scope::Action::Delete, crate::scope::Action::Deploy, crate::scope::Action::Reveal, crate::scope::Action::Admin];
+    // Who proves it: the person signed in, roll's admins too (being the operator doesn't skip
+    // it); never the operator's token, which has no person to prove one.
+    /// A proof is good for its one approval, within this long of its challenge.
+    pub const FRESH_FACTOR_TTL_MS: i64 = 5 * 60_000;
+    /// A chat button (Slack, Discord) never decides one: it answers with the dashboard's link.
+    pub const FRESH_FACTOR_FROM_CHAT: bool = false;
 }
 
 /// D11's options: who may give a group a role on a project.
@@ -164,7 +177,7 @@ fn allow(actions: &[Action]) -> BTreeMap<Action, Effect> {
 }
 
 fn on(product: &str, project: &str, actions: &[Action]) -> Rule {
-    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: allow(actions) }
+    Rule { product: product.into(), resources: Resources::Some(vec![Selector::Project { project: project.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: allow(actions) }
 }
 
 /// The rules of one membership: the project itself, and each member product in it.

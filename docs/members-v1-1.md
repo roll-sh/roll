@@ -172,7 +172,7 @@ Groups live in **`roll-workspace`**, not `roll-accounts`:
 | who reads | what changes in v1.1 |
 | --- | --- |
 | `Access::session_grant` | `Workspace::memberships_of(user)` runs the query above. `Membership` gains `via: Option<String>` (the group), which the audit log uses. The grant also gets the person's live elevations ([below](#what-an-elevation-gives)). Nothing is cached, as in v1. |
-| `roll_auth::Grant` | gains `standing: Option<Arc<Scope>>`: a session's rules without its elevations (`None`: the same as `scope`). `Grant::allows_standing` reads it. Tokens never set it. |
+| `roll_auth::Grant` | **unchanged.** roll-access's `elevation::Session` holds a session's grant (standing rules plus live elevations') next to `standing`, its rules without them; `Access::standing_grant(user)` returns that grant with the standing rules only. Products ask it through `roll_auth::Grants::try_standing(user)` (roll secrets' `Secrets::standing_allows`). Tokens never carry elevations. |
 | `Workspace::role_in` | the person's highest role through their membership and their groups (what lists show). The new `Workspace::direct_role` is their own membership only (the last-owner check, the member list). |
 | `Workspace::trusts` | **unchanged.** Rule 3 reads the project's owners, and groups are never owners. Homes don't depend on who holds a role. |
 | `maker_reaches(by, needs)` (roll secrets) | unchanged in code. It reads the maker's session grant now, and that grant now includes their group roles and their live elevations. A sync, identity, backup or bound reference that a person made while their access came through a group stops as soon as the group loses the role, or the person leaves the group. |
@@ -230,7 +230,7 @@ admin's session or the operator token, listed in permissions.md's "Classificatio
   themselves. Otherwise a project admin could see the member list of any group by assigning it, and
   could put a whole company in a project its people never chose.
 - **Standing** is a new catalogue flag on a row (`.standing()`): the evaluator decides it against
-  `Grant::standing`, so an elevation's rules never count there. The workspace's member-management
+  the session's standing grant (`Session::standing_grant`), so an elevation's rules never count there. The workspace's member-management
   rows (members, invites, homes, group roles, the elevation policy) all get it in v1.1.
 - `docs/workspace.md`'s contract and `apps/dashboard/src/lib/workspace-api.ts` change together.
 
@@ -467,8 +467,8 @@ NULL`: one indexed read, never cached. It keeps only rows on projects the person
 standing member of. For each row, it adds `roles::elevation_rules(project, role, environment)`: the
 role's product rules (no workspace rule), narrowed to the environment. Then:
 
-- `Grant.scope` holds the standing rules plus the elevations' rules. `Grant.standing` holds the
-  standing rules alone.
+- The session's `Grant.scope` holds the standing rules plus the elevations' rules. roll-access's
+  `elevation::Session.standing` holds the standing rules alone (`Session::standing_grant`).
 - When the evaluator allows a request **only** because of an elevation's rule (`standing` alone
   would refuse it), it sets `roll_auth::Approved {id: <apr_…>, by: approved_by, until: Some(until)}`.
   That is what a rule remembered for a while sets today. roll secrets' audit, timeline and reach
@@ -481,8 +481,8 @@ role's product rules (no workspace rule), narrowed to the environment. Then:
   doesn't reach production. (`roll_auth::roles::decisions::ELEVATION_REACHES_OTHER_TOKENS`,
   decided by roll-access through `Grants::try_within`.)
 
-**What it never does: decide for others (D16).** These read `Grant::standing` (or a `.standing()`
-catalogue row):
+**What it never does: decide for others (D16).** These read the standing rules (`Access::standing_grant`,
+`Grants::try_standing`, or a `.standing()` catalogue row):
 
 - managing members, invites, homes, group roles and the elevation policy (all workspace rules,
   which an elevation doesn't have);
@@ -493,7 +493,7 @@ catalogue row):
   `bypass`);
 - previews' `visual/accept`, `regressions/accept` and `approve` (accepting a review, letting a
   fork's pull request run with the project's data);
-- seeing and planting decoys (`Caller::sees_decoys` asks `allows_standing(Admin, whole project)`).
+- seeing and planting decoys (`Secrets::sees_decoys` asks `standing_allows(Admin, whole project)`).
 
 A person who needs those for good needs a role, which a project admin gives.
 

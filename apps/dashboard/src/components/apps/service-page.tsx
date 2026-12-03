@@ -7,6 +7,7 @@ import {
   appsApi,
   followChanges,
   hostOf,
+  isOperatorOnly,
   mainEnvironment,
   PRODUCTION,
   SERVICE_NAME,
@@ -60,7 +61,7 @@ interface Loaded {
  */
 function useService(id: string, envName: string | undefined) {
   const [data, setData] = useState<Loaded | null>(null);
-  const [state, setState] = useState<"loading" | "ready" | "missing" | "offline">("loading");
+  const [state, setState] = useState<"loading" | "ready" | "missing" | "admins" | "offline">("loading");
   const [poke, setPoke] = useState(0);
   const [streamed, setStreamed] = useState(false);
   const visible = usePageVisible();
@@ -77,8 +78,9 @@ function useService(id: string, envName: string | undefined) {
       setState("ready");
       return next;
     } catch (e) {
-      // rolld answers a missing service with a 404; fetch failing means rolld isn't there at all.
-      setState(e instanceof ApiError && e.status === 404 ? "missing" : "offline");
+      // rolld answers a missing service with a 404, a person who isn't roll's admin with a 403
+      // (operator_only); fetch failing means rolld isn't there at all.
+      setState(e instanceof ApiError && e.status === 404 ? "missing" : isOperatorOnly(e) ? "admins" : "offline");
       return null;
     }
   }, [id, envName]);
@@ -396,6 +398,19 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     </>
   );
 
+  if (state === "admins" && !data)
+    return (
+      <AppShell crumb={crumb}>
+        <EmptyPanel>
+          <HorizonMark state="sleep" size={40} />
+          <h2 className="text-[15px] font-medium">Only roll's admins manage services for now</h2>
+          <p className="max-w-md text-[13px] text-muted">Its deploys, settings and logs open for them: ask one for what needs changing here.</p>
+          <Link href="/dashboard" className={btn}>
+            <ArrowLeft className="size-3.5" /> Projects
+          </Link>
+        </EmptyPanel>
+      </AppShell>
+    );
   if (state === "offline" && !data)
     return (
       <AppShell crumb={crumb}>
