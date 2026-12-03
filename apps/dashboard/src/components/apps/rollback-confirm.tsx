@@ -1,7 +1,7 @@
 import { Database, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type DataRollback, type DataRollbackPlan, type Deployment } from "@/lib/apps-api";
-import { btn, primary } from "../ui";
+import { btn, Connecting, primary } from "../ui";
 import { clock, message, since, type Runner } from "./shared";
 
 /** A database of a rollback with its data, as the confirm names it. */
@@ -56,7 +56,11 @@ export function RollbackConfirm({ service, env, d, keepVars, runner, onClose }: 
       <p className="text-[13px]">
         Roll {env} back to <span className="font-mono text-[12px]">{d.id}</span>: its image runs again{keepVars ? " with today's variables" : " with its variables as they were"}.
       </p>
-      {!plan && !noData && <p className="shimmer mt-2 text-[12px] text-muted">Reading where its databases were…</p>}
+      {!plan && !noData && (
+        <div className="mt-2">
+          <Connecting shape="lines" rows={2} label="Reading where its databases were…" />
+        </div>
+      )}
       {noData && <p className="mt-2 text-[12px] text-muted">Its data can't go back with it: {noData}</p>}
       {plan && rows.length > 0 && (
         <div className="mt-3">
