@@ -4529,46 +4529,46 @@ Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its fin
 roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
 apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below).
 
-1. **A required gate that holds when the preview goes** (security, twenty-first review), in
-   progress: roll code's previews blockers (`visual`, `release`, `browser`, `regressions`, and
+1. **A required gate that holds when the preview goes** (#1737, security, twenty-first review),
+   landing: roll code's previews blockers (`visual`, `release`, `browser`, `regressions`, and
    `notes` from #1694) read the change's preview, so a change's author removing it
    (`[skip preview]`, the `no-preview` label) or its TTL ending switched a project's `required`
    rule off. A rule must never come from the change being landed.
-2. **A subset's deadline on the parent** (twenty-first review), in progress: the reading role's
+2. **A subset's deadline on the parent** (#1729, twenty-first review), landing: the reading role's
    `statement_timeout` and `client_connection_check_interval`, and the copy cancelled past an
    overall deadline, so a slow rule never holds back production's vacuum; with it, a carried
    mask refusing a foreign key whose equality isn't byte equality (`citext`, `numeric` scale).
-3. **Open notes holding a change** (#1694), landing: a `notes: check | required` rule shaped
-   like `visual_review` (Vercel's check for unresolved comments).
-4. **CI's default subject pinned to the repository's ids** (#1710), landing: `repository_id` and
+3. **CI's default subject pinned to the repository's ids** (#1710), landing: `repository_id` and
    `repository_owner_id` from the mirror's link, only a connected link, the ids sent to roll
    apps' gate as exact claims.
-5. **@mentions on notes and mail to the whole thread** (Vercel's and Netlify's comments), in
-   progress.
-6. **CI's OIDC way in, set up without hand work**: `bypass_issuers` in the dashboard's settings
+4. **@mentions on notes and mail to the whole thread** (#1719, Vercel's and Netlify's comments),
+   landing.
+5. **CI's OIDC way in, set up without hand work**, in progress: `bypass_issuers` in the dashboard's settings
    (it's API and Terraform only), and `@roll/previews`' `bypass({ oidc: true })` fetching the
    job's token (`ACTIONS_ID_TOKEN_REQUEST_URL`) and refreshing it before it ends (Vercel's
    Trusted Sources toggle and injected bypass).
-7. **The visitor's waiting and failure pages say what's happening**: "deleted" and "waiting for
+6. **The visitor's waiting and failure pages say what's happening**, in progress: "deleted" and "waiting for
    approval" told apart, the wake's progress, and a signed-in member linked to the sheet's logs
    when it didn't start (Vercel, Netlify and Render show the deployment's state).
-8. **roll search called in process** (#1668, after roll search's #1656).
-9. **A subset's size before it runs**: an estimate (`reltuples` and the rules' shares) in the
+7. **roll search called in process** (#1668, after roll search's #1656).
+8. **A subset's size before it runs**: an estimate (`reltuples` and the rules' shares) in the
    settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
    Neosync).
-10. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
+9. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
     without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
     virtual foreign keys).
-11. **The hosted fleet's path tested for real**: one Docker test through a real
+10. **The hosted fleet's path tested for real**: one Docker test through a real
     `pg_control::Control` (`Su::Internal`, pg-proxy refusing the superuser), not the fake route
     every subset and masking test uses.
 
 Blocked on other threads or unowned:
 
-1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
-   `log_statement = all` the masking statement is logged with its salt. Since #1691 it runs in
-   pg-control's own `SqlAs::Internal` session, so it's pg-control's to connect that session with
-   `log_statement = none` (a `SET` inside the statement is logged with it, salt and all).
+1. **The masks' salt kept out of a server that logs every statement or shows it** (after roll
+   apps' #1671): with `log_statement = all` the masking statement is logged with its salt, and a
+   running one shows in `pg_stat_activity`. It's to run through pg-control's
+   `query_internal_after(ep, QUIET, sql)`, QUIET (no activity tracking, no statement or error log,
+   no `pg_stat_statements` for it) a batch of its own on the same session before it, since a
+   `SET` inside the statement is logged with it, salt and all.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
