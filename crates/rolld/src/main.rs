@@ -91,6 +91,10 @@ struct Args {
     /// branch's own role and the proxy refuses the superuser's logins.
     #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     postgres_tenant_superuser: Option<bool>,
+    /// The IPv4 range Postgres projects' networks take a /26 each from (1,024 projects in a /16).
+    /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
+    #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
+    pg_compute_networks: pg_control::compute::NetworkPool,
     /// Redis (RESP) listen address.
     #[arg(long, env = "ROLL_REDIS", default_value = "127.0.0.1:56380")]
     redis: SocketAddr,
@@ -858,6 +862,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     access::event_hooks(&access, args.secret_key().as_deref().map(String::as_str));
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
+    // …and the issuers whose CI tokens open a project's private previews (`bypass_issuers`).
+    if let Some((rt, _)) = &preview_hosts {
+        rt.set_oidc_fetch(secrets::oidc_fetch(&args, !auth.enforcing()));
+    }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {
         access::chat(&access, &c.code);
@@ -1110,6 +1118,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     });
     config.storage = storage.clone();
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
+    config.compute_networks = args.pg_compute_networks;
     if !config.tenant_superuser {
         info!("postgres: tenants never hold a project's superuser (SQL runs as the branch's own role; the proxy refuses the superuser's logins)");
     }

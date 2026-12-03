@@ -18,6 +18,8 @@ mod machine;
 mod bootstrap;
 mod reach;
 mod exchange;
+mod quota;
+pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
 use exchange::revoke_children;
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
@@ -224,6 +226,22 @@ pub const USER_MAX_GRANTS: usize = 100;
 const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
+/// roll's own CLI (`roll login`): the one first-party client, built into every deployment and
+/// never registered, so no registration (`rlc_…`) or metadata document (a URL) can be it. Its
+/// redirects are loopback only, on any port (RFC 8252 7.3), and it signs devices in too (RFC 8628).
+pub const CLI_CLIENT_ID: &str = "roll-cli";
+
+/// [`CLI_CLIENT_ID`]'s client.
+pub fn cli_client() -> Client {
+    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback", "http://localhost/callback"].map(String::from).to_vec();
+    Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None }
+}
+
+/// Whether `c` is roll's own CLI: only it is offered, or may be given, the `developer` preset's
+/// rules (limited to environments that aren't protected, revealing there without asking; #354).
+pub fn first_party(c: &Client) -> bool {
+    c.id == CLI_CLIENT_ID
+}
 /// How long a registered client's id works before a person consents to it: long, because clients
 /// keep their registration and only register again when told it's gone.
 pub const UNCONSENTED_CLIENT_MS: i64 = 90 * 24 * 3600 * 1000;
@@ -688,6 +706,11 @@ pub struct AuditQuery {
     pub resource: Option<String>,
     pub action: Option<String>,
     pub before: Option<i64>,
+    /// Rows at or after this time (unix ms).
+    pub since: Option<i64>,
+    /// The chain from after this row's place on (`seq`), in the chain's order, up to 10,000 at a
+    /// time: what `roll mcp audit verify` reads (docs/permissions.md, "Tamper evidence").
+    pub after: Option<i64>,
     pub limit: Option<usize>,
     /// Only these grants' rows (a user's own tokens); set by the route, never from the query.
     #[serde(skip)]
@@ -709,6 +732,9 @@ pub struct Store {
     audit_tx: std::sync::mpsc::SyncSender<AuditEvent>,
     /// Rows queued and not yet written ([`Store::flush_audit`]).
     audit_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// What chains the audit log (crate::audit_chain), from `ROLL_SECRET_KEY`; without it rows
+    /// aren't chained.
+    pub(crate) audit_key: Option<crate::audit_chain::AuditKey>,
 }
 
 /// A token used from this many networks roams (CI runners, phones): new ones aren't news.
@@ -753,7 +779,7 @@ const AUDIT_BATCH: usize = 512;
 
 /// The audit writer: waits for a row, takes whatever else is queued, writes them together. No
 /// timer: a lone row is written at once, and rows batch by themselves under load.
-fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<std::sync::atomic::AtomicUsize>) {
+fn audit_writer(db: Db, key: Option<crate::audit_chain::AuditKey>, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<std::sync::atomic::AtomicUsize>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while batch.len() < AUDIT_BATCH {
@@ -762,12 +788,12 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
                 Err(_) => break,
             }
         }
-        write_audit(&db, &batch);
+        write_audit(&db, key.as_ref(), &batch);
         pending.fetch_sub(batch.len(), std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
+pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -778,7 +804,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
+pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -807,8 +833,15 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
 
 /// Rows in one statement (a round trip per row held a slow database's queue past sinks'
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
-fn write_audit(db: &Db, events: &[AuditEvent]) {
-    let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
+/// With `key`, the rows join the chain in the same transaction (crate::audit_chain): on Postgres
+/// read committed, so batches from several nodes queue on the chain's claim rather than re-run.
+fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[AuditEvent]) {
+    let insert = |rows: &[AuditEvent]| -> Result<()> {
+        if let Some(key) = key {
+            let rows: Vec<(&AuditEvent, Option<&str>)> = rows.iter().map(|e| (e, None)).collect();
+            let append = |c: &code_sql::Conn<'_>| crate::audit_chain::append(c, key, &rows, None).map(drop);
+            return if db.pg_schema().is_some() { db.write_with(code_sql::Isolation::ReadCommitted, append) } else { db.write_unsynced(append) };
+        }
         let marks = format!("({})", vec!["?"; 21].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
@@ -1080,6 +1113,11 @@ pub(crate) fn check_rules(rules: &Scope) -> Result<()> {
 
 impl Store {
     pub fn new(db: Db) -> Result<Store> {
+        Store::with_audit_key(db, None)
+    }
+
+    /// A store whose audit log is chained with `audit_key` (crate::audit_chain).
+    pub fn with_audit_key(db: Db, audit_key: Option<crate::audit_chain::AuditKey>) -> Result<Store> {
         db.ensure_schema(SCHEMA)?;
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
@@ -1230,12 +1268,17 @@ impl Store {
             }
         }
         // A person's yes to one destination of a marked grant, for the guard's hour.
+        // Daily quotas' counts (store/quota.rs).
+        db.ensure_schema(quota::SCHEMA)?;
         db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        db.ensure_schema(crate::audit_chain::SCHEMA)?;
+        crate::audit_chain::migrate(&db)?;
         let pending = audit_pending.clone();
-        std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
-        let store = Store { db, touched: Default::default(), audit_tx, audit_pending };
+        let key = audit_key.clone();
+        std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
+        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key };
         store.backfill_names()?;
         store.backfill_consented()?;
         Ok(store)
@@ -2150,7 +2193,7 @@ impl Store {
 
     /// Write an audit row now.
     pub fn audit(&self, e: &AuditEvent) {
-        write_audit(&self.db, std::slice::from_ref(e));
+        write_audit(&self.db, self.audit_key.as_ref(), std::slice::from_ref(e));
     }
 
     /// Hand an audit row to this node's writer, which writes what's queued in one transaction:
@@ -2182,9 +2225,25 @@ impl Store {
     }
 
     pub fn audit_log(&self, q: &AuditQuery) -> Result<Vec<AuditEvent>> {
-        let limit = q.limit.unwrap_or(100).clamp(1, 1000) as i64;
-        let mut sql = format!("SELECT {AUDIT_COLUMNS} FROM audit WHERE at < ?");
+        Ok(self.audit_log_chained(q)?.into_iter().map(|r| r.event).collect())
+    }
+
+    /// [`Store::audit_log`] with each row's place in the chain (crate::audit_chain).
+    pub fn audit_log_chained(&self, q: &AuditQuery) -> Result<Vec<crate::audit_chain::ChainRow>> {
+        use crate::audit_chain::{CHAIN_COLUMNS, chain_row};
+        let limit = q.limit.unwrap_or(100).clamp(1, if q.after.is_some() { 10_000 } else { 1000 }) as i64;
+        let mut sql = format!("SELECT {AUDIT_COLUMNS}, {CHAIN_COLUMNS} FROM audit WHERE at < ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
+        if let Some(since) = q.since {
+            sql.push_str(" AND at >= ?");
+            args.push(code_sql::Value::Int(since));
+        }
+        // The chain from a place on, from where the log starts (rows before it are retention's to
+        // remove).
+        if let Some(after) = q.after {
+            sql.push_str(" AND seq > ? AND seq >= COALESCE((SELECT start_seq FROM audit_head WHERE id = 'access'), 1)");
+            args.push(code_sql::Value::Int(after));
+        }
         for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action), ("user_id", &q.user), ("connection", &q.connection)] {
             if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
                 sql.push_str(&format!(" AND {col} = ?"));
@@ -2216,9 +2275,9 @@ impl Store {
             args.push(code_sql::Value::Text(format!("{r}/")));
             args.push(code_sql::Value::Text(format!("{r}0")));
         }
-        sql.push_str(" ORDER BY at DESC, id DESC LIMIT ?");
+        sql.push_str(if q.after.is_some() { " ORDER BY seq LIMIT ?" } else { " ORDER BY at DESC, id DESC LIMIT ?" });
         args.push(code_sql::Value::Int(limit));
-        Ok(self.db.read(|c| c.query(&sql, args.as_slice(), audit_row))?)
+        Ok(self.db.read(|c| c.query(&sql, args.as_slice(), chain_row))?)
     }
 
     /// How agents used roll's MCP server since `since` (audit rows that name a tool): per tool
@@ -2469,13 +2528,17 @@ impl Store {
     /// grant names any more.
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
+        self.prune_quotas(now)?;
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
-        // lock (every grant, approval and audit write) for as long as it runs.
+        // lock (every grant, approval and audit write) for as long as it runs. A chained row goes
+        // only where retention cut the chain, at a signed digest (`sweep_audit_chain`); rows from
+        // before the chain go by age.
         let before = now - days * 24 * 3600 * 1000;
+        let which = if self.audit_key.is_some() { "seq IS NULL AND at < ?" } else { "at < ?" };
         loop {
             let n = self.db.write(|c| {
                 Ok::<_, Error>(c.execute(
-                    "DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE at < ? ORDER BY at LIMIT ?)",
+                    &format!("DELETE FROM audit WHERE id IN (SELECT id FROM audit WHERE {which} ORDER BY at LIMIT ?)"),
                     params![before, PRUNE_BATCH],
                 )?)
             })?;
@@ -2587,6 +2650,9 @@ impl Store {
     }
 
     pub fn client(&self, id: &str) -> Result<Option<Client>> {
+        if id == CLI_CLIENT_ID {
+            return Ok(Some(cli_client()));
+        }
         let kept = self.kept_client(id)?;
         if kept.is_some() {
             return Ok(kept);

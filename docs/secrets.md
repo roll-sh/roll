@@ -1416,7 +1416,11 @@ the operator, see Decoys), `off_policy` (the project is below roll secrets' poli
 (`key` empty), its `leaks.rotate` (`environment` and `key` empty), or a sync of a kind the policy
 leaves out or storing a cloud key under `no_stored_cloud_keys` (`key` the sync's id; such a sync
 isn't also `stored_cloud_key`), or a `breakglass` list naming someone under `no_breakglass`
-(`environment` and `key` empty); the detail says the floor and how far it is), `production_unprotected` (the project's `production` has no protection
+(`environment` and `key` empty); the detail says the floor and how far it is), `identity_refused`
+(an enabled workload identity that making one refuses now, saved before a rule or before the
+shared-issuer rule knew a spelling of its issuer: its logins are refused until an admin makes it
+again; `key` its id, `environment` and `path` empty, the detail the rule's reason; see "Workload
+identities (OIDC)"), `production_unprotected` (the project's `production` has no protection
 policy, as projects made before new ones started with it protected: checks, sandboxes and
 untrusted previews may read it and nothing there needs approval; the detail names what reaches it,
 owners, admins and developers who name it by handle, and the checks and sandboxes that resolved it
@@ -1460,7 +1464,9 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
-its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
+its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registered before namespace
+allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
+project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
@@ -1625,12 +1631,16 @@ A link is `{kind, ref, field, mode, options}`:
     ends. `roll secrets rotate` says it's still going. A leak's rotation is never answered by one
     already running (the leaked value may be the password it set): it fails with a 409, and the
     leak's `rotation.failed` says so.
-  - **Recorded when its node stopped.** A claim lapses after 20 minutes: its node stopped between
-    asking the product and recording the answer, so the credential may have changed. The
-    sweeper (every 5 s), or the next rotation that takes the claim over, records it in the write
-    that lets it go: a `secrets.rotate` row as whoever asked it, "the rotation started at … didn't
-    finish (its node stopped midway)", with `rotation.failed`, as for a product that failed after
-    the swap. Then every reader moves on, and the syncs that push it check theirs.
+  - **Recorded when its node stopped.** The node running a rotation says so every minute while
+    its product works (`live_rotations.seen_at`), so a slow one (roll apps' redeploys) never
+    lapses. A claim lapses 20 minutes after its node went quiet: it stopped between asking the
+    product and recording the answer, so the credential may have changed. The sweeper for these
+    (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
+    records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
+    rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
+    a product that failed after the swap, and the key it was asked for is failing on health
+    (`rotation_failing`) until a rotation works. Then every reader moves on, and the syncs that
+    push it check theirs.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1770,10 +1780,10 @@ and in the table below.
 | Kind | Live fields | Issued (managed or dynamic) | Rotate the resource |
 | --- | --- | --- | --- |
 | `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`): the branch's own role, never the project's superuser (below) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`) | no |
-| `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password |
+| `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password (`admin` and `reveal` on the database: it cuts every client using the old one) |
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
 | `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write` or `admin`) | no |
-| `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password |
+| `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
 Secrets of one environment linked to the same resource and credential share one issue: linking
@@ -2597,7 +2607,10 @@ rule reaches exactly one route, the gateway's own link; nothing else in roll nam
 It's made through roll-access (`Access::create_grant`, as `POST /v1/access/tokens`), so it's
 listed, revoked and audited with every other token, and roll-access looks it up on every connect.
 roll makes it for people and the operator only, never for a token (a project-wide rule doesn't
-cover a gateway's id), like identities. A gateway on Kubernetes, EC2 or in CI can instead log in
+cover a gateway's id), like identities. A link opens only for a grant with a rule that names the
+gateway by id with `write`: a rule on every resource (`"resources": "*"`, an operator's scoped
+token, an admin's agent with every right) is refused with a 403, so no broad grant takes a
+project's private network over. A gateway on Kubernetes, EC2 or in CI can instead log in
 with its own OIDC token: a workload identity made with `"gateway": "gw_…"` mints exactly that rule
 at each login (its environments, folders and actions are refused, they don't apply), for its
 `ttl_minutes`; the gateway logs in again at four fifths of its token's life (at least a minute
@@ -3111,9 +3124,9 @@ sweeper:
 A short-lived token of a Kubernetes service account for each lease, as Vault's Kubernetes secrets
 engine gives, so a pod, a CI job or a person gets cluster access for minutes rather than a token
 that never expires.
-- **Register a cluster** (`POST …/kubernetes {name, api_url, ca_pem?, token}`, `admin`; `roll
-  secrets kubernetes-clusters add NAME API_URL [--ca FILE]` with the token on stdin, or the
-  dashboard's Credentials tab). `token` is a service account token roll manages the cluster with: for
+- **Register a cluster** (`POST …/kubernetes {name, api_url, ca_pem?, token, namespaces,
+  cluster_wide?}`, `admin`; `roll secrets kubernetes-clusters add NAME API_URL --namespace NS…
+  [--cluster-wide] [--ca FILE]` with the token on stdin, or the dashboard's Credentials tab). `token` is a service account token roll manages the cluster with: for
   links to existing service accounts it needs `create` on `serviceaccounts/token` in the namespaces
   links name, and nothing more (a ClusterRole with that one rule, bound per namespace); links with
   `role_rules` need more (["Generated roles"](#generated-roles), below). `api_url` is the API server's `https://`
@@ -3125,10 +3138,28 @@ that never expires.
   URL and whether there's a CA, never either. Registering calls `GET /api` with the token first:
   the address, the TLS trust and the token must all work. A cluster a key links to, or with a
   lease still live, can't be deleted (409).
+- **Where its links may reach** is the registration's, as Vault's roles carry
+  `allowed_kubernetes_namespaces` (https://developer.hashicorp.com/vault/api-docs/secret/kubernetes):
+  linking a key to the cluster takes `admin` on that key's folder only, so a folder admin chooses
+  only inside what the project admin allowed.
+  - `namespaces` (required, 1 to 64): the namespaces links may name, each a name (`ci`), a prefix
+    and `*` (`team-*`: `team-a`, `team-b`…), or `*` for any.
+  - `cluster_wide` (default `false`): whether links' `role_rules` may make cluster-wide roles.
+    A namespace allowed lets links use any existing service account in it, with the roles it has
+    in the cluster: allow only namespaces whose accounts any of the project's folder admins may use.
+  - A link outside them is refused when it's written (400 naming the cluster), and again at each
+    issue (a problem on the resolve), so narrowing the cluster stops links already set.
+  - `PATCH …/kubernetes/{id} {namespaces?, cluster_wide?}` (`admin` on the project, as registering
+    is; `roll secrets kubernetes-clusters set ID [--namespace NS…] [--cluster-wide true|false]`)
+    changes them; `namespaces` replaces the whole list.
+  - A cluster registered before allowlists (`namespaces: null`) still reaches any namespace,
+    cluster-wide too, so the deploys that use it keep working; health flags it
+    (`kubernetes_unscoped`) until a project admin sets its namespaces, which also sets
+    `cluster_wide` to `false` unless that edit says otherwise.
 - **Link a key** to the cluster in `dynamic` mode (the only mode), naming in the options either an
   existing service account or the rules of a role made per lease: `{kind: "kubernetes", ref:
   "kube_…", field: "token", mode: "dynamic", options}`, where `options` are:
-  - `namespace`: the service account's namespace (a Kubernetes name).
+  - `namespace`: the service account's namespace (a Kubernetes name), one the cluster allows.
   - `service_account`: an existing service account there; or
   - `role_rules`: Kubernetes PolicyRules (`[{apiGroups, resources, verbs, resourceNames?}]`, 1 to
     32 rules, at most 32 entries per list, Kubernetes' name rules; `""` is the core group and `*`
@@ -3136,7 +3167,7 @@ that never expires.
     service account made per lease ([below](#generated-roles)). `service_account` and
     `role_rules` are exclusive: a link with both, or neither, is refused when it's written (400).
   - `cluster_wide`: with `role_rules`, a ClusterRole and ClusterRoleBinding rather than a Role and
-    RoleBinding (default `false`).
+    RoleBinding (default `false`; only on a cluster that allows `cluster_wide`).
   - `audiences`: up to 10 audiences for the token (the API server's own when unset).
   - `ttl_minutes`: the lease's TTL (15 to 1440).
 
@@ -3966,7 +3997,7 @@ roll secrets aws-users ls | add NAME USER --role ROLE | rm ID
 roll secrets clouds  ls | add-gcp NAME --audience A --service-account SA | add-azure NAME --tenant T --client-id C [--scope S] | rm ID
 roll secrets issuer rotate [--now --retire KID]   # the operator's: the next key now; --now --retire pulls a leaked one
 roll secrets policy get | set [--production-approvals N] [--leaks-managed] [--sync-kinds K,…] [--no-stored-cloud-keys] [--max-token-days D]   # the operator's ("Guardrails"); get lists every exception too, set replaces it
-roll secrets kubernetes-clusters ls | add NAME API_URL [--ca FILE] (admin token on stdin) | rm ID
+roll secrets kubernetes-clusters ls | add NAME API_URL --namespace NS… [--cluster-wide] [--ca FILE] (admin token on stdin) | set ID [--namespace NS…] [--cluster-wide true|false] | rm ID
 roll secrets cas     ls | add NAME --domain D… [--allow-ip] [--max-days N] | cert ID | sign ID [CSR|-] [--days N] [--chain]
                      | certs ID | revoke ID SERIAL | rm ID
                      | acme eab add ID [--name D…] [--days N] [--label L] | acme eab ls ID | acme eab rm ID EAB
@@ -3987,8 +4018,11 @@ roll completions bash|zsh|fish|powershell
 - **Signing in.** `roll login <url>` opens the browser (or, over SSH, shows a code to enter in a
   browser elsewhere), and later commands go to that roll without `ROLL_API_URL`: with several
   logins, to the one signed in to last; `ROLL_API_URL` always wins. Its consent screen starts from
-  the `development` preset, where revealing a value asks first: the first `roll run` prints where to
-  approve it and waits. Installing: [Getting started](secrets/getting-started.md).
+  the `developer` preset (docs/permissions.md, "Presets"), so after one Allow `roll run -p shop`
+  reads every environment that isn't protected, as far as the person's role there reaches, without
+  asking, as `doppler login` then `doppler run` does. A protected environment (production) asks:
+  `roll run` prints where to approve it and waits, and an approval of that request lets it through
+  (once, or for a while). Installing: [Getting started](secrets/getting-started.md).
 - The project is `-p`/`ROLL_PROJECT` (a name or id), the environment `-e`/`ROLL_ENV`, the path
   `--path`/`ROLL_SECRETS_PATH`. Without them, `roll secrets setup -p shop -e staging [--path /api]`
   remembers them for the current directory and the ones under it, in the user's own
@@ -4525,15 +4559,28 @@ webhook design do.
     until it reads again. A live link's resource is queued (`leak_rotations` state `queued`) and
     rotated by the sweeper within seconds, each claimed in a write first: its product can take
     minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
-    merge queue, a land, a push scan) never waits for it. Its `rotation.succeeded` or
-    `rotation.failed` follows the `secret.leaked` event.
+    merge queue, a land, a push scan) never waits for it. The queue goes oldest first, four at a
+    time on each node, and a project has at most one in flight across the fleet, so one project's
+    slow redeploys hold up no other's. The claim checks that the key still holds the leaked
+    credential: one rotated by hand or relinked since rotates nothing (`outcome`: "already rotated
+    (on another credential since the leak)"). Its `rotation.succeeded` or `rotation.failed` follows
+    the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
-  `leaked: true`) rotates a key only where the reporter itself may rotate it, `write` at its
-  environment and folder, as `…/rotate` asks. A caller that may only `read` and `reveal` there (a
-  CI token, a workload identity's login) still reports it: the event goes out with
-  `reported: true` and `rotatable: true`, as under `off`, and nothing rotates. Reading a value is
-  never the power to cut it (roll MCP leaves `leaked` out of `secrets_scan` for the same reason).
+  `leaked: true`), or a push let through with break glass, rotates a key only where the reporter
+  itself may rotate it through `…/rotate`: `write` at its environment and folder for a managed
+  key, and `admin` there for a live link's resource, which every environment linking it shares. A
+  caller without that right (a CI token that may only `read` and `reveal`, a developer who may
+  `write` but isn't an admin, a workload identity's login) still reports it: the event goes out
+  with `reported: true`, `rotatable: true`, `rotating: false` and
+  `reason: "the reporter may not rotate it"`, the answer's match carries `not_rotated` (which
+  right it needs, and where), and nothing rotates. A live link's resource rotates later, on the
+  sweeper: its queued row keeps who reported it (the person behind a person's token or an admin's
+  session, else the token's id; never a token itself), and the sweeper asks again, as they are
+  then (`maker_reaches`), before it claims it. A reporter who may no longer rotate it leaves it
+  failed, on health's `rotation_failing` with "the reporter may no longer rotate it", for someone
+  who may. Reading a value is never the power to cut it (roll MCP leaves `leaked` out of
+  `secrets_scan` for the same reason).
 - **At most once an hour per key.** Whatever found the leak, a key rotated for one isn't rotated
   for another within the hour: `leak_rotations` keeps the environment, folder and key each
   rotation was found by, and a key sharing the credential counts too. A leak of its new value
@@ -4557,8 +4604,12 @@ webhook design do.
   however often the change is read again. After the rotation the stored value differs, so the old
   one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
   its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
-  same value is found an hour later or more. A rotation waiting in a change request isn't: its
-  reviewers decide.
+  same value is found an hour later or more. A live link's queued rotation whose node stopped
+  after claiming it doesn't wait for that: once no rotation of its resource is running (a lapsed
+  one is recorded first, and moves the generation), the sweeper puts it back in the queue, where
+  the claim's check (above) keeps it from rotating a credential twice. After three claims that
+  never finished it's failed, on health's `rotation_failing`. A rotation waiting in a change
+  request isn't claimed again: its reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
   `rotation.succeeded` carrying `via: "leak"` and `grace_minutes: 0`, and the value change before
   it is `secret.changed` via `rotation`. A failure is `secrets.rotation_failed`, with
@@ -5144,15 +5195,18 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
 - **The response scrub (`roll_secrets::proxy::Scrub`).** No I/O. A bound host that echoes what it's
   sent (a request id, a debug endpoint) would hand the value back to the code that never held it.
   - It holds the forms of each value swapped into the request: as is, base64 (standard and URL-safe,
-    padded or not) and percent-encoded (upper and lower case hex). A value under 8 bytes isn't
-    looked for: it would match ordinary bytes, and every match ends the placeholder.
+    padded or not), percent-encoded (upper and lower case hex), and inside a JSON string: serde's
+    escapes (`"`, `\`, control characters), that with `/` as `\/` (PHP's `json_encode` default), and
+    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), each only where it
+    differs from the others. A value under 8 bytes isn't looked for: it would match ordinary bytes,
+    and every match ends the placeholder.
   - `headers(&HeaderMap)` looks at each response header's name and value; `chunk(&[u8])` at the body
     as it arrives, carrying the last (longest form − 1) bytes over, so a value split between two
     reads is still found. Each answers `Err(Echoed { key, host, placeholder })`, the key, the host
     and the placeholder's record, never the value or the placeholder, and keeps answering it.
   - The forms live in memory only: `Debug` shows none, and they're wiped on drop. It's bounded by the
-    filter's limits (16 placeholders, 16 KiB per value), and a response costs one pass per form
-    over its bytes.
+    filter's limits (16 placeholders, 16 KiB per value; ten forms per value at most, none over six
+    times its length), and a response costs one pass per form over its bytes.
   - `Secrets::echoed(placeholder, host)` (in process only; no HTTP route) ends the placeholder (a
     host that echoes once will again) and records a `secrets.alert` row ("api.example.com echoed
     STRIPE_KEY back…") with a notice to the environment's notify URL (`placeholder_echo`). As any
@@ -5830,7 +5884,7 @@ open it.
   their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
-  there. The server can't see that the ciphertext holds that value; it records the claim so an
+  there (a `key` that isn't a key's name is a 400: it would never meet a key's cut-off). The server can't see that the ciphertext holds that value; it records the claim so an
   incident's cut-off of that key or folder expires the share ([Reach](#reach)). A share without
   `from` (a value typed or piped in) is counted by reach as `unattributed_shares`.
 
@@ -7034,7 +7088,12 @@ minutes.
   (`https://login.microsoftonline.com/<tenant>/v2.0`), but every project, pipeline and app in it
   shares them, so an identity names one pipeline (`p://acme/shop/deploy`) or service connection
   (`sc://acme/shop/roll-prod`, or Entra's `/eid1/…` subject) exactly, without `*` (see "Azure
-  Pipelines" above). Narrow further with claims
+  Pipelines" above). An issuer is that issuer however a token spells it (a trailing slash,
+  Google's scheme-less `accounts.google.com`). The rule, and the claims' rules below, are checked
+  when an identity is made, restored or enabled, and again at every login before its token is
+  verified: one saved before a rule (or before it knew a spelling) is refused with a 403 naming
+  only the identity, and Health lists it while it's enabled (`identity_refused`, its id and the
+  rule's reason) until an admin makes it again with a subject that names one tenant. Narrow further with claims
   (`ref=refs/heads/main`, or GitHub's `environment`). A token that lives longer than a day is
   refused. Key fetches are one at a time per issuer, and a failed one isn't retried for 30 s.
   Logins are capped at 120 a minute per identity and 240 per client address (429 `rate_limited`),
@@ -7599,7 +7658,7 @@ roll-workspace's records, not secrets' audit rows: they're the workspace's own f
 | --- | --- | --- |
 | `secret.changed` | a change added, changed, linked or rotated stored values (a change that only edits comments, tags or expiry isn't one) | `via`, `change` (its number in the history), `version` (one key) or `versions` (`{key: version}`), `keys` when the row names more (the change's other keys only had their metadata edited or were deleted), `deleted` (keys the same change deleted), `folders` (a change across folders) |
 | `secret.deleted` | a change only deleted keys (a folder's delete too) | `via`, `change`, `version` or `versions` (the delete's), `folders` (a change across folders) |
-| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
+| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal, or `reason: "the reporter may not rotate it"` when a report's caller lacks the right `…/rotate` needs) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
 | `scan.finding` | `roll secrets scan` or roll MCP's credential guard (`POST …/leaks`), or a pre-receive hook (`POST …/scan`), matched values: a row per folder | `candidates`, `matched`, `guard`, and `breakglass` from a hook |
 | `rotation.failed` | a managed key's scheduled rotation failed: once as a failing run starts (health's `rotation_failing` until one works); a leaked key's rotation failed | `reason`, `via: "leak"` (a leak's) |
 | `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential by folder, when more than one; a reader sees only the folders it may read), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
@@ -7921,7 +7980,7 @@ isn't in the workspace is 404.
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project) |
-| `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path}[]`: candidates that are values the caller may reveal (`read` on the project) |
+| `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |
@@ -7974,7 +8033,8 @@ isn't in the workspace is 404.
 | `POST /cloud-accounts` | `{name, cloud: "gcp", audience, service_account}` or `{name, cloud: "azure", tenant, client_id, scope?}` | 201 `CloudAccount` (`admin`; 400 when a made-up project's token is taken, or this project's isn't) |
 | `DELETE /cloud-accounts/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /kubernetes` | | `KubernetesCluster[]` (`read` on the project; never the token or the CA) |
-| `POST /kubernetes` | `{name, api_url, ca_pem?, token}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
+| `POST /kubernetes` | `{name, api_url, ca_pem?, token, namespaces, cluster_wide?}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
+| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given) |
 | `DELETE /kubernetes/{id}` | | 204; 409 while a key links to it or a lease is live (`admin`) |
 | `GET /github-apps` | | `GitHubApp[]` (`read` on the project; never the key) |
 | `POST /github-apps` | `{name, app_id, installation_id, private_key, repositories, permissions, api_base?}` | 201 `GitHubApp` (`admin`; gets and revokes a token first: 400 with GitHub's reason) |
@@ -8109,7 +8169,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: string | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
@@ -8121,7 +8181,7 @@ type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "su
 type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
 type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
 type Rfc2136Target = { server: string /* host:port, port 53 unless given */; zone: string; key_name: string; algorithm?: "hmac-sha256" | "hmac-sha512" /* default hmac-sha256 */ };
-type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
+type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; namespaces: string[] | null; cluster_wide: boolean; created_at: number; created_by: string }; // namespaces null: registered before allowlists (any namespace, cluster-wide too)
 type Share = { id: string; note: string; views_left: number; created_by: string; created_at: number; expires_at: number; opened_at: number | null; open: boolean };
 type NewValueRequest = { keys: string[]; note?: string; ttl_minutes?: number /* 5–43200, default 10080 */; answers?: number /* 1–10, default 1 */ };
 type ValueRequest = { id: string; environment: string; path: string; keys: string[]; note: string; answers_left: number; created_by: string; created_at: number; expires_at: number; answered_at: number | null; cancelled_at: number | null; open: boolean; outcome: { change: number } | { request: string } | null; link?: string };

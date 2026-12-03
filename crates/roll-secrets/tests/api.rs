@@ -2821,6 +2821,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             unprotected: false,
             keys: None,
             hours: None,
+            quota: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -4319,7 +4320,9 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 
 /// A live link stores no value, but its value as a digest last read it from the product is
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
-/// resource's credential rotates; the old value then matches nothing.
+/// resource's credential rotates, even when the node that claimed it stopped; the old value then
+/// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4335,10 +4338,43 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
     assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
     go.0.send(()).unwrap();
+    // The node that claimed it stopped (21 minutes ago, before its product was asked): the
+    // sweeper puts it back and rotates it.
+    api.db.write(|c| c.execute("UPDATE leak_rotations SET state = 'claimed', at = at - 1260000 WHERE state = 'queued'", ())).unwrap();
     api.secrets.sweep_rotations().unwrap();
     drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
+
+    // Reported published by a writer that isn't an admin: reported, not rotated, and it's told why.
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    let past_the_cap = |api: &Api| api.db.write(|c| c.execute("UPDATE leak_rotations SET at = at - 7200000", ())).unwrap();
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
+    let writer = api.token(json!({ "name": "deploy", "actions": ["read", "reveal", "write"] }));
+    let (s, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(writer.as_str())).await;
+    assert!(s == StatusCode::OK && found[0]["not_rotated"].as_str().is_some_and(|w| w.contains("`admin`")), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1", "a writer's report rotates no live link's resource");
+    let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
+    let data = &leaked["events"][0]["data"];
+    assert_eq!((&data["rotatable"], &data["rotating"], &data["reason"]), (&json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
+    // An admin's report rotates it.
+    past_the_cap(&api);
+    let admin = api.token(json!({ "name": "ops", "actions": ["read", "reveal", "write", "admin"] }));
+    let (_, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(admin.as_str())).await;
+    assert!(found[0]["not_rotated"].is_null(), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=2");
+
+    // Queued, then rotated by hand before the sweeper takes it: the leaked credential is gone
+    // already, so nothing rotates twice.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=2")), Some(admin.as_str())).await;
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -4369,7 +4405,7 @@ async fn a_reported_leak_rotates_only_for_a_writer_and_once_an_hour() {
     let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
     let data: Vec<&Value> = leaked["events"].as_array().unwrap().iter().map(|e| &e["data"]).collect();
     assert_eq!(data.len(), 3, "{leaked}");
-    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"]), (&json!(true), &json!(true), &Value::Null), "{leaked}");
+    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"], &data[0]["reason"]), (&json!(true), &json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
     assert_eq!(data[1]["rotating"], json!(["SENDGRID_API_KEY"]));
     assert_eq!((&data[2]["rotating"], &data[2]["reason"]), (&json!(false), &json!("rotated within the hour")), "{leaked}");
 }
@@ -5031,9 +5067,9 @@ async fn a_database_outside_roll_hands_out_logins_in_turn_and_per_lease() {
 #[tokio::test]
 async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     let api = Api::new().await;
-    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token" }))).await;
+    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "the API server must take the admin token");
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!((k["api_url"].as_str(), k["has_ca"].as_bool()), (Some(KUBE), Some(true)), "{k}");
 
     // Dynamic only, naming the service account; a token that can't be revoked has a short lease.
@@ -5073,7 +5109,7 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
 #[tokio::test]
 async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and_deletes_it() {
     let api = Api::new().await;
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token", "namespaces": ["ci", "flaky"], "cluster_wide": true }))).await;
     let rules = json!([{ "apiGroups": [""], "resources": ["pods", "pods/log"], "verbs": ["get", "list"] }, { "apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["patch"], "resourceNames": ["web"] }]);
     let link = |options: Value| json!({ "link": { "kind": "kubernetes", "ref": k["id"], "field": "token", "mode": "dynamic", "options": options } });
 
@@ -5084,6 +5120,7 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["GET"] }] }), "verbs are lowercase"),
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"], "nonResourceURLs": ["/healthz"] }] }), "only the four fields"),
         (json!({ "namespace": "ci", "role_rules": [] }), "at least one rule"),
+        (json!({ "namespace": "prod", "role_rules": rules }), "a namespace the cluster doesn't allow"),
     ] {
         let (s, e) = api.call(Method::PUT, "/environments/staging/secrets/KUBE_TOKEN", Some(link(options))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {e}");
@@ -5129,10 +5166,21 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
     assert!(r["values"].get("KUBE_TOKEN").is_none_or(|v| v == "") && r["leases"] == json!([]), "{r}");
     let problem = r["problems"][0]["problem"].as_str().unwrap();
     assert!(problem.contains("403 to creating the RoleBinding") && problem.contains("create on rolebindings") && !problem.contains("couldn't delete"), "{problem}");
-    let kept = api.sent.0.lock().unwrap();
-    assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
-    assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
-    assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    {
+        let kept = api.sent.0.lock().unwrap();
+        assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
+        assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
+        assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    }
+
+    // A project admin narrows the cluster: a link outside it is refused at its next issue.
+    api.ok(Method::PATCH, &format!("/kubernetes/{}", k["id"].as_str().unwrap()), Some(json!({ "namespaces": ["ci"] }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
+    assert!(r["problems"][0]["problem"].as_str().unwrap().contains("doesn't allow namespace flaky"), "{r}");
+    // One registered before allowlists reaches anywhere: health says so.
+    api.db.write(|c| c.execute("UPDATE kubernetes_clusters SET namespaces = NULL", ())).unwrap();
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "kubernetes_unscoped" && f["key"] == "prod"), "{health}");
 }
 
 #[tokio::test]
@@ -6439,6 +6487,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         unprotected: false,
         keys: None,
         hours: None,
+        quota: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6479,6 +6528,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         unprotected: false,
         keys: Some(vec!["STRIPE_KEY".into()]),
         hours: None,
+        quota: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6525,6 +6575,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         unprotected: false,
         keys: None,
         hours: None,
+        quota: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6547,7 +6598,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6595,6 +6646,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         unprotected: false,
         keys: None,
         hours: None,
+        quota: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -6882,10 +6934,25 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // GitHub signs for every repo: an identity of its names one.
     let (s, _) = api.call(Method::POST, "/identities", Some(identity("repo:*"))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    // Google's ID tokens carry the scheme-less `accounts.google.com`: Google's still, refused alike.
+    let google = |subject: &str| json!({ "name": "google", "issuer": "accounts.google.com", "audience": "roll", "subject": subject, "environments": ["staging"], "actions": ["read", "reveal"], "jwks": issuer.jwks().to_string() });
+    let (s, e) = api.call(Method::POST, "/identities", Some(google("1*"))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("signs for everyone"), "{e}");
+    // One saved that way before the rule knew the spelling never logs in, and health lists it.
+    let g = api.ok(Method::POST, "/identities", Some(google("112233445566778899000"))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE identities SET subject = '*' WHERE id = ?", [gid.as_str()])).unwrap();
+    let token = issuer.sign(json!({ "iss": "accounts.google.com", "aud": "roll", "sub": "998877665544332211000", "exp": now + 300, "iat": now }));
+    let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": gid, "token": token }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("too broad for a shared issuer") && !e.to_string().contains("998877665544332211000"), "{e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_refused" && f["key"] == gid.as_str()), "{health}");
+    api.ok(Method::DELETE, &format!("/identities/{gid}"), None).await;
+
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;
@@ -7732,7 +7799,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");
@@ -8596,7 +8663,7 @@ async fn a_placeholder_is_swapped_for_a_bound_host_and_refused_with_an_alert_for
 }
 
 /// A response that echoes a swapped value back (in a header, split across two reads of the body,
-/// base64-encoded) is caught by the request's scrub, and reporting it ends the placeholder with an
+/// base64-encoded, in JSON with `/` escaped) is caught by the request's scrub, and reporting it ends the placeholder with an
 /// alert: the consumer never sees the value.
 #[tokio::test]
 async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
@@ -8604,7 +8671,7 @@ async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
     use roll_secrets::proxy::{self, Outgoing, Place, Position, Refusal};
     let api = Api::new().await;
     api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/x" }))).await;
-    let value = "sk_test_fake_echo_value_1";
+    let value = "sk_test_fake/echo_value_1";
     api.set("staging", "STRIPE_KEY", value).await;
     api.ok(Method::PUT, "/environments/staging/secrets/STRIPE_KEY/hosts", Some(json!({ "hosts": ["api.stripe.com"], "header": "Authorization: Bearer {}" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "sandbox:sbx_e", "untrusted": true, "placeholders": true }))).await;
@@ -8628,11 +8695,13 @@ async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
     assert_eq!(Some(echoed.placeholder.as_str()), r["placeholders"][0]["id"].as_str());
     // Split across two reads of the body.
     let mut split = scrub();
-    assert!(split.chunk(br#"{"auth":"Bearer sk_test_fake_ec"#).is_ok());
+    assert!(split.chunk(br#"{"auth":"Bearer sk_test_fake/ec"#).is_ok());
     assert_eq!(split.chunk(br#"ho_value_1"}"#).unwrap_err(), echoed);
     // Base64-encoded.
     let b64 = base64::engine::general_purpose::STANDARD.encode(value);
     assert_eq!(scrub().chunk(format!("debug={b64}").as_bytes()).unwrap_err(), echoed);
+    // In JSON that escapes `/` (PHP's default).
+    assert_eq!(scrub().chunk(br#"{"auth":"Bearer sk_test_fake\/echo_value_1"}"#).unwrap_err(), echoed);
     assert!(!format!("{echoed} {echoed:?} {split:?}").contains("sk_test_fake"));
 
     let ca = api.secrets.intercept_ca("sandbox:sbx_e", None).unwrap();
