@@ -4001,10 +4001,10 @@ long-lived public keys on every server. Servers trust one CA key (`TrustedUserCA
   use. `--key` and `sign-user` read only a public key line: given a private key's path they read
   `<path>.pub`, and anything else is refused before it leaves the machine.
 - **A key you already have** (in an agent, on a hardware token): `POST …/ssh-cas/{id}/sign-user
-  {public_key, principals, ttl_minutes?}` (`reveal`, as resolving an SSH link is, since a certificate
+  {public_key, principals, ttl_minutes?, source_address?, force_command?}` (`reveal`, as resolving an SSH link is, since a certificate
   is a login, and `write`, both on the whole project, as linking the CA asks;
   audited, and refused if the audit row can't be written; `roll secrets ssh-cas sign-user NAME ~/.ssh/id_ed25519.pub --principal
-  deploy`) certifies its public key for logins the CA allows, 60 minutes by default and the CA's
+  deploy`, `--source-address 10.0.0.0/8` and `--force-command …` for the critical options) certifies its public key for logins the CA allows, 60 minutes by default and the CA's
   `max_hours` at most; only the public key comes to roll. `roll ssh --key ~/.ssh/id_ed25519.pub
   --ca ops --principal deploy -- deploy@host` does it per session (the private file next to it,
   or else the agent's matching key). Checked with OpenSSH 10: an RSA key held only in `ssh-agent`

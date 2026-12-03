@@ -31,6 +31,10 @@ const fake = vi.hoisted(() => ({
   limit: vi.fn(),
   setHook: vi.fn(),
   removeHook: vi.fn(),
+  setRecording: vi.fn(),
+  stopRecording: vi.fn(),
+  recordings: vi.fn(),
+  recording: vi.fn(),
   connect: vi.fn(),
   disconnect: vi.fn(),
   leave: vi.fn(),
@@ -294,5 +298,43 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.removeHook).toHaveBeenCalledWith("mcpu_github"));
     expect(await panel.findByText(/No hook/)).toBeInTheDocument();
     expect(panel.queryByRole("status")).toBeNull();
+  });
+
+  it("turns recording on with its retention, lists the records, and shows one's content as escaped text", async () => {
+    const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], prompts: [], resources: [], unpinned: [], recording: null };
+    fake.upstream.mockResolvedValue(detail);
+    const recording = { retention_days: 7, set_at: Date.now(), set_by: "operator" };
+    const call = { id: "rec_1", upstream: "mcpu_github", at: Date.now(), expires_at: Date.now() + 1, kind: "tool" as const, name: "search", method: "tools/call", caller: { grant: "tok_1", person: null, operator: false }, outcome: "answered", status: 200, duration_ms: 12, audit: "aud_1", bytes: 300, cut_bytes: 0 };
+    let records: (typeof call)[] = [];
+    fake.recordings.mockImplementation(async () => ({ upstream: "mcpu_github", name: "github", recording: records.length ? recording : null, whose: "all", records }));
+    fake.setRecording.mockImplementation(async () => {
+      records = [call];
+      return { ...upstream("github", connected), recording };
+    });
+    fake.recording.mockResolvedValue({ ...call, outside: true, content: { arguments: { q: "issues by [redacted: a GitHub token]" }, answer: { blocks: [{ type: "text", upstream_text: "<img src=x onerror=alert(1)>\u202ehi", outside: true }] } } });
+    const { container } = render(<UpstreamReview upstream={upstream("github", connected)} refresh={async () => {}} onGone={() => {}} />);
+    await userEvent.click(await screen.findByRole("tab", { name: "Recordings" }));
+    const panel = within(await screen.findByRole("region", { name: "github's recordings" }));
+    expect(await panel.findByText("No records.")).toBeInTheDocument();
+
+    // A retention outside 1 to 365 days isn't sent; a good one turns it on.
+    const days = panel.getByLabelText("Days github's records are kept");
+    await userEvent.clear(days);
+    await userEvent.type(days, "400");
+    expect(panel.getByRole("button", { name: "Record its calls" })).toBeDisabled();
+    await userEvent.clear(days);
+    await userEvent.type(days, "7");
+    await userEvent.click(panel.getByRole("button", { name: "Record its calls" }));
+    await waitFor(() => expect(fake.setRecording).toHaveBeenCalledWith("mcpu_github", 7));
+    expect(await panel.findByText(/each kept 7 days/)).toBeInTheDocument();
+
+    // A record read is text: nothing in it is an element, and what a reader can't see is written out.
+    await userEvent.click(await panel.findByRole("button", { name: "Read record rec_1" }));
+    await waitFor(() => expect(fake.recording).toHaveBeenCalledWith("mcpu_github", "rec_1"));
+    const shown = await panel.findByLabelText("Record rec_1");
+    expect(shown).toHaveTextContent("issues by [redacted: a GitHub token]");
+    expect(shown).toHaveTextContent("<img src=x onerror=alert(1)>\\u{202e}hi");
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).not.toContain("\u202e");
   });
 });
