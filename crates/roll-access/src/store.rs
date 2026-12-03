@@ -303,6 +303,11 @@ pub struct Grant {
     /// directly. Set by [`Store::by_secret`]; never stored on the grant.
     #[serde(skip)]
     pub mcp_only: bool,
+    /// The access token it was looked up by is bound to this DPoP key (its SHA-256 JWK
+    /// thumbprint, RFC 9449's `cnf.jkt`): the gate honours it only with a proof by that key
+    /// (`crate::dpop`). Set by [`Store::by_secret`]; never stored on the grant.
+    #[serde(skip)]
+    pub dpop_jkt: Option<String>,
     /// A decoy: never allows; any use is reported (docs/permissions.md, "Decoy tokens").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub decoy: bool,
@@ -957,6 +962,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         temporary: r.get::<_, Option<String>>(20)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
         ask_otherwise: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
         mcp_only: false,
+        dpop_jkt: None,
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
         taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)? },
     })
@@ -1171,6 +1177,11 @@ impl Store {
         // server), none for roll's whole API. A refresh token's is what its access tokens get.
         if !db.has_column("grant_secrets", "audience")? {
             db.add_column("grant_secrets", "audience", "TEXT")?;
+        }
+        // The DPoP key an access or refresh token is bound to (RFC 9449: its JWK's SHA-256
+        // thumbprint), none for a bearer token. A refresh token's is what its access tokens get.
+        if !db.has_column("grant_secrets", "jkt")? {
+            db.add_column("grant_secrets", "jkt", "TEXT")?;
         }
         // Where an approval's chat card is (`{install, channel, ts}`), once posted.
         if !db.has_column("approvals", "chat")? {
@@ -1634,11 +1645,23 @@ impl Store {
         Ok(end.flatten().is_some())
     }
 
+    /// Bind tokens just made, before their client has them, to a DPoP key (`jkt`, its JWK's
+    /// thumbprint): from then on each works only with a proof by that key. Unshown, an unbound
+    /// one left by a failure here is never used.
+    pub fn bind_dpop(&self, secrets: &[&str], jkt: &str) -> Result<()> {
+        self.db.write(|c| {
+            for s in secrets {
+                c.execute("UPDATE grant_secrets SET jkt = ? WHERE hash = ?", params![jkt, hash(s)])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
     pub fn by_secret(&self, secret: &str) -> Result<Option<Grant>> {
         let now = code_sql::now_ms();
         let h = hash(secret);
         let row = self.db.read(|c| {
-            c.query_row(                &format!("SELECT {GRANT_COLUMNS}, s.kind, s.expires_at, s.read_only, s.audience FROM grant_secrets s JOIN grants g ON g.id = s.grant_id LEFT JOIN oauth_clients c ON c.id = g.client_id WHERE s.hash = ?"),
+            c.query_row(                &format!("SELECT {GRANT_COLUMNS}, s.kind, s.expires_at, s.read_only, s.audience, s.jkt FROM grant_secrets s JOIN grants g ON g.id = s.grant_id LEFT JOIN oauth_clients c ON c.id = g.client_id WHERE s.hash = ?"),
                 [&h],
                 |r| {
                     let mut g = grant_row(r)?;
@@ -1646,6 +1669,7 @@ impl Store {
                         g.read_only();
                     }
                     g.mcp_only = r.get::<_, Option<String>>(after_grant(3))?.as_deref() == Some(AUDIENCE_MCP);
+                    g.dpop_jkt = r.get(after_grant(4))?;
                     Ok((g, r.get::<_, String>(after_grant(0))?, r.get::<_, Option<i64>>(after_grant(1))?))
                 },
             )
@@ -2883,9 +2907,15 @@ impl Store {
     /// The old one is kept as spent until it would have expired: presented again, someone else has
     /// a copy (OAuth 2.1, §4.3.1), so the whole connection is revoked. Within [`REFRESH_GRACE_MS`]
     /// of its use it's only refused: a client retrying after a lost answer keeps its connection.
-    pub fn refresh(&self, refresh_token: &str, client_id: &str, grace_ms: i64) -> Result<(Grant, String, String)> {
+    ///
+    /// `proof` is the DPoP key the request proved it holds (RFC 9449 5): a refresh token bound to
+    /// a key is spent only with a proof by that key (checked before anything changes, so a copy
+    /// without the key can't burn the connection), and the new pair is bound to it. An unbound
+    /// one refreshed with a proof binds the new pair: once bound, always bound.
+    pub fn refresh(&self, refresh_token: &str, client_id: &str, grace_ms: i64, proof: Option<&str>) -> Result<(Grant, String, String)> {
         enum Outcome {
             Fresh(String),
+            Unproven(&'static str),
             Retry(String),
             Reused(String),
             Bad(&'static str),
@@ -2896,7 +2926,7 @@ impl Store {
         let outcome = self.db.write(|c| {
             let row = c
                 .query_row(
-                    "SELECT s.grant_id, s.expires_at, g.client_id, g.revoked_at, g.expires_at, s.kind, s.created_at, s.audience FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND s.kind IN ('refresh', 'spent_refresh')",
+                    "SELECT s.grant_id, s.expires_at, g.client_id, g.revoked_at, g.expires_at, s.kind, s.created_at, s.audience, s.jkt FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND s.kind IN ('refresh', 'spent_refresh')",
                     [&h],
                     |r| {
                         Ok((
@@ -2908,14 +2938,21 @@ impl Store {
                             r.get::<_, String>(5)?,
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<String>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((grant_id, exp, cid, revoked, grant_exp, kind, at, audience)) = row else { return Ok(Outcome::Bad("unknown refresh token")) };
+            let Some((grant_id, exp, cid, revoked, grant_exp, kind, at, audience, jkt)) = row else { return Ok(Outcome::Bad("unknown refresh token")) };
             if cid.as_deref() != Some(client_id) {
                 return Ok(Outcome::Bad("the refresh token belongs to another client"));
             }
+            match (&jkt, proof) {
+                (Some(_), None) => return Ok(Outcome::Unproven("this refresh token is bound to a DPoP key: send a DPoP proof made with it")),
+                (Some(bound), Some(p)) if bound != p => return Ok(Outcome::Unproven("the DPoP proof's key isn't the one this refresh token is bound to")),
+                _ => {}
+            }
+            let jkt = jkt.as_deref().or(proof);
             if kind == "spent_refresh" {
                 if now - at < grace_ms {
                     return Ok(Outcome::Retry(grant_id));
@@ -2933,8 +2970,8 @@ impl Store {
             }
             c.execute("UPDATE grant_secrets SET kind = 'spent_refresh', created_at = ? WHERE hash = ?", params![now, h])?;
             // The new pair is for whom the old one was.
-            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience) VALUES (?, ?, 'access', ?, ?, ?)", params![hash(&access), grant_id, now + ACCESS_TTL_MS, now, audience])?;
-            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience) VALUES (?, ?, 'refresh', ?, ?, ?)", params![hash(&refresh), grant_id, now + REFRESH_TTL_MS, now, audience])?;
+            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience, jkt) VALUES (?, ?, 'access', ?, ?, ?, ?)", params![hash(&access), grant_id, now + ACCESS_TTL_MS, now, audience, jkt])?;
+            c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience, jkt) VALUES (?, ?, 'refresh', ?, ?, ?, ?)", params![hash(&refresh), grant_id, now + REFRESH_TTL_MS, now, audience, jkt])?;
             c.execute("UPDATE oauth_clients SET last_used_at = ? WHERE id = ?", params![now, client_id])?;
             Ok::<_, Error>(Outcome::Fresh(grant_id))
         })?;
@@ -2970,6 +3007,7 @@ impl Store {
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
             Outcome::Bad(why) => Err(Error::OAuth("invalid_grant", why.into())),
+            Outcome::Unproven(why) => Err(Error::OAuth("invalid_dpop_proof", why.into())),
             Outcome::Reused(grant_id) => {
                 tracing::warn!(grant = %grant_id, "a spent refresh token was used again: the connection was revoked");
                 let g = self.get(&grant_id).ok();

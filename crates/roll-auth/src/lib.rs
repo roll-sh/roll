@@ -35,6 +35,7 @@
 
 pub mod audit;
 pub mod credentials;
+pub mod dpop;
 pub mod lockdown;
 pub mod mcp;
 pub mod roles;
@@ -96,10 +97,18 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("bearer") && !t.is_empty())
 }
 
-/// A grant's token as a request presents it: `Authorization: Bearer <token>`, or as the password
-/// of `Basic` (what git sends). Only grant tokens are taken from `Basic`.
+/// The token in `Authorization: DPoP <token>` (RFC 9449 7.1): a token bound to a key, whose
+/// request carries a `DPoP` proof the authorizer checks.
+pub fn dpop_bound(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("dpop") && !t.is_empty())
+}
+
+/// A grant's token as a request presents it: `Authorization: Bearer <token>`, `DPoP <token>`
+/// ([`dpop_bound`]), or as the password of `Basic` (what git sends). Only grant tokens are taken
+/// from `Basic`.
 pub fn grant_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(t) = bearer(headers) {
+    if let Some(t) = bearer(headers).or_else(|| dpop_bound(headers)) {
         return Some(t.to_string());
     }
     use base64::Engine;

@@ -60,6 +60,10 @@ async fn resource_metadata(State(a): S) -> Json<Value> {
         "authorization_servers": [api(&a)],
         "scopes_supported": SCOPES,
         "bearer_methods_supported": ["header"],
+        // RFC 9449 / RFC 9728: DPoP-bound tokens are taken (with a proof by their key), and
+        // bearer tokens too: binding is the client's choice.
+        "dpop_signing_alg_values_supported": crate::dpop::ALGS,
+        "dpop_bound_access_tokens_required": false,
         "resource_name": "roll",
         "resource_documentation": "https://roll.sh/docs/mcp",
     }))
@@ -78,6 +82,8 @@ async fn server_metadata(State(a): S) -> Json<Value> {
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT, crate::client_credentials::GRANT, crate::client_credentials::JWT_GRANT, crate::exchange::GRANT],
         "code_challenge_methods_supported": ["S256"],
+        // RFC 9449: a token request with a DPoP proof gets tokens bound to its key.
+        "dpop_signing_alg_values_supported": crate::dpop::ALGS,
         // Public clients (none); machine clients by secret or by a key they sign with.
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"],
         "token_endpoint_auth_signing_alg_values_supported": crate::client_credentials::ALGS,
@@ -569,12 +575,29 @@ pub fn pkce_ok(verifier: &str, challenge: &str) -> bool {
     roll_auth::constant_eq(digest.as_bytes(), challenge.as_bytes())
 }
 
-fn token_answer(grant: &crate::store::Grant, access: String, refresh: String) -> Response {
+/// A token answer's `token_type`: `DPoP` for tokens bound to a key (RFC 9449 5).
+fn token_type(bound: bool) -> &'static str {
+    if bound { "DPoP" } else { "Bearer" }
+}
+
+/// Bind tokens this request made to the key its DPoP proof showed (none: they stay bearer
+/// tokens), before they're answered.
+async fn bind(a: &Arc<Access>, jkt: Option<&str>, secrets: &[&str]) -> Result<bool, Response> {
+    let Some(jkt) = jkt else { return Ok(false) };
+    let (a2, jkt, secrets) = (a.clone(), jkt.to_string(), secrets.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    match tokio::task::spawn_blocking(move || a2.store.bind_dpop(&secrets.iter().map(String::as_str).collect::<Vec<_>>(), &jkt)).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e.into_response()),
+        Err(e) => Err(Error::Internal(e.to_string()).into_response()),
+    }
+}
+
+fn token_answer(grant: &crate::store::Grant, access: String, refresh: String, bound: bool) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
         Json(json!({
             "access_token": access,
-            "token_type": "Bearer",
+            "token_type": token_type(bound),
             "expires_in": ACCESS_TTL_MS / 1000,
             "refresh_token": refresh,
             "scope": "granted",
@@ -591,51 +614,71 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
     let Ok(body) = axum::body::to_bytes(req.into_body(), 64 << 10).await else { return Error::OAuth("invalid_request", "the request is too large".into()).into_response() };
     let f: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
     let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // RFC 9449: a DPoP proof binds what this request gets to its key (`jkt`). Its `jti` isn't
+    // remembered here: a replay gets only tokens bound to the same key, useless without it.
+    let jkt = match (crate::dpop::header(&headers), headers.contains_key("dpop")) {
+        (None, false) => None,
+        (None, true) => return Error::OAuth("invalid_dpop_proof", "send one DPoP header".into()).into_response(),
+        (Some(p), _) => match crate::dpop::check(p, "POST", &format!("{}/v1/access/oauth/token", api(&a)), None, code_sql::now_ms() / 1000) {
+            Ok(p) => Some(p.jkt),
+            Err(why) => return Error::OAuth("invalid_dpop_proof", why.into()).into_response(),
+        },
+    };
+    let jkt = jkt.as_deref();
     // A machine client, with no person (its id may be in a header or its assertion).
     let grant = get("grant_type");
     if matches!(grant.as_deref(), Some(crate::client_credentials::GRANT | crate::client_credentials::JWT_GRANT)) {
         let scope = if crate::client_credentials::read_only_scope(&f).unwrap_or(false) { "read-only" } else { "granted" };
         // A person's identity assertion from an enterprise identity provider (SEP-990, ID-JAG).
         if grant.as_deref() == Some(crate::client_credentials::JWT_GRANT) && get("assertion").as_deref().is_some_and(crate::enterprise::is_id_jag) {
-            return match crate::enterprise::token(a, &headers, &f, ip).await {
-                Ok((_, access, read_only)) => (
-                    [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
-                    Json(json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL_MS / 1000, "scope": if read_only { "read-only" } else { "granted" } })),
-                )
-                    .into_response(),
+            return match crate::enterprise::token(a.clone(), &headers, &f, ip).await {
+                Ok((_, access, read_only)) => match bind(&a, jkt, &[&access]).await {
+                    Ok(bound) => (
+                        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+                        Json(json!({ "access_token": access, "token_type": token_type(bound), "expires_in": ACCESS_TTL_MS / 1000, "scope": if read_only { "read-only" } else { "granted" } })),
+                    )
+                        .into_response(),
+                    Err(r) => r,
+                },
                 Err(e) => e.into_response(),
             };
         }
         let made = if grant.as_deref() == Some(crate::client_credentials::JWT_GRANT) {
-            crate::client_credentials::federated(a, &f, ip).await
+            crate::client_credentials::federated(a.clone(), &f, ip).await
         } else {
-            crate::client_credentials::token(a, &headers, &f, ip).await
+            crate::client_credentials::token(a.clone(), &headers, &f, ip).await
         };
         return match made {
             // No refresh token: the client trades its credential again for the next one.
-            Ok((_, access)) => (
-                [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
-                Json(json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL_MS / 1000, "scope": scope })),
-            )
-                .into_response(),
+            Ok((_, access)) => match bind(&a, jkt, &[&access]).await {
+                Ok(bound) => (
+                    [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+                    Json(json!({ "access_token": access, "token_type": token_type(bound), "expires_in": ACCESS_TTL_MS / 1000, "scope": scope })),
+                )
+                    .into_response(),
+                Err(r) => r,
+            },
             Err(e) => e.into_response(),
         };
     }
     // RFC 8693: a token's holder narrows it for a sub-agent. No client: the subject token is the
     // credential. No refresh token: the child ends within the hour.
     if grant.as_deref() == Some(crate::exchange::GRANT) {
-        return match crate::exchange::exchange(a, &headers, &f, ip).await {
-            Ok((child, token)) => (
-                [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
-                Json(json!({
-                    "access_token": token,
-                    "issued_token_type": crate::exchange::ACCESS_TOKEN_TYPE,
-                    "token_type": "Bearer",
-                    "expires_in": child.expires_at.map_or(0, |e| (e - code_sql::now_ms()).max(0) / 1000),
-                    "grant_id": child.id,
-                })),
-            )
-                .into_response(),
+        return match crate::exchange::exchange(a.clone(), &headers, &f, ip, jkt).await {
+            Ok((child, token)) => match bind(&a, jkt, &[&token]).await {
+                Ok(bound) => (
+                    [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+                    Json(json!({
+                        "access_token": token,
+                        "issued_token_type": crate::exchange::ACCESS_TOKEN_TYPE,
+                        "token_type": token_type(bound),
+                        "expires_in": child.expires_at.map_or(0, |e| (e - code_sql::now_ms()).max(0) / 1000),
+                        "grant_id": child.id,
+                    })),
+                )
+                    .into_response(),
+                Err(r) => r,
+            },
             Err(e) => e.into_response(),
         };
     }
@@ -650,6 +693,9 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             return Error::OAuth("unauthorized_client", crate::evaluate::CLIENT_NOT_ALLOWED.into()).into_response();
         }
     }
+    // A refresh binds in its own transaction (it checks the key the old pair is bound to).
+    let refreshing = get("grant_type").as_deref() == Some("refresh_token");
+    let a2 = a.clone();
     let r = match get("grant_type").as_deref() {
         Some("authorization_code") => {
             let (Some(code), Some(redirect), Some(verifier)) = (get("code"), get("redirect_uri"), get("code_verifier")) else {
@@ -667,7 +713,8 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
         }
         Some("refresh_token") => {
             let Some(refresh) = get("refresh_token") else { return Error::OAuth("invalid_request", "refresh_token is required".into()).into_response() };
-            tokio::task::spawn_blocking(move || a.store.refresh(&refresh, &client_id, a.config.refresh_grace.as_millis() as i64)).await
+            let proof = jkt.map(str::to_string);
+            tokio::task::spawn_blocking(move || a.store.refresh(&refresh, &client_id, a.config.refresh_grace.as_millis() as i64, proof.as_deref())).await
         }
         Some(DEVICE_GRANT) => {
             let Some(device_code) = get("device_code") else { return Error::OAuth("invalid_request", "device_code is required".into()).into_response() };
@@ -677,7 +724,11 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
         _ => return Error::OAuth("unsupported_grant_type", "grant_type is authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code, :jwt-bearer or :token-exchange".into()).into_response(),
     };
     match r {
-        Ok(Ok((grant, access, refresh))) => token_answer(&grant, access, refresh),
+        Ok(Ok((grant, access, refresh))) if refreshing => token_answer(&grant, access, refresh, jkt.is_some()),
+        Ok(Ok((grant, access, refresh))) => match bind(&a2, jkt, &[&access, &refresh]).await {
+            Ok(bound) => token_answer(&grant, access, refresh, bound),
+            Err(r) => r,
+        },
         Ok(Err(e)) => e.into_response(),
         Err(e) => Error::Internal(e.to_string()).into_response(),
     }
