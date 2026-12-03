@@ -25922,6 +25922,47 @@ into further: on cand/a360 the nested loop under q11's aggregate is read through
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
 
+## Analytic CPU, round 24: a projection's unread outputs NULL, its input's rows of the columns it reads (agent 360)
+
+BENCH "Analytic CPU, round 24" has the tables. The re-measure after round 23 (shipped build of `81ea4461b1`, lane C,
+PostgreSQL 18.6 and pgrust the same day; G user instructions): q02 roll 1.469 / PostgreSQL 1.150 / pgrust 0.764
+(1.92x pgrust, whose plan is another: the correlated `min()` as one HashAggregate), q11 0.563 / 0.369 / 0.300 (1.88x
+pgrust on the same plan), q20 0.526 / 0.428 / 0.460 (1.23x PostgreSQL). The largest gap on PostgreSQL's plan is q11's;
+this part is the brief's last item there, dropped in round 23 for want of a gain. On origin's `81ea4461b1`
+(`cand/a360-6`).
+
+**Why round 23's try had no effect.** A projection reading few of a nested loop's columns was to have the join make
+rows of those alone (`Node::project_columns`). q11's aggregate reads 3 columns of a projection that reorders all 16
+of the join's (nation, supplier, partsupp): the projection's own expressions read all 16, so there was nothing to
+leave out, and each joined row of 16 values was made, moved and dropped (`project_moving` 12.5% of q11 on the shipped
+build). The aggregate's mask (`ExecCtx::need`) already left the other 13 NULL in the join's rows.
+
+**What changed** (`exec/nodes.rs`).
+
+- **A projection's unread plain-column outputs are NULL constants** (`open_node`, `Plan::Project` under a mask): an
+  output nothing above reads (`need`) that is a column of the input is `Const(NULL)` of its type. Nothing reads it,
+  as the mask says; an output that is any other expression is evaluated as before (its effects and errors).
+  `project_moving` takes such a constant without `eval`.
+- **The input's rows made of the columns the expressions read** (`ProjectNode::compute_below`, `plain`): when the
+  expressions read fewer than all of the input's columns up to their last and the input can make rows of those
+  (`project_columns`: an inner or left nested loop before its first row, not under EXPLAIN ANALYZE), the
+  expressions are remapped to those columns. `restart` puts the plan's expressions back.
+
+Under EXPLAIN ANALYZE nothing is masked (`need`), so the instrumented run is the one before.
+
+**Measured** (BENCH has the tables; plain dist h7d against n11). The 22, two passes each: q11 0.6383 -> 0.5876 G
+(-7.94%), the rest within -0.31 / +0.24%, the 22 71.301 -> 71.233 G (-0.10%), hashes equal. q11 alternated in the
+first form (n10, the same code with temporary logs; 5 runs a window): 0.641 -> 0.591 G both orders, cycles -7 to
+-9%. All 22 queries' pg_stat and pg_statio rows and EXPLAIN ANALYZE output as the base's (and q02, q11, q15, q18,
+q20 at 256 kB and 64 kB). Point select and range reads level. `crash-binary.py` ok; `quick-check.sh` with `QC_CHECKED=1` on the code
+(`7b2a9cd047`): all ok, 425 tests in 10 binaries in both builds, regress 51,148 / 51,150 with none newly differing,
+isolation 1,647 / 1,648, pg_dump 14,609.
+
+**Left.** q11 against pgrust (the same plan) after this: about 0.52 G against 0.30 on the shipped build, by the plain
+pair's ratio. The rest of q11 (h7's profile): the lookup's multi-get and row decode (33%), the aggregate and its
+spill (17%), the InitPlan's second run of the same join (35% of the query: not approved). The HashAggregate's
+EXPLAIN ANALYZE batches (above) are agent 362's area.
+
 ## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (agent 360)
 
 BENCH "Analytic CPU, round 23, fourth part" has the tables. The brief's item 4: q20's SubPlan (8,332 runs of a sum over

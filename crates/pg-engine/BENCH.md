@@ -3260,6 +3260,76 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 24: a projection's unread outputs NULL, its input's rows of the columns it reads (2026-12-03, agent 360)
+
+HANDOFF "Analytic CPU, round 24" has what it means. Builds of origin's `81ea4461b1`: **h7** = the shipped build
+(`tools/dist-pgo.sh --out`, its own training), **h7d** = plain dist; **n11** = this change on it, plain dist. Harness
+`~/.cache/a360/bench` (agent 359's; `three.sh`, `qp.sh`, `st.sh`, `oltp.sh`); 2 GB cache, `max_parallel_workers_per_gather
+= 2`, `max_parallel_workers = 8` on all three servers; PostgreSQL 18.6 and pgrust by the images agent 359 named.
+
+### The three rows after round 23 (shipped build h7, lane C, the same evening; two passes, h7 / PostgreSQL / pgrust then the reverse; 5 runs a window after a warm-up pass of the 22; G user instructions a run, hashes equal)
+
+| | roll h7 | PostgreSQL 18.6 | pgrust | behind |
+|---|---|---|---|---|
+| q02 | 1.469 / 1.469 | 1.150 / 1.150 | **0.755 / 0.774** | 1.92x pgrust (another plan), 1.28x PostgreSQL |
+| q11 | 0.563 / 0.563 | 0.369 / 0.369 | **0.298 / 0.301** | 1.88x pgrust (the same plan), 1.52x PostgreSQL |
+| q20 | 0.526 / 0.526 | **0.428 / 0.427** | 0.460 / 0.459 | 1.23x PostgreSQL |
+
+q11's EXPLAIN ANALYZE on the same data: PostgreSQL's HashAggregate `Batches: 5  Memory Usage: 8241kB  Disk Usage:
+664kB`, roll's `Batches: 1  Memory Usage: 69kB` (also on 2026-12-01's base); roll's plain run spills
+(`HashSpill::spill` / `read` about 7% of q11's profile). Reported to the coordinator, not this change's.
+
+### TPC-H SF1, the 22 (lane C, two passes each, h7d / n11 / n11 / h7d; hashes equal in every pass)
+
+| | plain h7d -> n11 |
+|---|---|
+| q01 | 7.3961 -> 7.3961 (+0.00%) |
+| q02 | 1.6523 -> 1.6506 (-0.11%) |
+| q03 | 3.5090 -> 3.5092 (+0.00%) |
+| q04 | 0.9687 -> 0.9687 (+0.00%) |
+| q05 | 1.8950 -> 1.8950 (+0.00%) |
+| q06 | 2.9036 -> 2.9036 (+0.00%) |
+| q07 | 2.3167 -> 2.3169 (+0.01%) |
+| q08 | 1.1126 -> 1.1127 (+0.01%) |
+| q09 | 7.2751 -> 7.2739 (-0.02%) |
+| q10 | 4.5196 -> 4.5199 (+0.01%) |
+| q11 | 0.6383 -> 0.5876 (-7.94%) |
+| q12 | 5.9280 -> 5.9304 (+0.04%) |
+| q13 | 3.8522 -> 3.8403 (-0.31%) |
+| q14 | 1.3387 -> 1.3419 (+0.24%) |
+| q15 | 1.1221 -> 1.1220 (-0.00%) |
+| q16 | 2.1660 -> 2.1673 (+0.06%) |
+| q17 | 1.3693 -> 1.3689 (-0.03%) |
+| q18 | 14.9883 -> 14.9801 (-0.05%) |
+| q19 | 0.3810 -> 0.3810 (+0.01%) |
+| q20 | 0.5993 -> 0.5994 (+0.02%) |
+| q21 | 4.8940 -> 4.8921 (-0.04%) |
+| q22 | 0.4749 -> 0.4751 (+0.05%) |
+| the 22 | 71.301 -> 71.233 (-0.10%) |
+
+Peak anon + shmem of a pass 1,608.7-1,620.9 MB (h7d) and 1,618.1-1,618.9 MB (n11).
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, h7d against n11)
+
+All 22 at the default work_mem, and q02, q11, q15, q18 and q20 at 256 kB and 64 kB: the results, every pg_stat and
+pg_statio row and the EXPLAIN ANALYZE output the same, line for line.
+
+### Point select and range reads (`oltp.sh`, user instructions a read; lanes A and B)
+
+| | h7d | n11 |
+|---|---|---|
+| point select, h7d then n11 | 38,612 | 35,525 |
+| point select, n11 then h7d | 35,567 | 38,569 |
+| 100 rows, h7d then n11 | 335,292 | 322,278 |
+| 100 rows, n11 then h7d | 298,547 | 316,387 |
+| 1,000 rows, h7d then n11 | 2,005,940 | 1,908,192 |
+| 1,000 rows, n11 then h7d | 2,030,726 | 1,960,453 |
+
+Level: each cell's pairs cross or follow the order (the second server of a hold reads lower), the change is in no
+read's path but its projection's open.
+
+`tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
 ## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, fourth part" has what it means. Plain dist builds: **b3** = origin's `02ea0b529c`,
