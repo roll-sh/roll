@@ -3317,6 +3317,7 @@ previews are listed once those products are on.
 | `apps_pin_deploy` | Keep a deployment from pruning, so rolling back to it stays instant. | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |
 | `apps_unpin_deploy` | Let a pinned deployment be pruned again. | `DELETE /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |
 | `apps_rollback_previous` | Put back the deploy that was live before this one. | `POST /v1/apps/services/{service}/environments/{env}/rollback` |
+| `apps_data_rollback` | The environment's newest rollback with its data: its state, each database and what keeps what it held. | `GET /v1/apps/services/{service}/environments/{env}/data-rollback` |
 | `apps_logs` | Recent logs of a service's environment, or with `http` its requests (filter by `status`, `min_ms`). | `GET /v1/apps/services/{service}/environments/{env}/logs` |
 | `apps_list_domains` | An environment's domains. | `GET /v1/apps/services/{service}/environments/{env}/domains` |
 | `apps_add_domain` | Point a domain at an environment. | `POST /v1/apps/services/{service}/environments/{env}/domains` |
