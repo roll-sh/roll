@@ -331,7 +331,7 @@ function UsageStats({ project, usage }: { project: Project; usage: Usage | null 
         <div key={s.label} className="bg-panel p-5">
           <p className="text-[12px] text-subtle">{s.label}</p>
           <p className="mt-2 text-2xl font-semibold tracking-[-0.03em] tabular-nums">{s.value}</p>
-          <p className={`mt-1 truncate text-[12px] ${s.accent ? "text-ok" : "text-muted"}`}>{s.hint}</p>
+          <p title={typeof s.hint === "string" ? s.hint : undefined} className={`mt-1 text-[12px] text-pretty sm:truncate ${s.accent ? "text-ok" : "text-muted"}`}>{s.hint}</p>
         </div>
       ))}
     </div>

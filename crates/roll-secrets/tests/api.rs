@@ -3978,6 +3978,60 @@ async fn health_lists_every_finding_in_every_environment_worst_first() {
     assert_eq!(detail, Some(json!("NEXT_PUBLIC_ keys go into the browser bundle (Next.js), and this one holds a server credential")));
 }
 
+/// A reported leak is a lasting alert on Health and on its key's row, saying where it was found
+/// and how to replace the value; it can be dismissed with a reason (audited, still listed, no
+/// longer counted) and reopened, and it resolves on its own once the value changes.
+#[tokio::test]
+async fn a_leak_is_an_alert_until_its_value_changes() {
+    let api = Api::new().await;
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-7f3k2q9").await;
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-7f3k2q9"))).await;
+    let leaked = async || api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().find(|f| f["issue"] == "leaked").cloned();
+    let f = leaked().await.expect("a leaked finding");
+    assert_eq!((f["level"].as_str(), f["environment"].as_str(), f["key"].as_str(), f["leak"]["rotatable"].as_bool()), (Some("critical"), Some("staging"), Some("WEBHOOK_SECRET"), Some(false)), "{f}");
+    assert!(f["leak"]["found"].as_str().unwrap().contains("reported published") && f["detail"].as_str().unwrap().contains("set a new value"), "{f}");
+    let row = async || api.ok(Method::GET, "/environments/staging/insights", None).await["keys"][0]["leak"].clone();
+    assert!(row().await.is_object());
+    // Dismissed: still listed, saying why, audited, and off the row.
+    let at = json!({ "issue": "leaked", "environment": "staging", "path": "/", "key": "WEBHOOK_SECRET" });
+    let mut dismiss = at.clone();
+    dismiss["reason"] = json!("revoked");
+    dismiss["comment"] = json!("revoked at the vendor");
+    assert_eq!(api.ok(Method::POST, "/health/dismiss", Some(dismiss)).await["reason"], "revoked");
+    assert_eq!(leaked().await.unwrap()["dismissed"]["reason"], "revoked");
+    assert!(row().await.is_null());
+    let audit = api.ok(Method::GET, "/audit?action=health.dismiss", None).await;
+    assert_eq!(audit[0]["keys"], json!(["WEBHOOK_SECRET"]), "{audit}");
+    // Reopened, it counts again.
+    api.ok(Method::POST, "/health/reopen", Some(at)).await;
+    assert!(leaked().await.unwrap()["dismissed"].is_null());
+    // A new value resolves it; that value leaking is a new alert.
+    api.set("staging", "WEBHOOK_SECRET", "FAKE-DEMO-ONLY-webhook-new-8r2m").await;
+    assert!(leaked().await.is_none() && row().await.is_null());
+    api.ok(Method::POST, "/leaks", Some(report("FAKE-DEMO-ONLY-webhook-new-8r2m"))).await;
+    assert!(leaked().await.is_some());
+}
+
+/// A plain key (configuration) isn't exposed or weak when production's value is also staging's,
+/// a leak scan never matches it, and reads name it in `plain`; it's never also sensitive.
+#[tokio::test]
+async fn a_plain_key_is_not_exposed() {
+    let api = Api::new().await;
+    for env in ["staging", "production"] {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/APP_NAME"), Some(json!({ "value": "acme-shop-demo", "tags": ["plain"] }))).await;
+        api.set(env, "DB_PASSWORD", "FAKE-DEMO-ONLY-db-k29xq").await;
+    }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
+    let found = api.ok(Method::GET, "/health", None).await;
+    let flagged: Vec<(&str, &str)> = found.as_array().unwrap().iter().filter(|f| f["environment"] == "production").map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
+    assert_eq!(flagged, [("exposed", "DB_PASSWORD")]);
+    assert_eq!(api.ok(Method::POST, "/leaks", Some(json!({ "candidates": ["acme-shop-demo"] }))).await, json!([]));
+    assert_eq!(api.values("staging", "/").await["plain"], json!(["APP_NAME"]));
+    let (s, _) = api.call(Method::PUT, "/environments/staging/secrets/APP_NAME", Some(json!({ "tags": ["plain", "sensitive"] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn health_flags_a_public_repository_whose_project_does_not_rotate_leaked_values() {
     // roll code's visibility is a fake here: every repository below is public.
@@ -4342,7 +4396,8 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
 /// resource's credential rotates, even when the node that claimed it stopped; the old value then
 /// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
-/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing.
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing; one
+/// whose key was relinked to another resource meanwhile fails, on health: nothing rotated it.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4395,6 +4450,20 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
     api.secrets.sweep_rotations().unwrap();
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
+
+    // Queued, then the key relinked to another bucket: the leaked one's credential still works,
+    // so it isn't "already rotated", and the new bucket isn't rotated for it either.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=3")), Some(admin.as_str())).await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/media", api.project), Some(json!({ "x": 1, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "media", "field": "url", "mode": "live" } }))).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://media?pw=3", "nothing rotated");
+    let state: String = api.db.read(|c| c.query_row("SELECT state FROM leak_rotations WHERE credential LIKE 'live:bucket:assets:%' ORDER BY at DESC LIMIT 1", (), |r| r.get(0))).unwrap();
+    assert_eq!(state, "failed");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "BUCKET_URL"), "{health}");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -6216,6 +6285,9 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
         raw
     };
     let (k1, k2) = ([3u8; 32], [4u8; 32]);
+    // A key roll made takes no brought version: whoever brought it would know every later one.
+    assert_eq!(api.call(Method::POST, "/transit/cards/rotate", Some(json!({ "key": b64(&k1) }))).await.0, StatusCode::CONFLICT, "not into a key roll made");
+    assert_eq!(api.ok(Method::GET, "/transit", None).await[0]["latest_version"], 2, "and no version was added");
     assert_eq!(api.call(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&[1u8; 16]) }))).await.0, StatusCode::BAD_REQUEST, "not 32 bytes");
     let made = api.ok(Method::POST, "/transit", Some(json!({ "name": "legacy", "key": b64(&k1), "vault_version": 1 }))).await;
     assert_eq!((made["versions"][0]["imported"].clone(), made["versions"][0]["vault_version"].clone()), (json!(true), json!(1)));

@@ -645,6 +645,31 @@ struct Idp {
     /// Claims for the next ID token (email, email_verified, sub, nonce…).
     next: Arc<Mutex<Value>>,
     key: Arc<Vec<u8>>,
+    /// The scope each authorize URL asked for, by state.
+    scopes: Arc<Mutex<HashMap<String, String>>>,
+    /// Refresh tokens it gave (one live per person, rotated on use), with their person's claims.
+    refresh: Arc<Mutex<HashMap<String, Value>>>,
+    refreshes: Arc<Mutex<u32>>,
+    /// Each token exchange it was asked, as its form; and whether it refuses them.
+    exchanges: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    refuse_exchange: Arc<Mutex<bool>>,
+}
+
+impl Idp {
+    /// An ID token for `claims` (its issuer and roll's client added), signed with its key.
+    fn sign(&self, mut claims: Value) -> String {
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let mut all = json!({ "iss": self.base.lock().unwrap().clone(), "aud": "roll-sso", "exp": now + 300, "iat": now, "email_verified": true });
+        for (k, v) in claims.as_object_mut().map(std::mem::take).unwrap_or_default() {
+            all[k] = v;
+        }
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "JWT" }).to_string().as_bytes()), b64(all.to_string().as_bytes()));
+        let rng = ring::rand::SystemRandom::new();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.key, &rng).unwrap();
+        format!("{input}.{}", b64(key.sign(&rng, input.as_bytes()).unwrap().as_ref()))
+    }
 }
 
 async fn fake_idp() -> Idp {
@@ -655,13 +680,38 @@ async fn fake_idp() -> Idp {
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
     let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &rng).unwrap().public_key().as_ref().to_vec();
     let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] });
-    async fn token(State(idp): State<Idp>, Form(f): Form<HashMap<String, String>>) -> Json<Value> {
+    async fn token(State(idp): State<Idp>, Form(f): Form<HashMap<String, String>>) -> axum::response::Response {
+        use axum::response::IntoResponse;
         use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let roll = f.get("client_secret").map(String::as_str) == Some("s3cret") && f.get("client_id").map(String::as_str) == Some("roll-sso");
+        let refused = |code: &str| (axum::http::StatusCode::BAD_REQUEST, Json(json!({ "error": code, "error_description": "rt-never-echoed" }))).into_response();
+        match f.get("grant_type").map(String::as_str) {
+            // A refresh token is good once: a fresh ID token for its person, and the next one.
+            Some("refresh_token") if roll => {
+                let Some(claims) = idp.refresh.lock().unwrap().remove(f.get("refresh_token").map_or("", String::as_str)) else { return refused("invalid_grant") };
+                *idp.refreshes.lock().unwrap() += 1;
+                let next = format!("rt-{}", rand_hex());
+                idp.refresh.lock().unwrap().insert(next.clone(), claims.clone());
+                return Json(json!({ "access_token": "at", "token_type": "Bearer", "id_token": idp.sign(claims), "refresh_token": next })).into_response();
+            }
+            // RFC 8693: an ID-JAG for the audience, for the person its ID token names.
+            Some("urn:ietf:params:oauth:grant-type:token-exchange") if roll => {
+                idp.exchanges.lock().unwrap().push(f.clone());
+                if *idp.refuse_exchange.lock().unwrap() {
+                    return refused("access_denied");
+                }
+                let sub = f.get("subject_token").and_then(|t| t.split('.').nth(1)).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).ok()).and_then(|c| serde_json::from_slice::<Value>(&c).ok()).and_then(|c| c["sub"].as_str().map(str::to_string)).unwrap_or_default();
+                let jag = format!("idjag-{sub}-for-{}", f.get("audience").map_or("", String::as_str));
+                return Json(json!({ "access_token": jag, "issued_token_type": "urn:ietf:params:oauth:token-type:id-jag", "token_type": "N_A", "expires_in": 300 })).into_response();
+            }
+            Some("authorization_code") | None => {}
+            _ => return refused("unauthorized_client"),
+        }
         let state = f.get("code").cloned().unwrap_or_default();
         let (nonce, challenge) = idp.seen.lock().unwrap().get(&state).cloned().unwrap_or_default();
         let sent = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(f.get("code_verifier").cloned().unwrap_or_default().as_bytes()));
-        if sent != challenge || f.get("client_secret").map(String::as_str) != Some("s3cret") || f.get("client_id").map(String::as_str) != Some("roll-sso") {
-            return Json(json!({ "error": "invalid_grant" }));
+        if sent != challenge || !roll {
+            return Json(json!({ "error": "invalid_grant" })).into_response();
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let mut claims = json!({ "iss": idp.base.lock().unwrap().clone(), "aud": "roll-sso", "exp": now + 300, "iat": now, "nonce": nonce, "email_verified": true });
@@ -673,7 +723,18 @@ async fn fake_idp() -> Idp {
         let rng = ring::rand::SystemRandom::new();
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &rng).unwrap();
         let sig = key.sign(&rng, input.as_bytes()).unwrap();
-        Json(json!({ "access_token": "at", "token_type": "Bearer", "id_token": format!("{input}.{}", b64(sig.as_ref())) }))
+        let mut answer = json!({ "access_token": "at", "token_type": "Bearer", "id_token": format!("{input}.{}", b64(sig.as_ref())) });
+        // Asked for offline access: a refresh token too, for the person's claims.
+        if idp.scopes.lock().unwrap().get(&state).is_some_and(|s| s.split(' ').any(|w| w == "offline_access")) {
+            let rt = format!("rt-{}", rand_hex());
+            let mut person = json!({});
+            for k in ["sub", "email"] {
+                person[k] = claims[k].clone();
+            }
+            idp.refresh.lock().unwrap().insert(rt.clone(), person);
+            answer["refresh_token"] = json!(rt);
+        }
+        Json(answer).into_response()
     }
     let base = idp.base.clone();
     let app = Router::new()
@@ -704,10 +765,98 @@ impl Env {
         assert_eq!((q["client_id"].as_str(), q["login_hint"].as_str(), q["code_challenge_method"].as_str()), ("roll-sso", email, "S256"));
         let state = q["state"].clone();
         idp.seen.lock().unwrap().insert(state.clone(), (q["nonce"].clone(), q["code_challenge"].clone()));
+        idp.scopes.lock().unwrap().insert(state.clone(), q["scope"].clone());
         *idp.next.lock().unwrap() = claims;
         let callback = url::Url::parse(&q["redirect_uri"]).unwrap();
         self.call(b, Method::GET, &format!("{}?code={state}&state={state}", callback.path()), None).await
     }
+}
+
+/// Enterprise-Managed Authorization's provider half (docs/accounts.md, "Enterprise-managed
+/// authorization"): a connection whose admin turned it on asks for offline access at sign-in and
+/// keeps what mints a fresh ID token; roll trades it at the provider (RFC 8693, as roll's client
+/// there) for an ID-JAG naming another app, only for a person whose session came through that
+/// connection; the provider's refusal is its error code alone; a back-channel logout or the toggle
+/// turned off ends it, and says so to whoever holds what it made.
+#[tokio::test]
+async fn an_ema_connections_sign_in_gets_id_jags_until_it_ends() {
+    use roll_accounts::ema::{IdJagAsk, IdJagError, SsoEnded};
+    let env = Env::new().await;
+    let idp = fake_idp().await;
+    let issuer = idp.base.lock().unwrap().clone();
+    let txt = Arc::new(Txt::default());
+    env.accounts.set_txt_lookup(txt.clone());
+    let ended: Arc<Mutex<Vec<String>>> = Default::default();
+    let e2 = ended.clone();
+    env.accounts.on_sso_ended(Box::new(move |e| e2.lock().unwrap().push(format!("{e:?}"))));
+    let mut by_code = Browser::default();
+    env.email_sign_in(&mut by_code, "bob@acme.test", Some(&env.invite("bob@acme.test").await)).await;
+    let conn = env.operator(Method::POST, "/v1/accounts/sso", json!({ "name": "Acme Okta", "issuer": issuer, "client_id": "roll-sso", "client_secret": "s3cret", "domains": ["acme.test"], "provision": true })).await.json;
+    let id = conn["id"].as_str().unwrap().to_string();
+    assert_eq!(conn["ema"], false, "off until its admin turns it on");
+    txt.0.lock().unwrap().insert("_roll-sso.acme.test".into(), vec![conn["dns"]["value"].as_str().unwrap().to_string()]);
+    env.operator(Method::POST, &format!("/v1/accounts/sso/{id}/verify"), json!({})).await;
+    let turned = env.operator(Method::PATCH, &format!("/v1/accounts/sso/{id}"), json!({ "ema": true })).await;
+    assert_eq!((turned.status, &turned.json["ema"]), (StatusCode::OK, &json!(true)), "{}", turned.json);
+
+    // Ada signs in through it: offline access is asked for. Her ID token lapses in half a minute,
+    // so the first ID-JAG takes a fresh one from her refresh token.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mut ada = Browser::default();
+    env.sso(&idp, &mut ada, "ada@acme.test", json!({ "sub": "00u-ada", "email": "ada@acme.test", "exp": now + 30 })).await;
+    assert!(idp.scopes.lock().unwrap().values().all(|s| s == "openid email profile offline_access"));
+    let ada_id = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let session = env.accounts.sessions_of(&ada_id, "").unwrap()[0].id.clone();
+    let bob_id = env.call(&mut by_code, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let ask = |user: &str, session: Option<&str>| {
+        let (a, user, session, id) = (env.accounts.clone(), user.to_string(), session.map(str::to_string), id.clone());
+        async move { a.id_jag(IdJagAsk { user: &user, session: session.as_deref(), connection: &id, audience: "https://work.example/auth", resource: "https://work.example/mcp", scope: None }).await }
+    };
+    let jag = ask(&ada_id, None).await.unwrap();
+    assert_eq!((jag.assertion.as_str(), jag.session.as_str()), ("idjag-00u-ada-for-https://work.example/auth", session.as_str()));
+    assert!(!format!("{jag:?}").contains("idjag-"), "an ID-JAG never prints");
+    assert_eq!(*idp.refreshes.lock().unwrap(), 1);
+    let sent = idp.exchanges.lock().unwrap()[0].clone();
+    for (k, v) in [("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag"), ("subject_token_type", "urn:ietf:params:oauth:token-type:id_token"), ("audience", "https://work.example/auth"), ("resource", "https://work.example/mcp"), ("client_id", "roll-sso")] {
+        assert_eq!(sent.get(k).map(String::as_str), Some(v), "{k}");
+    }
+    // In her session, the same; the renewed ID token is used as it is while it's fresh.
+    assert!(ask(&ada_id, Some(&session)).await.is_ok());
+    assert_eq!(*idp.refreshes.lock().unwrap(), 1);
+    // Not for another session, nor for Bob, signed in another way: nothing is asked of the provider.
+    let asked = idp.exchanges.lock().unwrap().len();
+    assert!(matches!(ask(&ada_id, Some("ses_another")).await, Err(IdJagError::NotSignedIn(_))));
+    assert!(matches!(ask(&bob_id, None).await, Err(IdJagError::NotSignedIn(_))));
+    assert!(!env.accounts.sso_signed_in(&bob_id, None, &id).unwrap() && env.accounts.sso_signed_in(&ada_id, Some(&session), &id).unwrap());
+    assert_eq!(idp.exchanges.lock().unwrap().len(), asked);
+    // The provider's refusal is its error code, nothing it said besides.
+    *idp.refuse_exchange.lock().unwrap() = true;
+    match ask(&ada_id, None).await {
+        Err(IdJagError::Refused(why)) => assert!(why.contains("access_denied") && !why.contains("rt-never-echoed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    *idp.refuse_exchange.lock().unwrap() = false;
+
+    // Her provider signs her out (back-channel logout): what her session kept goes with it.
+    let logout = {
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let claims = json!({ "iss": issuer, "aud": "roll-sso", "iat": now, "exp": now + 120, "jti": format!("j-{}", rand_hex()), "sub": "00u-ada", "events": { "http://schemas.openid.net/event/backchannel-logout": {} } });
+        let input = format!("{}.{}", b64(json!({ "alg": "ES256", "kid": "k1", "typ": "logout+jwt" }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &idp.key, &ring::rand::SystemRandom::new()).unwrap();
+        format!("{input}.{}", b64(k.sign(&ring::rand::SystemRandom::new(), input.as_bytes()).unwrap().as_ref()))
+    };
+    let req = Request::builder().method(Method::POST).uri(format!("/v1/accounts/sso/{id}/backchannel-logout")).header("content-type", "application/x-www-form-urlencoded");
+    assert_eq!(env.send(req.body(Body::from(format!("logout_token={logout}"))).unwrap()).await.status, StatusCode::OK);
+    assert!(matches!(ask(&ada_id, None).await, Err(IdJagError::NotSignedIn(_))) && !env.accounts.sso_signed_in(&ada_id, None, &id).unwrap());
+    assert_eq!(ended.lock().unwrap().last().map(String::as_str), Some(format!("{:?}", SsoEnded::Person(ada_id.clone())).as_str()));
+
+    // Signed in again, then its admin turns it off: nothing kept answers, and holders are told.
+    env.sso(&idp, &mut Browser::default(), "ada@acme.test", json!({ "sub": "00u-ada", "email": "ada@acme.test" })).await;
+    assert!(ask(&ada_id, None).await.is_ok());
+    assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/sso/{id}"), json!({ "ema": false })).await.status, StatusCode::OK);
+    assert!(matches!(ask(&ada_id, None).await, Err(IdJagError::NotSignedIn(_))));
+    assert_eq!(ended.lock().unwrap().last().map(String::as_str), Some(format!("{:?}", SsoEnded::Connection(id.clone())).as_str()));
 }
 
 /// TXT records from a table.

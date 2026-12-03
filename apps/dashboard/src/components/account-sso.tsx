@@ -27,7 +27,7 @@ export function SsoSection() {
     accessApi.enterprise().then((e) => setIdps(e.idps), () => setIdps(null));
   }, []);
   const saveIdps = (next: EnterpriseIdp[]) => accessApi.setIdps(next).then((r) => setIdps(r.idps), (e) => setError(errorText(e)));
-  const change = (id: string, c: { enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean }) => accountsApi.updateSso(id, c).then(load, (e) => setError(errorText(e)));
+  const change = (id: string, c: { enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean; ema?: boolean }) => accountsApi.updateSso(id, c).then(load, (e) => setError(errorText(e)));
   return (
     <section id="sso" className="rise scroll-mt-16">
       <div className="flex items-end gap-3">
@@ -147,6 +147,10 @@ export function SsoSection() {
               <label className="flex items-center gap-1.5">
                 <input type="checkbox" checked={c.provision} onChange={(e) => void change(c.id, { provision: e.target.checked })} />
                 Make accounts for new people (never admins)
+              </label>
+              <label className="flex items-center gap-1.5" title="Its sign-ins ask for offline access and keep it sealed on the session, so MCP servers the operator points at it give its people their token there with no Connect. Off drops what was kept.">
+                <input type="checkbox" checked={c.ema ?? false} onChange={(e) => void change(c.id, { ema: e.target.checked })} />
+                Sign its people in to MCP servers too (enterprise-managed authorization)
               </label>
               {c.scim && (
                 <label className="flex items-center gap-1.5">

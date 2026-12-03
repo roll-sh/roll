@@ -178,9 +178,10 @@ pub struct Values {
     /// leaves out only the keys that reach those. Names only, never a value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Linked>,
-    /// Of `linked`, the keys whose link field isn't a credential (a host, a port, a user name, a
-    /// database): a consumer that hides secret values in logs (roll apps) may show these. Every
-    /// other value here is a secret, whatever its name or tags.
+    /// The keys that aren't credentials: plain keys (tagged `plain`, configuration such as `PORT`)
+    /// and, of `linked`, those whose link field isn't one (a host, a port, a user name, a
+    /// database). A consumer that hides secret values in logs (roll apps) may show these. Every
+    /// other value here is a secret, whatever its name or other tags.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plain: Vec<String>,
     /// Keys linked to a resource the ephemeral environment's preview branched: left out of
@@ -1058,6 +1059,8 @@ impl Secrets {
         let reveal = caller.sees(project, &e.env, &e.row.path, &e.row.tags);
         let fp = if reveal { e.row.fp.clone() } else { String::new() };
         let references = e.row.references(dek, project);
+        // Configuration (`names::PLAIN`) is never weak.
+        let plain = names::plain(&e.row.tags);
         Secret {
             id: e.row.id,
             key: e.row.key,
@@ -1074,7 +1077,7 @@ impl Secrets {
             source: e.source,
             overridden: e.overridden,
             expires_at: e.row.expires_at,
-            weak: if reveal { e.row.weak } else { None },
+            weak: if reveal && !plain { e.row.weak } else { None },
             decoy: None,
             hosts: None,
         }
@@ -1458,7 +1461,7 @@ impl Secrets {
         let dynamic = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| l.mode == Mode::Dynamic)).map(|e| e.row.key.clone()).collect();
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
-        let plain = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
+        let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
         Ok(Values { values, problems, leases, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
     }
 
@@ -1513,6 +1516,9 @@ impl Secrets {
                 if self.plain_field(l) {
                     plain.push(v.key.clone());
                 }
+            }
+            if names::plain(&crate::from_json::<Vec<String>>(&v.tags)) && !plain.contains(&v.key) {
+                plain.push(v.key.clone());
             }
             match (&v.value, &link) {
                 (Some(ct), _) => {

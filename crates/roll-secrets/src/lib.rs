@@ -17,6 +17,7 @@ mod alerts;
 pub mod decoys;
 pub mod elevations;
 pub use elevations::{ElevationChange, Ended};
+pub mod dismissals;
 pub mod deleted;
 pub mod api;
 pub mod health;
@@ -51,6 +52,7 @@ mod found;
 pub mod identities;
 pub mod insights;
 pub mod leaks;
+pub mod leak_alerts;
 pub mod links;
 pub mod names;
 pub mod transit;
@@ -380,6 +382,9 @@ pub enum KeySource {
     Env,
     /// `ROLL_SECRET_KEY_KMS`: decrypted by AWS KMS at startup.
     Kms,
+    /// `ROLL_SECRET_KEY_GCP_KMS`: decrypted by Google Cloud KMS at startup.
+    #[serde(rename = "gcp-kms")]
+    GcpKms,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,
@@ -665,6 +670,8 @@ impl Secrets {
         // What a leaked managed key does (leaks.rs): `managed` rotates it, `off` (NULL) reports it.
         db.add_column("projects", "leak_rotate", "TEXT")?;
         db.ensure_schema(leaks::SCHEMA)?;
+        db.ensure_schema(leak_alerts::SCHEMA)?;
+        db.ensure_schema(dismissals::SCHEMA)?;
         db.ensure_schema(leaks::SCAN_COUNTS_SCHEMA)?;
         // Once the name of the scan-only token (a hook's) that last named the pusher; no longer
         // read or written (break glass asks the token's grant as it is now), kept so a node still

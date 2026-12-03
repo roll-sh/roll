@@ -84,6 +84,11 @@ const ROTATION: &str = "roll:rotation";
 pub(crate) const LIVE_ROTATION_HELD_MS: i64 = 20 * 60_000;
 /// How often the node running a live rotation says so (`live_rotations.seen_at`).
 const LIVE_ROTATION_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a node says so at most: a product call that never answers then lets the claim lapse
+/// [`LIVE_ROTATION_HELD_MS`] later (recorded interrupted, a leak's rotation queued again), instead
+/// of holding the resource, and its project's leak queue, for as long as it hangs. Past roll apps'
+/// 15 minutes of following redeploys, with room.
+const LIVE_ROTATION_MAX: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
 /// A rotation still running: a request that asks again (or stopped waiting) gets it, as a 202,
 /// instead of a second rotation.
@@ -634,13 +639,19 @@ impl Secrets {
                     Err(pending) => return Ok(Applied::pending(pending)),
                 };
                 // Its node says it's still running while the product works (roll apps' redeploys
-                // can outlast the claim's hold), so only a node that stopped lets it lapse.
+                // can outlast the claim's hold), so only a node that stopped, or a call past
+                // [`LIVE_ROTATION_MAX`], lets it lapse.
                 let out = std::thread::scope(|s| {
                     // Dropped as the product answers, which ends the heartbeat.
                     let (_running, stopped) = std::sync::mpsc::channel::<()>();
                     let held = &link;
                     s.spawn(move || {
+                        let since = std::time::Instant::now();
                         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(LIVE_ROTATION_HEARTBEAT) {
+                            if since.elapsed() >= LIVE_ROTATION_MAX {
+                                tracing::warn!(kind = %held.kind, "a live rotation's product hasn't answered in {} minutes: its claim lapses", LIVE_ROTATION_MAX.as_secs() / 60);
+                                break;
+                            }
                             self.live_rotation_seen(held, started);
                         }
                     });

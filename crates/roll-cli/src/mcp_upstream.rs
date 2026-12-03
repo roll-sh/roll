@@ -25,7 +25,7 @@ pub enum Upstream {
     },
     /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
     /// reviewed (`roll mcp upstream review`).
-    Add(Add),
+    Add(Box<Add>),
     /// An upstream read again now: its limits, how its calls went lately, its pinned tools
     /// (offered or held), what it lists that isn't pinned, and each definition as text.
     Show {
@@ -61,6 +61,19 @@ pub enum Upstream {
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
     Limits(Limits),
+    /// Whether people signed in to roll through an enterprise SSO connection get their token at
+    /// an `oauth` upstream through it, with no Connect (Enterprise-Managed Authorization; the
+    /// operator's). Without a flag, what it is.
+    Ema {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// The enterprise SSO connection (sso_…) whose sign-ins it takes. Its own toggle must be on.
+        #[arg(long, value_name = "SSO_ID", conflicts_with = "off")]
+        ema_connection: Option<String>,
+        /// Take none: every token people got through it goes.
+        #[arg(long)]
+        off: bool,
+    },
     /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
     /// `--yes` doesn't.
     Remove {
@@ -102,7 +115,7 @@ pub struct Add {
     /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`
     /// (with --from: the server's id unless you name it).
     name: Option<String>,
-    /// Its MCP endpoint (https; with --from: the server's own unless you give one).
+    /// Its MCP endpoint (https; with --from: the server's own unless you give one; none with --stdio).
     url: Option<String>,
     /// Start from a server roll knows (github, linear, sentry, atlassian, notion, stripe,
     /// cloudflare, supabase): its name, URL and `--auth oauth` are filled in, and any flag you
@@ -112,6 +125,24 @@ pub struct Add {
     /// Whose credential a call carries (default: shared; with --from, oauth).
     #[arg(long, value_enum)]
     auth: Option<Auth>,
+    /// A stdio server roll runs on roll apps, in --project: --image or --package says what runs.
+    #[arg(long, requires = "project", conflicts_with_all = ["url", "from", "header", "scheme", "credential_ref", "issuer", "client_id", "client_secret_stdin", "scopes"])]
+    stdio: bool,
+    /// With --stdio: a container image pinned by digest (name@sha256:…); --arg is its whole command.
+    #[arg(long, requires = "stdio", conflicts_with = "package")]
+    image: Option<String>,
+    /// With --stdio: a package at an exact version, npm:<name>@<version> (npx) or pypi:<name>==<version> (uvx).
+    #[arg(long, requires = "stdio")]
+    package: Option<String>,
+    /// With --stdio: one argument of the server's (repeat it, in order).
+    #[arg(long = "arg", value_name = "ARG", requires = "stdio", allow_hyphen_values = true)]
+    args: Vec<String>,
+    /// With --stdio: the environment variable its credential goes in (--credential-stdin).
+    #[arg(long, value_name = "NAME", requires = "stdio")]
+    env: Option<String>,
+    /// With --stdio: a host it may reach (repeat it; `*.` for subdomains). It reaches nothing else.
+    #[arg(long = "host", value_name = "HOST", requires = "stdio")]
+    hosts: Vec<String>,
     /// The header the shared credential goes in (default: Authorization).
     #[arg(long)]
     header: Option<String>,
@@ -138,6 +169,10 @@ pub struct Add {
     /// The scopes asked for, space separated (default: the ones the upstream names).
     #[arg(long)]
     scopes: Option<String>,
+    /// People signed in to roll through this enterprise SSO connection (sso_…) get their token
+    /// through it, with no Connect (Enterprise-Managed Authorization; `roll mcp upstream ema`).
+    #[arg(long, value_name = "SSO_ID", conflicts_with_all = ["credential_stdin", "credential_ref"])]
+    ema_connection: Option<String>,
     /// Register it in this workspace project (prj_…): its members reach it as their roles there
     /// allow, and its admins may register one. Without it, it's the whole deployment's (the
     /// operator's).
@@ -433,6 +468,9 @@ fn print_upstream(d: &Value) {
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
+        if let Some(e) = o.get("ema").and_then(Value::as_object) {
+            println!("enterprise sign-in: through {} (ID-JAGs for {})", cell(&e["connection"]), cell(&e["issuer"]));
+        }
     }
     if d["limits"].is_object() {
         println!("limits: {}", limits_text(&d["limits"]));
@@ -514,6 +552,33 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
     if a.credential.is_some() || a.client_secret.is_some() {
         let flag = if a.credential.is_some() { "--credential-stdin" } else { "--client-secret-stdin" };
         bail!("a secret never goes on the command line (it stays in your shell's history and shows in the process list): pass {flag} and pipe it in. Nothing was registered; treat what you typed as seen");
+    }
+    // A stdio server: what runs, and its credential as the variable it names.
+    if a.stdio {
+        let Some(name) = a.name else {
+            bail!("name the stdio server: roll mcp upstream add <name> --stdio …");
+        };
+        if a.auth == Some(Auth::Oauth) {
+            bail!("a stdio server is one process holding one credential: it's shared, never each person's own sign-in");
+        }
+        let mut body = json!({ "name": name, "project": a.project });
+        let mut stdio = json!({ "args": a.args, "hosts": a.hosts });
+        match (a.image, a.package) {
+            (Some(i), None) => stdio["image"] = json!(i),
+            (None, Some(p)) => stdio["package"] = json!(p),
+            _ => bail!("--stdio runs --image (pinned by digest) or --package (npm:<name>@<version>, pypi:<name>==<version>)"),
+        }
+        if let Some(e) = a.env {
+            stdio["env"] = json!(e);
+        }
+        if a.credential_stdin {
+            if stdio.get("env").is_none() {
+                bail!("--credential-stdin with --stdio goes in an environment variable: name it with --env");
+            }
+            body["credential"] = json!({ "value": from_stdin("the server's credential")? });
+        }
+        body["stdio"] = stdio;
+        return Ok(body);
     }
     let known = match &a.from {
         Some(id) => Some(crate::mcp_catalogue::find(id).ok_or_else(|| anyhow!("roll doesn't know a server called {}. --from takes one of:{}", line(id), crate::mcp_catalogue::listing()))?),
@@ -635,8 +700,20 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
         }
         Upstream::Add(a) => {
-            let body = new_upstream(a)?;
-            let up = api.post("/v1/mcp/upstreams", body).await?;
+            let ema = a.ema_connection.clone();
+            if ema.is_some() && a.auth != Some(Auth::Oauth) && a.from.is_none() {
+                bail!("--ema-connection goes with --auth oauth: an enterprise sign-in gets each person's own token");
+            }
+            let body = new_upstream(*a)?;
+            let mut up = api.post("/v1/mcp/upstreams", body).await?;
+            // Turned on once it's registered: it reads the upstream's authorization server.
+            if let Some(c) = ema {
+                let id = s(&up["id"]);
+                up = match api.call(reqwest::Method::PATCH, &at(&id), Some(json!({ "ema": { "connection": c } }))).await {
+                    Ok(u) => u,
+                    Err(e) => bail!("registered {} ({id}), but its enterprise sign-in wasn't turned on: {e}. Try again with `roll mcp upstream ema {id} --ema-connection …`", cell(&up["name"])),
+                };
+            }
             if json_out {
                 println!("{}", json_text(&up));
                 return Ok(());
@@ -645,6 +722,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             println!("registered {name} ({}) at {}", cell(&up["id"]), cell(&up["origin"]));
             if let Some(p) = up["project"].as_str() {
                 println!("it's project {}'s: its members reach it as their roles there allow", line(p));
+            }
+            if let Some(svc) = up["stdio"]["service"].as_str() {
+                println!("it runs on roll apps as service {} (mcp-{name}), closed to all but its hosts: its first build is under way, and it sleeps when it isn't called", line(svc));
             }
             match up["auth"].as_str() {
                 Some("oauth") => println!("it takes each person's own sign-in: connect to it yourself ({}), then pin its tools with `roll mcp upstream review {name}` as yourself", dashboard(api)),
@@ -771,6 +851,22 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 "none" => "no limits".to_string(),
                 said => said.to_string(),
             });
+        }
+        Upstream::Ema { upstream, ema_connection, off } => {
+            let up = match (ema_connection, off) {
+                (Some(c), _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": { "connection": c } }))).await?,
+                (None, true) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": null }))).await?,
+                (None, false) => find(api, &upstream).await?,
+            };
+            let ema = &up["oauth"]["ema"];
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "ema": ema })));
+                return Ok(());
+            }
+            match ema.as_object() {
+                Some(e) => println!("{}: people signed in through {} get their token with no Connect (ID-JAGs for {})", cell(&up["name"]), cell(&e["connection"]), cell(&e["issuer"])),
+                None => println!("{}: no enterprise sign-in; people connect themselves", cell(&up["name"])),
+            }
         }
         Upstream::Remove { upstream, yes } => {
             let up = find(api, &upstream).await?;
