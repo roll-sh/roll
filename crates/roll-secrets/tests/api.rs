@@ -4320,7 +4320,9 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
 
 /// A live link stores no value, but its value as a digest last read it from the product is
 /// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
-/// resource's credential rotates; the old value then matches nothing.
+/// resource's credential rotates, even when the node that claimed it stopped; the old value then
+/// matches nothing. A report rotates it only for a caller that may rotate it through `…/rotate`
+/// (`admin` there), and a queued rotation whose resource rotated meanwhile rotates nothing.
 #[tokio::test]
 async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let api = Api::new().await;
@@ -4336,10 +4338,43 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
     assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
     go.0.send(()).unwrap();
+    // The node that claimed it stopped (21 minutes ago, before its product was asked): the
+    // sweeper puts it back and rotates it.
+    api.db.write(|c| c.execute("UPDATE leak_rotations SET state = 'claimed', at = at - 1260000 WHERE state = 'queued'", ())).unwrap();
     api.secrets.sweep_rotations().unwrap();
     drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
+
+    // Reported published by a writer that isn't an admin: reported, not rotated, and it's told why.
+    let report = |v: &str| json!({ "candidates": [v], "leaked": true });
+    let past_the_cap = |api: &Api| api.db.write(|c| c.execute("UPDATE leak_rotations SET at = at - 7200000", ())).unwrap();
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
+    let writer = api.token(json!({ "name": "deploy", "actions": ["read", "reveal", "write"] }));
+    let (s, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(writer.as_str())).await;
+    assert!(s == StatusCode::OK && found[0]["not_rotated"].as_str().is_some_and(|w| w.contains("`admin`")), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1", "a writer's report rotates no live link's resource");
+    let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
+    let data = &leaked["events"][0]["data"];
+    assert_eq!((&data["rotatable"], &data["rotating"], &data["reason"]), (&json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
+    // An admin's report rotates it.
+    past_the_cap(&api);
+    let admin = api.token(json!({ "name": "ops", "actions": ["read", "reveal", "write", "admin"] }));
+    let (_, found) = api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=1")), Some(admin.as_str())).await;
+    assert!(found[0]["not_rotated"].is_null(), "{found}");
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=2");
+
+    // Queued, then rotated by hand before the sweeper takes it: the leaked credential is gone
+    // already, so nothing rotates twice.
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    past_the_cap(&api);
+    api.req(Method::POST, "/leaks", Some(report("s3://assets?pw=2")), Some(admin.as_str())).await;
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    api.secrets.sweep_rotations().unwrap();
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "rotated once, by hand");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
@@ -4370,7 +4405,7 @@ async fn a_reported_leak_rotates_only_for_a_writer_and_once_an_hour() {
     let leaked = api.ok(Method::GET, &format!("/events?after={start}&kinds=secret.leaked"), None).await;
     let data: Vec<&Value> = leaked["events"].as_array().unwrap().iter().map(|e| &e["data"]).collect();
     assert_eq!(data.len(), 3, "{leaked}");
-    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"]), (&json!(true), &json!(true), &Value::Null), "{leaked}");
+    assert_eq!((&data[0]["reported"], &data[0]["rotatable"], &data[0]["rotating"], &data[0]["reason"]), (&json!(true), &json!(true), &json!(false), &json!("the reporter may not rotate it")), "{leaked}");
     assert_eq!(data[1]["rotating"], json!(["SENDGRID_API_KEY"]));
     assert_eq!((&data[2]["rotating"], &data[2]["reason"]), (&json!(false), &json!("rotated within the hour")), "{leaked}");
 }
@@ -6899,10 +6934,25 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // GitHub signs for every repo: an identity of its names one.
     let (s, _) = api.call(Method::POST, "/identities", Some(identity("repo:*"))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    // Google's ID tokens carry the scheme-less `accounts.google.com`: Google's still, refused alike.
+    let google = |subject: &str| json!({ "name": "google", "issuer": "accounts.google.com", "audience": "roll", "subject": subject, "environments": ["staging"], "actions": ["read", "reveal"], "jwks": issuer.jwks().to_string() });
+    let (s, e) = api.call(Method::POST, "/identities", Some(google("1*"))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("signs for everyone"), "{e}");
+    // One saved that way before the rule knew the spelling never logs in, and health lists it.
+    let g = api.ok(Method::POST, "/identities", Some(google("112233445566778899000"))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE identities SET subject = '*' WHERE id = ?", [gid.as_str()])).unwrap();
+    let token = issuer.sign(json!({ "iss": "accounts.google.com", "aud": "roll", "sub": "998877665544332211000", "exp": now + 300, "iat": now }));
+    let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": gid, "token": token }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("too broad for a shared issuer") && !e.to_string().contains("998877665544332211000"), "{e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_refused" && f["key"] == gid.as_str()), "{health}");
+    api.ok(Method::DELETE, &format!("/identities/{gid}"), None).await;
+
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;

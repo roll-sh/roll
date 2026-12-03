@@ -809,6 +809,14 @@ them all, and sees only that one's credentials (the others' are replaced). A pre
 (`share_url`, in `GET /v1/previews` and `GET /v1/previews/{id}`) carry its access token, so they
 are credentials too, as its QR code is.
 
+The workspace's project list is judged by reach: a project is listed to a grant that reaches any
+part of it (a rule limited to its `development` environment, or to one folder), because its name
+is how a person names it (`roll run -p shop`). Environments, `unprotected` and folders aren't
+asked of the list item; its project is. The same goes for a `deny`, or a guardrail
+(`policy.never`), that is limited to an environment: it matches the item as well, so a token
+that may read `development` but is denied `production` doesn't see the project in the list.
+It can still use the project by name.
+
 ### Storage accounts
 
 Storage acts in the account a request names (`X-Roll-Account` or `?account=`), and bucket names
@@ -1357,7 +1365,10 @@ type Approval = {
   allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
   a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
   remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
-  rules go already).
+  rules go already). On a route whose path names no environment (roll secrets' `POST …/shares`,
+  `…/leases/{id}/renew`), that rule names none either, so for that one request it reaches the
+  resource in every environment. A share's `from` is then only a label on a ciphertext the client
+  already holds. The gate doesn't yet read an environment from a request's body.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
