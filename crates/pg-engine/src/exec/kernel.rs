@@ -375,7 +375,7 @@ struct IntCmp {
 
 /// The stored integer at `pos` (Some(None): NULL; None: another value).
 #[inline]
-fn stored_int(data: &[u8], pos: usize) -> Option<Option<i64>> {
+pub(crate) fn stored_int(data: &[u8], pos: usize) -> Option<Option<i64>> {
     use crate::storage::row::tag;
     let le = |n: usize| data.get(pos + 1..pos + 1 + n);
     Some(Some(match *data.get(pos)? {
