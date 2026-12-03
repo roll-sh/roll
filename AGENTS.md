@@ -91,6 +91,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   other pull requests landed lately, to read.
 - **Rust:**
   - Edition 2024. Declare dependencies in the root `Cargo.toml` `[workspace.dependencies]`.
+  - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
+    in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
+    swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
   - `crates/pg-proxy` is the Postgres wire proxy. `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old

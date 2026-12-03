@@ -135,7 +135,7 @@ fn tls_config<'a>(cas: impl Iterator<Item = &'a std::path::Path>) -> Result<rust
             roots.add(c).map_err(|e| Error::Other(format!("{}: bad CA certificate: {e}", ca.display())))?;
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Other(format!("TLS: {e}")))?

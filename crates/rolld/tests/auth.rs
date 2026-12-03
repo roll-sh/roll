@@ -431,10 +431,11 @@ async fn every_control_plane_route_needs_the_operator_token() {
     .await;
     assert_eq!(s, 201, "{wide}");
     let wide = wide["token"].as_str().unwrap().to_string();
-    // Asking for a time-boxed elevation takes her session; her token never asks for her
-    // (docs/members-v1-1.md). A project's policy is off until its admin turns it on (D13).
+    // A time-boxed elevation is asked for by her session or a token of hers (docs/members-v1-1.md);
+    // a project's policy is off until its admin turns it on (D13), for both.
     let ask = serde_json::json!({ "project": hers, "role": "admin", "for": "1h", "reason": "incident" });
-    assert_eq!(http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().status().as_u16(), 403, "a token never asks");
+    let by_token: serde_json::Value = http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().json().await.unwrap();
+    assert_eq!(by_token["code"], "elevation_off", "past the gate, held to the policy: {by_token}");
     let (s, off) = ada_does(reqwest::Method::POST, "/v1/access/elevations".into(), Some(ask), None).await;
     assert_eq!((s, off["code"].as_str()), (403, Some("elevation_off")), "{off}");
     let create_in = |path: &'static str, project: String, body: serde_json::Value| {
