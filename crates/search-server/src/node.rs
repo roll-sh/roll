@@ -365,6 +365,7 @@ impl Loaded {
             || self.cluster.jobs.busy()
             || self.cluster.xpack.connector_syncs.busy()
             || self.cluster.xpack.alerting_runs.busy()
+            || self.cluster.xpack.watcher_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
             // and so does one whose follower hasn't finished stopping.
             || self.data.as_ref().is_some_and(|d| d.follow_busy(&self.cluster))
@@ -1843,6 +1844,11 @@ impl Node {
         // Tasks still running (the cluster was unloaded on purpose: deleted, handed over, put to
         // sleep) would vanish with it: they end now as cancelled, which `_tasks` reports.
         let cancelled = search_es::api::tasks::cancel_all(&loaded.cluster, why);
+        // Watch and monitor runs end too: none keeps sending, or holds the cluster, once it's gone.
+        let ended = search_es::xpack::abort_runs(&loaded.cluster).await;
+        if ended > 0 {
+            tracing::info!(cluster = name, runs = ended, "ended the watch and monitor runs of a cluster being unloaded");
+        }
         if !cancelled.is_empty() {
             // They stop between documents; a few seconds at most, so a stuck one can't hold the
             // unload (its writes find the cluster closed below).
@@ -2271,7 +2277,7 @@ impl Node {
             // A running task (a reindex from remote, a by-query run in the background) would be
             // lost with the cluster: it stays. So does a running connector sync: unloaded, it's
             // suspended, and its job is due at once, which would load the cluster straight back.
-            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || l.cluster.xpack.alerting_runs.busy() || !self.may_drop(&l, "memory budget") {
+            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || !self.may_drop(&l, "memory budget") {
                 continue;
             }
             if self.unload_with(&l.name, true, Some(&l)).await {
