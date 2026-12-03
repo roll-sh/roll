@@ -27,6 +27,12 @@ fn at<'a>(v: &'a Value, key: &str) -> &'a Value {
     key.split('.').fold(v, |v, k| v.get(k).unwrap_or(&Value::Null))
 }
 
+/// Whether the view shows `key` at all (a null is shown; a field left out isn't).
+fn shows(v: &Value, key: &str) -> bool {
+    let (parent, last) = key.rsplit_once('.').map_or((v, key), |(p, l)| (at(v, p), l));
+    parent.get(last).is_some()
+}
+
 /// `{key, before, after}` for each key `patch` set whose value moved between `before` and
 /// `after` (the resource as its GET answers, which shows no secret), `{key}` alone where `plain`
 /// says no, where neither side shows the key, or where a value is long. A plain key whose value
@@ -40,11 +46,12 @@ pub(crate) fn changes(patch: &Value, before: &Value, after: &Value, plain: impl 
                 return Some(json!({ "key": key }));
             }
             let (b, a) = (at(before, &key), at(after, &key));
-            if b == a && !b.is_null() {
+            let shown = shows(before, &key) || shows(after, &key);
+            if b == a && (shown || !b.is_null()) {
                 return None;
             }
             let long = |v: &Value| v.to_string().len() > LONGEST;
-            if (b.is_null() && a.is_null()) || long(b) || long(a) {
+            if !shown || long(b) || long(a) {
                 return Some(json!({ "key": key }));
             }
             Some(json!({ "key": key, "before": b, "after": a }))
@@ -69,12 +76,13 @@ mod tests {
 
     #[test]
     fn plain_keys_show_both_sides_and_others_only_their_name() {
-        let before = json!({ "name": "web", "run": { "min_instances": 1, "cpu": 1 } });
-        let after = json!({ "name": "api", "run": { "min_instances": 2, "cpu": 1 } });
-        let patch = json!({ "name": "api", "run": { "min_instances": 2, "cpu": 1 }, "access": { "password": "hunter2" } });
+        let before = json!({ "name": "web", "run": { "min_instances": 1, "cpu": 1 }, "hard_usd": null });
+        let after = json!({ "name": "api", "run": { "min_instances": 2, "cpu": 1 }, "hard_usd": null });
+        let patch = json!({ "name": "api", "run": { "min_instances": 2, "cpu": 1 }, "access": { "password": "hunter2" }, "hard_usd": null, "hidden": true });
         let out = changes(&patch, &before, &after, |k| k != "access");
         assert_eq!(out, vec![
             json!({ "key": "access.password" }),
+            json!({ "key": "hidden" }),
             json!({ "key": "name", "before": "web", "after": "api" }),
             json!({ "key": "run.min_instances", "before": 1, "after": 2 }),
         ]);
