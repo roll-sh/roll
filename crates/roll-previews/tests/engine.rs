@@ -273,7 +273,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
             code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect::<Vec<_>>()
         }
     };
-    assert_eq!(held(never.id.clone()).await, ["notes", "visual"], "skipped from the start, it waits for a preview to pass");
+    assert_eq!(held(never.id.clone()).await, ["visual", "notes"], "skipped from the start, it waits for a preview to pass");
     let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
     code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &body, &code_control::review::Origin::ROLL).await.unwrap();
     assert_eq!(held(c.id.clone()).await, ["notes"], "a note holds it while its preview stands");
@@ -287,8 +287,8 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     let now = code.change_or_404(&c.id).unwrap();
     assert!(now.preview.is_none(), "no preview on the change: {:?}", now.preview);
     let blockers = code.mergeable(&repo, &now).await.unwrap_err();
-    assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["notes", "visual"], "{blockers:?}");
-    assert!(blockers[0].message.starts_with("1 open note on its preview: resolve them there; it has no preview: take `[skip preview]` out of its title"), "{}", blockers[0].message);
+    assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["visual", "notes"], "{blockers:?}");
+    assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: take `[skip preview]` out of its title"), "{}", blockers[1].message);
 
     // Only an admin lands over the rules, and nothing else does.
     let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };

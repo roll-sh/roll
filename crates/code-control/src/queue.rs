@@ -232,7 +232,7 @@ impl Code {
             "release" => {
                 // Settled at its head: main's code on its migrated data runs before a preview
                 // settles, so a report sent while it converges says nothing of it yet.
-                let current = e.head.as_deref().is_none_or(|h| h == c.head) && matches!(e.state.as_str(), "ready" | "sleeping");
+                let current = e.head.as_deref().is_none_or(|h| same_head(h, &c.head)) && matches!(e.state.as_str(), "ready" | "sleeping");
                 let broke: Vec<String> = e.main_on_change.as_ref().map(|m| m.broke.iter().take(3).map(|(path, status, _)| format!("{path} ({})", if *status == 0 { "no answer".to_string() } else { status.to_string() })).collect()).unwrap_or_default();
                 match e.rehearsal.as_ref().filter(|_| current) {
                     None | Some(crate::model::PreviewRehearsal { ok: None, .. }) => Some(Blocker::new("release", "its release hasn't been rehearsed on today's data at its head yet")),
@@ -247,7 +247,7 @@ impl Code {
                 if e.browser_checks.is_empty() {
                     return None;
                 }
-                let current = e.head.as_deref().is_none_or(|h| h == c.head);
+                let current = e.head.as_deref().is_none_or(|h| same_head(h, &c.head));
                 let failed: Vec<String> = e.browser_checks.iter().filter(|x| x.state == "failed").map(|x| format!("{}: {}", x.service, x.name)).collect();
                 if !current || e.browser_checks.iter().any(|x| x.state == "pending") {
                     Some(Blocker::new("browser", "production's browser checks haven't finished on its preview's head yet"))
@@ -265,7 +265,7 @@ impl Code {
                 let own = own(e.regressions_accepted_by.as_deref());
                 let over_budget = e.slower_routes.as_ref().is_some_and(|s| s.routes.iter().any(|x| x.budget_ms.is_some()));
                 let accepted = e.regressions_accepted_by.is_some() && !own;
-                let current = e.head.as_deref().is_none_or(|h| h == c.head);
+                let current = e.head.as_deref().is_none_or(|h| same_head(h, &c.head));
                 // A route over its budget needs no comparison with main: it waits now.
                 if over_budget && current && !accepted {
                     Some(Blocker::new("regressions", format!("against its budgets and main's preview: {routes} route(s) over budget or slower, {errors} new error(s): fix them, or someone else accepts them on its preview")))
@@ -287,7 +287,7 @@ impl Code {
     /// that passed doesn't hold it); the author can't switch a rule off by taking the preview away.
     fn preview_held(c: &Change, h: &crate::model::PreviewHold) -> Vec<Blocker> {
         const GONE: &str = "it has no preview: take `[skip preview]` out of its title or the `no-preview` label off, put `[preview]` in its title, or push again after its preview was deleted; or an admin lands it over the rule";
-        let last = h.last.as_ref().filter(|e| e.head.as_deref() == Some(c.head.as_str()));
+        let last = h.last.as_ref().filter(|e| e.head.as_deref().is_some_and(|x| same_head(x, &c.head)));
         h.rules
             .iter()
             .filter(|r| crate::model::PREVIEW_RULES.contains(&r.as_str()))
@@ -1083,4 +1083,10 @@ impl Code {
         warn!(repo = %r.full_name(), changeset = %cs_id(cs), "landed around the merge queue");
         Ok(())
     }
+}
+
+/// Whether a preview's head (roll previews names a changeset by its bare id) is the change's
+/// (`cs_…`).
+fn same_head(preview: &str, change: &str) -> bool {
+    preview.trim_start_matches("cs_") == change.trim_start_matches("cs_")
 }
