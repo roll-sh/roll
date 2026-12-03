@@ -1416,7 +1416,11 @@ the operator, see Decoys), `off_policy` (the project is below roll secrets' poli
 (`key` empty), its `leaks.rotate` (`environment` and `key` empty), or a sync of a kind the policy
 leaves out or storing a cloud key under `no_stored_cloud_keys` (`key` the sync's id; such a sync
 isn't also `stored_cloud_key`), or a `breakglass` list naming someone under `no_breakglass`
-(`environment` and `key` empty); the detail says the floor and how far it is), `production_unprotected` (the project's `production` has no protection
+(`environment` and `key` empty); the detail says the floor and how far it is), `identity_refused`
+(an enabled workload identity that making one refuses now, saved before a rule or before the
+shared-issuer rule knew a spelling of its issuer: its logins are refused until an admin makes it
+again; `key` its id, `environment` and `path` empty, the detail the rule's reason; see "Workload
+identities (OIDC)"), `production_unprotected` (the project's `production` has no protection
 policy, as projects made before new ones started with it protected: checks, sandboxes and
 untrusted previews may read it and nothing there needs approval; the detail names what reaches it,
 owners, admins and developers who name it by handle, and the checks and sandboxes that resolved it
@@ -7060,7 +7064,12 @@ minutes.
   (`https://login.microsoftonline.com/<tenant>/v2.0`), but every project, pipeline and app in it
   shares them, so an identity names one pipeline (`p://acme/shop/deploy`) or service connection
   (`sc://acme/shop/roll-prod`, or Entra's `/eid1/…` subject) exactly, without `*` (see "Azure
-  Pipelines" above). Narrow further with claims
+  Pipelines" above). An issuer is that issuer however a token spells it (a trailing slash,
+  Google's scheme-less `accounts.google.com`). The rule, and the claims' rules below, are checked
+  when an identity is made, restored or enabled, and again at every login before its token is
+  verified: one saved before a rule (or before it knew a spelling) is refused with a 403 naming
+  only the identity, and Health lists it while it's enabled (`identity_refused`, its id and the
+  rule's reason) until an admin makes it again with a subject that names one tenant. Narrow further with claims
   (`ref=refs/heads/main`, or GitHub's `environment`). A token that lives longer than a day is
   refused. Key fetches are one at a time per issuer, and a failed one isn't retried for 30 s.
   Logins are capped at 120 a minute per identity and 240 per client address (429 `rate_limited`),

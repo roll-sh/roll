@@ -1398,6 +1398,12 @@ async fn computes_reach_only_their_own_project() {
     assert_eq!(count(&d, "SELECT count(*) FROM pg_class WHERE relname = 'pg_class'").await, 1);
     assert_eq!(isready_from(&a_name, &container_name(&dev_ep.id), "5432").await, 0, "A's branch, from A");
 
+    // Each project's network is a /26 of roll's range, never one of Docker's shared pools.
+    for project in [&a.project.id, &b.project.id] {
+        let subnet = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &project_network(project)]).await;
+        assert!(subnet.starts_with("10.251.") && subnet.ends_with("/26"), "{project}: {subnet}");
+    }
+
     // Nothing of B's, by name or address: its compute, nor its front.
     let mut b_hosts = vec![b_name.clone()];
     b_hosts.extend(ip(b_name.clone()).await.split_whitespace().map(String::from));

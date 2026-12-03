@@ -6899,10 +6899,25 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
     // GitHub signs for every repo: an identity of its names one.
     let (s, _) = api.call(Method::POST, "/identities", Some(identity("repo:*"))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    // Google's ID tokens carry the scheme-less `accounts.google.com`: Google's still, refused alike.
+    let google = |subject: &str| json!({ "name": "google", "issuer": "accounts.google.com", "audience": "roll", "subject": subject, "environments": ["staging"], "actions": ["read", "reveal"], "jwks": issuer.jwks().to_string() });
+    let (s, e) = api.call(Method::POST, "/identities", Some(google("1*"))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("signs for everyone"), "{e}");
+    // One saved that way before the rule knew the spelling never logs in, and health lists it.
+    let g = api.ok(Method::POST, "/identities", Some(google("112233445566778899000"))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    api.db.write(|c| c.execute("UPDATE identities SET subject = '*' WHERE id = ?", [gid.as_str()])).unwrap();
+    let token = issuer.sign(json!({ "iss": "accounts.google.com", "aud": "roll", "sub": "998877665544332211000", "exp": now + 300, "iat": now }));
+    let (s, e) = api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": gid, "token": token }))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("too broad for a shared issuer") && !e.to_string().contains("998877665544332211000"), "{e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_refused" && f["key"] == gid.as_str()), "{health}");
+    api.ok(Method::DELETE, &format!("/identities/{gid}"), None).await;
+
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
     let (s, l) = login(issuer.sign(claims("repo:acme/web:ref:refs/heads/main", "refs/heads/main", now + 300))).await;

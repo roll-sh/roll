@@ -57,8 +57,7 @@ impl Drop for Rolld {
                     let _ = Command::new("docker").args(["rm", "-f"]).args(&ids).output();
                 }
             }
-            // And its projects' networks (one each since computes are isolated), which would
-            // otherwise use up Docker's address pools.
+            // Its projects' networks too: each holds a subnet of the host's.
             if let Ok(out) = Command::new("docker").args(["network", "ls", "-q", "--filter", &label]).output() {
                 let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
                 if !ids.is_empty() {
