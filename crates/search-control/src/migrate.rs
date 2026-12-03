@@ -528,6 +528,8 @@ impl Control {
     /// (a failure in one doesn't stop the others).
     pub async fn migrate(&self, id: &str, req: &MigrateRequest) -> Result<Value> {
         let c = self.get(id).await?;
+        // It would only write past the cap (each write is refused there too).
+        self.check_not_capped(&c)?;
         if req.indices.is_empty() {
             return Err(ControlError::Invalid("pick at least one index".into()));
         }

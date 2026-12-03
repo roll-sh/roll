@@ -314,6 +314,66 @@ export function parseSubset(text: string): { rule: SubsetRule | null; bad: strin
   return { rule: Object.keys(rule).length ? rule : null, bad };
 }
 
+/** One of `bypass_issuers`: an issuer whose CI tokens open the project's private previews. */
+export type BypassIssuer = NonNullable<PreviewSettings["bypass_issuers"]>[number];
+
+/** GitHub Actions' issuer: left without a subject, its rule opens a preview to its own repo's jobs. */
+export const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com";
+
+/** The audience a rule has when it names none (`@roll/previews` asks for it by default). */
+export const PREVIEW_OIDC_AUDIENCE = "roll-previews";
+
+/** An "Other issuer" row as typed: `claims` is `name = pattern` pairs separated by commas. */
+export interface IssuerRow {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims: string;
+}
+
+/** The switch's rule: GitHub's issuer, the default audience, no subject (each preview's own repo). */
+const ownRepos = (r: BypassIssuer) => r.issuer === GITHUB_ACTIONS_ISSUER && !r.subject && (r.audience ?? PREVIEW_OIDC_AUDIENCE) === PREVIEW_OIDC_AUDIENCE && !Object.keys(r.claims ?? {}).length;
+
+/** The rules as the form shows them: the switch ("GitHub Actions in this project's repos"), and every other rule as a row. */
+export function issuerForm(rules: BypassIssuer[] | undefined): { ownRepos: boolean; rows: IssuerRow[] } {
+  const all = rules ?? [];
+  return {
+    ownRepos: all.some(ownRepos),
+    rows: all
+      .filter((r) => !ownRepos(r))
+      .map((r) => ({ issuer: r.issuer, audience: r.audience ?? PREVIEW_OIDC_AUDIENCE, subject: r.subject ?? "", claims: Object.entries(r.claims ?? {}).map(([k, v]) => `${k} = ${v}`).join(", ") })),
+  };
+}
+
+/** A rule's meaning, whatever its order or defaults: two lists that agree are the same rules. */
+const ruleKey = (r: BypassIssuer) => JSON.stringify([r.issuer, r.audience ?? PREVIEW_OIDC_AUDIENCE, r.subject ?? "", Object.entries(r.claims ?? {}).sort()]);
+
+/** [`issuerForm`] back to `bypass_issuers` (`saved` itself when they mean the same, so nothing is
+ *  saved for a form left as it was), and the claim pairs that aren't one (`bad`, said back rather
+ *  than dropped). A row with no issuer is left out; the server checks the rest. */
+export function issuerRules(saved: BypassIssuer[] | undefined, own: boolean, rows: IssuerRow[]): { rules: BypassIssuer[] | undefined; bad: string[] } {
+  const bad: string[] = [];
+  const rules: BypassIssuer[] = own ? [{ issuer: GITHUB_ACTIONS_ISSUER }] : [];
+  for (const row of rows) {
+    if (!row.issuer.trim()) continue;
+    const claims: Record<string, string> = {};
+    for (const pair of row.claims.split(",").map((p) => p.trim()).filter(Boolean)) {
+      const at = pair.indexOf("=");
+      const [k, v] = at < 0 ? ["", ""] : [pair.slice(0, at).trim(), pair.slice(at + 1).trim()];
+      if (!k || !v) bad.push(pair);
+      else claims[k] = v;
+    }
+    rules.push({
+      issuer: row.issuer.trim(),
+      ...(row.audience.trim() && row.audience.trim() !== PREVIEW_OIDC_AUDIENCE ? { audience: row.audience.trim() } : {}),
+      ...(row.subject.trim() ? { subject: row.subject.trim() } : {}),
+      ...(Object.keys(claims).length ? { claims } : {}),
+    });
+  }
+  const same = (a: BypassIssuer[], b: BypassIssuer[]) => JSON.stringify(a.map(ruleKey).sort()) === JSON.stringify(b.map(ruleKey).sort());
+  return { rules: same(saved ?? [], rules) ? saved : rules, bad };
+}
+
 /** A command on the change's tree: the seed, or the release. */
 export interface PreviewJob {
   image: string;

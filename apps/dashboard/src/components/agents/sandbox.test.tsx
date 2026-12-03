@@ -75,6 +75,20 @@ describe("a sandbox machine on the canvas", () => {
     expect(remove).toHaveBeenCalledWith("acme", "sbx_1");
   });
 
+  it("signs a provider in on a stopped sandbox: the command is sent, and wakes it", async () => {
+    const m = sandboxMachine("stopped", {
+      online: false,
+      last_seen: Date.now() - 3_600_000,
+      info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider({ auth: "missing" })], settings: null },
+      sandbox: { backend: "docker", size: "standard", status: "stopped", hourly_cents: 3, stopped_reason: "owner" },
+    });
+    const h = agentsHarness({ machines: [m], reply: () => ({ type: "created", id: "trm_9" }), ctx: { services: fakeServices(), sandboxes: state(sb({ status: "stopped", desired: "stopped" })) } });
+    renderAgents(<MachineNode machine={m} />, h);
+    await userEvent.click(within(screen.getByRole("list", { name: "Providers" })).getByRole("button"));
+    expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), expect.objectContaining({ type: "terminal.open", command: "claude auth login" }));
+    expect(await screen.findByRole("group", { name: /^Sign in to/ })).toBeInTheDocument();
+  });
+
   it("puts signing a provider in first: Codex's device code in the card, its terminal only when asked for", async () => {
     const m = sandboxMachine("running", {
       info: {

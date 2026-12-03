@@ -19,7 +19,7 @@ mod bootstrap;
 mod reach;
 mod exchange;
 mod elevations;
-pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
+pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_STATES, UNCONFIRMED_MS, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -1165,6 +1165,7 @@ impl Store {
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
+        db.ensure_schema(crate::recordings::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;
         // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
         db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2087,7 +2088,7 @@ impl Store {
             .db
             .read(|c| c.query_row(&format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?"), [id], approval_row).optional())?
             .ok_or_else(|| Error::NotFound(format!("no approval {id}")))?;
-        if matches!(a.state.as_str(), "pending" | "approved") && a.expires_at <= code_sql::now_ms() {
+        if matches!(a.state.as_str(), "pending" | "approved" | "unconfirmed") && a.expires_at <= code_sql::now_ms() {
             a.state = "expired".into();
         }
         Ok(a)
@@ -2668,6 +2669,8 @@ impl Store {
             c.execute("DELETE FROM grant_networks WHERE last_at < ?", [before])?;
             c.execute("DELETE FROM oauth_codes WHERE expires_at < ?", [now])?;
             c.execute("DELETE FROM mcp_tasks WHERE expires_at < ?", [now])?;
+            // An MCP upstream's recorded calls past their retention (crate::recordings).
+            c.execute("DELETE FROM mcp_upstream_recordings WHERE expires_at <= ?", [now])?;
             c.execute("DELETE FROM flow_passes WHERE until < ?", [now])?;
             c.execute("DELETE FROM grant_secrets WHERE expires_at IS NOT NULL AND expires_at < ?", [now])?;
             // A chain's spent secrets are kept until they'd have ended: one used again until then

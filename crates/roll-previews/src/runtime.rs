@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
 use code_preview::isolation::{Isolation, Job, Kind as JobKind};
-use code_preview::preview::{answers, is_upgrade, page, strip_hop_by_hop};
+use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -62,7 +62,15 @@ struct Live {
     /// two never overlap on the container's name: a start after a sleep waits for its removal,
     /// and a sleep during a start (it bumps `stops` first) waits, then the start gives up.
     lifecycle: tokio::sync::Mutex<()>,
+    /// When the cold start under way was asked for: the waking page's elapsed time.
+    waking: Mutex<Option<Instant>>,
+    /// How long its last [`WAKES_KEPT`] cold starts on this node took, newest last: the waking
+    /// page's usual time.
+    wakes: Mutex<std::collections::VecDeque<Duration>>,
 }
+
+/// The cold starts a service's usual time to wake is read from.
+const WAKES_KEPT: usize = 5;
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -463,6 +471,8 @@ impl Runtime {
                     started: Mutex::new(None),
                     sleep_after: Mutex::new(Duration::from_secs(600)),
                     lifecycle: tokio::sync::Mutex::new(()),
+                    waking: Mutex::new(None),
+                    wakes: Mutex::new(Default::default()),
                 })
             })
             .clone()
@@ -641,6 +651,7 @@ impl Runtime {
             Phase::Running { addr } | Phase::Frozen { addr, .. } => return Ok(addr),
             Phase::Starting => false,
             Phase::Stopped | Phase::Failed(_) => {
+                *live.waking.lock() = Some(Instant::now());
                 live.phase.send_replace(Phase::Starting);
                 true
             }
@@ -669,11 +680,22 @@ impl Runtime {
         let _turn = live.lifecycle.lock().await;
         // Another start (queued behind the same stop) got there first.
         if matches!(*live.phase.borrow(), Phase::Running { .. }) {
+            live.waking.lock().take();
             return;
         }
         live.phase.send_replace(Phase::Starting);
-        match tokio::time::timeout(self.cfg.start_timeout, self.start_inner(preview, service, live)).await {
+        let asked = *live.waking.lock().get_or_insert_with(Instant::now);
+        let started = tokio::time::timeout(self.cfg.start_timeout, self.start_inner(preview, service, live)).await;
+        live.waking.lock().take();
+        match started {
             Ok(Ok(addr)) => {
+                {
+                    let mut wakes = live.wakes.lock();
+                    wakes.push_back(asked.elapsed());
+                    if wakes.len() > WAKES_KEPT {
+                        wakes.pop_front();
+                    }
+                }
                 *live.started.lock() = Some(Instant::now());
                 live.phase.send_replace(Phase::Running { addr });
                 if let Ok(e) = self.engine() {
@@ -1232,6 +1254,7 @@ impl Runtime {
                         return Some(r);
                     }
                     req.extensions_mut().insert(ThroughRoll);
+                    req.extensions_mut().insert(SignedIn);
                     return None;
                 }
             }
@@ -1808,6 +1831,11 @@ impl Runtime {
         if let Some(laptop) = laptop {
             return self.to_laptop(laptop, req, feedback).await;
         }
+        // Gone, or waiting for a writer's approval: nothing of it starts.
+        if let Some(r) = self.not_running(preview) {
+            return r;
+        }
+        let signed_in = req.extensions().get::<SignedIn>().is_some();
         let mut retried = false;
         let addr = loop {
             let addr = match self.ready(preview, service, self.cfg.wait).await {
@@ -1815,9 +1843,9 @@ impl Runtime {
                 // Stopped while it woke (a sleep or a deploy landing then) and the preview is still
                 // there: the waking page, whose refresh starts what runs now.
                 Err(u) if u.overtaken() && self.store.row(preview).is_ok_and(|r| r.desired == crate::Desired::Active && r.state != crate::State::AwaitingApproval) => {
-                    return Unavailable::Starting.into_response();
+                    return self.waking_page(preview, service);
                 }
-                Err(u) => return u.into_response(),
+                Err(u) => return self.unavailable(preview, service, u, signed_in),
             };
             // A container that died underneath us: start it again, once.
             if retried || answers(addr).await {
@@ -1948,6 +1976,12 @@ impl Runtime {
 /// bypass or a public preview: those get no feedback button.
 #[derive(Clone, Copy)]
 struct ThroughRoll;
+
+/// A request [`Runtime::gate`] let in by a live session of a person signed in to roll who may
+/// open the project's previews (team access, asked again every `visitor_recheck`): the visitor
+/// a page of roll's shows the way to the preview's sheet, where its logs are.
+#[derive(Clone, Copy)]
+struct SignedIn;
 
 /// Whose a request is, for a note they may leave: the hash of a random id of this visit, which
 /// roll's proxy gives a visitor with the feedback button in a cookie of the preview's own host
@@ -2529,18 +2563,43 @@ fn private_page(through: Option<&str>) -> Response {
     roll_page(StatusCode::UNAUTHORIZED, "This preview is private", &action)
 }
 
-/// roll's own answer on a preview's host: a title and a line (`body` is HTML), dark first.
+/// The Horizon mark: `@roll/brand`'s export (`packages/brand/assets/horizon-dark.svg`, which
+/// builds don't copy) drawn in the text's colour, as roll apps' pages have it.
+const HORIZON: &str = include_str!("horizon.svg");
+
+/// roll's own answer on a preview's host: the mark, a title and a line (`body` is HTML), dark
+/// first.
 fn roll_page(status: StatusCode, title: &str, body: &str) -> Response {
+    roll_page_shown(status, title, body, None)
+}
+
+/// [`roll_page`] that loads again every `every` seconds (and says so in `Retry-After`).
+fn roll_page_every(status: StatusCode, title: &str, body: &str, every: u32) -> Response {
+    roll_page_shown(status, title, body, Some(every))
+}
+
+fn roll_page_shown(status: StatusCode, title: &str, body: &str, every: Option<u32>) -> Response {
+    let refresh = every.map_or(String::new(), |s| format!("<meta http-equiv=\"refresh\" content=\"{s}\">"));
+    // A busy service's dot breathes once a refresh, and is still when motion is reduced.
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{title} · roll</title><style>\
-         :root{{color-scheme:dark light;--bg:#000;--fg:#ededed;--muted:#8f8f8f;--accent:#4c8dff}}\
-         @media (prefers-color-scheme:light){{:root{{--bg:#fff;--fg:#111;--muted:#666}}}}\
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">{refresh}<title>{title} · roll</title><style>\
+         :root{{color-scheme:dark light;--bg:#000;--fg:#ededed;--muted:#8f8f8f;--line:#262626;--accent:#4c8dff}}\
+         @media (prefers-color-scheme:light){{:root{{--bg:#fff;--fg:#111;--muted:#666;--line:#eaeaea;--accent:#2065df}}}}\
          body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);\
-         font:14px/1.5 ui-sans-serif,system-ui,sans-serif}}main{{max-width:520px;padding:24px}}\
-         h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:var(--muted);margin:0}}\
-         a{{color:var(--accent)}}</style></head><body><main><h1>{title}</h1>{body}</main></body></html>"
+         font:14px/1.5 ui-sans-serif,system-ui,sans-serif}}main{{max-width:520px;padding:24px}}svg{{display:block;width:28px;height:28px;margin:0 0 16px}}\
+         h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:var(--muted);margin:0}}p+p{{margin-top:8px}}\
+         code{{font:12px ui-monospace,monospace;color:var(--fg)}}a{{color:var(--accent)}}\
+         ul{{list-style:none;padding:0;margin:16px 0 0;font:12px/1.6 ui-monospace,monospace;color:var(--muted)}}\
+         li{{display:flex;justify-content:space-between;gap:16px;padding:6px 0;border-top:1px solid var(--line)}}\
+         .busy span::before{{content:\"\";display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--accent);vertical-align:middle;animation:b 2s ease-in-out infinite}}\
+         @keyframes b{{50%{{opacity:.35}}}}@media (prefers-reduced-motion:reduce){{.busy span::before{{animation:none}}}}\
+         </style></head><body><main>{HORIZON}<h1>{title}</h1>{body}</main></body></html>"
     );
-    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response()
+    let mut r = (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response();
+    if let Some(v) = every.and_then(|s| HeaderValue::from_str(&s.to_string()).ok()) {
+        r.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    r
 }
 
 /// Equal, in time that doesn't depend on where they differ.
@@ -2602,22 +2661,134 @@ impl Unavailable {
     }
 }
 
-impl IntoResponse for Unavailable {
-    fn into_response(self) -> Response {
-        match self {
-            Unavailable::NotFound => page(StatusCode::NOT_FOUND, "No preview here", "This preview was deleted, or it is waiting for approval.", false),
-            Unavailable::Starting => {
-                let mut r = page(StatusCode::SERVICE_UNAVAILABLE, "Waking the preview…", "This page refreshes when it's ready.", true);
-                r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-                r
-            }
-            // A visitor sees why, never its output (that's in its logs, for who can read them).
-            Unavailable::Failed(e) => page(StatusCode::BAD_GATEWAY, "The preview didn't start", e.lines().next().unwrap_or(""), false),
-        }
+/// How often the waking page looks again.
+const WAKING_EVERY: u32 = 2;
+/// How often the page of a preview waiting for approval looks again.
+const APPROVAL_EVERY: u32 = 30;
+
+/// A preview's host that names nothing (any more): one 404, whether it never was a preview's or
+/// its preview was deleted, so it says neither.
+fn no_preview() -> Response {
+    let mut r = roll_page(StatusCode::NOT_FOUND, "No preview here", "<p>This address isn't a preview's, or its preview was deleted.</p>");
+    r.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), header::HeaderValue::from_static("noindex"));
+    r
+}
+
+/// A fork's preview (code from someone who can't push) before a writer approves its head: only to
+/// a visitor its gate let in, and naming nobody.
+fn awaiting_approval() -> Response {
+    roll_page_every(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Waiting for approval",
+        &format!("<p>This preview runs code from outside the repo, so it starts only once a writer of the repo approves it on the change.</p><p>This page looks again every {APPROVAL_EVERY} s.</p>"),
+        APPROVAL_EVERY,
+    )
+}
+
+/// The middle one of a service's last cold starts on this node.
+fn usual_wake(wakes: &std::collections::VecDeque<Duration>) -> Option<Duration> {
+    let mut v: Vec<Duration> = wakes.iter().copied().collect();
+    v.sort();
+    v.get(v.len() / 2).copied()
+}
+
+/// The step a failed push of `t` stopped at (the first it didn't finish), in a visitor's words.
+fn failed_step(t: &crate::Timeline) -> Option<&'static str> {
+    const STEPS: [(&str, &str); 4] = [("data", "making its data branches"), ("setup", "its setup (seed and release)"), ("deploy", "deploying its services (build and start)"), ("checks", "its health check")];
+    STEPS.iter().find(|(step, _)| !t.steps.iter().any(|s| s.step == *step)).map(|(_, words)| *words)
+}
+
+/// Why a service's start failed, in roll's own words only: its error and output can carry the
+/// code's secrets, so they stay in its logs.
+fn start_failure(e: &str) -> &'static str {
+    let first = e.lines().next().unwrap_or("");
+    if first.starts_with("the service's command exited") {
+        "its command exited while it started"
+    } else if first.starts_with("didn't answer within") {
+        "it didn't answer in time"
+    } else {
+        "starting its container"
     }
 }
 
 impl Runtime {
+    /// A page for a preview that runs nothing now, whatever is asked: gone (or going), or waiting
+    /// for a writer's approval. `None` when it may run.
+    fn not_running(&self, preview: &str) -> Option<Response> {
+        let Ok(row) = self.store.row(preview) else { return Some(no_preview()) };
+        if row.desired == crate::Desired::Deleted || row.state == crate::State::Deleting {
+            return Some(no_preview());
+        }
+        (row.state == crate::State::AwaitingApproval).then(awaiting_approval)
+    }
+
+    /// What a visitor the gate let in sees while `service` doesn't answer.
+    fn unavailable(&self, preview: &str, service: &str, u: Unavailable, signed_in: bool) -> Response {
+        if let Some(r) = self.not_running(preview) {
+            return r;
+        }
+        match u {
+            Unavailable::NotFound => no_preview(),
+            Unavailable::Starting => self.waking_page(preview, service),
+            Unavailable::Failed(e) => self.failed_page(preview, service, &e, signed_in),
+        }
+    }
+
+    /// The waking page: the preview's services as they are on this node (the one asked for
+    /// first, with how long it has been starting), and its usual time to wake once this node has
+    /// timed one. It looks again every [`WAKING_EVERY`] seconds.
+    fn waking_page(&self, preview: &str, service: &str) -> Response {
+        let mut names: Vec<String> = self.store.services(preview).unwrap_or_default().into_iter().map(|s| s.name).filter(|n| n != service).collect();
+        names.insert(0, service.to_string());
+        let mut list = String::new();
+        for name in &names {
+            let live = self.live.lock().get(&(preview.to_string(), name.clone())).cloned();
+            let phase = live.as_ref().map(|l| l.phase.borrow().clone());
+            let starting = name == service || matches!(phase, Some(Phase::Starting));
+            let word = match phase {
+                _ if starting => match live.as_ref().and_then(|l| *l.waking.lock()) {
+                    Some(at) => format!("starting · {} s", at.elapsed().as_secs()),
+                    None => "starting".into(),
+                },
+                Some(Phase::Running { .. } | Phase::Frozen { .. }) => "up".into(),
+                Some(Phase::Failed(_)) => "didn't start".into(),
+                _ => "asleep".into(),
+            };
+            list.push_str(&format!("<li{}><code>{}</code><span>{word}</span></li>", if starting { " class=busy" } else { "" }, escape(name)));
+        }
+        let usual = self.live.lock().get(&(preview.to_string(), service.to_string())).cloned().and_then(|l| usual_wake(&l.wakes.lock()));
+        let line = match usual {
+            Some(d) => format!("<p>It usually wakes in about {} s. This page looks again every {WAKING_EVERY} s and opens it when it's up.</p>", d.as_secs().max(1)),
+            None => format!("<p>This page looks again every {WAKING_EVERY} s and opens it when it's up.</p>"),
+        };
+        roll_page_every(StatusCode::SERVICE_UNAVAILABLE, "Waking the preview…", &format!("{line}<ul>{list}</ul>"), WAKING_EVERY)
+    }
+
+    /// The page of a service that didn't start: which, and at what step (its latest push's, when
+    /// that failed before it was up), never its error or output. A person signed in to roll who
+    /// may open the project's previews gets the way to its sheet, where its logs are.
+    fn failed_page(&self, preview: &str, service: &str, e: &str, signed_in: bool) -> Response {
+        let row = self.store.row(preview).ok();
+        let stopped = row
+            .as_ref()
+            .filter(|r| r.state == crate::State::Failed)
+            .and_then(|r| self.store.runtime_fact::<crate::Timeline>(preview, "timeline").ok().flatten().filter(|t| t.head == r.head))
+            .and_then(|t| failed_step(&t));
+        let mut body = format!("<p><code>{}</code> didn't start: {}.</p>", escape(service), start_failure(e));
+        if let Some(step) = stopped {
+            body.push_str(&format!("<p>Its latest push stopped at {step}.</p>"));
+        }
+        let sheet = match (&self.cfg.dashboard, &row) {
+            (Some(web), Some(r)) if signed_in => Some(format!("{}/dashboard/projects/{}/previews?preview={preview}", web.trim_end_matches('/'), crate::visit::encode(&r.project_id))),
+            _ => None,
+        };
+        body.push_str(&match sheet {
+            Some(u) => format!("<p><a href=\"{}\">Open its logs in roll</a>.</p>", escape(&u)),
+            None => "<p>Its team can read why in roll.</p>".into(),
+        });
+        roll_page(StatusCode::BAD_GATEWAY, "The preview didn't start", &body)
+    }
+
     /// A running service's container and port, started if it sleeps: where a browser run joins
     /// its network (a screenshot, an agent's run). `None` off Docker or for a service it doesn't run.
     async fn running_target(&self, preview: &str, service: &str) -> anyhow::Result<Option<(String, u16)>> {
@@ -3787,7 +3958,7 @@ pub async fn serve_host(rt: Arc<Runtime>, req: Request) -> Response {
         Some((preview, service)) => serve_named(rt, preview, service, req).await,
         None => match gone_host(&rt, &req) {
             Some(g) => gone(&rt, g, req).await,
-            None => (StatusCode::NOT_FOUND, "no such preview").into_response(),
+            None => no_preview(),
         },
     }
 }
@@ -3799,6 +3970,11 @@ fn named(rt: &Runtime, req: &Request) -> Option<(String, String)> {
 }
 
 async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Request) -> Response {
+    // A deleted preview's hosts, until its rows go: the 404 of a host that names nothing, before
+    // its gate too (a 401 would say a private one was there).
+    if rt.store.row(&preview).is_ok_and(|r| r.desired == crate::Desired::Deleted) {
+        return no_preview();
+    }
     let mut resp = serve(rt.clone(), preview.clone(), service, req).await;
     // Kept out of search engines, whatever the service says (as Vercel's previews are): a public
     // preview, a share link or an earlier push's URL is never what a search should land on.
@@ -4304,6 +4480,98 @@ mod tests {
         let host: &'static str = Box::leak(format!("WEB-{short}-PR1-SHOP.preview.test.:7070").into_boxed_str());
         let gone = get(host).await;
         assert!(gone.starts_with("HTTP/1.1 410") && gone.contains("http://web-pr1-shop.preview.test") && gone.contains("x-robots-tag: noindex"), "{gone}");
+    }
+
+    /// A preview, its runtime (dashboard `https://roll.test`, no engine: a start fails at once) and
+    /// a raw HTTP/1.1 client through [`route`], for the pages roll answers on a preview's host.
+    async fn visitor_pages(trusted: bool, state: crate::State) -> (Arc<Runtime>, crate::store::Row, impl Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted,
+                state,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        let rt = Runtime::new(RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store);
+        let app = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt.clone(), route));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let raw = move |head: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+            Box::pin(async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(head.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                out
+            })
+        };
+        (rt, row, raw, dir)
+    }
+
+    /// A fork's preview waiting for a writer's approval says so, naming nobody, and starts
+    /// nothing; but only to a visitor its gate lets in (anyone else gets the private page), and a
+    /// deleted preview's page is the 404 of a host that names none, header for header.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preview_waiting_for_approval_says_so_only_past_its_gate() {
+        let (rt, row, raw, _dir) = visitor_pages(false, crate::State::AwaitingApproval).await;
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
+        let get = |cookie: &str| format!("GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\n{cookie}Connection: close\r\n\r\n");
+        let outside = raw(get("")).await;
+        assert!(outside.starts_with("HTTP/1.1 401") && !outside.to_ascii_lowercase().contains("approv"), "{outside}");
+        let cookie = format!("Cookie: roll_access_{}={token}\r\n", row.id);
+        let waiting = raw(get(&cookie)).await;
+        assert!(waiting.starts_with("HTTP/1.1 503") && waiting.contains("Waiting for approval") && waiting.contains("a writer of the repo approves it on the change"), "{waiting}");
+        assert!(waiting.contains("<svg") && waiting.contains("retry-after: 30"), "the mark, and it looks again by itself: {waiting}");
+        assert!(rt.live.lock().is_empty(), "nothing of it starts");
+        rt.store.update(&row.id, |r| r.desired = crate::Desired::Deleted).unwrap();
+        let deleted = raw(get(&cookie)).await;
+        assert!(deleted.starts_with("HTTP/1.1 404") && !deleted.to_ascii_lowercase().contains("approv"), "{deleted}");
+        assert_eq!(raw(get("")).await.split_once("\r\n\r\n").map(|(_, b)| b.to_string()), deleted.split_once("\r\n\r\n").map(|(_, b)| b.to_string()), "with its access or without");
+        let unknown = serve_host(rt.clone(), Request::builder().uri("/").header(header::HOST, "nope.preview.test").body(Body::empty()).unwrap()).await;
+        let unknown_headers: Vec<String> = unknown.headers().iter().map(|(k, v)| format!("{k}: {}", v.to_str().unwrap())).collect();
+        let unknown_body = String::from_utf8(axum::body::to_bytes(unknown.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let (head, body) = deleted.split_once("\r\n\r\n").unwrap();
+        let headers: Vec<&str> = head.lines().skip(1).filter(|l| !l.starts_with("date:") && !l.starts_with("connection:") && !l.starts_with("content-length:")).collect();
+        assert_eq!(body, unknown_body);
+        assert_eq!(headers.iter().map(|h| h.to_string()).collect::<Vec<_>>(), unknown_headers.into_iter().filter(|h| !h.starts_with("content-length:")).collect::<Vec<_>>());
+    }
+
+    /// A service that didn't start says which and at what step, never its error; a person signed
+    /// in to roll who may open the project's previews gets the way to its sheet (its logs), any
+    /// other visitor doesn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_previews_page_links_its_sheet_only_for_a_signed_in_member() {
+        let (rt, row, raw, _dir) = visitor_pages(true, crate::State::Failed).await;
+        for step in ["start", "data", "setup", "deploy"] {
+            rt.store.mark_step(&row.id, "cs_1", step).unwrap();
+        }
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Team, ..Default::default() }).unwrap();
+        let now = rt.store.now_ms().unwrap();
+        assert!(rt.store.put_visit_ticket(&crate::store::bypass_hash("rlv_f"), &row.id, "prj_1", "usr_1", "", "ses_1", now + 60_000, None).unwrap());
+        assert!(rt.store.open_visit_session(&crate::store::bypass_hash("rlv_f"), &crate::store::bypass_hash("rls_f"), &row.id, now + 60_000, now).unwrap().is_some());
+        let get = |cookie: &str| format!("GET / HTTP/1.1\r\nHost: web-pr1-shop.preview.test\r\n{cookie}Connection: close\r\n\r\n");
+        let member = raw(get(&format!("Cookie: {}=rls_f\r\n", crate::visit::cookie(&row.id)))).await;
+        assert!(member.starts_with("HTTP/1.1 502") && member.contains("<code>web</code> didn't start") && member.contains("stopped at its health check"), "{member}");
+        assert!(member.contains(&format!("href=\"https://roll.test/dashboard/projects/prj_1/previews?preview={}\"", row.id)), "{member}");
+        assert!(!member.contains("attached"), "its error stays in its logs: {member}");
+        rt.store.put_settings("prj_1", &crate::Settings { access: crate::settings::Access::Public, ..Default::default() }).unwrap();
+        let anyone = raw(get("")).await;
+        assert!(anyone.starts_with("HTTP/1.1 502") && anyone.contains("<code>web</code> didn't start") && !anyone.contains("roll.test/dashboard"), "{anyone}");
     }
 
     /// A private preview's services reach each other: one calls another through the gate with the

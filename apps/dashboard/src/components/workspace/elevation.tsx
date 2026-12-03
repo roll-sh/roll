@@ -2,6 +2,8 @@ import { Clock, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
 import { useWorkspace } from "@/lib/workspace-store";
+import { dismissOffer, offerHref, useElevationOffer } from "@/lib/elevation-offer";
+import { Link } from "@/components/link";
 import { accessApi, type Elevation, type ElevationAsk, type ElevationRole } from "@/lib/access-api";
 import { ELEVATION_LENGTHS, workspaceApi, type ElevationPolicy, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
@@ -43,7 +45,7 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
       setError((e as Error).message);
     }
   };
-  const shown = list.filter((e) => e.state === "pending" || e.state === "active");
+  const shown = list.filter((e) => e.state === "unconfirmed" || e.state === "pending" || e.state === "active");
   if (policy === null || (!policy.enabled && !manages(me) && shown.length === 0)) return null;
 
   return (
@@ -111,13 +113,20 @@ export function ProjectElevation({ project }: { project: WorkspaceProject }) {
                   <span className="font-medium">{e.handle}</span> <span className="text-muted">{describeElevation(e, project.name)}</span>
                 </div>
                 <div title={e.reason} className="truncate text-[12px] text-subtle">
+                  {e.state === "unconfirmed" ? `your token ${e.via ?? ""} asked: approvers see it once you confirm · ` : ""}
                   {e.state === "pending" ? `waiting: ${approvalsNeeded(e)} more approval${approvalsNeeded(e) === 1 ? "" : "s"} · ` : ""}
                   {e.reason}
                 </div>
               </div>
-              <button className={btn} onClick={() => void act(() => accessApi.endElevation(e.id))} title={e.state === "pending" ? "Withdraw" : "End now"}>
+              {e.state === "unconfirmed" && (
+                <button className={primary} onClick={() => void act(() => accessApi.confirmElevation(e.id))}>
+                  <ShieldCheck className="size-3.5" strokeWidth={1.5} />
+                  Confirm
+                </button>
+              )}
+              <button className={btn} onClick={() => void act(() => accessApi.endElevation(e.id))} title={e.state === "active" ? "End now" : "Withdraw"}>
                 <X className="size-3.5" strokeWidth={1.5} />
-                {e.state === "pending" ? "Withdraw" : "End now"}
+                {e.state === "active" ? "End now" : "Withdraw"}
               </button>
             </li>
           ))}
@@ -298,5 +307,33 @@ export function ActiveElevations() {
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * "Request access" for the latest refusal that offered one (a 403's `request`: what the project's
+ * elevation policy would let them ask for), above the account in the sidebar, until dismissed.
+ */
+export function ElevationOfferNote() {
+  const offer = useElevationOffer();
+  const ws = useWorkspace();
+  if (!offer) return null;
+  const name = ws.projects.find((p) => p.id === offer.project)?.name ?? offer.project;
+  const env = offer.environments?.[0] ? ` (${offer.environments[0]})` : "";
+  return (
+    <div className="rise mt-1 rounded-md border border-line px-2 py-1.5 text-[12px]">
+      <p className="text-muted">
+        Your role can&apos;t {offer.action} there. You may ask to be {offer.role} on {name}
+        {env} for a while.
+      </p>
+      <div className="mt-1 flex items-center gap-2">
+        <Link href={offerHref(offer)} onClick={dismissOffer} className="text-accent hover:underline">
+          Request access
+        </Link>
+        <button className="text-muted hover:text-fg" onClick={dismissOffer}>
+          Dismiss
+        </button>
+      </div>
+    </div>
   );
 }

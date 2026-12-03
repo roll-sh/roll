@@ -10,7 +10,8 @@
 //!   key to unwrap. OAEP takes no associated data, so the context is sealed in front of the key
 //!   (`roll=secrets`, a NUL, the key) and checked on unwrap. The payload is `rsa-oaep:<ciphertext>`;
 //!   a token whose OAEP knows only SHA-1 (SoftHSM 2.6) refuses SHA-256's parameters, and then wrap
-//!   uses SHA-1 and says so in the payload, `rsa-oaep-sha1:`.
+//!   uses SHA-1 and says so in the payload, `rsa-oaep-sha1:`. A FIPS build (docs/secrets.md, "A FIPS
+//!   build") never does: it refuses to wrap there, and refuses an `rsa-oaep-sha1:` setting.
 //!
 //! The setting is `<URI>#<payload>`, each part base64. A PIN in the URI isn't read: it would put the
 //! PIN in the setting.
@@ -56,6 +57,14 @@ impl Mech {
 
     fn parse(s: &str) -> Option<Mech> {
         [Mech::AesGcm, Mech::RsaOaep { sha1: false }, Mech::RsaOaep { sha1: true }].into_iter().find(|m| m.name() == s)
+    }
+
+    /// Whether this build may use it: a FIPS build doesn't do OAEP with SHA-1.
+    fn usable(self) -> Result<Mech, String> {
+        match self {
+            Mech::RsaOaep { sha1: true } if roll_tls::FIPS => Err("it's wrapped with RSA-OAEP and SHA-1 (rsa-oaep-sha1), which a FIPS build doesn't use: wrap the key again with an AES key, or an RSA key on a token whose OAEP does SHA-256".into()),
+            m => Ok(m),
+        }
     }
 }
 
@@ -127,7 +136,10 @@ impl Pkcs11 {
             let sealed = Zeroizing::new(format!("{aad}\0{key}"));
             let mut mech = Mech::RsaOaep { sha1: false };
             let ct = match s.encrypt(&oaep(false), k, sealed.as_bytes()) {
-                // The token's OAEP knows only SHA-1.
+                // The token's OAEP knows only SHA-1: an ordinary build uses it, a FIPS build says so.
+                Err(CkError::Pkcs11(RvError::ArgumentsBad | RvError::MechanismParamInvalid, _)) if roll_tls::FIPS => {
+                    return Err(format!("the token {} refuses RSA-OAEP with SHA-256 (its OAEP knows only SHA-1), and a FIPS build won't use SHA-1: use an AES key, or a token whose OAEP does SHA-256", uri.token));
+                }
                 Err(CkError::Pkcs11(RvError::ArgumentsBad | RvError::MechanismParamInvalid, _)) => {
                     mech = Mech::RsaOaep { sha1: true };
                     s.encrypt(&oaep(true), k, sealed.as_bytes())
@@ -178,6 +190,7 @@ impl Wrapper for Pkcs11 {
         let (uri, rest) = setting.trim().split_once('#').ok_or_else(bad_setting)?;
         let uri = parse_uri(uri).map_err(|_| bad_setting())?;
         let (mech, payload) = rest.split_once(':').and_then(|(m, p)| Some((Mech::parse(m)?, p))).ok_or_else(bad_setting)?;
+        let mech = mech.usable().map_err(|e| format!("{} can't be unwrapped: {e}", Kind::Pkcs11.setting()))?;
         let plain = self.unwrap_now(&uri, mech, payload, &ctx.text()).map_err(|e| format!("the PKCS#11 token couldn't unwrap the deployment key ({}): {e}", mech.name()))?;
         String::from_utf8(plain.to_vec()).map(Zeroizing::new).map_err(|_| "the PKCS#11-decrypted deployment key isn't text".to_string())
     }
@@ -240,6 +253,12 @@ fn rv(e: &CkError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fips_build_refuses_sha1_oaep() {
+        assert_eq!(Mech::RsaOaep { sha1: true }.usable().is_err(), roll_tls::FIPS);
+        assert!(Mech::RsaOaep { sha1: false }.usable().is_ok() && Mech::AesGcm.usable().is_ok());
+    }
 
     /// A real token: SoftHSM in Docker (`pnpm test:secrets --docker` sets ROLL_TEST_PKCS11_MODULE
     /// and makes the token `roll` with the user PIN 1234). Without it the test says so and passes.

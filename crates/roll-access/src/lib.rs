@@ -45,6 +45,7 @@ mod clients_api;
 pub mod redact;
 pub mod store;
 pub mod tighten;
+pub mod recordings;
 pub mod upstreams;
 
 use axum::Json;

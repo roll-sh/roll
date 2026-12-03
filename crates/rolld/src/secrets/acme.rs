@@ -80,7 +80,7 @@ impl Checks {
 /// presented checked against `name` and `digest`.
 async fn alpn_at(addr: SocketAddr, name: &str, digest: &[u8; 32]) -> Result<(), AlpnFailure> {
     let tls = AlpnFailure::Tls;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| tls(e.to_string()))?
