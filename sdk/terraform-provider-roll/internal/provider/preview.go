@@ -77,6 +77,7 @@ var previewRules = []previewRule{
 	{"visual_review", kString, "The roll/visual review; required also blocks landing in roll.", []string{"off", "check", "required"}},
 	{"regressions", kString, "roll/regressions against main's preview: posted (check), or a blocker (required).", []string{"off", "check", "required"}},
 	{"browser_checks", kString, "Production's browser checks on each head: shown (report), a status (check), or also a blocker (required).", []string{"report", "check", "required"}},
+	{"notes", kString, "Open notes on a change's preview: a roll/notes status (check), and also a blocker (required).", []string{"off", "check", "required"}},
 	{"release_checks", kString, "The release rehearsed on today's data at every head (check), and a blocker (required). Needs settings' release.", []string{"off", "check", "required"}},
 	{"mail", kString, "Services' mail to roll's catcher, never delivered (catch), or the project's own mail settings (deliver).", []string{"catch", "deliver"}},
 	{"traces", kBool, "roll.toml services get the OpenTelemetry SDK's variables.", nil},

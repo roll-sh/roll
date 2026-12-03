@@ -5194,6 +5194,7 @@ impl Store {
             screenshot_link,
             diff_link,
             note_links: Vec::new(),
+            open_notes: None,
             last_reset_at: r.last_reset_at,
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,
