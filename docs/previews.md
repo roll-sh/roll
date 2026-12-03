@@ -1956,8 +1956,15 @@ thirty-fourth review found them in the clear.
     every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
-    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret.
+    preview opens only to its own repo's jobs. A name moves when a repo or its owner is renamed,
+    and someone else can then take the old one, so that default is also pinned to GitHub's ids:
+    the token's `repository_id` and `repository_owner_id` must be those of the repository the
+    mirror reaches, which roll code keeps when the repo is connected (and, for a link connected
+    before it kept them, from GitHub's next delivery about it from the link's own installation,
+    such as a push). Only a connected mirror counts: a repo whose mirror is disconnected, or
+    that doesn't mirror GitHub, opens to none, and neither does one whose ids roll doesn't know
+    yet; a token GitHub signed that's refused for one of those says why in the preview's
+    activity, once. A fork's preview never opens to a token, as it never does to the secret.
 
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
