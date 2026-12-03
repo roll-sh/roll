@@ -233,15 +233,16 @@ impl Ended {
     }
 }
 
-/// What a cutover stopped of the environment's, to put back (or start again once it's done).
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Stopped {
+/// What a cutover, or a rollback with its data (`crate::data_rollback`, kept in its record),
+/// stopped of the environment's, to put back (or start again once it's done).
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Stopped {
     /// It turned maintenance on (a web service's public names answer roll's page).
-    maintenance: bool,
+    pub(crate) maintenance: bool,
     /// It paused the environment (its instances scaled to zero).
-    paused: bool,
+    pub(crate) paused: bool,
     /// It paused the environment's schedules (a cron's, `run.schedules`).
-    schedules: bool,
+    pub(crate) schedules: bool,
 }
 
 impl Stopped {
@@ -781,7 +782,7 @@ impl Apps {
     }
 
     /// What a cutover stopped, started again: its schedules, maintenance lifted, resumed.
-    async fn start_again(self: &Arc<Self>, service: &str, env: &str, stopped: Stopped) {
+    pub(crate) async fn start_again(self: &Arc<Self>, service: &str, env: &str, stopped: Stopped) {
         if stopped.schedules {
             let (sid, e) = (service.to_string(), env.to_string());
             let _ = self.db(move |s| s.set_scheduled(&sid, &e, true)).await;

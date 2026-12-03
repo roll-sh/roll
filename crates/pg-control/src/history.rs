@@ -479,7 +479,11 @@ impl Control {
         self.branch_in(project_id, &branch.id)
     }
 
-    pub async fn restore_branch(self: &Arc<Self>, project_id: &str, branch_id: &str, target: Target) -> Result<Branch> {
+    /// `backup_name`: the branch that keeps what it held, named by the caller (default
+    /// `<name>_old_<time>`). One of that name made from this branch already is this restore's own,
+    /// asked again (a retry after a lost answer or a crash): kept as it is, holding the branch from
+    /// before the first try, and the branch goes back to the same point again.
+    pub async fn restore_branch(self: &Arc<Self>, project_id: &str, branch_id: &str, target: Target, backup_name: Option<&str>) -> Result<Branch> {
         let project = self.project_or_404(project_id)?;
         let branch = self.branch_in(project_id, branch_id)?;
         let ep = self
@@ -493,9 +497,23 @@ impl Control {
             None => Target::Latest,
         };
 
+        let kept = match backup_name {
+            Some(name) => match self.store.branch_by_name(project_id, name)? {
+                Some(b) if b.parent_id.as_deref() == Some(branch.id.as_str()) => Some(b),
+                Some(_) => return Err(ControlError::Conflict(format!("branch {name} already exists"))),
+                None => None,
+            },
+            None => None,
+        };
+
         self.suspend(&ep.id).await?;
-        let backup_name = format!("{}_old_{}", branch.name, now());
-        let backup = self.create_branch(project_id, &backup_name, Some(&branch.id), None).await?;
+        let backup = match kept {
+            Some(b) => b,
+            None => {
+                let name = backup_name.map(str::to_string).unwrap_or_else(|| format!("{}_old_{}", branch.name, now()));
+                self.create_branch(project_id, &name, Some(&branch.id), None).await?
+            }
+        };
 
         let lock = self.lock(&ep.id);
         let held = lock.lock().await;

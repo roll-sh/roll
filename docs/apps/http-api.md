@@ -157,8 +157,9 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/output?path=` | | as `…/source`, for a static build's files as it serves them (read from its site's index); 404 for anything but a static build, or once it's pruned | read |
 | `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment` with `pinned_at`: never pruned (its image and build log stay, so its rollback stays instant), nor counted toward the kept ones; 409 once pruned; audited | write |
 | `DELETE /v1/apps/services/{id}/environments/{env}/deploys/{dep}/pin` | | `Deployment`: pruned again as the kept ones are; audited | write |
-| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback` | `{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited | 202 `Deployment` (a view's `url` is its own) | deploy*; admin with `X-Roll-Override: 1` |
-| `POST /v1/apps/services/{id}/environments/{env}/rollback` | `{ keep_variables?, from?: string /* the deployment the caller saw live */ }` | 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it) | deploy* |
+| `POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback` | `{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited; or `{ data: true, dry_run?, keep_variables? }`: [a rollback with its data](#a-rollback-with-its-data) | 202 `Deployment` (a view's `url` is its own); with `data`, 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`) | deploy*; admin with `X-Roll-Override: 1`; with `data`, each database's restore route as the caller too |
+| `POST /v1/apps/services/{id}/environments/{env}/rollback` | `{ keep_variables?, from?: string /* the deployment the caller saw live */, data?: boolean, dry_run?: boolean }` | 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it). With `{ data: true, dry_run? }`: [a rollback with its data](#a-rollback-with-its-data), 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`) | deploy*; with `data`, each database's restore route as the caller too |
+| `GET /v1/apps/services/{id}/environments/{env}/data-rollback` | | `DataRollback`: the environment's newest rollback with its data; 404 when it has had none | read |
 | `GET /v1/apps/services/{id}/environments/{env}/push` | | `PushState[]`: the environment's `run.push` rules as they stand, read on the service's owner: each group's `lag` (records past its committed offset, on the partitions it has committed on: Kafka's rule, so 0 before its first delivery), `delivered`, `dead_lettered`, `last_delivered_at`, `failing_since` and `last_error` since that node began delivering, and `off` (why nothing is delivered) | read |
 | `POST /v1/apps/services/{id}/environments/{env}/config/rotate` | | `Environment`: its runtime config gets a new read token (a leaked `ROLL_CONFIG_URL`); the old address reads until a deployment made after the rotation is live (of the service, or of its site's functions service), so a redeploy finishes it; audited as `audit.config.rotated`. 404 when it has no runtime config; 409 while the last rotation's old address still reads (redeploy first) | write |
 | `POST /v1/apps/services/{id}/environments/{env}/redeploy` | `{ message?, closed? }` (`closed` as `NewDeploy`'s); `Idempotency-Key` header optional (a retry with it answers the first call's redeploy; a key a deploy of another kind used is a 409) | 202 `Deployment` (trigger `settings`) | deploy*; admin with `X-Roll-Override: 1` |
@@ -283,6 +284,24 @@ Statuses: 400 a bad body, name, env or query; 404 no such service, environment, 
 domain; 409 a name or hostname that's taken, a rollback to a deployment with no image, a redeploy of an environment with nothing deployed, a cancel
 of a finished deployment, a second volume instance; 413 an upload over 512 MiB; 503 with
 `Retry-After` while the service's owner moves.
+
+### A rollback with its data
+
+`POST …/deploys/{dep}/rollback` or `POST …/rollback` with `data: true` (README, "The data rolled
+back with the code") also rewinds the environment's linked roll Postgres and Redis to the restore
+points of the first deployment after `dep` that recorded them. `dry_run: true` answers 200
+`DataRollbackPlan` and changes nothing. Before anything changes: 400 for a preview environment or a
+`dep` that never went live; 403 naming each database whose restore route the caller may not call
+(`POST /v1/projects/{id}/branches/{branch}/restore`, `POST /v1/redis/databases/{id}/restore`:
+`delete` on the database, as roll-access decides the caller's own request, never roll apps'
+rights); 409 naming each database that can't be rewound (no restore point, unlinked, past its
+product's history window, or used by another environment or service too, which it names), when the environment links none, when no later deployment recorded
+restore points, or while another of the environment's goes (`stale`). Then 202 `DataRollback`: it
+goes on in the background on the service's owner (maintenance on, paused and its schedules off;
+each rewind; the image's rollback; what it stopped started again), resumed there after a crash;
+`GET …/data-rollback` follows it. Until it's `done` or `failed`, every other deploy of the
+environment (any route, a push, a landing) is a 409, and so are `PUT …/environments/{env}` with
+`paused: false` or `scheduled: true`.
 
 ## Shapes
 
@@ -877,6 +896,42 @@ type Deployment = {
   ready_ms: number | null;
   pinned_at?: number;         // pinned (…/pin): never pruned
   image_bytes?: number;       // its image's size, where the runtime says (a deploy's log adds a hint past 1 GB)
+  restore_points?: RestorePoint[]; // where each linked roll Postgres and Redis was before its pre-deploy ran: on GET …/deploys/{dep} only
+};
+/** Where a linked database was before a deployment's pre-deploy ran (README, "The data rolled back with the code"). */
+type RestorePoint = {
+  kind: "postgres" | "redis";
+  ref: string;                // the linked resource
+  branch?: string;            // what's rewound: a Postgres branch's id (the main one, or an environment's own), a Redis branch's database
+  at: number;                 // unix seconds: the time it goes back to
+  lsn?: string;               // Postgres: the WAL position it goes back to exactly
+  timeline?: number;
+  error?: string;             // it wasn't read (the deploy went on): it can't be rewound to this deployment
+};
+/** What a rollback with its data would rewind (`dry_run`), checked as it would be before it begins. */
+type DataRollbackPlan = {
+  to: string;                 // the deployment rolled back to
+  from: string | null;        // what's live
+  points_of: string;          // the deployment whose restore points it goes back to: the first after `to` that recorded them
+  databases: (RestorePoint & { unrewindable?: string /* why not */; allowed: boolean /* the caller may call its restore route */ })[];
+  ready: boolean;             // every database can be rewound, and the caller may rewind each
+};
+/** A rollback with its data, as it goes (`GET …/data-rollback`). */
+type DataRollback = {
+  id: string;                 // drb_…
+  service: string;
+  environment: string;
+  to: string;
+  from: string | null;
+  points_of: string;
+  state: "maintenance" | "rewinding" | "deploying" | "done" | "failed";
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string /* what keeps what it held until then: a Postgres branch, a Redis archive */; backup?: string /* its name, kept before the restore was asked: a retry keeps that one */; error?: string })[];
+  deployment: string | null;  // the image's rollback, once made
+  keep_variables: boolean;
+  actor: string | null;
+  error: string | null;       // why it failed
+  started_at: number;         // unix ms
+  finished_at: number | null;
 };
 type SloIndicator = { total: number /* requests, or minutes with requests */; bad: number; sli: number | null /* percent that met it */; budget_left: number | null };
 type SloReport = { slo: { objective: number; latency_ms?: number; window_days: number; routes?: object[] } | null; availability?: SloIndicator; latency?: SloIndicator | null; burning?: { indicator: "availability" | "latency"; burn_rate: number; window: "1h" | "6h" } | null; routes?: { route: string; method?: string; objective: number; latency_ms?: number; availability: SloIndicator; latency: SloIndicator | null; burning: { indicator: "availability" | "latency"; burn_rate: number; window: "1h" | "6h" } | null }[] /* each of slo.routes against the window */ };
