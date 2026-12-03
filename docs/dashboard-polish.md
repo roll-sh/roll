@@ -451,9 +451,11 @@ Ranked by what a person notices first. The top item is in progress.
    (#1658) and search's cost that follows use (#1604) once they land. Then, in the files #1604
    edits: search's cluster list's id line, cut on a phone like storage's was (#1689), and the
    cluster page's `<pre>` that scrolls sideways but takes no focus (axe `scrollable-region-focusable`).
-2. **The agents surface's two axe findings**: the canvas's "Canvas views" tablist holds a plain
-   button (a tablist may only hold tabs), and each canvas card is `role="button"` with controls
-   inside (`nested-interactive`, four cards on the demo).
+2. **The agents canvas's cards are buttons with buttons inside** (axe `nested-interactive`, four on
+   the demo): each card is `role="button"` around its own controls, so a screen reader reads one
+   button and may never reach the ones inside. A stretched real button for the card's main action
+   (open the thread), the card a labelled group; the canvas's focus finds cards by
+   `[data-drag][role=button]` (`focusTarget`) and three test files ask for the button role.
 3. **The keyboard on this week's new forms**: Enter submits, Escape backs out, focus after an error,
    in access's daily quotas, the MCP catalogue's "Start from", Kubernetes clusters and previews'
    Subset.
@@ -542,6 +544,9 @@ Looked at and fixed on 2026-12-02:
   red, 5:1) in both, and `conventions.test.ts` fails on white text on `bg-danger`. In light mode
   the sidebar's shaded project row (the one you're in, or under the pointer) drew its second lines
   at 4.4:1; they take the muted grey there.
+- The agents canvas's "Canvas views" tablist held its "Other views" menu and New view button among
+  the tabs (axe `aria-required-children`); the tablist is the tabs alone, the two sit just after it
+  (#1699).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
