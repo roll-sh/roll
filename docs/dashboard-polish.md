@@ -575,6 +575,13 @@ Looked at and fixed on 2026-12-02:
   crossfade with the first dialog that opens, and the glides never needed motion (the browser's
   own animations). 41 KiB less on every page: Home 425 → 383 KiB, storage 412 → 370. A test walks
   the shell's static imports and names the path if motion comes back (#1733).
+- Other threads' pages since the morning look (apps' audit log, SSH keys and notifications,
+  secrets' time-boxed elevation, access's step-up on approvals, the MCP gateway's hooks,
+  constraints and poisoning scan), on a rolld built from them: the sweep at 390 and 1440 px and axe
+  in both themes found nothing new. A project's notification targets offered 44 events as one
+  run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
+  uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
+  and an event no group lists yet shows under Other (#1745).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
