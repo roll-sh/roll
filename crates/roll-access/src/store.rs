@@ -19,7 +19,7 @@ mod bootstrap;
 mod reach;
 mod exchange;
 mod elevations;
-pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
+pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_STATES, UNCONFIRMED_MS, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -237,7 +237,7 @@ pub const CLI_CLIENT_ID: &str = "roll-cli";
 /// [`CLI_CLIENT_ID`]'s client.
 pub fn cli_client() -> Client {
     let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback"].map(String::from).to_vec();
-    Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None }
+    Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None, facts: None }
 }
 
 /// Whether `c` is roll's own CLI: only it is offered, or may be given, the `developer` preset's
@@ -327,6 +327,10 @@ pub struct Grant {
     /// and private data, each with when and what. Read with the grant, never cached.
     #[serde(skip)]
     pub taint: crate::flow::Taint,
+    /// An OAuth connection whose client changed since its person consented: held until they decide
+    /// (docs/permissions.md, "When a client changes"). Read with the grant, never cached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_changed: Option<crate::client_change::Change>,
 }
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
@@ -453,6 +457,11 @@ pub struct Client {
     pub redirect_uris: Vec<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// What it says it is, as kept (JSON; `crate::client_change`): a connection remembers this
+    /// when its person consents, and is held when the client says something else. `None`: roll's
+    /// CLI and machine clients, which no person consents to as a third party.
+    #[serde(skip)]
+    pub facts: Option<String>,
 }
 
 /// Who connects an OAuth client: who consented, and whose own grant it is (`None`: the operator's).
@@ -498,12 +507,15 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
         }
     }
     let uris = serde_json::to_string(&client.redirect_uris).unwrap_or_default();
-    c.execute("INSERT INTO oauth_clients (id, name, uri, redirect_uris, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING", params![client.id, client.name, client.uri, uris, now])?;
+    c.execute("INSERT INTO oauth_clients (id, name, uri, redirect_uris, created_at, facts) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING", params![client.id, client.name, client.uri, uris, now, client.facts])?;
     let rules = serde_json::to_string(&new.rules).unwrap_or_default();
     let ip = serde_json::to_string(&new.ip_allow).unwrap_or_default();
+    // The client as its person saw it when they consented (docs/permissions.md, "When a client
+    // changes"): a machine client's is nobody's to consent to.
+    let seen = client.facts.as_deref().filter(|_| signed_in == SignedIn::ByPerson);
     c.execute(
-        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending, consented) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending, consented],
+        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending, consented, client_facts) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending, consented, seen],
     )?;
     name_rules(c, grant_id)?;
     Ok(())
@@ -887,10 +899,10 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (33 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (35 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
      c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented, \
-     g.untrusted_at, g.untrusted_what, g.private_at, g.private_what";
+     g.untrusted_at, g.untrusted_what, g.private_at, g.private_what, c.facts, g.client_facts";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -928,9 +940,12 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
             redirect_uris: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
             created_at: r.get(15)?,
             last_used_at: r.get(16)?,
+            facts: r.get(33)?,
         }),
         None => None,
     };
+    // Held: its client says something other than what its person consented to.
+    let client_changed = crate::client_change::change(r.get::<_, Option<String>>(34)?.as_deref(), client.as_ref().and_then(|c| c.facts.as_deref()));
     Ok(Grant {
         read_only: false,
         narrowed: None,
@@ -965,6 +980,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         dpop_jkt: None,
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
         taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)? },
+        client_changed,
     })
 }
 
@@ -1149,6 +1165,7 @@ impl Store {
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
+        db.ensure_schema(crate::recordings::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;
         // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
         db.add_column("elevations", "told_start", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1173,6 +1190,10 @@ impl Store {
         // how many times its credential was rotated (a token is issued only if it still matches).
         db.add_column("oauth_clients", "grant_id", "TEXT")?;
         db.add_column("oauth_clients", "generation", "INTEGER NOT NULL DEFAULT 0")?;
+        // What a client says it is, and what each connection's person consented to
+        // (docs/permissions.md, "When a client changes").
+        db.add_column("oauth_clients", "facts", "TEXT")?;
+        db.add_column("grants", "client_facts", "TEXT")?;
         // An access token a machine client asked to be read-only (`scope=read-only`): its grant's
         // rules narrowed to reading wherever the secret is looked up.
         db.add_column("grant_secrets", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1989,43 +2010,76 @@ impl Store {
 
     pub fn ask(&self, a: Ask<'_>) -> Result<Approval> {
         let id = new_id("apr");
-        let now = code_sql::now_ms();
-        let args = serde_json::to_string(&a.args).ok();
-        self.db.write(|c| {
-            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND state = 'pending'", [&a.grant.id], |r| r.get(0))?;
-            if pending >= 50 {
-                return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
-            }
-            c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)"),
-                params![
-                    id,
-                    a.grant.id,
-                    a.grant.name,
-                    a.product,
-                    a.action,
-                    a.resource,
-                    a.method,
-                    a.route,
-                    a.path,
-                    a.summary,
-                    args,
-                    a.tool,
-                    now,
-                    now + a.wait_ms,
-                    a.request_hash,
-                    a.environment,
-                    a.scope_path,
-                    a.scope_index,
-                    a.also.and_then(|r| serde_json::to_string(r).ok()),
-                    a.scope_key,
-                    a.flow
-                ],
-            )?;
-            Ok(())
-        })?;
+        self.db.write(|c| insert_approval(c, &id, &a, code_sql::now_ms()))?;
         self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
         self.approval(&id)
+    }
+
+    /// [`Store::ask`], unless the grant has an approval for this very request waiting already:
+    /// that one, read and written in one transaction, so two nodes ask once. `true`: it's new.
+    pub fn ask_once(&self, a: Ask<'_>) -> Result<(Approval, bool)> {
+        let id = new_id("apr");
+        let now = code_sql::now_ms();
+        let found = self.db.write(|c| {
+            let open: Option<String> = c
+                .query_row("SELECT id FROM approvals WHERE grant_id = ? AND request_hash = ? AND state = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 1", params![a.grant.id, a.request_hash, now], |r| r.get(0))
+                .optional()?;
+            if open.is_some() {
+                return Ok(open);
+            }
+            insert_approval(c, &id, &a, now)?;
+            Ok::<_, Error>(None)
+        })?;
+        match found {
+            Some(open) => Ok((self.approval(&open)?, false)),
+            None => {
+                self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+                Ok((self.approval(&id)?, true))
+            }
+        }
+    }
+
+    /// A person's decision on a held connection's client change (`crate::client_change`), in one
+    /// transaction: approving takes the client as it is now into the connection (refused when it
+    /// changed again since it was asked: that change asks on its own), denying revokes it.
+    pub fn decide_client_change(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
+        let now = code_sql::now_ms();
+        let moved = self.db.write(|c| {
+            let row: Option<(String, i64, String, String, Option<String>)> = c
+                .query_row("SELECT state, expires_at, grant_id, method, args FROM approvals WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .optional()?;
+            let Some((state, expires_at, grant_id, method, args)) = row else { return Err(Error::NotFound(format!("no approval {id}"))) };
+            if method != crate::client_change::CLIENT_CHANGED {
+                return Err(Error::BadRequest(format!("{id} isn't about a client's change")));
+            }
+            if state != "pending" || expires_at <= now {
+                return Err(Error::Conflict(format!("the approval is {}", if state == "pending" { "expired" } else { state.as_str() })));
+            }
+            let seq = "decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals)";
+            if !approve {
+                c.execute(&format!("UPDATE approvals SET state = 'denied', decided_at = ?, decided_by = ?, reason = ?, {seq} WHERE id = ?"), params![now, by, reason, id])?;
+                c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, "its person declined its client's change", grant_id])?;
+                c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&grant_id])?;
+                revoke_children(c, &grant_id, now, "the connection it was made from was revoked")?;
+                return Ok(false);
+            }
+            let asked = args.and_then(|a| serde_json::from_str::<Value>(&a).ok()).and_then(|a| a["fingerprint"].as_str().map(str::to_string));
+            let facts: Option<String> = c.query_row("SELECT k.facts FROM grants g JOIN oauth_clients k ON k.id = g.client_id WHERE g.id = ?", [&grant_id], |r| r.get(0)).optional()?.flatten();
+            let Some(facts) = facts.filter(|f| asked.as_deref() == Some(crate::client_change::fingerprint(f).as_str())) else {
+                // It changed again: this one is over, and the next time roll sees it, it asks anew.
+                c.execute("UPDATE approvals SET expires_at = ? WHERE id = ?", params![now, id])?;
+                return Ok(true);
+            };
+            // Approved and applied at once: nothing runs with it later.
+            c.execute(&format!("UPDATE approvals SET state = 'used', decided_at = ?, decided_by = ?, approved_by = ?, {seq} WHERE id = ?"), params![now, by, serde_json::to_string(&[by]).unwrap_or_default(), id])?;
+            c.execute("UPDATE grants SET client_facts = ? WHERE id = ?", params![facts, grant_id])?;
+            Ok::<_, Error>(false)
+        })?;
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        if moved {
+            return Err(Error::Conflict("the client changed again since this was asked: approve what it says now (its connection asks again the next time it's used)".into()));
+        }
+        self.approval(id)
     }
 
     /// An approval, with `pending` past its expiry shown as `expired`.
@@ -2034,7 +2088,7 @@ impl Store {
             .db
             .read(|c| c.query_row(&format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?"), [id], approval_row).optional())?
             .ok_or_else(|| Error::NotFound(format!("no approval {id}")))?;
-        if matches!(a.state.as_str(), "pending" | "approved") && a.expires_at <= code_sql::now_ms() {
+        if matches!(a.state.as_str(), "pending" | "approved" | "unconfirmed") && a.expires_at <= code_sql::now_ms() {
             a.state = "expired".into();
         }
         Ok(a)
@@ -2615,6 +2669,8 @@ impl Store {
             c.execute("DELETE FROM grant_networks WHERE last_at < ?", [before])?;
             c.execute("DELETE FROM oauth_codes WHERE expires_at < ?", [now])?;
             c.execute("DELETE FROM mcp_tasks WHERE expires_at < ?", [now])?;
+            // An MCP upstream's recorded calls past their retention (crate::recordings).
+            c.execute("DELETE FROM mcp_upstream_recordings WHERE expires_at <= ?", [now])?;
             c.execute("DELETE FROM flow_passes WHERE until < ?", [now])?;
             c.execute("DELETE FROM grant_secrets WHERE expires_at IS NOT NULL AND expires_at < ?", [now])?;
             // A chain's spent secrets are kept until they'd have ended: one used again until then
@@ -2645,16 +2701,48 @@ impl Store {
     /// (`rlc_<payload>.<mac>`), so open registration can't fill anything. It's kept (in
     /// `oauth_clients`) once a person consents to it; until then the id works for a day.
     pub fn register_client(&self, name: &str, uri: Option<&str>, redirect_uris: &[String]) -> Result<Client> {
+        self.register_software(name, uri, redirect_uris, None)
+    }
+
+    /// [`Store::register_client`] with the software it says it is (RFC 7591's `software_id` and
+    /// `software_version`), carried in its id like the rest.
+    pub fn register_software(&self, name: &str, uri: Option<&str>, redirect_uris: &[String], software: Option<(Option<&str>, Option<&str>)>) -> Result<Client> {
         use base64::Engine;
         let now = code_sql::now_ms();
-        let payload = serde_json::to_vec(&serde_json::json!({ "n": name, "u": uri, "r": redirect_uris, "t": now })).map_err(|e| Error::Internal(e.to_string()))?;
+        let (sid, sver) = software.unwrap_or_default();
+        let mut payload = serde_json::json!({ "n": name, "u": uri, "r": redirect_uris, "t": now });
+        if let Some(v) = sid {
+            payload["si"] = serde_json::json!(v);
+        }
+        if let Some(v) = sver {
+            payload["sv"] = serde_json::json!(v);
+        }
+        let payload = serde_json::to_vec(&payload).map_err(|e| Error::Internal(e.to_string()))?;
         if payload.len() > MAX_CLIENT_PAYLOAD {
             return Err(Error::BadRequest(format!("the client's name, URI and redirect URIs are at most {MAX_CLIENT_PAYLOAD} bytes together")));
         }
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let body = b64.encode(&payload);
         let id = format!("{CLIENT_PREFIX}{body}.{}", b64.encode(self.client_mac(body.as_bytes())?));
-        Ok(Client { id, name: name.to_string(), uri: uri.map(str::to_string), redirect_uris: redirect_uris.to_vec(), created_at: now, last_used_at: None })
+        let mut c = Client { id, name: name.to_string(), uri: uri.map(str::to_string), redirect_uris: redirect_uris.to_vec(), created_at: now, last_used_at: None, facts: None };
+        c.facts = Some(crate::client_change::of_registration(&c, sid, sver));
+        Ok(c)
+    }
+
+    /// A registered client's registration access token (RFC 7592): derived from its id under the
+    /// client key, so registration still stores nothing. All it lets anyone do is change what the
+    /// client says it is, which holds its connections for their people (`crate::client_change`).
+    pub fn registration_token(&self, client_id: &str) -> Result<String> {
+        use base64::Engine;
+        let mac = self.client_mac(format!("registration\n{client_id}").as_bytes())?;
+        Ok(format!("rlcr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac)))
+    }
+
+    /// Whether `token` is `client_id`'s registration access token, compared in constant time.
+    pub fn registration_token_ok(&self, client_id: &str, token: &str) -> Result<bool> {
+        use base64::Engine;
+        let Some(mac) = token.strip_prefix("rlcr_").and_then(|m| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(m).ok()) else { return Ok(false) };
+        self.client_mac_ok(format!("registration\n{client_id}").as_bytes(), &mac)
     }
 
     /// The MAC of a registered client's payload, under this deployment's client key (made once,
@@ -2707,7 +2795,9 @@ impl Store {
             return Ok(None);
         }
         let redirect_uris = v["r"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        Ok(Some(Client { id: id.to_string(), name: v["n"].as_str().unwrap_or("MCP client").to_string(), uri: v["u"].as_str().map(str::to_string), redirect_uris, created_at: t, last_used_at: None }))
+        let mut c = Client { id: id.to_string(), name: v["n"].as_str().unwrap_or("MCP client").to_string(), uri: v["u"].as_str().map(str::to_string), redirect_uris, created_at: t, last_used_at: None, facts: None };
+        c.facts = Some(crate::client_change::of_registration(&c, v["si"].as_str(), v["sv"].as_str()));
+        Ok(Some(c))
     }
 
     pub fn client(&self, id: &str) -> Result<Option<Client>> {
@@ -2730,7 +2820,7 @@ impl Store {
         Ok(self.db.read(|c| {
             // A machine client is never an ordinary client: no consent or device flow may name it
             // (that would hang a second grant, someone else's, on its id).
-            c.query_row("SELECT id, name, uri, redirect_uris, created_at, last_used_at FROM oauth_clients WHERE id = ? AND confidential = 0", [id], |r| {
+            c.query_row("SELECT id, name, uri, redirect_uris, created_at, last_used_at, facts FROM oauth_clients WHERE id = ? AND confidential = 0", [id], |r| {
                 Ok(Client {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -2738,6 +2828,7 @@ impl Store {
                     redirect_uris: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
                     created_at: r.get(4)?,
                     last_used_at: r.get(5)?,
+                    facts: r.get(6)?,
                 })
             })
             .optional()
@@ -2745,17 +2836,35 @@ impl Store {
     }
 
     /// A client known by its metadata document (its id is the document's URL): stored or
-    /// refreshed as fetched.
-    pub fn put_metadata_client(&self, c: &Client) -> Result<()> {
+    /// refreshed as fetched. Answers the live connections of it that are held now: its document
+    /// says something other than what their people consented to (`crate::client_change`).
+    pub fn put_metadata_client(&self, c: &Client) -> Result<Vec<String>> {
         let now = code_sql::now_ms();
         let uris = serde_json::to_string(&c.redirect_uris).unwrap_or_default();
         self.db.write(|db| {
+            baseline(db, &c.id, now)?;
             db.execute(
-                "INSERT INTO oauth_clients (id, name, uri, redirect_uris, created_at) VALUES (?, ?, ?, ?, ?) \
-                 ON CONFLICT (id) DO UPDATE SET name = excluded.name, uri = excluded.uri, redirect_uris = excluded.redirect_uris, created_at = excluded.created_at",
-                params![c.id, c.name, c.uri, uris, now],
+                "INSERT INTO oauth_clients (id, name, uri, redirect_uris, created_at, facts) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (id) DO UPDATE SET name = excluded.name, uri = excluded.uri, redirect_uris = excluded.redirect_uris, created_at = excluded.created_at, facts = excluded.facts",
+                params![c.id, c.name, c.uri, uris, now, c.facts],
             )?;
-            Ok::<_, Error>(())
+            held_by(db, &c.id, c.facts.as_deref(), now)
+        })
+    }
+
+    /// A registered client's update (RFC 7592), once a person has consented to it (it's kept):
+    /// what it says it is now. `None`: it isn't kept (nobody consented to it: it registers again).
+    /// Answers its live connections held now, as [`Store::put_metadata_client`] does.
+    pub fn update_registered_client(&self, c: &Client) -> Result<Option<Vec<String>>> {
+        let now = code_sql::now_ms();
+        let uris = serde_json::to_string(&c.redirect_uris).unwrap_or_default();
+        self.db.write(|db| {
+            baseline(db, &c.id, now)?;
+            let n = db.execute("UPDATE oauth_clients SET name = ?, uri = ?, redirect_uris = ?, facts = ? WHERE id = ? AND confidential = 0", params![c.name, c.uri, uris, c.facts, c.id])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            held_by(db, &c.id, c.facts.as_deref(), now).map(Some)
         })
     }
 
@@ -2921,6 +3030,7 @@ impl Store {
             Unproven(&'static str),
             Retry(String),
             Reused(String),
+            Held(String),
             Bad(&'static str),
         }
         let now = code_sql::now_ms();
@@ -2971,6 +3081,13 @@ impl Store {
             if exp.is_some_and(|e| e <= now) || revoked.is_some() || grant_exp.is_some_and(|e| e <= now) {
                 return Ok(Outcome::Bad("the connection expired or was revoked: connect again"));
             }
+            // Held for its person (its client changed since they consented): the refresh token
+            // isn't spent, so it works again once they approve.
+            let facts: Option<(Option<String>, Option<String>)> =
+                c.query_row("SELECT g.client_facts, k.facts FROM grants g LEFT JOIN oauth_clients k ON k.id = g.client_id WHERE g.id = ?", [&grant_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if facts.is_some_and(|(was, now)| crate::client_change::change(was.as_deref(), now.as_deref()).is_some()) {
+                return Ok(Outcome::Held(grant_id));
+            }
             c.execute("UPDATE grant_secrets SET kind = 'spent_refresh', created_at = ? WHERE hash = ?", params![now, h])?;
             // The new pair is for whom the old one was.
             c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, audience, jkt) VALUES (?, ?, 'access', ?, ?, ?, ?)", params![hash(&access), grant_id, now + ACCESS_TTL_MS, now, audience, jkt])?;
@@ -3010,6 +3127,7 @@ impl Store {
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
             Outcome::Bad(why) => Err(Error::OAuth("invalid_grant", why.into())),
+            Outcome::Held(grant_id) => Err(Error::ClientChanged(grant_id)),
             Outcome::Unproven(why) => Err(Error::OAuth("invalid_dpop_proof", why.into())),
             Outcome::Reused(grant_id) => {
                 tracing::warn!(grant = %grant_id, "a spent refresh token was used again: the connection was revoked");
@@ -3074,3 +3192,80 @@ impl Store {
 
 /// The most tokens one bulk revoke takes (`Store::revoke_many`).
 pub const MAX_REVOKE: usize = 500;
+
+/// A new approval, inside a write: at most 50 waiting per grant.
+fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> Result<()> {
+    let args = serde_json::to_string(&a.args).ok();
+    let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND state = 'pending'", [&a.grant.id], |r| r.get(0))?;
+    if pending >= 50 {
+        return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
+    }
+    c.execute(
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)"),
+        params![
+            id,
+            a.grant.id,
+            a.grant.name,
+            a.product,
+            a.action,
+            a.resource,
+            a.method,
+            a.route,
+            a.path,
+            a.summary,
+            args,
+            a.tool,
+            now,
+            now + a.wait_ms,
+            a.request_hash,
+            a.environment,
+            a.scope_path,
+            a.scope_index,
+            a.also.and_then(|r| serde_json::to_string(r).ok()),
+            a.scope_key,
+            a.flow
+        ],
+    )?;
+    Ok(())
+}
+
+/// Connections of client `id` made before roll kept what clients say they are remember what roll
+/// had of it (its name, URI and redirects, or what it says now when roll had that), inside the
+/// write that changes it: so a change from here on still asks. Only live ones (a machine client's
+/// row is confidential, so its own grant never takes one).
+fn baseline(c: &code_sql::Conn<'_>, id: &str, now: i64) -> Result<()> {
+    let old: Option<(String, Option<String>, String, Option<String>)> =
+        c.query_row("SELECT name, uri, redirect_uris, facts FROM oauth_clients WHERE id = ? AND confidential = 0", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+    let Some((name, uri, uris, facts)) = old else { return Ok(()) };
+    let facts = facts.unwrap_or_else(|| {
+        let kept = Client { id: id.to_string(), name, uri, redirect_uris: serde_json::from_str(&uris).unwrap_or_default(), created_at: 0, last_used_at: None, facts: None };
+        crate::client_change::kept_before(&kept)
+    });
+    c.execute(
+        "UPDATE grants SET client_facts = ? WHERE client_id = ? AND client_facts IS NULL AND kind = 'oauth' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        params![facts, id, now],
+    )?;
+    Ok(())
+}
+
+/// The live connections of client `id` held now that it says `facts`, inside the write that stored
+/// them. One whose remembered client was only what roll kept before (`kept_before`) and still
+/// matches takes the rest now, so its next change asks too.
+fn held_by(c: &code_sql::Conn<'_>, id: &str, facts: Option<&str>, now: i64) -> Result<Vec<String>> {
+    let rows: Vec<(String, String)> = c.query(
+        "SELECT id, client_facts FROM grants WHERE client_id = ? AND client_facts IS NOT NULL AND kind = 'oauth' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        params![id, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut held = Vec::new();
+    for (grant, was) in rows {
+        match crate::client_change::change(Some(&was), facts) {
+            Some(_) => held.push(grant),
+            None if facts.is_some_and(|f| f != was) && crate::client_change::is_partial(&was) => {
+                c.execute("UPDATE grants SET client_facts = ? WHERE id = ?", params![facts, grant])?;
+            }
+            None => {}
+        }
+    }
+    Ok(held)
+}

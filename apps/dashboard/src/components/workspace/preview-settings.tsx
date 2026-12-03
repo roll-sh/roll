@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { isProduction, parseRouteBudgets, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch, type SubsetRule } from "@/lib/previews-api";
+import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRouteBudgets, PREVIEW_OIDC_AUDIENCE, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch, type SubsetRule } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -109,6 +109,10 @@ function Form({
   const [hide, setHide] = useState((saved.github.hide ?? []).join("\n"));
   const [states, setStates] = useState(saved.github.states?.length ? JSON.stringify(saved.github.states, null, 2) : "");
   const [env, setEnv] = useState<[string, string][]>(Object.entries(saved.env));
+  // `bypass_issuers` as the switch for GitHub Actions in the project's repos, and other issuers' rows.
+  const [ownRepos, setOwnRepos] = useState(() => issuerForm(saved.bypass_issuers).ownRepos);
+  const [issuerRows, setIssuerRows] = useState(() => issuerForm(saved.bypass_issuers).rows);
+  const issuers = issuerRules(saved.bypass_issuers, ownRepos, issuerRows);
   // A variable being kept in roll secrets (its row), and what keeping it said.
   const [keeping, setKeeping] = useState<number | null>(null);
   const [kept, setKept] = useState<string | null>(null);
@@ -160,7 +164,7 @@ function Form({
     );
   };
 
-  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, hide, env, perBranch]);
+  useEffect(() => setError(null), [s, branches, paths, ignorePaths, skipAuthors, pages, widths, openapi, storybook, endpoints, routeBudgets, states, hide, env, perBranch, ownRepos, issuerRows]);
 
   const next: PreviewSettings = {
     ...s,
@@ -184,6 +188,7 @@ function Form({
         .map((x) => x.trim())
         .filter(Boolean),
     },
+    bypass_issuers: issuers.rules,
     env: Object.fromEntries(env.filter(([k]) => k.trim()).map(([k, v]) => [k.trim(), v])),
     env_for: perBranch
       .filter(([g, k]) => g.trim() && k.trim())
@@ -192,11 +197,17 @@ function Form({
   const patch = settingsPatch(saved, next);
   const changed = Object.keys(patch).length > 0;
   const prod = isProduction(s.secrets.base);
+  // roll's word on the issuers (or the claims' own), said beside them rather than at the foot.
+  const issuersError = error && /bypass_issuers/.test(error) ? error : null;
 
   const save = async () => {
     const unread = parseRouteBudgets(routeBudgets).bad;
     if (unread.length) {
       setError(`Route budgets: a line is a route then its milliseconds (GET /orders 300); not ${unread.map((l) => `"${l}"`).join(", ")}`);
+      return;
+    }
+    if (issuers.bad.length) {
+      setError(`bypass_issuers: claims are name = pattern pairs separated by commas (repository_owner = acme); not ${issuers.bad.map((l) => `"${l}"`).join(", ")}`);
       return;
     }
     setBusy(true);
@@ -543,6 +554,9 @@ function Form({
           />
         </Field>
         {s.access !== "public" && <Bypass projectId={projectId} />}
+        {s.access !== "public" && (
+          <TrustedCi own={ownRepos} onOwn={setOwnRepos} rows={issuerRows} onRows={setIssuerRows} error={issuersError} />
+        )}
         <Hooks projectId={projectId} />
         <Field group label="Mail" note="Previews run on copies of production's people. Caught: their services send mail to roll, where it's listed on the preview and goes no further (mail providers' API keys are removed).">
           <Choice value={s.mail ?? "catch"} options={["catch", "deliver"]} onChange={(v) => set("mail", v)} labels={{ catch: "Caught by roll", deliver: "Delivered" }} />
@@ -711,7 +725,7 @@ function Form({
         )}
       </Section>
 
-      {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
+      {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
@@ -849,6 +863,72 @@ function Bypass({ projectId }: { projectId: string }) {
       )}
       {state?.secret && <span className="mt-1 block text-[11px] text-subtle">Shown only now; the previous secret stopped working.</span>}
       {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+    </Field>
+  );
+}
+
+/** What a GitHub Actions job needs to open the previews with its own token. */
+const GITHUB_WORKFLOW = `permissions:
+  id-token: write   # the job may ask GitHub for its OIDC token
+# with @roll/previews (asks for the token and again before it expires):
+#   bypass(page, baseURL, { oidc: true })
+# or by hand, sent as the x-roll-preview-oidc header:
+steps:
+  - run: |
+      ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \\
+        "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${PREVIEW_OIDC_AUDIENCE}" | jq -r .value)
+      echo "::add-mask::$ROLL_PREVIEW_OIDC"`;
+
+const MAX_ISSUERS = 5;
+
+/** CI's own OIDC tokens in place of the secret (`bypass_issuers`, saved with the rules). */
+function TrustedCi({ own, onOwn, rows, onRows, error }: { own: boolean; onOwn: (v: boolean) => void; rows: IssuerRow[]; onRows: (r: IssuerRow[]) => void; error: string | null }) {
+  const [copied, setCopied] = useState(false);
+  const edit = (i: number, patch: Partial<IssuerRow>) => onRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const github = own || rows.some((r) => r.issuer.trim() === GITHUB_ACTIONS_ISSUER);
+  const input = `${field} h-8 min-w-0 font-mono text-[12px]`;
+  return (
+    <Field group label="CI's own token" note="A job opens private previews with the short-lived OIDC token its CI signs for it, sent as the x-roll-preview-oidc header: nothing long-lived kept in CI. The secret keeps working beside it. Never a fork's preview.">
+      <div className="space-y-2">
+        <Toggle label="GitHub Actions in this project's repos" note="Each preview opens to its own repo's jobs only (its GitHub mirror); a repo that doesn't mirror GitHub opens to none." checked={own} onChange={onOwn} />
+        {rows.map((r, i) => (
+          <div key={i} className="space-y-1.5 rounded-lg border border-line-2 p-2">
+            <div className="flex gap-1.5">
+              <input aria-label="Issuer" placeholder="https://gitlab.com" value={r.issuer} onChange={(e) => edit(i, { issuer: e.target.value })} className={`${input} flex-1`} spellCheck={false} />
+              <button type="button" aria-label="Remove the issuer" onClick={() => onRows(rows.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
+                <X className="size-3.5" strokeWidth={1.5} />
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 max-sm:grid-cols-1">
+              <input aria-label="Audience" placeholder={PREVIEW_OIDC_AUDIENCE} value={r.audience} onChange={(e) => edit(i, { audience: e.target.value })} className={input} spellCheck={false} />
+              <input aria-label="Subject" placeholder="project_path:acme/web:*" value={r.subject} onChange={(e) => edit(i, { subject: e.target.value })} className={input} spellCheck={false} />
+              <input aria-label="Claims" placeholder="ref = main" value={r.claims} onChange={(e) => edit(i, { claims: e.target.value })} className={input} spellCheck={false} />
+            </div>
+          </div>
+        ))}
+        {rows.length + (own ? 1 : 0) < MAX_ISSUERS && (
+          <button
+            type="button"
+            onClick={() => onRows([...rows, { issuer: "", audience: PREVIEW_OIDC_AUDIENCE, subject: "", claims: "" }])}
+            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg"
+          >
+            <Plus className="size-3.5" strokeWidth={1.5} /> Other issuer
+          </button>
+        )}
+        {rows.length > 0 && <p className="text-[11px] text-subtle">Its URL (the token's iss), audience (aud), subject (sub, or a pattern with *, naming one tenant of a shared issuer) and other claims to match, as name = pattern pairs.</p>}
+        {error && <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
+        {github && (
+          <div className="rounded-lg border border-line-2">
+            <div className="flex items-center gap-2 border-b border-line px-2.5 py-1">
+              <span className="min-w-0 flex-1 text-[11px] text-muted">The workflow</span>
+              <button type="button" className="h-6 rounded-md px-1.5 text-[11px] text-muted hover:text-fg" onClick={() => navigator.clipboard?.writeText(GITHUB_WORKFLOW).then(() => setCopied(true), () => setCopied(false))}>
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed text-soft">{GITHUB_WORKFLOW}</pre>
+          </div>
+        )}
+      </div>
     </Field>
   );
 }

@@ -42,6 +42,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/{id}/deny", post(deny))
         .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
         .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
+        .route("/v1/access/elevations/{id}/confirm", post(crate::elevation::confirm))
         .route("/v1/access/audit", get(audit))
         .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))
@@ -1438,6 +1439,9 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     let found = blocking(a.clone(), move |a| a.store.approval(&id2)).await?;
     if found.method == crate::store::ELEVATE {
         return Err(Error::BadRequest("an elevation lasts the time it asked for: approve it as it is".into()));
+    }
+    if found.method == crate::client_change::CLIENT_CHANGED {
+        return Err(Error::BadRequest("a client's change is approved as it is: it holds again when the client changes again".into()));
     }
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));

@@ -30,6 +30,7 @@ pub mod rate;
 pub mod reach;
 pub mod sinks;
 pub mod client_credentials;
+pub mod client_change;
 pub mod enterprise;
 pub mod exchange;
 pub mod guardrails;
@@ -44,6 +45,7 @@ mod clients_api;
 pub mod redact;
 pub mod store;
 pub mod tighten;
+pub mod recordings;
 pub mod upstreams;
 
 use axum::Json;
@@ -80,6 +82,10 @@ pub enum Error {
     /// An OAuth error (RFC 6749 §5.2): its code and description.
     #[error("{1}")]
     OAuth(&'static str, String),
+    /// An OAuth connection held because its client changed since its person consented (the
+    /// connection's id): the token endpoint answers it with the approval it waits on.
+    #[error("the connection {0} is held: its client changed since its person consented")]
+    ClientChanged(String),
     #[error("access database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
@@ -100,6 +106,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Error::TooMany(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many"),
             Error::ReauthRequired(_) => (StatusCode::FORBIDDEN, "reauth_required"),
+            Error::ClientChanged(_) => (StatusCode::BAD_REQUEST, "client_changed"),
             Error::OAuth(code, desc) => {
                 let status = if *code == "invalid_client" { StatusCode::UNAUTHORIZED } else { StatusCode::BAD_REQUEST };
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
@@ -191,6 +198,7 @@ mod policy_tests {
                 dpop_jkt: None,
                 consented: false,
                 taint: Default::default(),
+                client_changed: None,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -208,6 +216,7 @@ mod policy_tests {
                 redirect_uris: redirects.iter().map(|s| s.to_string()).collect(),
                 created_at: 0,
                 last_used_at: None,
+                facts: None,
             };
             let doc = c("https://claude.ai/oauth/mcp-client.json", &["https://claude.ai/api/mcp/auth_callback"]);
             let local = c("rlc_x.sig", &["http://127.0.0.1:43111/callback"]);
@@ -308,6 +317,9 @@ pub struct Config {
     /// Fetch MCP clients' metadata documents from private addresses and over http (local
     /// development and tests only; `ROLL_ACCESS_METADATA_ALLOW_PRIVATE`).
     pub metadata_allow_private: bool,
+    /// How long a client's metadata document is kept before it's read again (an hour; tests
+    /// shorten it).
+    pub metadata_ttl: std::time::Duration,
     /// Where GitHub's secret scanning keys are fetched from (tests point it elsewhere).
     pub github_keys_url: String,
     /// How often a device signing in may poll (RFC 8628's `interval`; tests shorten it).
@@ -330,6 +342,7 @@ impl Default for Config {
             approval_wait: std::time::Duration::from_secs(55),
             refresh_grace: std::time::Duration::from_millis(store::REFRESH_GRACE_MS as u64),
             metadata_allow_private: false,
+            metadata_ttl: std::time::Duration::from_millis(oauth::METADATA_TTL_MS as u64),
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
@@ -1577,6 +1590,9 @@ impl Access {
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
+        if a.method == client_change::CLIENT_CHANGED {
+            return false;
+        }
         if a.method == store::ELEVATE {
             return a.state == "pending" && self.may_approve_elevation(a, user);
         }
@@ -1585,6 +1601,9 @@ impl Access {
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
     pub fn gated(&self, mut a: store::Approval) -> store::Approval {
+        if a.method == client_change::CLIENT_CHANGED {
+            return a;
+        }
         if a.state == "pending" && a.method == store::ELEVATE {
             a.gates = self.elevation_gated(&a);
         } else if a.state == "pending" {
@@ -1606,7 +1625,7 @@ impl Access {
     /// protected environments at all has none. An elevation is decided by its own policy.
     pub fn needs_fresh_factor(&self, a: &store::Approval) -> bool {
         let risky = roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == a.action);
-        if !risky || a.method == store::ELEVATE {
+        if !risky || a.method == store::ELEVATE || a.method == client_change::CLIENT_CHANGED {
             return false;
         }
         let id = a.resource.as_deref().map(|r| a.scope_index.as_deref().and_then(|ix| r.strip_suffix(&format!("/{ix}"))).unwrap_or(r));
@@ -1641,6 +1660,10 @@ impl Access {
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        // A client's change is its connection's person's consent again, not a request.
+        if found.method == client_change::CLIENT_CHANGED {
+            return self.decide_client_change(&found, approve, by, reason);
+        }
         if approve && factor.is_none() && self.needs_fresh_factor(&found) {
             return Err(Error::Code(403, "fresh_factor_required", format!("approving this takes a fresh passkey or authenticator code: approve it at {}", self.approval_url(id))));
         }
@@ -1764,6 +1787,8 @@ pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, no
         Standing::Idle
     } else if !policy.allows_grant(g) {
         Standing::ClientNotAllowed
+    } else if g.client_changed.is_some() {
+        Standing::ClientChanged
     } else {
         Standing::Honoured
     }
@@ -1781,6 +1806,9 @@ pub enum Standing {
     Idle,
     /// An OAuth connection whose client the policy no longer lets connect.
     ClientNotAllowed,
+    /// An OAuth connection held for its person: its client changed since they consented
+    /// (docs/permissions.md, "When a client changes").
+    ClientChanged,
 }
 
 /// The operator's rules for every grant (`PUT /v1/access/policy`): how long one may live, whether

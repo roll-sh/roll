@@ -179,7 +179,12 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "hook_url", "TEXT")?;
     db.add_column("mcp_upstreams", "hook_sealed", "TEXT")?;
     db.add_column("mcp_upstreams", "hook_at", "INTEGER")?;
-    db.add_column("mcp_upstreams", "hook_by", "TEXT")
+    db.add_column("mcp_upstreams", "hook_by", "TEXT")?;
+    // Its calls recorded ([`crate::recordings`]; docs/mcp.md, "Recording an upstream's calls"):
+    // kept this many days (NULL: off), since when and by whom.
+    db.add_column("mcp_upstreams", "rec_days", "INTEGER")?;
+    db.add_column("mcp_upstreams", "rec_at", "INTEGER")?;
+    db.add_column("mcp_upstreams", "rec_by", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -383,6 +388,8 @@ pub struct Upstream {
     pub stdio: Option<Value>,
     /// The operator's hook on its calls (docs/mcp.md, "Hooks"), or `None`: off.
     pub hook: Option<HookView>,
+    /// Its calls recorded (docs/mcp.md, "Recording an upstream's calls"), or `None`: off.
+    pub recording: Option<crate::recordings::RecordingView>,
 }
 
 /// An upstream's hook as an answer shows it: its origin (a path can hold a key, as an upstream's
@@ -842,7 +849,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by, rec_days, rec_at, rec_by";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -880,6 +887,10 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         stdio: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
         hook: match (r.get::<_, Option<String>>(22)?, r.get::<_, Option<i64>>(23)?, r.get::<_, Option<String>>(24)?) {
             (Some(url), Some(set_at), Some(set_by)) => Some(HookView { url, set_at, set_by }),
+            _ => None,
+        },
+        recording: match (r.get::<_, Option<i64>>(25)?, r.get::<_, Option<i64>>(26)?, r.get::<_, Option<String>>(27)?) {
+            (Some(days), Some(set_at), Some(set_by)) => Some(crate::recordings::RecordingView { retention_days: days.clamp(1, i64::from(crate::recordings::RETENTION_MAX)) as u32, set_at, set_by }),
             _ => None,
         },
     })
@@ -1221,6 +1232,8 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            // What it recorded goes with it: nobody reads an upstream's records once it's gone.
+            c.execute("DELETE FROM mcp_upstream_recordings WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
         if n == 0 {

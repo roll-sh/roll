@@ -13,6 +13,7 @@ import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 import { startEarly, viaEarly } from "./prefetch";
+import { noteRefusal } from "./elevation-offer";
 import { reaching } from "./reach";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
@@ -89,6 +90,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
   }
   if (!res.ok) {
     const err = (data ?? {}) as { error?: string; code?: string };
+    noteRefusal(res.status, data);
     throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
   }
   return data as T;

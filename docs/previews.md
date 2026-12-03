@@ -258,9 +258,29 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   its dynamic credentials renewed (its process comes back with them). Docker only: Fargate has
   no pause, so services there stop. Sleep asked for (`roll preview sleep`, the sheet's Sleep)
   stops at once. Otherwise a request to any URL of the preview wakes it. It's held for up to
-  60 s; after that the visitor gets a "starting" page that refreshes. Data products sleep on
-  their own and wake on connect. `scripts/preview-cost.sh` checks a frozen service thaws (the
-  same container, within 1.5 s).
+  60 s; after that the visitor gets the waking page ("What a visitor sees", below). Data
+  products sleep on their own and wake on connect. `scripts/preview-cost.sh` checks a frozen
+  service thaws (the same container, within 1.5 s).
+- **What a visitor sees** (Vercel's, Netlify's and Render's deploy states) when a preview's
+  service doesn't answer: roll's own page (the Horizon mark, dark or light as their system is),
+  only once the preview's gate let them in, so a private preview says nothing of its state to
+  anyone else.
+  - Deleted (still being torn down, or gone): "No preview here", a 404 that's the same, header for
+    header, as a host that never named a preview, before the gate too.
+  - Waiting for approval (a fork's head, `awaiting_approval`): it says a writer of the repo
+    approves it on the change, names nobody, starts nothing, and looks again every 30 s.
+  - Waking: each of the preview's services as it is on the node (the one asked for first, with
+    how long it has been starting), and its usual time to wake once that node has timed one (the
+    middle of the service's last 5 cold starts there; none are kept anywhere else). It looks
+    again every 2 s (`Retry-After: 2`); the busy service's accent dot breathes once a refresh and
+    stands still under reduced motion. About 2 KB.
+  - Didn't start (502): which service and at what step, in roll's words: its own start (its
+    command exited, it didn't answer in time, its container) and, when the preview's latest push
+    failed before it was up, the timeline step it stopped at (its data branches, setup, deploy,
+    the health check). Never its error or output, which can carry its code's secrets. A person
+    let in by a session of team access (signed in to roll, may open the project's previews) gets
+    a link to the preview's sheet, where its logs are; everyone else reads "Its team can read why
+    in roll". With link access roll can't tell who a visitor is, so nobody there gets the link.
 - **Reset**: `reset_every` (`0` off, or hours) re-branches every data resource from its parent's
   current state on a schedule. `POST /v1/previews/{id}/reset` does it now, for all resources or
   the ones named.
@@ -2036,6 +2056,13 @@ thirty-fourth review found them in the clear.
     `/repository_owner_id`; a rule that opens nothing isn't sent), and a change to them deploys
     its services' access again.
 
+    In the dashboard it's one switch beside the secret (the preview rules' "CI's own token":
+    "GitHub Actions in this project's repos", the rule below), with "Other issuer" rows for an
+    issuer URL, an audience (`roll-previews` by default), a subject and claims as `name = pattern`
+    pairs; roll's word on a rule is said beside them, and the workflow's lines below are there to
+    copy (`previews-api.test.ts`, "builds bypass_issuers from the GitHub switch…"). The API's
+    `PUT …/settings` and Terraform's `roll_preview_settings` take the same rules.
+
     ```json
     { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
     ```
@@ -2050,18 +2077,26 @@ thirty-fourth review found them in the clear.
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v4
-          - run: |
-              ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
-              echo "::add-mask::$ROLL_PREVIEW_OIDC"
-              ROLL_PREVIEW_OIDC=$ROLL_PREVIEW_OIDC npx playwright test
+          - run: npx playwright test
             env:
               BASE_URL: ${{ github.event.deployment_status.environment_url }}
-              # in a fixture: page.route(new URL(baseURL).origin + '/**', r => r.continue({
-              #   headers: { ...r.request().headers(), 'x-roll-preview-oidc': process.env.ROLL_PREVIEW_OIDC } }))
+              # in a fixture, with @roll/previews: bypass(page, baseURL, { oidc: true })
     ```
 
-    GitHub's tokens are short-lived: a suite that runs longer than one lasts asks for another.
+    `@roll/previews`' `bypass(page, baseURL, { oidc: true })` (and `snapshot`'s and
+    `bypassHeaders`' same option) asks GitHub for the job's token
+    (`ACTIONS_ID_TOKEN_REQUEST_URL` with `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `audience=roll-previews`
+    or `audience:`), keeps it, and asks again a minute before its `exp` (read without verifying,
+    only to know when), so a suite that runs longer than a token lasts keeps getting in; outside
+    GitHub Actions it sends `ROLL_PREVIEW_OIDC` (GitLab's `id_tokens:`) as it is. The token is
+    never logged, nor put in an error (`packages/previews/test/index.test.ts`). Without the
+    package, a step asks for it itself:
+
+    ```sh
+    ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+      "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
+    echo "::add-mask::$ROLL_PREVIEW_OIDC"   # then send it as the x-roll-preview-oidc header
+    ```
     **This retires the shared secret without removing it**: the secret keeps working beside the
     rule (a request with either gets in), so a project moves CI to its token, then deletes the
     secret (`DELETE …/bypass`, `roll preview bypass <project> --off`, or Terraform's
@@ -3966,7 +4001,8 @@ type Settings = {
 
     `@roll/previews` (`packages/previews`, no dependencies) does both for a team's tests:
     `bypass(page, baseURL)` sets the project's secret on the preview's own origin only (a header
-    set for the whole browser a page could send anywhere), `snapshot(page, name)` sends the
+    set for the whole browser a page could send anywhere), or with `{ oidc: true }` CI's own
+    token ("By CI's own OIDC token instead", above), `snapshot(page, name)` sends the
     page's picture (whole, animations stopped) with the head the test ran against
     (`ROLL_PREVIEW_HEAD`, else a pull request event's head commit, since on `pull_request`
     workflows `GITHUB_SHA` is GitHub's merge commit and every picture would be refused, else
@@ -4673,8 +4709,13 @@ preview said at its head, an admin's bypass the only way past (#1737); a subset'
 parent (60 s a statement, 15 minutes in all, its roles' sessions ended however it ends) and a
 carried mask refusing a key whose equality isn't byte equality (#1729); CI's default subject
 pinned to the repository's and owner's ids, only through a connected mirror, and sent to roll
-apps' gate as exact claims (#1710); and @mentions on notes, replies mailing the whole thread
-(#1719).
+apps' gate as exact claims (#1710); @mentions on notes, replies mailing the whole thread
+(#1719); CI's OIDC way in set up without hand work, the settings' switch for GitHub Actions in the
+project's repos (other issuers' rows, the workflow to copy) and `@roll/previews`'
+`bypass(page, baseURL, { oidc: true })` asking for the job's token and asking again before it
+expires (#1743); and the visitor's waiting and failure pages saying what's happening ("What a
+visitor sees": deleted told apart from waiting for approval, the waking page's services and usual
+time, what didn't start, linked to the sheet for a signed-in member) (#1755).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4700,21 +4741,14 @@ Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its fin
 roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
 apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below).
 
-1. **CI's OIDC way in, set up without hand work** (#1743), landing: `bypass_issuers` in the dashboard's settings
-   (it's API and Terraform only), and `@roll/previews`' `bypass({ oidc: true })` fetching the
-   job's token (`ACTIONS_ID_TOKEN_REQUEST_URL`) and refreshing it before it ends (Vercel's
-   Trusted Sources toggle and injected bypass).
-2. **The visitor's waiting and failure pages say what's happening** (#1755), landing: "deleted" and "waiting for
-   approval" told apart, the wake's progress, and a signed-in member linked to the sheet's logs
-   when it didn't start (Vercel, Netlify and Render show the deployment's state).
-3. **roll search called in process** (#1668, after roll search's #1656).
-4. **A subset's size before it runs**: an estimate (`reltuples` and the rules' shares) in the
+1. **roll search called in process** (#1668, after roll search's #1656).
+2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
    settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
    Neosync).
-5. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
+3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
     without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
     virtual foreign keys).
-6. **The hosted fleet's path tested for real**: one Docker test through a real
+4. **The hosted fleet's path tested for real**, in progress: one Docker test through a real
     `pg_control::Control` (`Su::Internal`, pg-proxy refusing the superuser), not the fake route
     every subset and masking test uses.
 

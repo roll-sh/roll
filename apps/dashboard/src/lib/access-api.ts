@@ -196,6 +196,33 @@ export interface Grant {
   temporary?: { rule: Rule; until: number; approval?: string }[];
   /** Its requests over the last day (in the list). */
   activity?: { allowed: number; denied: number; asked: number };
+  /** An OAuth connection held because its client changed since its person consented (docs/permissions.md, "When a client changes"). */
+  client_changed?: ClientChange;
+}
+
+/**
+ * How an OAuth connection's client differs from what its person consented to: each field that
+ * changed, with what it was and is now (absent: not said). Public metadata only; a key set is its hash.
+ */
+export interface ClientChange {
+  fields: string[];
+  was: Record<string, unknown>;
+  now: Record<string, unknown>;
+}
+
+/** A held connection's approval (method `CLIENT`): its client and what changed. Approving keeps the connection, denying revokes it; never remembered. */
+export function clientChange(a: { method?: string; args?: unknown }): (ClientChange & { client: string }) | null {
+  if (a.method !== "CLIENT") return null;
+  const args = (a.args ?? {}) as { client?: unknown; changed?: unknown; was?: unknown; now?: unknown };
+  const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  return { client: String(args.client ?? "its client"), fields: Array.isArray(args.changed) ? args.changed.map(String) : [], was: obj(args.was), now: obj(args.now) };
+}
+
+/** A client field's value as a person reads it: lists one per line, nothing said as "not set". */
+export function clientValue(v: unknown): string {
+  if (v === undefined || v === null) return "not set";
+  if (Array.isArray(v)) return v.map(String).join("\n");
+  return typeof v === "string" ? v : JSON.stringify(v);
 }
 
 export interface NewGrant {
@@ -346,7 +373,7 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
 export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow;
 
 /** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
 export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
@@ -398,7 +425,7 @@ export function gateProgress(a: Pick<Approval, "gates" | "approved_by">): string
 export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "used";
 
 export type ElevationRole = "developer" | "admin";
-export type ElevationState = "pending" | "active" | "ended" | "denied" | "expired";
+export type ElevationState = "unconfirmed" | "pending" | "active" | "ended" | "denied" | "expired";
 
 /** What a member asks for (docs/members-v1-1.md, "What a person asks for"). */
 export interface ElevationAsk {
@@ -420,6 +447,10 @@ export interface Elevation {
   for: ElevationAsk["for"];
   reason: string;
   summary: string;
+  /** The person's token that asked for them, when one did. */
+  via?: string | null;
+  /** An unconfirmed ask (a token's): where its person confirms it, signed in. */
+  confirm_url?: string | null;
   state: ElevationState;
   gates: Gate[];
   approved_by: string[];
@@ -1167,6 +1198,8 @@ export const accessApi = {
   elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
     call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
   /** End an elevation now, or withdraw one still waiting. */
+  /** Confirm an ask your token made, in your own session: approvers see it from now. */
+  confirmElevation: (id: string) => call<Elevation>("POST", `/v1/access/elevations/${encodeURIComponent(id)}/confirm`),
   endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
