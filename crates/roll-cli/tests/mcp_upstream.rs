@@ -167,10 +167,12 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     // looser one), its `repo` marked as what a call is about (an argument it doesn't take as a
     // string is refused), and `show` says so beside what the upstream listed.
     assert!(refused(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--resource-arg", "owner"], None)).contains("no such argument"));
-    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo"], Some("Open one issue.\n")));
-    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>)"), "{curated}");
+    let sets = r#"{"acme": {"repo": {"glob": "acme/*"}}}"#;
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo", "--constraints", sets], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>), constrained (acme: repo {\"glob\":\"acme/*\"})"), "{curated}");
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+    assert!(shown.contains("    constraints: acme: repo {\"glob\":\"acme/*\"}"), "{shown}");
     assert!(shown.contains("  create_issue  offered  delete  ") && shown.contains("    action: you hold it at delete (its annotations say write)"), "{shown}");
 
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
