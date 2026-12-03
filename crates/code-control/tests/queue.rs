@@ -545,6 +545,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            open_notes: None,
             visual_change: None,
             page_speed: None,
             page_health: None,

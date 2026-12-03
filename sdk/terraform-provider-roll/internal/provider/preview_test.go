@@ -35,7 +35,7 @@ func newFakePreviews() *fakePreviews {
 		"resources": map[string]any{}, "data": "branch", "reset_every_hours": 0, "sleep_after_s": 600, "ttl_hours": 168, "max_previews": 10, "max_bytes": 10 << 30,
 		"max_usd_month": 0.0, "secrets": map[string]any{"base": "development", "allow_production": false}, "env": map[string]any{}, "env_for": map[string]any{},
 		"github": map[string]any{"comment": true, "status": true, "deployment": true, "screenshot": false, "baseline": true, "pages": []any{}, "hide": []any{}},
-		"access": "link", "visual_review": "off", "regressions": "off", "browser_checks": "report", "mail": "catch", "traces": false, "egress": "open",
+		"access": "link", "visual_review": "off", "regressions": "off", "browser_checks": "report", "notes": "off", "mail": "catch", "traces": false, "egress": "open",
 		"egress_forks": "roll", "data_forks": "schema", "feedback": true, "note_mail": true, "warm": true, "crons": false, "seed": nil, "release": nil,
 		"rehearse_when_queued": false, "replay_writes": false, "release_checks": "off", "teardown": nil, "masking": map[string]any{},
 	}}

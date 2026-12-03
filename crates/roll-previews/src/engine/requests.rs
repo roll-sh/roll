@@ -236,7 +236,27 @@ impl Engine {
         if let Err(e) = self.say_on(&r, &said, by, false).await {
             tracing::warn!(preview = %id, error = %e, "previews: saying a note was resolved");
         }
+        self.notes_moved(r).await;
         Ok(())
+    }
+
+    /// A note on a change's preview was said, answered or resolved: with the project's `notes`
+    /// rule on, the preview reports again at once, so `roll/notes` and roll's blocker count it
+    /// (no poll; a preview of no change has neither).
+    pub(crate) async fn notes_moved(&self, r: Row) {
+        if r.change_id.is_some() && self.store.settings(&r.project_id).is_ok_and(|s| s.notes != crate::settings::NotesRule::Off) {
+            self.report(r).await;
+        }
+    }
+
+    /// roll code stored a review on `change` that is a note on its preview or a reply to one
+    /// (the page's button, a guest's, a reply from the dashboard or GitHub): [`Engine::notes_moved`].
+    pub async fn note_said(&self, change: &str) {
+        match self.store.row_by_change(change) {
+            Ok(Some(r)) => self.notes_moved(r).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(change = %change, error = %e, "previews: finding a noted change's preview"),
+        }
     }
 
     /// `POST …/{id}/notes/{note}/work`: the note made a work item on its change's repo (roll
@@ -353,6 +373,9 @@ impl Engine {
             if let Err(e) = self.source.say(&change, &said).await {
                 tracing::warn!(preview = %preview, error = %e, "previews: saying a note was resolved by its fix");
             }
+            if let Ok(r) = self.store.row(&preview) {
+                self.notes_moved(r).await;
+            }
         }
     }
 
@@ -386,6 +409,7 @@ impl Engine {
                         if let Err(e) = self.source.say(&t.change, &said).await {
                             tracing::warn!(preview = %preview.id, error = %e, "previews: saying a note was resolved by its tracker");
                         }
+                        self.notes_moved(preview).await;
                     }
                     Ok(false) => {}
                     Err(e) => {
