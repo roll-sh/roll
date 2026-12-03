@@ -119,7 +119,7 @@ pub async fn send(egress: &Egress, roots: rustls::RootCertStore, account: &Accou
         Refused::Private(h) => Error::Refused(format!("host [{h}] is a private address")),
         other => Error::Refused(format!("host [{}]: {other}", account.host)),
     })?;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(roll_tls::provider(rustls::crypto::ring::default_provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Connect(format!("TLS: {e}")))?
         .with_root_certificates(roots)
