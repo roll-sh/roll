@@ -378,6 +378,7 @@ impl Search<'_, '_, '_> {
             .and_then(|r| self.cheapest_total(r))
             .map_or(f64::MAX, |p| p.total);
         self.rels.truncate(saved.0);
+        self.rel_map.retain(|_, i| *i < saved.0);
         self.ppi.borrow_mut().truncate(saved.1);
         self.partial_jobs.truncate(saved.2);
         self.fdw_rels.truncate(saved.3);
