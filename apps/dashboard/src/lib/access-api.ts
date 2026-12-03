@@ -338,6 +338,47 @@ export interface Tightened {
   narrower: boolean;
 }
 
+/** A proposed change a what-if replays (`POST /v1/access/simulate`): a token's new rules, the policy's guardrails, agents' asks or flow guard, or an upstream tool's pin. */
+export type SimulateChange =
+  | { token: string; rules: Rule[] }
+  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard } }
+  | { upstream: { id: string; tool: string; action?: Action; constraints?: boolean } };
+
+/** One recent request whose decision the change would change; `may`: it turns on what the audit log didn't keep (a body, a path's environment, a call's arguments). Never a value. */
+export interface SimulatedRow {
+  audit_id: string;
+  at: number;
+  grant: string | null;
+  /** A person's session's request (no token). */
+  user: string | null;
+  route: string;
+  product: string | null;
+  resource: string | null;
+  action: string | null;
+  was: "allow" | "ask" | "deny";
+  would_be: "allow" | "ask" | "deny" | "may";
+  rule_was: DecidedBy | null;
+  rule_would_be: DecidedBy | null;
+}
+
+/** What a change would do to the last days' requests (docs/permissions.md, "What would change"). */
+export interface Simulation {
+  days: number;
+  since: number;
+  rows: SimulatedRow[];
+  totals: { replayed: number; changed: number; gained: number; lost: number; may: number; skipped: number };
+  /** More requests in the window than were read. */
+  capped: boolean;
+}
+
+/** A what-if's answer in one line. */
+export function simulationSummary(s: Simulation): string {
+  const { replayed, changed, gained, lost, may } = s.totals;
+  if (changed === 0) return `None of the last ${s.days} days' ${replayed} requests would be decided differently.`;
+  const parts = [lost && `${lost} that went through would be refused or asked`, gained && `${gained} would go through that didn't`, may && `${may} depend on what the log didn't keep`].filter(Boolean);
+  return `Of the last ${s.days} days' ${replayed} requests, ${changed} would change: ${parts.join(", ")}.${s.capped ? " Older requests weren't read." : ""}`;
+}
+
 /** How long an approval also allows the same action on the same resource. */
 export type Remember = "once" | "1h" | "8h" | "1d" | "7d" | "30d" | "always";
 
@@ -1184,6 +1225,8 @@ export const accessApi = {
       "/v1/access/check",
       { method, path, ...opts },
     ),
+  /** Replay the last `days` of requests against a proposed change (an admin's; changes nothing). */
+  simulate: (change: SimulateChange, days?: number) => call<Simulation>("POST", "/v1/access/simulate", { ...change, ...(days ? { days } : {}) }),
   /** The newest approvals, in a state and of one token (`grant`) when given. */
   approvals: (state?: ApprovalState, grant?: string) => call<Approval[]>("GET", `/v1/access/approvals${query({ state, grant })}`),
   /** `remember`: also allow the same action on the same resource for a while, or always. */

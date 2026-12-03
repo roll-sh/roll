@@ -365,6 +365,19 @@ resource "roll_token" "agent" {
   # .token is the secret (rlt_…), sensitive, set once when it's made
 }
 
+# What a change would do to the last week's requests (docs/permissions.md, "What would change"),
+# replayed through roll's evaluator before it's applied (an admin's): a new guardrail that would
+# refuse requests that went through fails the plan. token + rules asks the same of a token's change.
+data "roll_access_simulation" "guardrails" {
+  policy = jsonencode({ never = [{ product = "postgres", actions = ["delete"], environments = ["production"] }] })
+  lifecycle {
+    postcondition {
+      condition     = self.lost == 0
+      error_message = "the guardrail would refuse ${self.lost} recent requests: ${self.rows}"
+    }
+  }
+}
+
 # roll's rules for every token: the operator's, one per server.
 resource "roll_access_policy" "tokens" {
   max_days       = 90

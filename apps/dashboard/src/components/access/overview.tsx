@@ -50,6 +50,7 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
+import { WhatWouldChange } from "./what-would-change";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
 import { McpServers } from "./mcp-servers";
@@ -744,11 +745,14 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
   const [name, setName] = useState(g.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // What the new rules would change is an admin's to see: it replays every token's requests.
+  const [admin, setAdmin] = useState(false);
   useEffect(() => {
     accessApi
       .catalog()
       .then(setCatalog)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    void meOnce().then((m) => setAdmin(m.kind === "operator"));
   }, []);
   const save = async () => {
     setBusy(true);
@@ -769,6 +773,7 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
       {catalog ? <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} /> : !error && <Connecting shape="lines" />}
+      {admin && <WhatWouldChange change={{ token: g.id, rules }} disabled={rules.length === 0 || JSON.stringify(rules) === JSON.stringify(g.rules)} />}
       <ErrorNote error={error} />
       <div className="flex gap-2">
         <button onClick={save} disabled={busy || !name.trim() || rules.length === 0} className={primary}>
@@ -1031,12 +1036,15 @@ function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Pr
   const [action, setAction] = useState<Action>("delete");
   const [env, setEnv] = useState("production");
   const [agents, setAgents] = useState(false);
-  const add = async () => {
+  const draft = (): Never => {
     const envs = env.split(",").map((x) => x.trim()).filter(Boolean);
     const entry: Never = { product, actions: [action] };
     if (envs.length) entry.environments = envs;
     if (agents) entry.agents_only = true;
-    await save([...list, entry]);
+    return entry;
+  };
+  const add = async () => {
+    await save([...list, draft()]);
     setAdding(false);
   };
   return (
@@ -1079,6 +1087,9 @@ function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Pr
           <button onClick={() => setAdding(false)} className="text-subtle hover:text-fg">
             Cancel
           </button>
+          <span className="w-full">
+            <WhatWouldChange change={{ policy: { never: [...list, draft()] } }} />
+          </span>
         </span>
       ) : (
         <button onClick={() => setAdding(true)} className="text-accent hover:underline">
