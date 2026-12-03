@@ -599,6 +599,11 @@ impl Workspace {
         Ok(())
     }
 
+    /// Whether `user` is in `group` now (a `group:` approver of an elevation policy).
+    pub fn in_group(&self, group: &str, user: &str) -> Result<bool> {
+        self.db.read(|c| Ok(c.query_row("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?", [group, user], |r| r.get::<_, i64>(0)).optional()?.is_some()))
+    }
+
     /// Whether `user` holds any role on `project`, directly or through a group, now.
     pub fn reaches(&self, project: &str, user: &str) -> Result<bool> {
         self.db.read(|c| Ok(c.query_row(&format!("SELECT 1 WHERE {REACHES}"), [project, user], |r| r.get::<_, i64>(0)).optional()?.is_some()))

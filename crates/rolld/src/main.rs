@@ -178,6 +178,11 @@ struct Args {
     /// it low.
     #[arg(long, env = "ROLL_PREVIEWS_COMPARE_EVERY")]
     previews_compare_every: Option<u64>,
+    /// The range each preview's own network (its services' when its project limits egress) takes
+    /// a /26 from: one the nodes don't route, clear of Postgres' and apps' (docs/previews.md,
+    /// "Egress").
+    #[arg(long, env = "ROLL_PREVIEWS_NETWORKS", default_value = "10.253.0.0/16")]
+    previews_networks: roll_net::subnets::Pool,
     /// roll code checks running at once from this node (each in its own container or Fargate
     /// task; `ROLL_CODE_RUNNER`, see `isolation.rs`).
     #[arg(long, env = "ROLL_CODE_RUNNER_CONCURRENCY", default_value_t = 2)]
