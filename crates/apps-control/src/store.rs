@@ -3179,6 +3179,14 @@ impl Store {
     /// Queue a deployment (superseding queued ones). With `key`, a second call with the same
     /// key answers the first one's deployment instead.
     pub fn create_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>) -> Result<Deployment> {
+        self.queue_deployment(service, env, d, vars_hash, key, false).map(|(d, _)| d)
+    }
+
+    /// [`Self::create_deployment`], and whether it made one. One that `follows` its branch's head
+    /// (a landing, a new service's first deploy) of the revision the environment's newest queued,
+    /// building or live deployment already has makes none: that one is answered (a landing read
+    /// again, or one that landed just before its service was made).
+    pub fn queue_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>, follows: bool) -> Result<(Deployment, bool)> {
         let id = new_id("dep");
         let now = self.now()?;
         self.db.write(|c| {
@@ -3192,8 +3200,24 @@ impl Store {
             if let Some(k) = key {
                 let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
                 if let Some(had) = had {
-                    return Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?);
+                    return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                 }
+            }
+            // Its key isn't kept for the one answered: that one's message may differ, and a
+            // landing read again asks this again.
+            if follows && d.revision.is_some() {
+                let newest = c
+                    .query_row(
+                        &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                        params![service, env],
+                        deploy_row,
+                    )
+                    .optional()?;
+                if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                    return Ok((have, false));
+                }
+            }
+            if let Some(k) = key {
                 c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
             }
             // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
@@ -3239,7 +3263,7 @@ impl Store {
                 Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
                 None => 0,
             };
-            Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?)
+            Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
         })
     }
 
