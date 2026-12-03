@@ -420,6 +420,8 @@ struct Ctx {
     session: bool,
     /// Whose row a session's request is, when it's one ([`crate::audit::By::of`]).
     by: Option<crate::audit::By>,
+    /// The id the next row takes, when it was named before the route ran (`roll_auth::AuditRow`).
+    row_id: Option<String>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -451,11 +453,13 @@ impl Ctx {
                 client: self.client.as_deref(),
             };
             // A time-boxed elevation's approval, when only it allowed the request.
-            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
+            let e = e.event();
+            let id = self.row_id.clone().unwrap_or(e.id.clone());
+            crate::audit::write(&self.access, AuditEvent { id, rule, approval: approval.map(Into::into), ..e });
             return;
         }
         let e = AuditEvent {
-            id: new_id("aud"),
+            id: self.row_id.clone().unwrap_or_else(|| new_id("aud")),
             at: code_sql::now_ms(),
             grant_id: Some(self.grant.id.clone()),
             grant_name: Some(self.grant.name.clone()),
@@ -620,7 +624,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false };
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -753,7 +757,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
     judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
@@ -1632,6 +1636,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Some(b), false) => Body::from(b),
         _ => body.take().unwrap_or_default(),
     };
+    // The row this request's allow is written as, named before the route runs, so what the route
+    // keeps about it can say which row is its (`roll_auth::AuditRow`). A person's read writes none.
+    let mut row_id = (!decided_before && (!session || ctx.by.is_some())).then(|| new_id("aud"));
+    if let Some(id) = &row_id {
+        parts.extensions.insert(roll_auth::AuditRow(id.clone()));
+    }
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
@@ -1663,7 +1673,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
+        ctx.row_id = row_id.take();
         ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
+        ctx.row_id = None;
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {

@@ -158,12 +158,13 @@ impl Role {
     /// What the role may do to the project's upstream MCP servers (docs/mcp.md, "Gateway"): a call
     /// of a tool is the action it was pinned with, so a viewer calls read-only tools, a developer
     /// also the ones that write, and an admin or owner every one, and registers, reviews, curates
-    /// and removes them. An upstream has no environments and holds no value a role reveals.
+    /// and removes them. An upstream has no environments; what an admin or owner reveals is what
+    /// its recorded calls held (docs/mcp.md, "Recording an upstream's calls"), which they turn on.
     fn mcp(self) -> &'static [Action] {
         match self {
             Role::Viewer => &[Action::Read],
             Role::Developer => &[Action::Read, Action::Write],
-            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin],
+            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin, Action::Reveal],
         }
     }
 }
@@ -335,7 +336,7 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Read), Some(Role::Viewer));
             assert_eq!(weakest_allowed("mcp", Action::Write), Some(Role::Developer));
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
-            assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
+            assert_eq!(weakest_allowed("mcp", Action::Reveal), Some(Role::Admin), "an upstream's recorded calls are its admins' to read");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
         }
         {

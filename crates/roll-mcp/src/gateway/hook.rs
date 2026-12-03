@@ -111,9 +111,10 @@ fn without_credentials(text: &str) -> String {
 
 /// What a hook is shown of a call's arguments or answer: credentials taken out; for arguments,
 /// secret-named fields too (as the audit log keeps them, `roll_access::redact::secret_name`);
-/// for an answer, the bytes of a picture or a resource's blob (`data`, `blob`) as their size
-/// alone (a hook reads text).
-fn shown(v: &Value, arguments: bool) -> Value {
+/// for an answer, the bytes of a picture or a resource's blob (`data`, `blob`, and
+/// `upstream_blob` as the gateway answers one) as their size alone (a hook reads text, and so
+/// does a recording: `recording.rs`).
+pub(super) fn shown(v: &Value, arguments: bool) -> Value {
     match v {
         Value::String(s) => Value::String(without_credentials(s)),
         Value::Array(a) => Value::Array(a.iter().map(|x| shown(x, arguments)).collect()),
@@ -123,7 +124,7 @@ fn shown(v: &Value, arguments: bool) -> Value {
                     let kept = match x {
                         Value::Null => Value::Null,
                         _ if arguments && roll_access::redact::secret_name(k, "mcp") => Value::String(roll_access::redact::REDACTED.into()),
-                        Value::String(s) if !arguments && (k == "data" || k == "blob") => json!({ "bytes": s.len() }),
+                        Value::String(s) if !arguments && (k == "data" || k == "blob" || k == "upstream_blob") => json!({ "bytes": s.len() }),
                         x => shown(x, arguments),
                     };
                     (k.clone(), kept)

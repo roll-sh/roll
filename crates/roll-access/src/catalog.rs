@@ -1373,6 +1373,15 @@ static ROWS: &[Row] = &[
     // call is sent would be a way out), so the secret its PUT answers once reaches no token.
     row("PUT", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Its calls recorded (docs/mcp.md, "Recording an upstream's calls"): turning it on or off is
+    // managing it, and like a hook the route takes it only from the operator or a person in their
+    // own session. A list is what was called, by whom and how it went (`read`; a caller who
+    // neither manages it nor may reveal on it lists only their own calls); a record's content is
+    // whatever the upstream answered anyone, so reading it is `reveal`.
+    row("PUT", "/v1/mcp/upstreams/{id}/recording", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/recording", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("GET", "/v1/mcp/upstreams/{id}/recordings", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    row("GET", "/v1/mcp/upstreams/{id}/recordings/{rec}", "mcp", REVEAL, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
