@@ -446,7 +446,9 @@ impl Apps {
             .await?;
         let mut v = serde_json::to_value(&mine).expect("JSON");
         v["member"] = json!(role.is_some());
-        v["targets"] = serde_json::to_value(&reaching).expect("JSON");
+        // Only what says what reaches them: never which services a target follows, nor where it
+        // escalates (a member's session reads none of the targets themselves).
+        v["targets"] = reaching.iter().map(|t| json!({ "id": t.id, "to": t.to, "host": t.host, "events": t.events, "environments": t.environments, "previews": t.previews })).collect();
         v["project_environments"] = json!(names);
         Ok(v)
     }

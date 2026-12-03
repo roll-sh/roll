@@ -1681,8 +1681,9 @@ export interface MyNotifications {
   updated_at?: number;
   /** Whether they have a role on the project (only then does its email reach them). */
   member: boolean;
-  /** Its email targets that reach them now. */
-  targets: NotifyTarget[];
+  /** Its email targets that reach them now: what they send and where from, never which services
+   *  they follow or where they escalate. */
+  targets: Pick<NotifyTarget, "id" | "to" | "host" | "events" | "environments" | "previews">[];
   /** The names of its services' environments, previews left out: what there is to pick from. */
   project_environments: string[];
 }
