@@ -62,4 +62,37 @@ mod tests {
             assert!(CryptoProvider::get_default().unwrap().fips());
         }
     }
+
+    /// A TLS config whose provider is made right there (`ring::default_provider()`) would stay on
+    /// ring in a FIPS build: every one outside tests passes its choice to [`provider`] instead.
+    #[test]
+    fn every_tls_config_takes_its_provider_from_roll_tls() {
+        // A test runner, linked into neither rolld nor roll.
+        const NOT_SHIPPED: &[&str] = &["search-yaml"];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut found = Vec::new();
+        let mut walk = vec![crates.to_path_buf()];
+        while let Some(dir) = walk.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(crates).unwrap().to_string_lossy().to_string();
+                if path.is_dir() {
+                    let top = rel.split('/').next().unwrap_or_default();
+                    if !NOT_SHIPPED.contains(&top) && !rel.ends_with("/tests") && !rel.ends_with("/target") && rel != "roll-tls" {
+                        walk.push(path);
+                    }
+                } else if rel.contains("/src/") && rel.ends_with(".rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // Everything from the first test module on is tests.
+                    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                    for (n, line) in code.lines().enumerate() {
+                        if ["ring::default_provider()", "aws_lc_rs::default_provider()", "ring::sign::any_supported_type"].iter().any(|p| line.contains(p)) {
+                            found.push(format!("{rel}:{}", n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "TLS providers made outside roll_tls::provider (FIPS builds would keep them): {found:?}");
+    }
 }
