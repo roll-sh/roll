@@ -4715,7 +4715,10 @@ project's repos (other issuers' rows, the workflow to copy) and `@roll/previews`
 `bypass(page, baseURL, { oidc: true })` asking for the job's token and asking again before it
 expires (#1743); and the visitor's waiting and failure pages saying what's happening ("What a
 visitor sees": deleted told apart from waiting for approval, the waking page's services and usual
-time, what didn't start, linked to the sheet for a signed-in member) (#1755).
+time, what didn't start, linked to the sheet for a signed-in member) (#1755); and the hosted
+fleet's path tested for real, a subset with a foreign key and a mask through a real
+`pg_control::Control` with `tenant_superuser` off (`Su::Internal`, the proxy refusing the
+superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4748,10 +4751,6 @@ apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below)
 3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
     without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
     virtual foreign keys).
-4. **The hosted fleet's path tested for real**, in progress: one Docker test through a real
-    `pg_control::Control` (`Su::Internal`, pg-proxy refusing the superuser), not the fake route
-    every subset and masking test uses.
-
 Blocked on other threads or unowned:
 
 1. **The masks' salt kept out of a server that logs every statement or shows it** (after roll
