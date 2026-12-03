@@ -526,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
     ("/v1/access/notify", "where approvals go is the operator's choice"),
@@ -2101,6 +2102,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
+    // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
+    // read the project may narrow what its email targets send them, never widen it; roll apps
+    // answers 400 to a caller that isn't a person (the operator, a token that's no one's).
+    row("GET", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
+    row("PUT", "/v1/apps/projects/{project}/notifications/me", "apps", R, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
     // Making one or changing it to mail the project's admins or members is admin.
     row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),

@@ -573,8 +573,9 @@ pub struct ChatError {
 pub trait Mailbox: Send + Sync {
     /// Whether mail goes out.
     fn on(&self) -> bool;
-    /// Mail `user` (`usr_…`) at their own account's address.
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()>;
+    /// Mail `user` (`usr_…`) at their own account's address. `unsubscribe`: the mail's one-click
+    /// unsubscribe link (RFC 8058), sent as `List-Unsubscribe` with `List-Unsubscribe-Post`.
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()>;
     /// The account (`usr_…`) that linked GitHub user `github_id` (GitHub's numeric id, which a
     /// rename doesn't change) to sign in, when it can sign in: an `author` email's person.
     async fn github_account(&self, github_id: u64) -> Option<String> {
