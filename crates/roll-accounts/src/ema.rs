@@ -160,6 +160,22 @@ impl Accounts {
         Ok(kept.is_some() && self.session_live(user, session)? && self.sso_connection(connection).is_ok_and(|c| c.ema))
     }
 
+    /// Whether `user` is signed in through `connection` with what EMA needs: in `session`, or
+    /// (`None`) in any session of theirs. Blocking.
+    pub fn sso_signed_in(&self, user: &str, session: Option<&str>, connection: &str) -> Result<bool> {
+        if let Some(s) = session {
+            return self.sso_session_live(user, s, connection);
+        }
+        let now = self.db.now_ms()?;
+        let ids: Vec<String> = self.db.read(|c| c.query("SELECT id FROM sessions WHERE user_id = ? AND sso_connection = ? AND level = 'full' AND sso_grant IS NOT NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 20", params![user, connection, now], |r| r.get(0)))?;
+        for id in ids {
+            if self.sso_session_live(user, &id, connection)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The session to ask for, its grant opened, and the connection with its client secret: or
     /// why there's none.
     fn ema_session(&self, ask: &IdJagAsk<'_>) -> std::result::Result<(Connection, zeroize::Zeroizing<String>, String, SsoGrant, String), IdJagError> {

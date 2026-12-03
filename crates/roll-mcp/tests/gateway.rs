@@ -1131,6 +1131,7 @@ async fn idp_metadata(axum::extract::State(idp): axum::extract::State<FakeIdp>, 
         "/.well-known/oauth-authorization-server/auth" => axum::Json(json!({
             "issuer": format!("{base}/auth"), "authorization_endpoint": format!("{base}/auth/authorize"), "token_endpoint": format!("{base}/auth/token"), "registration_endpoint": format!("{base}/auth/register"),
             "code_challenge_methods_supported": ["S256"], "response_types_supported": ["code"], "authorization_response_iss_parameter_supported": true,
+            "grant_types_supported": ["authorization_code", "refresh_token", JWT_BEARER],
         }))
         .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -1150,7 +1151,9 @@ async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, bod
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
     let mut idp = idp.lock().unwrap();
     let refused = || (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant", "error_description": "tok-refresh-never-echoed" }))).into_response();
-    if form.get("client_id").map(String::as_str) != Some("roll-client-1") || form.get("resource") != Some(&format!("{}/work", idp.base)) {
+    // An ID-JAG names its resource itself: a JWT bearer grant carries none.
+    let bearer = form.get("grant_type").map(String::as_str) == Some(JWT_BEARER);
+    if form.get("client_id").map(String::as_str) != Some("roll-client-1") || (!bearer && form.get("resource") != Some(&format!("{}/work", idp.base))) {
         return refused();
     }
     let account = match form.get("grant_type").map(String::as_str) {
@@ -1167,6 +1170,21 @@ async fn idp_token(axum::extract::State(idp): axum::extract::State<FakeIdp>, bod
             }
             None => return refused(),
         },
+        // An ID-JAG for this server, from the organisation's provider (the fake below): a token
+        // for its person, and no refresh token (the grant gives none).
+        Some(JWT_BEARER) => {
+            let audience = format!("-for-{}/auth", idp.base);
+            match form.get("assertion").and_then(|a| a.strip_prefix("idjag-")).and_then(|a| a.strip_suffix(audience.as_str())) {
+                Some(account) => {
+                    let account = account.to_string();
+                    let mut issued = idp.issue(&account);
+                    issued.as_object_mut().unwrap().remove("refresh_token");
+                    idp.refresh.remove(&account);
+                    return axum::Json(issued).into_response();
+                }
+                None => return refused(),
+            }
+        }
         _ => return refused(),
     };
     axum::Json(idp.issue(&account)).into_response()
@@ -1398,6 +1416,145 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(idp.lock().unwrap().calls, ["alice", "root", "alice", "root", "alice"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
+}
+
+const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// An organisation's enterprise sign-in, faked as roll accounts answers the gateway: who is signed
+/// in through connection `sso_acme` (their roll session, and their account at the upstream), and
+/// an ID-JAG for any audience asked (the fake authorization server above takes those for itself).
+#[derive(Default)]
+struct Org {
+    signed_in: Mutex<HashMap<String, (String, String)>>,
+    /// Its provider says no to every exchange.
+    refuse: Mutex<bool>,
+    /// Each ID-JAG asked for: the person, the request's session, the audience and the resource.
+    asked: Mutex<Vec<(String, Option<String>, String, String)>>,
+}
+
+impl roll_mcp::gateway::Enterprise for Org {
+    fn id_jag<'a>(&'a self, ask: roll_mcp::gateway::IdJagAsk<'a>) -> roll_auth::BoxFuture<'a, Result<roll_mcp::gateway::IdJag, roll_mcp::gateway::EnterpriseRefusal>> {
+        self.asked.lock().unwrap().push((ask.user.into(), ask.session.map(str::to_string), ask.audience.into(), ask.resource.into()));
+        let found = self.signed_in.lock().unwrap().get(ask.user).cloned().filter(|(s, _)| ask.connection == "sso_acme" && ask.session.is_none_or(|a| a == s));
+        let refuse = *self.refuse.lock().unwrap();
+        let audience = ask.audience.to_string();
+        Box::pin(async move {
+            match found {
+                None => Err(roll_mcp::gateway::EnterpriseRefusal::NotSignedIn("you didn't sign in to roll through your organisation".into())),
+                Some(_) if refuse => Err(roll_mcp::gateway::EnterpriseRefusal::Refused("the identity provider refused an ID-JAG for it (access_denied)".into())),
+                Some((session, account)) => Ok(roll_mcp::gateway::IdJag { assertion: roll_mcp::gateway::Secret::new(format!("idjag-{account}-for-{audience}")), session }),
+            }
+        })
+    }
+    fn signed_in(&self, user: &str, session: Option<&str>, connection: &str) -> bool {
+        connection == "sso_acme" && self.signed_in.lock().unwrap().get(user).is_some_and(|(s, _)| session.is_none_or(|a| a == s))
+    }
+    fn connection(&self, id: &str) -> Option<(String, bool)> {
+        match id {
+            "sso_acme" => Some(("Acme Okta".into(), true)),
+            "sso_other" => Some(("Other".into(), false)),
+            _ => None,
+        }
+    }
+}
+
+/// Enterprise-Managed Authorization (docs/mcp.md, "Through a person's enterprise sign-in"): the
+/// operator turns it on for an `oauth` upstream, naming the connection (never a token); a person
+/// signed in to roll through it calls the upstream's tools with no Connect, in their session or
+/// with a token of theirs, as themselves; one signed in another way gets the Connect prompt; the
+/// provider's refusal falls back to Connect and shows in the upstream's health; a sign-in that ends
+/// takes its tokens with it, and so does turning it off. No answer holds a token or an ID-JAG.
+#[tokio::test]
+async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without_connect() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp: FakeIdp = Arc::new(Mutex::new(Idp { base: base.clone(), expires_in: 3600, ..Default::default() }));
+    let app = Router::new().route("/work", axum::routing::post(work)).route("/auth/register", axum::routing::post(idp_register)).route("/auth/token", axum::routing::post(idp_token)).fallback(idp_metadata).with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    for (user, admin) in [("usr_alice", false), ("usr_bob", false), ("usr_carol", false), ("usr_root", true)] {
+        d.people.add(user, admin);
+    }
+    let org: Arc<Org> = Default::default();
+    d.gateway.set_enterprise(org.clone());
+    for (user, account) in [("usr_alice", "alice"), ("usr_carol", "carol"), ("usr_root", "root")] {
+        org.signed_in.lock().unwrap().insert(user.into(), (format!("ses_{user}"), account.into()));
+    }
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let call = format!("/v1/mcp/upstreams/{id}/tools/search/call");
+
+    // Off until the operator turns it on, naming a connection that does it; a token never does.
+    let ops = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ops", "rules": [{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow" } }] }))).await.1["token"].as_str().unwrap().to_string();
+    let on = json!({ "ema": { "connection": "sso_acme" } });
+    assert_eq!(d.http(&ops, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(on.clone())).await.0, StatusCode::FORBIDDEN);
+    for (connection, why) in [("sso_nope", "no enterprise sign-in connection"), ("sso_other", "doesn't do enterprise-managed authorization")] {
+        let (s, refused) = d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "ema": { "connection": connection } }))).await;
+        assert!(s == StatusCode::BAD_REQUEST && refused["error"].as_str().unwrap().contains(why), "{refused}");
+    }
+    let (_, refused, _) = d.person("usr_alice", Method::POST, &call, Some(json!({}))).await;
+    assert_eq!(refused["code"], "not_pinned");
+    let (s, turned) = d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(on)).await;
+    assert_eq!((s, &turned["oauth"]["ema"]), (StatusCode::OK, &json!({ "connection": "sso_acme", "issuer": format!("{base}/auth") })), "{turned}");
+    assert_eq!(turned["oauth"]["issuer"], format!("{base}/auth"), "the authorization server is pinned then");
+
+    // An admin signed in through it reviews with no Connect; Alice, in her session or with a
+    // token of hers, lists and calls its tools as herself.
+    let (s, reviewed, _) = d.person("usr_root", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
+    let alice = d.token_of("usr_alice").await;
+    assert_eq!(d.names(&alice).await, ["work__create_issue", "work__search"]);
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    let (s, as_her, _) = d.person("usr_alice", Method::POST, &call, Some(json!({}))).await;
+    assert_eq!((s, as_her["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{as_her}");
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["via"].as_str()), (Some("connected"), Some("ema")), "{hers}");
+    {
+        let asked = org.asked.lock().unwrap();
+        assert!(asked.iter().all(|(_, _, aud, res)| *aud == format!("{base}/auth") && *res == format!("{base}/work")), "{asked:?}");
+        assert!(asked.iter().any(|(u, s, ..)| u == "usr_root" && s.as_deref() == Some("ses_usr_root")), "a session's request asks in that session: {asked:?}");
+    }
+    let (registered, refreshes) = { let i = idp.lock().unwrap(); (i.registered, i.refreshes) };
+    assert_eq!((registered, refreshes), (1, 0), "roll registered itself once, and nothing was refreshed");
+
+    // Bob signed in another way: the Connect prompt, and nothing asked of anyone for him.
+    let bob = d.token_of("usr_bob").await;
+    assert!(d.names(&bob).await.is_empty());
+    let (s, refused) = d.http(&bob, Method::POST, &call, Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{refused}");
+
+    // The provider refuses: Connect, never another credential; the upstream's health says so.
+    *org.refuse.lock().unwrap() = true;
+    idp.lock().unwrap().valid.retain(|_, a| a != "alice");
+    let (s, refused) = d.http(&alice, Method::POST, &call, Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("not_connected")), "{refused}");
+    let (_, read) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert!(read["stats"]["ema_refusals"].as_u64() >= Some(1) && read["stats"]["last_ema_refusal"]["text"].as_str().unwrap().contains("access_denied"), "{}", read["stats"]);
+    *org.refuse.lock().unwrap() = false;
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+    assert!(d.connection("usr_alice").await["via"].is_null(), "her own connection now");
+
+    // Carol's enterprise sign-in ends (the provider's back-channel logout, roll accounts' hook):
+    // her token through it goes, and she gets the Connect prompt.
+    let carol = d.token_of("usr_carol").await;
+    assert_eq!(d.tool(&carol, "work__search").await["content"][0]["text"], "the issues of carol");
+    org.signed_in.lock().unwrap().remove("usr_carol");
+    d.gateway.enterprise_ended(Some("usr_carol"), None).await;
+    assert!(d.connection("usr_carol").await.is_null());
+    assert_eq!(d.http(&carol, Method::POST, &call, Some(json!({}))).await.1["code"], "not_connected");
+
+    // Turned off: every token it made goes; one a person connected for stays.
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "ema": null }))).await.0, StatusCode::OK);
+    assert_eq!(d.person("usr_root", Method::POST, &call, Some(json!({}))).await.1["code"], "not_connected");
+    assert_eq!(d.tool(&alice, "work__search").await["content"][0]["text"], "the issues of alice");
+
+    let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
+    let happened = |what: &str, user: &str, by: &str| log.as_array().unwrap().iter().any(|e| e["decision"] == what && e["resource"] == id.as_str() && e["args"]["user"] == user && e["args"]["by"] == by);
+    assert!(happened("ema", "usr_alice", "usr_alice") && happened("ema", "usr_root", "usr_root") && happened("drop", "usr_carol", "roll") && happened("drop", "usr_root", "operator"), "{log}");
+    let said = d.said.lock().unwrap().join("\n");
+    assert!(!said.contains("idjag-") && !said.contains("tok-access-"), "an ID-JAG or a token in an answer");
 }
 
 /// The flow guard (docs/mcp.md, "Flow guard"): a token that read an upstream's answer (text from
