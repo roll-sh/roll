@@ -43,7 +43,7 @@ import {
   type Notice,
 } from "./automations-api";
 import { createLinearApi } from "./linear-api";
-import { createGatewayApi } from "./agents-gateway";
+import { createGatewayApi } from "./agents-gateway-api";
 import { createLookupApi } from "./lookup-api";
 import { ROLL_API } from "./roll-api";
 

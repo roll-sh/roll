@@ -5,6 +5,7 @@ import { needsApproval, secretsPolicyReport, type DismissReason, type Finding, t
 import { decoyUse } from "@/lib/secrets-decoy";
 import { generateValue } from "@/lib/secrets-generate";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
+import { confirmAction } from "../confirm-dialog";
 import { secretsHref, useSecrets } from "./secrets-page";
 import { ago, card, errorText, ErrorNote, ghost, Section, sized, useLoad } from "./ui";
 
@@ -171,7 +172,7 @@ export function HealthView() {
             )}
             <div className={`${card} divide-y divide-line`}>
               {rows.map((f) => (
-                <div key={rowKey(f)} className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px] ${f.dismissed ? "opacity-60" : ""}`}>
+                <div key={rowKey(f)} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5 text-[12.5px]">
                   {f.issue === "production_unprotected" || (f.issue === "off_policy" && !f.key) ? (
                     <span className="text-fg">{f.environment ? name(f.environment) : "Leaked keys"}</span>
                   ) : f.issue === "certificate_expiring" || f.issue === "kubernetes_unscoped" || f.issue === "operator_made" || f.issue === "identity_refused" || f.issue === "public_repo_no_leak_rotation" || f.issue === "stored_cloud_key" || f.issue === "off_policy" || f.issue === "backup_left" || registration(f) ? (
@@ -203,8 +204,12 @@ export function HealthView() {
                     </span>
                   )}
                   {f.issue === "leaked" && f.leak?.rotatable && !f.dismissed && (
-                    <button className={`${ghost} h-6`} disabled={!!busy} onClick={() => void act(f, () => api.rotate(f.environment, f.key, f.path), `${f.key} in ${name(f.environment)}: rotated (a change request where it needs approvals); the leak clears with the old value`)} title="Issue a new credential now; the leaked one is revoked">
-                      <RotateCw className={`size-3.5 ${busy === rowKey(f) ? "motion-safe:animate-spin" : ""}`} /> Rotate
+                    <button className={`${ghost} h-6`} disabled={!!busy} onClick={async () => {
+                        // As a secret's own Rotate asks (env-view.tsx): the old value stops working.
+                        if (!(await confirmAction(`Rotate ${f.key} in ${name(f.environment)}? roll issues a new value; the leaked one stops working (a managed credential's after its grace period, so running services can read the new one).`, { action: "Rotate", danger: true }))) return;
+                        void act(f, () => api.rotate(f.environment, f.key, f.path), `${f.key} in ${name(f.environment)}: rotated (a change request where it needs approvals); the leak clears with the old value`);
+                      }} title="Issue a new credential now; the leaked one is revoked">
+                      <RotateCw className={`size-3.5 ${busy === rowKey(f) ? "motion-safe:animate-spin" : ""}`} /> Rotate…
                     </button>
                   )}
                   {f.issue === "weak" && (

@@ -2304,3 +2304,44 @@ async fn other_admins_are_told_of_security_changes() {
     };
     assert_eq!(mine("root@example.com"), 0);
 }
+
+/// A fresh second factor for one approval (docs/permissions.md, "A fresh second factor"): with
+/// neither a passkey nor an app there's none; a passkey's challenge is bound to its approval (a
+/// proof answered for one never decides another) and used once; without a passkey, an app's code
+/// counts once; someone with a passkey uses it.
+#[tokio::test]
+async fn a_fresh_factor_is_bound_to_its_approval() {
+    use roll_auth::{Factor, FactorProof, FreshFactor};
+    let env = Env::new().await;
+    let mut ada = Browser::default();
+    env.email_sign_in(&mut ada, "ada@example.com", Some(&env.invite("ada@example.com").await)).await;
+    let ada_id = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.accounts.fresh_factor(&ada_id, "apr-a").unwrap(), FreshFactor::None);
+    assert!(env.accounts.check_fresh_factor(&ada_id, "apr-a", &FactorProof::Totp("123456".into())).unwrap().is_err(), "no factor, nothing counts");
+
+    // Ada's app: a code approves once.
+    let seed = roll_auth::totp::base32_decode(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp", None).await.json["secret"].as_str().unwrap()).unwrap();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let code = |s: i64| format!("{:06}", roll_auth::totp::totp(&seed, s));
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": code(step - 1) }))).await.status, StatusCode::OK);
+    assert_eq!(env.accounts.fresh_factor(&ada_id, "apr-a").unwrap(), FreshFactor::Totp);
+    let totp = FactorProof::Totp(code(step));
+    assert_eq!(env.accounts.check_fresh_factor(&ada_id, "apr-a", &totp).unwrap(), Ok(Factor::Totp));
+    assert!(env.accounts.check_fresh_factor(&ada_id, "apr-b", &totp).unwrap().is_err(), "a code works once");
+
+    // Bob's passkey: its challenge carries the approval it was made for.
+    let mut bob = Browser::default();
+    env.email_sign_in(&mut bob, "bob@example.com", Some(&env.invite("bob@example.com").await)).await;
+    let bob_id = env.call(&mut bob, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let opts = env.call(&mut bob, Method::POST, "/v1/accounts/me/passkeys/options", None).await.json;
+    let mut key = Authenticator::new(0x04 | 0x10);
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/passkeys", Some(json!({ "id": opts["id"], "name": "Bob's key", "credential": key.create(&opts) }))).await.status, StatusCode::CREATED);
+    let FreshFactor::Passkey(o) = env.accounts.fresh_factor(&bob_id, "apr-a").unwrap() else { panic!("a passkey challenge") };
+    let proof = FactorProof::Passkey { id: o["id"].as_str().unwrap().into(), credential: key.get(&o, WEB) };
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-b", &proof).unwrap().is_err(), "another approval's proof");
+    assert_eq!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &proof).unwrap(), Ok(Factor::Passkey));
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &proof).unwrap().is_err(), "used once");
+    let FreshFactor::Passkey(o2) = env.accounts.fresh_factor(&bob_id, "apr-a").unwrap() else { panic!("a passkey challenge") };
+    assert_ne!(o2["publicKey"]["challenge"], o["publicKey"]["challenge"], "a new challenge each time");
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &FactorProof::Totp(code(step + 1))).unwrap().is_err(), "a passkey's holder uses it");
+}

@@ -13,9 +13,10 @@
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
 //! does in their own words, hide it, make its action stricter than its annotations said, or mark
 //! one of its arguments as its resource (a call is then about `<tool>:<that argument's value>`,
-//! which a rule can name: [`Pinned::resource_value`]). That's kept beside the pin and never in
-//! the definition, so the hash stays the hash of what the upstream lists and the check above is
-//! the same.
+//! which a rule can name: [`Pinned::resource_value`]), or give it argument constraint sets (a
+//! rule reaches only calls within one: [`Pinned::met`], `crate::constraints`). That's kept beside
+//! the pin and never in the definition, so the hash stays the hash of what the upstream lists and
+//! the check above is the same.
 //!
 //! An upstream's `auth` is `shared` (one credential of the operator's, for every caller) or `oauth`
 //! (each signed-in person's own authorization there). A person's tokens are a row of
@@ -149,6 +150,8 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstream_tools", "curated_action", "TEXT")?;
     // The argument whose value is the resource of a call of it ([`Curation::resource_arg`]).
     db.add_column("mcp_upstream_tools", "resource_arg", "TEXT")?;
+    // Its argument constraint sets ([`Curation::constraints`]), as JSON: NULL is none.
+    db.add_column("mcp_upstream_tools", "constraints", "TEXT")?;
     // The operator's limits on its calls ([`Limits`]): NULL is no limit.
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
     db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
@@ -513,6 +516,12 @@ impl Pinned {
     /// a string, or isn't one bounded line is refused with these words, never read as "every
     /// value". So is every call when the pin no longer has that argument (nothing a rule named
     /// would be what the tool acts on).
+    /// Which of its constraint sets a call's `arguments` meet ([`crate::constraints::check`]):
+    /// what the gate hands the evaluator, as it hands it the resource argument's value.
+    pub fn met(&self, arguments: &Value) -> roll_auth::scope::Met {
+        crate::constraints::check(&self.name, &self.curation.constraints, arguments)
+    }
+
     pub fn resource_value(&self, arguments: &Value) -> std::result::Result<Option<String>, String> {
         let Some(arg) = &self.curation.resource_arg else { return Ok(None) };
         if !string_argument(&self.definition, arg) {
@@ -551,6 +560,10 @@ pub struct Curation {
     /// `create_issue` with `repo` marked is about `create_issue:<repo>`, so a rule can name some
     /// repositories ([`Pinned::resource_value`]). `None`: a call is about the tool alone.
     pub resource_arg: Option<String>,
+    /// Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument
+    /// constraints"): a rule `within` one reaches only calls that meet it, and a guardrail
+    /// `outside` one refuses the calls that don't. Empty: none.
+    pub constraints: crate::constraints::Constraints,
 }
 
 /// How strict a pinned tool's action is: read, then write, then delete. Nothing else is a tool's
@@ -584,9 +597,16 @@ pub struct Curate {
     pub hidden: Option<bool>,
     pub action: Option<Option<Action>>,
     pub resource_arg: Option<Option<String>>,
+    /// Every set at once: `Some` of an empty map clears them.
+    pub constraints: Option<crate::constraints::Constraints>,
 }
 
-const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg";
+const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints";
+
+/// The constraints column: NULL when there are none.
+fn constraints_text(c: &crate::constraints::Constraints) -> Option<String> {
+    (!c.is_empty()).then(|| serde_json::to_string(c).unwrap_or_default())
+}
 
 /// What else of an upstream's is pinned beside its tools: a prompt (`prompts/list`), or a
 /// resource, which is one URI (`resources/list`) or a template of them (`resources/templates/list`).
@@ -761,8 +781,8 @@ fn item_row(r: &code_sql::Row<'_>) -> code_sql::Result<PinnedItem> {
     })
 }
 
-/// A pin's curation from its five columns (alias, description, hidden, curated_action,
-/// resource_arg), the first at `from`.
+/// A pin's curation from its six columns (alias, description, hidden, curated_action,
+/// resource_arg, constraints), the first at `from`.
 fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
     let action: Option<String> = r.get(from + 3)?;
     Ok(Curation {
@@ -772,6 +792,9 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
         // One that doesn't read holds the tool at the strictest, never at nothing.
         action: action.map(|a| curated_action(&a).unwrap_or(Action::Delete)),
         resource_arg: r.get(from + 4)?,
+        // Sets that don't read are none: a rule within one then reaches nothing, and a guardrail
+        // outside one refuses every call.
+        constraints: r.get::<_, Option<String>>(from + 5)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
     })
 }
 
@@ -1336,6 +1359,38 @@ impl Access {
     /// One row of the audit log for what happened to a person's connection (source `gateway`):
     /// `what` is `connect`, `disconnect`, `drop` (the operator's) or `reconnect` (its tokens
     /// stopped working); `by` who did it. Never a token.
+    /// An operator's change to one pinned tool that the audit log keeps (its argument
+    /// constraints): `mcp.tool.<what>`, about the tool (`mcpu_…/<tool>`), by whom, with `detail`.
+    pub fn tool_event(&self, what: &str, upstream: &str, tool: &str, by: &str, detail: Value) {
+        let mut args = serde_json::json!({ "tool": tool, "by": by });
+        if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
+            a.extend(d.clone());
+        }
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: Some(by.to_string()).filter(|b| b.starts_with("tok_")),
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: format!("mcp.tool.{what}"),
+            product: Some("mcp".into()),
+            action: Some("admin".into()),
+            resource: Some(format!("{upstream}/{tool}")),
+            decision: "changed".into(),
+            approval: None,
+            status: 200,
+            args: Some(args),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
+            connection: None,
+            rule: None,
+        });
+    }
+
     pub fn connection_event(&self, what: &str, upstream: &str, user: &str, by: &str, detail: Value) {
         let mut args = serde_json::json!({ "user": user, "by": by });
         if let (Some(a), Some(d)) = (args.as_object_mut(), detail.as_object()) {
@@ -1494,7 +1549,7 @@ impl Access {
             if n == 0 {
                 return Err(Error::NotFound(format!("no upstream {id}")));
             }
-            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
+            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg, constraints FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
             let mut out = Vec::with_capacity(pins.len());
             for (p, _) in &pins {
                 let curation = curated.iter().find(|(name, _)| *name == p.name).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -1508,6 +1563,12 @@ impl Access {
                 {
                     return Err(Error::Conflict(format!(
                         "{}'s resource argument is {arg}, which the upstream no longer lists as a string argument of it: clear it first (rules that name its values then reach nothing), or leave the tool unpinned",
+                        p.name
+                    )));
+                }
+                if let Some(why) = crate::constraints::problem(&p.definition, &curation.constraints) {
+                    return Err(Error::Conflict(format!(
+                        "{}'s argument constraints no longer fit what the upstream lists ({why}): change or clear them first (constraints: {{}}), or leave the tool unpinned",
                         p.name
                     )));
                 }
@@ -1528,8 +1589,8 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
                 c.execute(
-                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str), p.curation.resource_arg],
+                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str), p.curation.resource_arg, constraints_text(&p.curation.constraints)],
                 )?;
             }
             Ok(out)
@@ -1542,7 +1603,7 @@ impl Access {
     /// own name or alias. An alias that is the tool's own name is no alias. An action holds the
     /// tool there, and one looser than the pin's own is refused: a curation makes a tool
     /// stricter, never looser. A resource argument is one the pinned tool takes as a string
-    /// ([`string_argument`]).
+    /// ([`string_argument`]). Constraint sets fit the pinned schema ([`crate::constraints::problem`]).
     pub fn curate(&self, id: &str, tool: &str, change: &Curate) -> Result<Pinned> {
         if let Some(Some(alias)) = &change.alias
             && !tool_name_ok(alias)
@@ -1587,6 +1648,12 @@ impl Access {
                 }
                 pin.curation.resource_arg = arg.clone();
             }
+            if let Some(sets) = &change.constraints {
+                if let Some(why) = crate::constraints::problem(&pin.definition, sets) {
+                    return Err(Error::BadRequest(format!("{tool}'s constraints: {why}")));
+                }
+                pin.curation.constraints = sets.clone();
+            }
             if let Some(alias) = &pin.curation.alias {
                 let taken = c.query_row("SELECT 1 FROM mcp_upstream_tools WHERE upstream_id = ? AND name != ? AND (name = ? OR alias = ?)", params![id, tool, alias, alias], |_| Ok(())).optional()?;
                 if taken.is_some() {
@@ -1594,8 +1661,8 @@ impl Access {
                 }
             }
             c.execute(
-                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ?, resource_arg = ? WHERE upstream_id = ? AND name = ?",
-                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), pin.curation.resource_arg, id, tool],
+                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ?, resource_arg = ?, constraints = ? WHERE upstream_id = ? AND name = ?",
+                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), pin.curation.resource_arg, constraints_text(&pin.curation.constraints), id, tool],
             )?;
             Ok(pin)
         })
