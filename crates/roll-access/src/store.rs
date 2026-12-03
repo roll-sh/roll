@@ -2598,6 +2598,52 @@ impl Store {
             .collect())
     }
 
+    /// The requests a what-if replays ([`crate::simulate`]): every token's and person's own
+    /// request since `since` that a rule decided (not roll's own rows about tokens, nor a product's
+    /// events), newest first, at most `limit`. `grants`: only these grants' rows; `route`: only
+    /// this route's, about `resource` or what's under it (after `sep`).
+    pub fn replay_rows(&self, since: i64, grants: Option<&[String]>, route: Option<(&str, &str, char)>, limit: usize) -> Result<Vec<crate::simulate::Replayed>> {
+        let mut sql = String::from(
+            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
+        );
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(since)];
+        if let Some(ids) = grants {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            sql.push_str(&format!(" AND grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
+            args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+        }
+        // `sep`: what follows the resource in what's under it (`/`, or a tool's `:` before its value),
+        // as a range up to the character after it.
+        if let Some((route, resource, sep)) = route {
+            sql.push_str(" AND route = ? AND (resource = ? OR (resource >= ? AND resource < ?))");
+            args.push(code_sql::Value::Text(route.to_string()));
+            args.push(code_sql::Value::Text(resource.to_string()));
+            args.push(code_sql::Value::Text(format!("{resource}{sep}")));
+            args.push(code_sql::Value::Text(format!("{resource}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep))));
+        }
+        sql.push_str(" ORDER BY at DESC, id DESC LIMIT ?");
+        args.push(code_sql::Value::Int(limit as i64));
+        Ok(self.db.read(|c| {
+            c.query(&sql, args.as_slice(), |r| {
+                Ok(crate::simulate::Replayed {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    grant: r.get(2)?,
+                    user: r.get(3)?,
+                    source: r.get(4)?,
+                    method: r.get(5)?,
+                    route: r.get(6)?,
+                    product: r.get(7)?,
+                    action: r.get(8)?,
+                    resource: r.get(9)?,
+                    decision: r.get(10)?,
+                })
+            })
+        })?)
+    }
+
     /// The MCP tools a grant ran since `since` (allowed, or run on an approval; not roll's own labels
     /// such as `events/poll:<feed>` or `roll_find:<tool>`), most used first, at
     /// most `limit`: search mode lists them beside its own (Atlassian's "primary" tools, from what

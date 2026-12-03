@@ -1300,6 +1300,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/catalog", "access", R, Tgt::AnyGrant),
     row("POST", "/v1/access/check", "access", R, Tgt::AnyGrant),
+    // The policy what-if: it replays every grant's recent requests, so it's admin (it changes nothing).
+    row("POST", "/v1/access/simulate", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens", "access", R, Tgt::Product),
     row("POST", "/v1/access/tokens", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens/{id}", "access", R, Tgt::Product),

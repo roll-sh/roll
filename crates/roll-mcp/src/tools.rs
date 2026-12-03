@@ -803,6 +803,22 @@ static TOOLS: &[Tool] = &[
         &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
     ),
     t(
+        "access_simulate",
+        "What would change",
+        "Replay the last days' requests against a proposed change (a token's new rules; the policy's never, agents_ask or flow_guard; an upstream tool's pinned action) and list each request whose decision would differ: was, would_be (may when it turns on a body or path the log didn't keep) and the rules that decide. Changes nothing; admin only.",
+        "access",
+        "POST",
+        "/v1/access/simulate",
+        &[
+            b("token", Ty::Str, "The token whose rules change (tok_…), with rules"),
+            b("rules", Ty::Arr, "The token's new rules"),
+            b("policy", Ty::Obj, "A policy change: any of never, agents_ask, flow_guard, each replacing the policy's"),
+            b("upstream", Ty::Obj, "An upstream tool's pin: {id, tool, action} or {id, tool, constraints: true}"),
+            b("days", Ty::Int, "Days of requests to replay (1-90; default 7)"),
+            b("max", Ty::Int, "Rows to read at most (default 5,000)"),
+        ],
+    ),
+    t(
         "access_request_access",
         "Ask for access for a while",
         "Ask a person to let this connection do one more thing for a while, saying why: one action on one product (one resource, environment or folder if named) for 15m, 1h, 8h or 1d. Answers the pending approval; wait for it with access_wait_approval, then go on.",
