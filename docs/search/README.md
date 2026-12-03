@@ -1929,9 +1929,10 @@ Then:
   docs/s a shard):
   - persistent shards merging on more than one thread, with a fleet fairness rule: in review
     (#1677: a node pool of `cores / 2` threads beside each merging shard's own, split by payer,
-    tenant, cluster and shard, with merge memory reserved and own threads capped per node;
-    docs/search/architecture.md, "Write path"; at 1 GiB, 14–50 segments against 308–461 on one
-    thread);
+    tenant, cluster and shard, with merge memory reserved (within 1.0× of a 2^18-document
+    merge's measured peak), own threads capped per node, failed merges backing off, and
+    `_forcemerge` off the async workers; docs/search/architecture.md, "Write path"; at 1 GiB,
+    14–50 segments against 308–461 on one thread);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
   - then the same runs on S3 and with several shards and tenants;

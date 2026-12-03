@@ -370,9 +370,21 @@ throughout. The data directory was capped at 10 GB and deleted after each arm.
 - **Durability and correctness.** `_count` matched the acknowledged documents in every arm
   (7,055,000, 7,330,000 and 6,880,000), and no bulk or query failed. Merges commit as before: through the shard's flush and manifest.
 
+**A merge's memory against its reservation (2026-12-04).** One forced merge of 2^18 documents
+with a text-like vocabulary (a zipf over 20,000 words, 40–120 tokens a document, plus a title, a
+tag and a number): two segments, 116 MiB on disk, into one, BP-reordered, in a debug build
+(`search-index/tests`, #1677 round 2's `reservation_vs_rss_2_18` probe). The process's anonymous
+memory grew by 118 MiB at its peak (sampled every 2 ms), and the merge reserved 120 MiB: 1.0×.
+The first estimate (BP's budget at 12 bytes a posting of every term, BP's and the writer's
+phases added) reserved 331 MiB, 2.8× the growth. Now BP's list is sized from the inputs'
+frequent terms (doc freqs from their term dictionaries) and its budget is exact, and a merge
+reserves the larger of BP's phase and the writer's, which run one after the other
+(architecture.md, "Write path").
+
 Not measured yet: several tenants sharing one node's pool under load (the unit tests check the
-rule: `search_index::merge::budget`, and two shards sharing a pool in
-`search-index/tests/shard.rs`).
+rule: `search_index::merge::budget`, two shards sharing a pool in `search-index/tests/shard.rs`,
+and two payers on one node in `search-server/tests/persist.rs`); and the reservation of a
+vector merge's HNSW graph, which is estimated from its `m`.
 
 ### Rerun
 
