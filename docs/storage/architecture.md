@@ -1407,7 +1407,7 @@ POST   /v1/storage/buckets/{name}/trash/restore  { key, deleted_at } → ObjectI
 
 GET    /v1/storage/api                          → { account_id, endpoint, anon_key, service_key, key_generation, keys_issued_at,
                                                      auth: { jwt_secret_set, jwt_issuer, jwt_audience, oidc }, presets }
-POST   /v1/storage/api/keys/rotate              → the same (new keys; the old ones stop working at once)
+POST   /v1/storage/api/keys/rotate              → the same (new keys; the old ones stop working at once; a grant: admin and reveal)
 PUT    /v1/storage/api/auth  { jwt_secret?, jwt_issuer?, jwt_audience?, oidc? }  → the same (omitted: unchanged, null: removed)
 GET    /v1/storage/buckets/{name}/rules/{preset}  → { preset, policy }
 POST   /v1/storage/buckets/{name}/rules  { preset }  → Bucket   (sets the preset's bucket policy)

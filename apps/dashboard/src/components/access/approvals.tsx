@@ -1,6 +1,8 @@
 import { Bell, Hand } from "lucide-react";
 import { useEffect, useState } from "react";
-import { accessApi, accessRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type Remember } from "@/lib/access-api";
+import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
+import { accessApi, accessRequest, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type FactorProof, type Remember } from "@/lib/access-api";
+import { credentialJSON, passkeyProblem, requestOptions } from "@/lib/webauthn";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
 import { useShownOwner } from "../agents/use-connection";
@@ -75,11 +77,32 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
   // Approved here, and roll's policy asks someone else too: this person's part is done.
   const [approvedNow, setApprovedHere] = useState(false);
   const approvedHere = approvedNow || Boolean(viewer && a.approved_by?.includes(viewer));
-  const decide = async (approve: boolean) => {
-    setBusy(approve ? "approve" : "deny");
+  // Approving takes a code from the authenticator app (the person has no passkey): asked here.
+  const [askCode, setAskCode] = useState(false);
+  const [code, setCode] = useState("");
+  /** Approve with a fresh proof bound to this approval, when it takes one: a passkey, else a code. */
+  const approve = async (proof?: FactorProof) => {
+    if (!proof && a.fresh_factor_required) {
+      const start = await accessApi.startFactor(a.id);
+      if (start.factor === "totp") return setAskCode(true);
+      let used: PublicKeyCredential | null;
+      try {
+        used = (await navigator.credentials.get({ publicKey: requestOptions(start.passkey.publicKey) })) as PublicKeyCredential | null;
+      } catch (e) {
+        throw new Error(passkeyProblem(e));
+      }
+      if (!used) throw new Error("No passkey was used.");
+      proof = { passkey: { id: start.passkey.id, credential: credentialJSON(used) } };
+    }
+    setApprovedHere((await accessApi.approve(a.id, remember, proof)).state === "pending");
+    setAskCode(false);
+    setCode("");
+  };
+  const decide = async (yes: boolean, proof?: FactorProof) => {
+    setBusy(yes ? "approve" : "deny");
     setError(null);
     try {
-      if (approve) setApprovedHere((await accessApi.approve(a.id, remember)).state === "pending");
+      if (yes) await approve(proof);
       else await accessApi.deny(a.id, reason.trim() || undefined);
       await refresh();
     } catch (e) {
@@ -122,7 +145,13 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
             </p>
           )}
-          {accessRequest(a) ? (
+          {elevationRequest(a) ? (
+            <p className="mt-1 text-[13px]">
+              <span className="text-muted">asks to be {elevationRequest(a)!.role} for {forLabel(elevationRequest(a)!.for)}:</span> {elevationRequest(a)!.reason}
+              <span className="block text-[12px] text-subtle">{ELEVATION_REACH_APPROVER}</span>
+              <span className="font-mono text-[11px] text-subtle">asked {relative(a.created_at)} · expires {relative(a.expires_at)}</span>
+            </p>
+          ) : accessRequest(a) ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">asks for {forLabel(accessRequest(a)!.for)}:</span> {accessRequest(a)!.reason}
               <span className="font-mono text-[11px] text-subtle"> · asked {relative(a.created_at)} · expires {relative(a.expires_at)}</span>
@@ -132,6 +161,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               {a.method} {a.route} · asked {relative(a.created_at)} · expires {relative(a.expires_at)}
             </p>
           )}
+          {a.fresh_factor_required && <p className="mt-1 text-[12px] text-subtle">Approving this takes your passkey, or a code from your authenticator app, for this request only.</p>}
           {gateProgress(a) && (
             <p className="mt-1 text-[12px] text-accent">
               {gateProgress(a)}
@@ -163,7 +193,30 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
           </button>
         </div>
       </div>
-      {a.args !== null && a.args !== undefined && !accessRequest(a) && <Args args={a.args} />}
+      {a.args !== null && a.args !== undefined && !accessRequest(a) && !elevationRequest(a) && <Args args={a.args} />}
+      {askCode && (
+        <form
+          className="mt-3 flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (code.trim()) void decide(true, { totp: code.trim() });
+          }}
+        >
+          <input
+            autoFocus
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            aria-label="Code from your authenticator app"
+            placeholder="Code from your authenticator app"
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+            className={`${input} w-full font-mono tracking-[0.15em]`}
+          />
+          <button type="submit" disabled={busy !== null || code.length !== 6} className={destructive ? danger : primary}>
+            Approve
+          </button>
+        </form>
+      )}
       {denying && (
         <input
           autoFocus

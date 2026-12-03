@@ -1,6 +1,8 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { appsApi, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { useSession } from "@/lib/accounts-api";
+import { ApiError } from "@/lib/roll-api";
+import { appsApi, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, since, SureButton, type Runner } from "./shared";
 
@@ -99,14 +101,20 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
+  // A member who isn't roll's admin reads none of the project's targets (403): only their own.
+  const [own, setOwn] = useState(false);
   const load = useCallback(
     () =>
       appsApi.notifyTargets(project).then(
         (t) => {
           setTargets(t);
           setFailed(null);
+          setOwn(false);
         },
-        (e: unknown) => setFailed(e instanceof Error ? e.message : String(e)),
+        (e: unknown) => {
+          if (e instanceof ApiError && e.status === 403) setOwn(true);
+          else setFailed(e instanceof Error ? e.message : String(e));
+        },
       ),
     [project],
   );
@@ -127,9 +135,17 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
     }
   };
 
+  const mine = <YourNotifications project={project} reload={targets} runner={runner} />;
+  if (own)
+    return (
+      <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">yours</span>}>
+        {mine}
+      </Panel>
+    );
   return (
     <Panel title={`Notifications for ${projectName}`} aside={<span className="text-[12px] text-muted">the project's services</span>}>
       {failed && <p className="border-b border-line px-5 py-3 text-[12.5px] text-danger">Its targets couldn't be read: {failed}</p>}
+      {mine}
       <OpenAlerts project={project} runner={runner} />
       <AlertHistory project={project} />
       {targets && targets.length > 0 && (
@@ -275,6 +291,106 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
         </button>
       </form>
     </Panel>
+  );
+}
+
+type Mine = "all" | "some" | "none";
+
+/** The signed-in person's own email from the project (Vercel's, Netlify's, Render's and Railway's
+ *  per-person settings): everything its email targets send them, only some events and
+ *  environments, or none. It narrows what a target sends, never widens it; the operator has none. */
+function YourNotifications({ project, reload, runner }: { project: string; reload: unknown; runner: Runner }) {
+  const signedIn = useSession().status === "signed_in";
+  const [mine, setMine] = useState<MyNotifications | null>(null);
+  const [mode, setMode] = useState<Mine>("all");
+  const [events, setEvents] = useState<NotifyEvent[]>([]);
+  const [environments, setEnvironments] = useState<string[]>([]);
+  const [saved, setSaved] = useState(false);
+  const take = useCallback((m: MyNotifications) => {
+    setMine(m);
+    setMode(m.none ? "none" : m.events.length || m.environments.length ? "some" : "all");
+    setEvents(m.events);
+    setEnvironments(m.environments);
+  }, []);
+  // Read again when the targets change: which of them reach the person may have.
+  useEffect(() => {
+    if (!signedIn) return;
+    appsApi.myNotifications(project).then(take, () => setMine(null));
+  }, [project, signedIn, take, reload]);
+  if (!signedIn || !mine) return null;
+  // What there is to narrow: the events of the targets that reach them.
+  const offered = EVENTS.filter((e) => mine.targets.some((t) => t.events.includes(e.value)));
+  const shown = [...new Set([...mine.project_environments, ...environments])].sort();
+  const toggle = <T,>(set: (f: (v: T[]) => T[]) => void, v: T, on: boolean) => set((vs) => (on ? [...vs, v] : vs.filter((x) => x !== v)));
+  const save = async () => {
+    const body = mode === "none" ? { none: true } : mode === "some" ? { events, environments } : {};
+    const m = await runner.run("mine", () => appsApi.setMyNotifications(project, body));
+    if (m) {
+      take(m);
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 1600);
+    }
+  };
+  return (
+    <div className="border-b border-line px-5 py-4 last:border-b-0">
+      <p className="text-[12px] font-medium text-muted">
+        Your notifications <span className="font-normal text-subtle">· the project's email to you, at your account's address</span>
+      </p>
+      {mine.targets.length === 0 ? (
+        <p className="mt-1.5 text-[12.5px] text-subtle">{mine.member ? "None of the project's email targets reach you." : "You have no role on this project, so its email doesn't reach you."}</p>
+      ) : (
+        <>
+          <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[13px]" role="radiogroup" aria-label="Your notifications">
+            {(
+              [
+                ["all", "Everything", `what ${mine.targets.length === 1 ? "its target sends" : "its targets send"} you`],
+                ["some", "Only some", "events and environments you pick"],
+                ["none", "None", "no email from this project"],
+              ] as const
+            ).map(([value, label, hint]) => (
+              <label key={value} className="inline-flex items-center gap-1.5">
+                <input type="radio" name={`mine-${project}`} checked={mode === value} onChange={() => setMode(value)} />
+                {label} <span className="text-[12px] text-subtle">{hint}</span>
+              </label>
+            ))}
+          </div>
+          {mode === "some" && (
+            <div className="rise mt-3 space-y-2.5">
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these events (none: all of them)">
+                {offered.map((e) => (
+                  <label key={e.value} className="inline-flex items-center gap-1">
+                    <input type="checkbox" checked={events.includes(e.value)} onChange={(x) => toggle(setEvents, e.value, x.target.checked)} />
+                    {e.label}
+                  </label>
+                ))}
+              </div>
+              {shown.length > 0 && (
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these environments (none: every one)">
+                  {shown.map((env) => (
+                    <label key={env} className="inline-flex items-center gap-1 font-mono">
+                      <input type="checkbox" checked={environments.includes(env)} onChange={(x) => toggle(setEnvironments, env, x.target.checked)} />
+                      {env}
+                    </label>
+                  ))}
+                </div>
+              )}
+              <p className="text-[12px] text-subtle">None ticked in a row: all of it. The project's own events (spend) come whatever the environment.</p>
+            </div>
+          )}
+          <div className="mt-3 flex items-center gap-2">
+            <button type="button" className={btn} disabled={runner.busy !== null} onClick={() => void save()}>
+              Save
+            </button>
+            {saved && (
+              <span className="rise inline-flex items-center gap-1 text-[12px] text-muted">
+                <Check className="size-3.5" /> Saved
+              </span>
+            )}
+            <span className="ml-auto text-[12px] text-subtle">Each email has a one-click unsubscribe that sets None.</span>
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 

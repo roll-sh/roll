@@ -1,5 +1,4 @@
 import { createFileRoute, notFound } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { Download } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -10,54 +9,11 @@ import { blobHref } from "@/components/repo/paths";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { LastChangeBar, Readme } from "@/components/repo/sections";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
-import { codeApi, type ChangesetSummary } from "@/lib/code-api";
+import { codeApi } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { nowSeconds, orNull, readDoc, serverCode, type Doc } from "@/lib/code-server";
-import { highlight, HIGHLIGHT_MAX_BYTES, languageFor, type Token } from "@/lib/highlight";
 import { or404 } from "@/lib/public-pages";
+import { MARKDOWN } from "@/lib/repo-server";
 import { formatBytes } from "@/lib/roll-api";
-
-const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;
-const MARKDOWN = /\.(md|markdown|mdx)$/i;
-/** Text files larger than this get a download link instead of a view. */
-const VIEW_MAX_BYTES = 2_000_000;
-
-type TextInfo = { lines: number; lang: string | null; highlighted: boolean };
-type FileView =
-  | { kind: "image" }
-  | { kind: "binary" }
-  | { kind: "large" }
-  | { kind: "markdown"; info: TextInfo; doc: Doc | null }
-  | { kind: "code"; info: TextInfo; text: string; tokens: Token[][] | null };
-
-interface FileData {
-  changeset: string | null;
-  last: ChangesetSummary | null;
-  now: number;
-  size: number;
-  view: FileView;
-}
-
-/** One file, read and prepared on the server: the bytes never leave it, only what the page shows. */
-const loadBlob = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; rev: string; path: string; plain: boolean }) => d)
-  .handler(async ({ data: { repo, rev, path, plain } }): Promise<FileData | null> => {
-    const code = serverCode();
-    const [blob, log] = await Promise.all([code.blob(repo, rev, path), orNull(code.log(repo, { rev, path, limit: 1 }))]);
-    if (!blob) return null;
-    const changeset = blob.changeset ?? log?.items[0]?.id ?? null;
-    const size = blob.bytes.byteLength;
-    const binary = blob.bytes.subarray(0, 8000).includes(0);
-    const base = { changeset, last: log?.items[0] ?? null, now: nowSeconds(), size };
-    if (IMAGE.test(path)) return { ...base, view: { kind: "image" } };
-    if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
-
-    const text = new TextDecoder().decode(blob.bytes);
-    const lang = languageFor(path);
-    const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, highlighted: size <= HIGHLIGHT_MAX_BYTES };
-    if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(repo, changeset ?? rev, path) } };
-    return { ...base, view: { kind: "code", info, text, tokens: await highlight(text, lang) } };
-  });
 
 /** One file: highlighted with line selection, rendered for markdown, shown for images. */
 export const Route = createFileRoute("/$owner/$repo/blob/$rev/$")({
@@ -65,6 +21,7 @@ export const Route = createFileRoute("/$owner/$repo/blob/$rev/$")({
   loader: async ({ context: { repo }, params: { rev, _splat: path = "" }, deps: { plain } }) => {
     // A file needs a path: `/blob/<rev>` alone is nothing.
     if (!path) throw notFound();
+    const { loadBlob } = await import("@/lib/repo-server");
     return or404(await loadBlob({ data: { repo: repo.full_name, rev, path, plain } }));
   },
   head: ({ match, params: { rev, _splat: path } }) => repoHead(match.context.repo, `${path} at ${rev}`),

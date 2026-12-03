@@ -5,6 +5,7 @@ import { ROLES, workspaceApi, type Invite, type Member, type Role, type RoleRule
 import { secretsApi } from "@/lib/secrets-api";
 import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, type ReachedEnvironment } from "@/lib/workspace-members";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
+import { ProjectElevation } from "./elevation";
 import { ProjectGroups } from "./groups";
 
 const ROLE_NOTE: Record<Role, string> = {
@@ -154,6 +155,8 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
       </section>
 
       <ProjectGroups project={project} def={rules?.developer_default ?? "unprotected"} />
+
+      <ProjectElevation project={project} />
 
       {manages(me) && invites.length > 0 && (
         <section className={`${panel} overflow-hidden`}>
