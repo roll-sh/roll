@@ -33,7 +33,7 @@ export function ChangeLines({ event }: { event: AppEvent }) {
             <span className="text-subtle">changed</span>
           ) : (
             <span className="min-w-0 truncate" title={`${c.before} → ${c.after}`}>
-              <span className="text-muted line-through decoration-line-2">{c.before}</span>
+              <span className="text-muted">{c.before}</span>
               <span className="px-1.5 text-subtle">→</span>
               <span className="text-fg">{c.after}</span>
             </span>
