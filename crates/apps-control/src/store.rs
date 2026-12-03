@@ -336,6 +336,20 @@ CREATE TABLE IF NOT EXISTS apps_sites (
 CREATE TABLE IF NOT EXISTS deploy_no_traffic (
     deployment TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+-- A follower's deploy and the leader's deployment it goes live after (`run.release_after`):
+-- `state` is waiting (at ready), released (queued again), held_by_release (failed) or ended.
+CREATE TABLE IF NOT EXISTS release_waits (
+    deployment TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    leader TEXT NOT NULL,
+    leader_service TEXT NOT NULL,
+    leader_name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    until_ms INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS release_waits_env ON release_waits (service, env, state);
 CREATE TABLE IF NOT EXISTS deploy_secrets (
     deployment TEXT PRIMARY KEY,
     digest TEXT NOT NULL
@@ -1594,7 +1608,23 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         approved_by: Vec::new(),
         git: None,
         url: None,
+        release: None,
     })
+}
+
+const RELEASE_COLS: &str = "deployment, leader, leader_service, leader_name, state, until_ms";
+
+fn release_row(r: &code_sql::Row<'_>) -> code_sql::Result<(String, Release)> {
+    Ok((r.get(0)?, Release { leader: r.get(1)?, leader_service: r.get(2)?, leader_name: r.get(3)?, state: ReleaseState::parse(&r.get::<_, String>(4)?), until: r.get(5)? }))
+}
+
+/// Where a leader's deployment is for the followers waiting on it ([`Store::leader_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderState {
+    Live,
+    Pending,
+    /// Failed, canceled, superseded or removed without going live.
+    Ended(DeployStatus),
 }
 
 const DOMAIN_COLS: &str = "hostname, service, env, kind, status, token, error, created_at, tls, tls_error, redirect_to, port";
@@ -2399,7 +2429,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2617,6 +2647,105 @@ impl Store {
             let (service, env, revision): (String, String, Option<String>) = c.query_row("SELECT service, env, revision FROM deployments WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             insert_event(c, now, "deploy.failed", &service, &env, Some(id), &serde_json::json!({ "revision": revision, "error": error }))?;
             Ok(true)
+        })
+    }
+
+    // ── releases across services (`run.release_after`) ──
+
+    /// A follower's deploy waits for its leader's release: `deploying` → `ready` with its wait,
+    /// in one transaction. False when it wasn't deploying (canceled meanwhile).
+    pub fn wait_for_release(&self, id: &str, service: &str, env: &str, r: &Release) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            if c.execute("UPDATE deployments SET status = 'ready' WHERE id = ? AND status = 'deploying'", [id])? == 0 {
+                return Ok(false);
+            }
+            c.execute(
+                "INSERT INTO release_waits (deployment, service, env, leader, leader_service, leader_name, state, until_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?) \
+                 ON CONFLICT (deployment) DO UPDATE SET leader = excluded.leader, leader_service = excluded.leader_service, leader_name = excluded.leader_name, state = 'waiting', until_ms = excluded.until_ms",
+                params![id, service, env, r.leader, r.leader_service, r.leader_name, r.until, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// A deployment's wait for its leader, if it had one.
+    pub fn release_wait(&self, id: &str) -> Result<Option<Release>> {
+        Ok(self.db.query_row(&format!("SELECT {RELEASE_COLS} FROM release_waits WHERE deployment = ?"), [id], release_row).optional()?.map(|(_, r)| r))
+    }
+
+    /// Every wait of a service's deployments (newest first, at most `limit`), for its lists.
+    pub fn release_waits(&self, service: &str, limit: usize) -> Result<Vec<(String, Release)>> {
+        Ok(self.db.query(&format!("SELECT {RELEASE_COLS} FROM release_waits WHERE service = ? ORDER BY created_at DESC LIMIT {limit}"), [service], release_row)?)
+    }
+
+    /// The deploys still waiting at `ready` for their leaders, in `env` or every environment.
+    pub fn waiting_releases(&self, service: &str, env: Option<&str>) -> Result<Vec<(String, Release)>> {
+        let sql = format!("SELECT {RELEASE_COLS} FROM release_waits WHERE service = ? AND state = 'waiting' AND deployment IN (SELECT id FROM deployments WHERE status = 'ready')");
+        Ok(match env {
+            Some(e) => self.db.query(&format!("{sql} AND env = ? ORDER BY created_at"), [service, e], release_row)?,
+            None => self.db.query(&format!("{sql} ORDER BY created_at"), [service], release_row)?,
+        })
+    }
+
+    /// Where a leader's deployment is for its followers: live (it, or a rollback to it, went
+    /// live), still on its way, or ended without going live.
+    pub fn leader_state(&self, leader: &str) -> Result<LeaderState> {
+        let status: Option<String> = self.db.query_row("SELECT status FROM deployments WHERE id = ?", [leader], |r| r.get(0)).optional()?;
+        let Some(status) = status.as_deref().and_then(DeployStatus::parse) else { return Ok(LeaderState::Ended(DeployStatus::Removed)) };
+        if matches!(status, DeployStatus::Active | DeployStatus::Inactive) {
+            return Ok(LeaderState::Live);
+        }
+        // Held at ready (approvals, a person's hold) and put live by a rollback to it.
+        let put_live = self.db.query_row("SELECT 1 FROM deployments WHERE rollback_of = ? AND status IN ('active', 'inactive')", [leader], |_| Ok(())).optional()?.is_some();
+        Ok(match status {
+            _ if put_live => LeaderState::Live,
+            s if s.pending() || s == DeployStatus::Ready => LeaderState::Pending,
+            s => LeaderState::Ended(s),
+        })
+    }
+
+    /// The leader went live: the waiting follower is queued again (its build kept). False when it
+    /// no longer waited at `ready` (its wait ends).
+    pub fn release(&self, id: &str) -> Result<bool> {
+        self.db.write(|c| {
+            if c.execute("UPDATE deployments SET status = 'queued' WHERE id = ? AND status = 'ready'", [id])? == 0 {
+                c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ? AND state = 'waiting'", [id])?;
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'released' WHERE deployment = ? AND state = 'waiting'", [id])?;
+            Ok(true)
+        })
+    }
+
+    /// The leader never went live: the waiting follower fails as `held_by_release`, with its
+    /// `deploy.failed` event naming the leader's deployment, in one transaction.
+    pub fn hold_release(&self, id: &str, error: &str) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            let waiting = c.query_row("SELECT leader FROM release_waits WHERE deployment = ? AND state = 'waiting'", [id], |r| r.get::<_, String>(0)).optional()?;
+            let Some(leader) = waiting else { return Ok(false) };
+            if c.execute("UPDATE deployments SET status = 'failed', error = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'ready'", params![error, now, id])? == 0 {
+                c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ?", [id])?;
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'held_by_release' WHERE deployment = ?", [id])?;
+            let (service, env, revision): (String, String, Option<String>) = c.query_row("SELECT service, env, revision FROM deployments WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            insert_event(c, now, "deploy.failed", &service, &env, Some(id), &serde_json::json!({ "revision": revision, "error": error, "reason": "held_by_release", "leader": leader }))?;
+            Ok(true)
+        })
+    }
+
+    /// A waiting follower canceled, or passed over by something newer that went live: `to`
+    /// (`canceled`, `superseded`) and its wait ended. False when it no longer waited.
+    pub fn end_release_wait(&self, id: &str, to: DeployStatus, error: &str) -> Result<bool> {
+        let now = self.now()?;
+        self.db.write(|c| {
+            if c.query_row("SELECT 1 FROM release_waits WHERE deployment = ? AND state = 'waiting'", [id], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            c.execute("UPDATE release_waits SET state = 'ended' WHERE deployment = ?", [id])?;
+            Ok(c.execute("UPDATE deployments SET status = ?, error = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'ready'", params![to.as_str(), error, now, id])? > 0)
         })
     }
 
@@ -3275,6 +3404,15 @@ impl Store {
         sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
         args.push(code_sql::Value::Int(limit as i64));
         Ok(self.db.query(&sql, args, deploy_row)?)
+    }
+
+    /// The newest deployment a push made of `revision` in a service's environment: a leader's
+    /// for a follower's deploy of the same push (`run.release_after`).
+    pub fn push_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
+        Ok(self
+            .db
+            .query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND cause = 'push' ORDER BY created_at DESC, id DESC LIMIT 1"), [service, env, revision], deploy_row)
+            .optional()?)
     }
 
     /// A service's deployments past what's kept, marked pruned in one transaction: what's kept

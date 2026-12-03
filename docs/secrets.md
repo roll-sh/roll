@@ -1631,12 +1631,16 @@ A link is `{kind, ref, field, mode, options}`:
     ends. `roll secrets rotate` says it's still going. A leak's rotation is never answered by one
     already running (the leaked value may be the password it set): it fails with a 409, and the
     leak's `rotation.failed` says so.
-  - **Recorded when its node stopped.** A claim lapses after 20 minutes: its node stopped between
-    asking the product and recording the answer, so the credential may have changed. The
-    sweeper (every 5 s), or the next rotation that takes the claim over, records it in the write
-    that lets it go: a `secrets.rotate` row as whoever asked it, "the rotation started at … didn't
-    finish (its node stopped midway)", with `rotation.failed`, as for a product that failed after
-    the swap. Then every reader moves on, and the syncs that push it check theirs.
+  - **Recorded when its node stopped.** The node running a rotation says so every minute while
+    its product works (`live_rotations.seen_at`), so a slow one (roll apps' redeploys) never
+    lapses. A claim lapses 20 minutes after its node went quiet: it stopped between asking the
+    product and recording the answer, so the credential may have changed. The sweeper for these
+    (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
+    records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
+    rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
+    a product that failed after the swap, and the key it was asked for is failing on health
+    (`rotation_failing`) until a rotation works. Then every reader moves on, and the syncs that
+    push it check theirs.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -2603,7 +2607,10 @@ rule reaches exactly one route, the gateway's own link; nothing else in roll nam
 It's made through roll-access (`Access::create_grant`, as `POST /v1/access/tokens`), so it's
 listed, revoked and audited with every other token, and roll-access looks it up on every connect.
 roll makes it for people and the operator only, never for a token (a project-wide rule doesn't
-cover a gateway's id), like identities. A gateway on Kubernetes, EC2 or in CI can instead log in
+cover a gateway's id), like identities. A link opens only for a grant with a rule that names the
+gateway by id with `write`: a rule on every resource (`"resources": "*"`, an operator's scoped
+token, an admin's agent with every right) is refused with a 403, so no broad grant takes a
+project's private network over. A gateway on Kubernetes, EC2 or in CI can instead log in
 with its own OIDC token: a workload identity made with `"gateway": "gw_…"` mints exactly that rule
 at each login (its environments, folders and actions are refused, they don't apply), for its
 `ttl_minutes`; the gateway logs in again at four fifths of its token's life (at least a minute
@@ -4552,15 +4559,28 @@ webhook design do.
     until it reads again. A live link's resource is queued (`leak_rotations` state `queued`) and
     rotated by the sweeper within seconds, each claimed in a write first: its product can take
     minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
-    merge queue, a land, a push scan) never waits for it. Its `rotation.succeeded` or
-    `rotation.failed` follows the `secret.leaked` event.
+    merge queue, a land, a push scan) never waits for it. The queue goes oldest first, four at a
+    time on each node, and a project has at most one in flight across the fleet, so one project's
+    slow redeploys hold up no other's. The claim checks that the key still holds the leaked
+    credential: one rotated by hand or relinked since rotates nothing (`outcome`: "already rotated
+    (on another credential since the leak)"). Its `rotation.succeeded` or `rotation.failed` follows
+    the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
-  `leaked: true`) rotates a key only where the reporter itself may rotate it, `write` at its
-  environment and folder, as `…/rotate` asks. A caller that may only `read` and `reveal` there (a
-  CI token, a workload identity's login) still reports it: the event goes out with
-  `reported: true` and `rotatable: true`, as under `off`, and nothing rotates. Reading a value is
-  never the power to cut it (roll MCP leaves `leaked` out of `secrets_scan` for the same reason).
+  `leaked: true`), or a push let through with break glass, rotates a key only where the reporter
+  itself may rotate it through `…/rotate`: `write` at its environment and folder for a managed
+  key, and `admin` there for a live link's resource, which every environment linking it shares. A
+  caller without that right (a CI token that may only `read` and `reveal`, a developer who may
+  `write` but isn't an admin, a workload identity's login) still reports it: the event goes out
+  with `reported: true`, `rotatable: true`, `rotating: false` and
+  `reason: "the reporter may not rotate it"`, the answer's match carries `not_rotated` (which
+  right it needs, and where), and nothing rotates. A live link's resource rotates later, on the
+  sweeper: its queued row keeps who reported it (the person behind a person's token or an admin's
+  session, else the token's id; never a token itself), and the sweeper asks again, as they are
+  then (`maker_reaches`), before it claims it. A reporter who may no longer rotate it leaves it
+  failed, on health's `rotation_failing` with "the reporter may no longer rotate it", for someone
+  who may. Reading a value is never the power to cut it (roll MCP leaves `leaked` out of
+  `secrets_scan` for the same reason).
 - **At most once an hour per key.** Whatever found the leak, a key rotated for one isn't rotated
   for another within the hour: `leak_rotations` keeps the environment, folder and key each
   rotation was found by, and a key sharing the credential counts too. A leak of its new value
@@ -4584,8 +4604,12 @@ webhook design do.
   however often the change is read again. After the rotation the stored value differs, so the old
   one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
   its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
-  same value is found an hour later or more. A rotation waiting in a change request isn't: its
-  reviewers decide.
+  same value is found an hour later or more. A live link's queued rotation whose node stopped
+  after claiming it doesn't wait for that: once no rotation of its resource is running (a lapsed
+  one is recorded first, and moves the generation), the sweeper puts it back in the queue, where
+  the claim's check (above) keeps it from rotating a credential twice. After three claims that
+  never finished it's failed, on health's `rotation_failing`. A rotation waiting in a change
+  request isn't claimed again: its reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
   `rotation.succeeded` carrying `via: "leak"` and `grace_minutes: 0`, and the value change before
   it is `secret.changed` via `rotation`. A failure is `secrets.rotation_failed`, with
@@ -5860,7 +5884,7 @@ open it.
   their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
-  there. The server can't see that the ciphertext holds that value; it records the claim so an
+  there (a `key` that isn't a key's name is a 400: it would never meet a key's cut-off). The server can't see that the ciphertext holds that value; it records the claim so an
   incident's cut-off of that key or folder expires the share ([Reach](#reach)). A share without
   `from` (a value typed or piped in) is counted by reach as `unattributed_shares`.
 
@@ -7365,8 +7389,9 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
-**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
-docs/members-v1-1.md, with option (a) of each of its open decisions:
+**Time-boxed elevation for people (decided 2026-12-02; the API and enforcement are built, the
+dashboard and CLI next).** This is the design in docs/members-v1-1.md, with option (a) of each of
+its open decisions (docs/permissions.md, "Time-boxed elevation for people", has the routes):
 - **D13, off by default:** a project admin enables an elevation policy per project.
 - **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
   requests count them.
@@ -7634,7 +7659,7 @@ roll-workspace's records, not secrets' audit rows: they're the workspace's own f
 | --- | --- | --- |
 | `secret.changed` | a change added, changed, linked or rotated stored values (a change that only edits comments, tags or expiry isn't one) | `via`, `change` (its number in the history), `version` (one key) or `versions` (`{key: version}`), `keys` when the row names more (the change's other keys only had their metadata edited or were deleted), `deleted` (keys the same change deleted), `folders` (a change across folders) |
 | `secret.deleted` | a change only deleted keys (a folder's delete too) | `via`, `change`, `version` or `versions` (the delete's), `folders` (a change across folders) |
-| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
+| `secret.leaked` | a stored value turned up in a roll code repository (a change's added lines, a scan, or a push to its GitHub repository: "On GitHub.com: roll code's GitHub App") or in text reported published (`POST …/leaks` with `leaked: true`), or in a push a pre-receive hook let through with break glass, in the project holding the value, once a day for the same keys and place and whenever a rotation of them starts ("When a value leaks"); or GitHub's secret scanning found a placeholder (`secrets.placeholders.end`) | `repo` (and `project`, the repo's, when the value came from another's shared folder), `reported: true`, or `via: "breakglass"` with `pusher` and `refs` as the hook said them, `hook` (its token) (and `project`, the hook's, when it's another's), with `rotatable` (roll can rotate one of the keys), `rotating` (the keys `leaks.rotate = managed` rotates now; `false` with `reason: "rotated within the hour"` when the keys rotated for a leak within the hour, or `reason: "already rotated"` when a public certificate's renewal cap holds the leak's renewal, or `reason: "the reporter may not rotate it"` when a report's caller lacks the right `…/rotate` needs) and `requests` (the change requests opened for their rotation where approvals are needed), `revoking` (the serials of public certificates whose leaked key roll revokes at the CA first, `keyCompromise`); or `placeholder`, `consumer`, `reason` |
 | `scan.finding` | `roll secrets scan` or roll MCP's credential guard (`POST …/leaks`), or a pre-receive hook (`POST …/scan`), matched values: a row per folder | `candidates`, `matched`, `guard`, and `breakglass` from a hook |
 | `rotation.failed` | a managed key's scheduled rotation failed: once as a failing run starts (health's `rotation_failing` until one works); a leaked key's rotation failed | `reason`, `via: "leak"` (a leak's) |
 | `rotation.succeeded` | a rotation worked, scheduled, `--now` or for a leak: a managed key's new credential (the row right after its `secret.changed` via `rotation`, in the same transaction), or a live link's resource credential reset | `mode` (`managed` or `live`), `scheduled`, `version` and `change` (managed), `sharing` (the keys holding the same credential by folder, when more than one; a reader sees only the folders it may read), `via: "leak"` and `grace_minutes: 0` (a leak's: the leaked credential revoked at once), `revoked: <serial>` (a public certificate's key moving off a certificate roll revoked at the CA) |
@@ -7956,7 +7981,7 @@ isn't in the workspace is 404.
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
 | `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project) |
-| `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path}[]`: candidates that are values the caller may reveal (`read` on the project) |
+| `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |
 | `POST /scan` | `{candidates: string[], breakglass?: boolean, pusher?: string, refs?: string[]}` (at most 20,000 candidates and 100 refs; `breakglass`: the push it checks goes through anyway, audited as `secrets.scan.breakglass`, 403 unless the project's `breakglass` list names the token, or `pusher` through this token; `pusher` and `refs` go in the audit row as text, as the hook's word) | `{index, environment, key?, path?}[]`: candidates that are values, in the environments and folders the caller may `scan`, with `key` and `path` only where it may also `read` ("On the git server: a pre-receive hook"); only candidates of 16 characters or more with fair entropy, in each part someone who knows the value's shape wouldn't know, are tried, never sensitive or personal values; 429 past 600 calls or 400,000 tried candidates a minute, or 2,000,000 an hour, per token, 60 calls or 200,000 a minute, or 1,000,000 an hour, per token and `pusher`, or 2,000,000 a minute or 10,000,000 an hour per project, naming the budget and when it has room again |
 | `POST /validity` | `{credentials: {value, pair?}[]}` (at most 200; `pair`: an AWS access key id's secret access key) | `{validity_checks: "on" \| "off", results: Checked[]}`, one per credential in order (`write` on the project); while checks are off, `results` is empty and nothing is asked. `Checked` is `{fingerprint, kind, result: "live" \| "invalid" \| "unknown", account?, checked_at?, why?, rotator?: "aws-iam" \| "github-app"}` ("Is it live?") |
 | `GET /unstored/{fingerprint}` | | `Checked`: a credential's last check (`read`; 404 when it hasn't been checked) |

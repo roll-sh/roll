@@ -188,6 +188,18 @@ pub fn parse_project(text: &str) -> Result<ProjectFile, ProjectError> {
             ensure(l != n, || format!("app {n} links itself"))?;
             ensure(f.databases.contains_key(l) || f.apps.contains_key(l), || format!("app {n} links {l}, which isn't in [databases] or [apps]"))?;
         }
+        // Another app it goes live after: never itself, never round to itself through the file's.
+        if let Some(l) = release_after(a) {
+            ensure(l != n, || format!("app {n}: run.release_after names itself"))?;
+            let mut chain = vec![n.as_str(), l];
+            while let Some(next) = f.apps.get(*chain.last().expect("a leader")).and_then(release_after) {
+                ensure(next != n, || format!("app {n}: run.release_after makes a cycle ({} after {n})", chain.join(" after ")))?;
+                if chain.contains(&next) {
+                    break;
+                }
+                chain.push(next);
+            }
+        }
         for (e, env) in &a.environments {
             ensure(valid_name(e) && e != "production", || format!("app {n}: environment {e:?} is a-z, 0-9 and - (production is the app's own settings)"))?;
             ensure(env.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("app {n}: {e}'s branch is for a repo or git"))?;
@@ -201,6 +213,35 @@ pub fn parse_project(text: &str) -> Result<ProjectFile, ProjectError> {
         }
     }
     Ok(f)
+}
+
+/// The app an entry goes live after (`[apps.<name>.run] release_after`).
+pub fn release_after(a: &AppEntry) -> Option<&str> {
+    a.run.as_ref()?.get("release_after")?.as_str()
+}
+
+/// The file's apps with each leader before the apps that go live after it (`release_after`
+/// names one made already), else in the file's order: the order they're made in.
+pub fn in_release_order(f: &ProjectFile) -> Vec<(&String, &AppEntry)> {
+    let mut out: Vec<(&String, &AppEntry)> = Vec::new();
+    while out.len() < f.apps.len() {
+        let before = out.len();
+        for (n, a) in &f.apps {
+            let made = |x: &str| out.iter().any(|(m, _)| *m == x);
+            if !made(n) && release_after(a).is_none_or(|l| made(l) || !f.apps.contains_key(l)) {
+                out.push((n, a));
+            }
+        }
+        // A cycle (refused by `parse_project`): the rest as they come.
+        if out.len() == before {
+            for (n, a) in &f.apps {
+                if !out.iter().any(|(m, _)| *m == n) {
+                    out.push((n, a));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A project as roll.toml's `[apps]` and `[databases]`, `notes` first as comments (what a file
@@ -492,6 +533,10 @@ mod tests {
         assert_eq!(f.apps["web"].links.iter().map(|l| link_kind(&f, l)).collect::<Vec<_>>(), ["service", "bucket"]);
         assert_eq!(f.apps["api"].links.iter().map(|l| link_kind(&f, l)).collect::<Vec<_>>(), ["stream", "nosql", "search"]);
         assert!(parse_project("[apps.web]\nimage = \"a:1\"\nlinks = [\"web\"]\n").is_err(), "a self-link");
+        // A worker that goes live after web is made after it; a cycle is refused.
+        let f = parse_project("[apps.api]\nimage = \"a:1\"\nrun = { release_after = \"web\" }\n[apps.web]\nimage = \"b:1\"\n").unwrap();
+        assert_eq!(in_release_order(&f).into_iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["web", "api"]);
+        assert!(parse_project("[apps.a]\nimage = \"a:1\"\nrun = { release_after = \"b\" }\n[apps.b]\nimage = \"b:1\"\nrun = { release_after = \"a\" }\n").is_err(), "a cycle");
         assert!(parse_project("[apps.db]\nimage = \"a:1\"\n[databases.db]\nkind = \"redis\"\n").is_err(), "one name, two things");
         assert!(parse_project("[apps.web]\nimage = \"a:1\"\n[databases.q]\nkind = \"mysql\"\n").is_err(), "a kind roll doesn't have");
         // Environments besides production: a branch (a repo's or a Git URL's), its own size.

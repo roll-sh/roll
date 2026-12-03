@@ -119,6 +119,9 @@ pub struct Row {
     /// More actions its body needs beside the row's (a `.env` import that replaces: delete, and the
     /// write it also does).
     pub needs_too: Option<fn(&Value) -> Vec<Action>>,
+    /// Decided by a person's standing rules only (docs/members-v1-1.md, D16): a time-boxed
+    /// elevation does the work, and never decides for others (a review, an accept, a fork's run).
+    pub standing: bool,
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
@@ -358,7 +361,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -466,6 +469,10 @@ impl Row {
     }
     const fn copies_from(mut self, from: CopyFrom) -> Row {
         self.copies_from = Some(from);
+        self
+    }
+    const fn standing(mut self) -> Row {
+        self.standing = true;
         self
     }
 }
@@ -1292,6 +1299,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access/approvals/decided", "access", R, Tgt::AnyGrant),
     // A grant waits on its own approvals (the handler checks it's its own, or access read).
     row("GET", "/v1/access/approvals/{id}", "access", R, Tgt::AnyGrant),
+    // A person's elevations (docs/members-v1-1.md): a token of theirs lists, reads and ends them
+    // (ending only narrows); the handler keeps it to its person's own.
+    row("GET", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
+    row("GET", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
+    row("DELETE", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
     // The audit chain's head, digest keys and digests: hashes and public keys, never a row.
     row("GET", "/v1/access/audit/digests", "access", R, Tgt::Product),
@@ -1356,6 +1368,8 @@ static ROWS: &[Row] = &[
     // member's own. A home changes which project stands for a resource: admin on the project, and
     // admin outright on the resource ([`placement`]).
     row("GET", "/v1/workspace/projects/{id}/members", "workspace", R, one(&["id"], "project")),
+    row("GET", "/v1/workspace/projects/{id}/elevation-policy", "workspace", R, one(&["id"], "project")),
+    row("PUT", "/v1/workspace/projects/{id}/elevation-policy", "workspace", ADMIN, one(&["id"], "project")).standing(),
     // The project's events feed (member, group role and invite changes), for whoever sees its
     // members; an invite's address only for its admins. roll MCP's `workspace.event`.
     row("GET", "/v1/workspace/projects/{id}/events", "workspace", R, one(&["id"], "project")),
@@ -1790,7 +1804,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/secrets/projects/{project}/environments/{env}", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/order", "secrets", ADMIN, one(&["project"], "project")),
     // A decoy key (docs/secrets.md, "Decoys"): an admin's, and it answers the key, never its value.
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/decoys", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/decoys", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     // Imports: write, reveal on each in-project source, admin for another project's folder.
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/imports", "secrets", Act::Body(secrets_imports_action), one(&["project"], "project"))
         .array_body()
@@ -1939,7 +1953,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),
@@ -2344,12 +2358,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/previews/{id}/mail/{mail}", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Accepting a visual change is a person's call (with `visual_review = "required"` previews
     // refuses tokens anyway): admin, so a write token can't wave its own diff through.
-    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
-    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
-    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW).standing(),
     // ── roll code ──
     row("GET", "/v1/code", "code", R, Tgt::AnyGrant),
     row("GET", "/v1/code/health", "code", R, Tgt::AnyGrant),
