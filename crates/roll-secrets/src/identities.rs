@@ -284,6 +284,23 @@ impl std::fmt::Debug for Login {
     }
 }
 
+/// Whether the rules making an OIDC identity checks of what it trusts ([`roll_oidc::check_identity`]:
+/// shared issuers', then claims') refuse it now. A row saved before a rule, or before the rule knew
+/// a spelling of an issuer (Google's scheme-less `accounts.google.com`), would otherwise verify
+/// every tenant's tokens: login refuses it, and health lists it while it's enabled. `Some((what,
+/// why))`: what to do, naming only the identity (a login is public), and the rule's reason.
+pub(crate) fn refused_now(i: &Identity) -> Option<(String, String)> {
+    if i.kind != IdentityKind::Oidc {
+        return None;
+    }
+    let why = roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims).err()?;
+    let what = match roll_oidc::open_to_others(&i.issuer, &i.subject) {
+        Some(_) => format!("identity {}'s subject is too broad for a shared issuer: an admin of its project makes it again with a subject that names one repo or account", i.name),
+        None => format!("identity {}'s claims don't pass roll's rules any more: an admin of its project makes it again", i.name),
+    };
+    Some((what, why))
+}
+
 const COLUMNS: &str = "id, project_id, name, issuer, audience, subject, claims, environments, paths, actions, ttl_minutes, created_at, created_by, last_used_at, last_subject, allowed_ips, jwks, kind, gateway, disabled_at, disabled_why";
 
 /// An identity, its project, and its pinned keys.
@@ -647,6 +664,12 @@ impl Secrets {
         Ok(())
     }
 
+    /// A project's enabled identities that [`refused_now`] refuses: `(id, what and why)`, for health.
+    pub(crate) fn refused_identities(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM identities WHERE project_id = ? AND disabled_at IS NULL ORDER BY id"), [project], identity_row))?;
+        Ok(rows.into_iter().filter_map(|(i, ..)| refused_now(&i).map(|(what, why)| (i.id, format!("{what} ({why})")))).collect())
+    }
+
     /// `POST /v1/secrets/login` (public): an OIDC token or a signed `GetCallerIdentity` for
     /// `identity` in, a scoped token out.
     pub fn login(&self, identity: &str, proof: Proof, ip: Option<String>) -> Result<Login> {
@@ -671,6 +694,11 @@ impl Secrets {
             && !crate::caller::ip_allowed(list, ip.as_deref())
         {
             return Err(Error::Forbidden(format!("identity {} doesn't log in from this address", i.name)));
+        }
+        // What making it checks, again before its token is verified: a row from before a rule
+        // never logs in past it.
+        if let Some((what, _)) = refused_now(&i) {
+            return Err(Error::Forbidden(what));
         }
         let now = self.db.now_ms()?;
         // Who logged in: the token's `sub`, the ARN STS answered, or the machine's chain (and the

@@ -113,7 +113,9 @@ impl Secrets {
     /// Whether `caller` sees which keys are decoys: the project's admins, signed in or the operator
     /// ([`Caller::sees_decoys`]), never a token.
     pub(crate) fn sees_decoys(&self, project: &str, caller: &Caller) -> bool {
-        caller.sees_decoys() && caller.allows(Action::Admin, &Scope::whole(project))
+        // An elevated admin sees none (D16: a decoy is there for whoever got in where they
+        // shouldn't); a decoy still alerts on use.
+        caller.sees_decoys() && self.standing_allows(caller, Action::Admin, &Scope::whole(project)).unwrap_or(false)
     }
 
     /// Plant a decoy key: a new key in `env` whose value is a decoy credential. It's an ordinary

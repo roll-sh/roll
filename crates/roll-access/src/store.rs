@@ -18,6 +18,8 @@ mod machine;
 mod bootstrap;
 mod reach;
 mod exchange;
+mod elevations;
+pub use elevations::{ELEVATE, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -384,10 +386,14 @@ impl Grant {
     pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
         use crate::decided::Decided;
         let text = scope.0.get(i)?.clone();
+        let own = self.rules.0.len();
         if self.kind == "session" {
+            // Past its standing rules: a time-boxed elevation's (docs/members-v1-1.md).
+            if i >= own {
+                return Some(Decided::Elevation { approval: temporary.get(i - own)?.clone(), text });
+            }
             return Some(Decided::Session { text });
         }
-        let own = self.rules.0.len();
         if i < own {
             let (index, hash) = match &self.narrowed {
                 Some((at, hash)) => (*at.get(i)?, hash.clone()),
@@ -1122,6 +1128,7 @@ impl Store {
         db.ensure_schema(crate::sinks::SCHEMA)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
+        db.ensure_schema(elevations::SCHEMA)?;
         crate::upstreams::migrate(&db)?;
         // Machine clients (client credentials): a confidential client's secret hash or key.
         // `add_column` checks for itself, so every database gets them, however old.
