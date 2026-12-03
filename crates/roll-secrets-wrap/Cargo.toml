@@ -1,0 +1,22 @@
+[package]
+name = "roll-secrets-wrap"
+description = "roll secrets' deployment key wrapped by an outside key service: one interface (unwrap, and wrap for `roll secrets key wrap`, with a context), the settings that choose one, and Google Cloud KMS over raw HTTPS. AWS KMS's implementation is rolld's, which holds the AWS SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+rand.workspace = true
+rsa.workspace = true
+tokio.workspace = true

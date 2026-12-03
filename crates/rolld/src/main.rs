@@ -426,6 +426,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     info!(products = %on, "starting");
     cluster::cap_system_db(&args.code.cluster, on)?;
     let home = std::path::absolute(&args.home)?;
+    // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
+    secrets::check_wrappers()?;
     // A sealed start: nothing runs until the deployment key's shares unseal this node (sealed.rs).
     let mut api_listener = None;
     if let Some(s) = args.secret_key_sealed.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -886,7 +888,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // makes for an upstream's tools pass the gate like any other tool's.
     // A project upstream's roll:// credential is read through roll secrets, as whoever chose it.
     let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    // Its stdio servers run on roll apps, as services of their projects.
+    let gateway_apps = apps.as_ref().map(|a| std::sync::Arc::new(apps::ForMcp::new(a.apps.clone(), access.clone())) as std::sync::Arc<dyn roll_mcp::gateway::stdio::Apps>);
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), gateway_apps, auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);
