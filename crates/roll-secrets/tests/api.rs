@@ -1582,6 +1582,8 @@ struct Gate {
     /// People's live time-boxed elevations' rules, as roll-access adds them to their session grant
     /// (docs/members-v1-1.md); `Grants::try_standing` leaves them out.
     elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
+    /// When the faked elevations end (Unix ms; 0: in a day), as `Grants::try_elevations` says.
+    elevation_until: std::sync::atomic::AtomicI64,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1727,6 +1729,14 @@ impl roll_auth::Grants for Granted {
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
         Some(self.gate.elevate(session_of(&self.ws, user)))
+    }
+
+    fn try_elevations(&self, user: &str) -> Result<Vec<roll_auth::Elevated>, String> {
+        let until = match self.gate.elevation_until.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 86_400_000,
+            u => u,
+        };
+        Ok(self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default())
     }
 
     fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -2842,6 +2852,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             keys: None,
             hours: None,
             quota: None,
+            within: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -6078,6 +6089,21 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let public = ed25519_dalek::VerifyingKey::from_bytes(ca_key[ca_key.len() - 32..].try_into().unwrap()).unwrap();
     public.verify(&blob[..signed_to], &ed25519_dalek::Signature::from_slice(&sig[sig.len() - 64..]).unwrap()).expect("the CA's signature");
     assert_eq!(api.call(Method::DELETE, &format!("/ssh-cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
+    // Linking the CA asks what sign-user does, on the whole project: an admin of development alone
+    // (a token, an elevation to one environment) can't mint production's logins through a link of
+    // their own, nor take over the project admin's link by editing its key.
+    let dev = api.token(json!({ "name": "dev", "environments": ["development"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") })), Some(&dev)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
+    api.ok(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") }))).await;
+    assert_eq!(api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "comment": "mine now" })), Some(&dev)).await.0, StatusCode::FORBIDDEN);
+    // A CA its admin names development for: linked there by development's writers, and nowhere else.
+    let dev_ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "dev-boxes", "principals": ["ubuntu"], "environments": ["development"] }))).await;
+    let dev_link = json!({ "kind": "ssh", "ref": dev_ca["id"], "field": "private_key", "mode": "dynamic", "options": { "principals": ["ubuntu"] } });
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/BOX_KEY", Some(json!({ "link": dev_link })), Some(&dev)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BOX_KEY", Some(json!({ "link": dev_link }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("links only in development"), "{e}");
     // Host certificates: a server's own key signed for names under the CA's host domains, and the
     // known_hosts line that trusts them.
     for public in ["com", "co.uk"] {
@@ -6580,6 +6606,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6621,6 +6648,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         keys: Some(vec!["STRIPE_KEY".into()]),
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6668,6 +6696,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6690,7 +6719,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6739,6 +6768,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -7891,7 +7921,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");
@@ -10900,6 +10930,26 @@ async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained
     let (s, share) = approved(format!("/v1/secrets/projects/{p}/shares"), json!({ "ciphertext": blob })).await;
     assert_eq!(s, StatusCode::CREATED, "{share}");
     assert!(share["expires_at"].as_i64().unwrap() <= until, "{share}");
+
+    // 58th review, item 3: a production credential reached through a reference from development
+    // (which the person's own role reads) ends with the elevation that let production be read, and
+    // its row names that elevation.
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/PROD_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 120 } } }))).await;
+    api.ok(Method::PUT, "/environments/development/secrets/VIA", Some(json!({ "value": "${production.PROD_KEY}" }))).await;
+    api.gate.elevation_until.store(until, std::sync::atomic::Ordering::SeqCst);
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Developer, Some("production")));
+    let (s, got) = api.signed_in("vic", false, Method::GET, &format!("/v1/secrets/projects/{p}/environments/development/values"), None).await;
+    assert!(s.is_success() && got["values"]["VIA"].is_string(), "{s} {got}");
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let theirs: Vec<&Value> = leases.as_array().unwrap().iter().filter(|l| l["key"] == "PROD_KEY").collect();
+    assert!(!theirs.is_empty() && theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "a 2-hour credential ends with the 30-minute elevation: {leases}");
+    let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
+    assert_eq!(issued[0]["approval"]["id"], "apr_fakeelevation", "{issued}");
+    api.gate.elevated.lock().unwrap().clear();
 
     let by = vec!["usr_cy".to_string()];
     let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };

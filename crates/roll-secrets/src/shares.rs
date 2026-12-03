@@ -97,8 +97,21 @@ pub struct Peek {
 
 impl Secrets {
     pub fn create_share(&self, project: &str, n: NewShare, caller: &Caller) -> Result<Share> {
-        // How a value leaves roll: as roll-access classifies it, `reveal`.
-        caller.need(Action::Reveal, &Scope::project(project))?;
+        // How a value leaves roll: as roll-access classifies it, `reveal`, where it came from (the
+        // gate decides it there too), or in the project as a whole for one from elsewhere.
+        let from = match n.from {
+            Some(f) => {
+                let path = names::path(&f.path)?;
+                // A malformed key would never meet a key cut-off (`cutoff.rs`) that ends the share.
+                names::key(&f.key)?;
+                caller.need(Action::Reveal, &Scope::at(project, &f.environment, &path))?;
+                Some(ShareFrom { environment: f.environment, path, key: f.key })
+            }
+            None => {
+                caller.need(Action::Reveal, &Scope::project(project))?;
+                None
+            }
+        };
         let raw = URL_SAFE_NO_PAD.decode(n.ciphertext.trim()).map_err(|_| Error::BadRequest("ciphertext is base64url".into()))?;
         if raw.len() < 12 + 16 || n.ciphertext.len() > CIPHERTEXT_MAX {
             return Err(Error::BadRequest(format!("ciphertext is a nonce, a value of at most {} KiB and a tag", names::VALUE_MAX / 1024)));
@@ -109,16 +122,6 @@ impl Secrets {
         if !(1..=10).contains(&views) || !(5..=7 * 24 * 60).contains(&ttl) {
             return Err(Error::BadRequest("views is 1–10 and ttl_minutes 5–10080".into()));
         }
-        let from = match n.from {
-            Some(f) => {
-                let path = names::path(&f.path)?;
-                // A malformed key would never meet a key cut-off (`cutoff.rs`) that ends the share.
-                names::key(&f.key)?;
-                caller.need(Action::Reveal, &Scope::at(project, &f.environment, &path))?;
-                Some(ShareFrom { environment: f.environment, path, key: f.key })
-            }
-            None => None,
-        };
         self.project(project)?;
         let now = self.db.now_ms()?;
         // Made under an approval that ends (an elevation): it closes by then.
@@ -206,8 +209,8 @@ impl Secrets {
 
     /// Open a share (public): its ciphertext, one open used up; the last one drops it.
     /// A share acts at its maker's rights now (`registration_reaches`, as when it was made: reveal
-    /// in the project, and where it came from): one whose maker may no longer reveal there ends
-    /// instead of opening.
+    /// where it came from, or in the project for one from elsewhere): one whose maker may no longer
+    /// reveal there ends instead of opening.
     pub fn open_share(&self, id: &str, ip: Option<String>) -> Result<String> {
         let now = self.db.now_ms()?;
         let made: Option<(String, String, Option<String>, Option<String>)> = self.db.read(|c| {
@@ -219,10 +222,10 @@ impl Secrets {
             .optional()
         })?;
         let (project, by, env, path) = made.ok_or_else(gone)?;
-        let mut needs = vec![(Action::Reveal, Scope::project(&project))];
-        if let (Some(env), Some(path)) = (&env, &path) {
-            needs.push((Action::Reveal, Scope::at(&project, env, path)));
-        }
+        let needs = match (&env, &path) {
+            (Some(env), Some(path)) => vec![(Action::Reveal, Scope::at(&project, env, path))],
+            _ => vec![(Action::Reveal, Scope::project(&project))],
+        };
         if !self.registration_reaches(&by, &needs)? {
             self.db.write(|c| {
                 if c.execute("UPDATE shares SET ciphertext = NULL, views_left = 0 WHERE id = ? AND ciphertext IS NOT NULL", [id])? > 0 {

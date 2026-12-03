@@ -342,6 +342,7 @@ pub fn rule(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: actions.iter().map(|a| (action(*a), scope::Effect::Allow)).collect(),
     }
 }
@@ -713,6 +714,12 @@ impl Caller {
     /// When the approval that let this request through ends (a time-boxed elevation's `until`, a
     /// rule an approval remembered for a while): what it issues lives no longer (docs/members-v1-1.md,
     /// "Ending"). `None`: no approval, or one for this request alone.
+    /// This caller as `approval` let it through (an audit row names it).
+    pub(crate) fn with_approval(mut self, approval: Approval) -> Caller {
+        self.approval = Some(approval);
+        self
+    }
+
     pub fn approved_until(&self) -> Option<i64> {
         self.approval.as_ref().and_then(|a| a.until)
     }

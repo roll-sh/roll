@@ -160,6 +160,149 @@ async fn a_branch_moved_with_no_change_wakes_its_preview_not_the_sweep() {
     assert_eq!(engine.store.row(&p.id).unwrap().head, second.to_string(), "the branch's preview follows it on the next pass, not the sweep");
 }
 
+/// With the project's `notes` rule `required`, open notes on a change's preview keep it from
+/// landing in roll (a guest's too, said as from outside the team), and resolving them frees it at
+/// once, with no poll: real roll code in process, each note a review through roll code's own path,
+/// the preview reporting through the real `CodeSource` and `Backend`.
+#[tokio::test]
+async fn open_notes_hold_a_change_until_they_are_resolved() {
+    struct NoPreviews;
+    #[async_trait::async_trait]
+    impl code_control::ext::PreviewBackend for NoPreviews {
+        async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+            anyhow::bail!("no container previews here")
+        }
+        async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required" })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    let (p, _) = engine.create(&shop.id, "acme/web", None, Some(&c.id), "roll").await.unwrap();
+
+    // What would keep the change from landing now, as roll's queue asks.
+    let held = || async {
+        let c = code.change_or_404(&c.id).unwrap();
+        code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| (b.kind, b.message)).collect::<Vec<_>>()
+    };
+    let now = held().await;
+    assert!(now.is_empty(), "no note, nothing holds it: {now:?}");
+    let note = |by: &str, outside: bool| {
+        let (code, repo, c) = (code.clone(), repo.clone(), code.change_or_404(&c.id).unwrap());
+        let by = by.to_string();
+        async move {
+            let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+            let origin = code_control::review::Origin { outside, ..code_control::review::Origin::ROLL };
+            code.submit_review(&repo, &c, &code_control::review::Reviewer::user(&by), &body, &origin).await.unwrap().id
+        }
+    };
+    let team = note("bob", false).await;
+    assert_eq!(held().await, [("notes".to_string(), "1 open note on its preview: resolve them there".to_string())], "held as soon as it's said");
+    let guest = note("guest:Eve", true).await;
+    assert_eq!(held().await, [("notes".to_string(), "2 open notes (1 from outside the team) on its preview: resolve them there".to_string())]);
+    engine.resolve_note(&p.id, &team, "bob").await.unwrap();
+    assert_eq!(held().await.len(), 1, "one still open");
+    engine.resolve_note(&p.id, &guest, "bob").await.unwrap();
+    let now = held().await;
+    assert!(now.is_empty(), "every note resolved frees it at once: {now:?}");
+}
+
+/// A `required` previews rule is the project's, not the change's: its author taking the preview
+/// away (`[skip preview]` in its title) leaves the change held by what its preview last said (an
+/// open note; a visual review that never came). A change that never had a preview waits for one,
+/// and a project that turns its rules off frees both. Real roll code in process, as above.
+#[tokio::test]
+async fn a_required_rule_holds_a_change_whose_preview_goes() {
+    struct NoPreviews;
+    #[async_trait::async_trait]
+    impl code_control::ext::PreviewBackend for NoPreviews {
+        async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+            anyhow::bail!("no container previews here")
+        }
+        async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let never = code.create_change(&repo, &admin, &json!({ "title": "three [skip preview]", "message": "three", "author": "ada", "files": { "three.html": { "content": "three" } } }), None).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let rules = json!({ "enabled": true, "notes": "required", "visual_review": "required", "github": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    engine.pass().await.unwrap();
+    let p = store.rows(Some(&shop.id)).unwrap().into_iter().find(|r| r.change_id.as_deref() == Some(c.id.as_str())).expect("its preview");
+
+    let held = |id: String| {
+        let (code, repo) = (code.clone(), repo.clone());
+        async move {
+            let c = code.change_or_404(&id).unwrap();
+            code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(held(never.id.clone()).await, ["visual", "notes"], "skipped from the start, it waits for a preview to pass");
+    let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+    code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &body, &code_control::review::Origin::ROLL).await.unwrap();
+    assert_eq!(held(c.id.clone()).await, ["notes"], "a note holds it while its preview stands");
+
+    // Its author takes the preview away: it goes, and the rules still hold the change.
+    code.update_change(&repo, &code.change_or_404(&c.id).unwrap(), &json!({ "title": "two [skip preview]" })).unwrap();
+    for _ in 0..3 {
+        engine.pass().await.unwrap();
+    }
+    assert!(store.row(&p.id).is_err(), "its preview went");
+    let now = code.change_or_404(&c.id).unwrap();
+    assert!(now.preview.is_none(), "no preview on the change: {:?}", now.preview);
+    let blockers = code.mergeable(&repo, &now).await.unwrap_err();
+    assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["visual", "notes"], "{blockers:?}");
+    assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: take `[skip preview]` out of its title"), "{}", blockers[1].message);
+
+    // Only an admin lands over the rules, and nothing else does.
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };
+    let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
+    assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
+    code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
+
+    // The project turns its rules off: nothing holds either change any more.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    engine.want(&shop.id);
+    engine.pass().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "off, the rules hold nothing");
+}
+
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
 /// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
 /// projects that are due by that. Nothing waits for the sweep.

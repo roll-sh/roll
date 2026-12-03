@@ -75,6 +75,13 @@ struct Record {
     /// started, and the last one: they got the Connect prompt instead.
     ema_refusals: u64,
     last_ema_refusal: Option<LastError>,
+    /// What its hook decided since this node started (docs/mcp.md, "Hooks"): calls it refused,
+    /// calls refused because it failed, and answers it redacted; and its last failure, in roll's
+    /// words.
+    hook_denied: u64,
+    hook_failed: u64,
+    hook_redacted: u64,
+    last_hook_failure: Option<LastError>,
 }
 
 pub(super) struct Health {
@@ -204,6 +211,23 @@ impl Health {
         r.last_ema_refusal = Some(LastError { at_ms, kind: "ema_refused", reason: clip(why, REASON_MAX), outside: false });
     }
 
+    /// Count what `upstream`'s hook decided about a call: `denied`, `failed` (with why, roll's
+    /// words) or `redacted`. Apart from `calls`: a call a hook refused before it was sent never
+    /// reached the upstream.
+    pub(super) fn hook(&self, upstream: &str, outcome: &str, why: Option<&str>) {
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let r = records.entry(upstream.to_string()).or_default();
+        match outcome {
+            "denied" => r.hook_denied += 1,
+            "redacted" => r.hook_redacted += 1,
+            _ => {
+                r.hook_failed += 1;
+                let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                r.last_hook_failure = Some(LastError { at_ms, kind: "hook_failed", reason: clip(why.unwrap_or_default(), REASON_MAX), outside: false });
+            }
+        }
+    }
+
     /// Forget a removed upstream's counts.
     pub(super) fn forget(&self, upstream: &str) {
         self.records.lock().unwrap_or_else(|e| e.into_inner()).remove(upstream);
@@ -233,6 +257,10 @@ impl Health {
         json!({
             "ema_refusals": record.map_or(0, |r| r.ema_refusals),
             "last_ema_refusal": ema.map(|e| json!({ "at": e.at_ms, "text": e.reason })),
+            "hook_denied": record.map_or(0, |r| r.hook_denied),
+            "hook_failed": record.map_or(0, |r| r.hook_failed),
+            "hook_redacted": record.map_or(0, |r| r.hook_redacted),
+            "last_hook_failure": record.and_then(|r| r.last_hook_failure.as_ref()).map(|e| json!({ "at": e.at_ms, "text": e.reason })),
             "window_minutes": WINDOW_MINUTES,
             "calls": counts.calls,
             "tool_errors": counts.tool_errors,
