@@ -121,6 +121,8 @@ impl Secrets {
         };
         self.project(project)?;
         let now = self.db.now_ms()?;
+        // Made under an approval that ends (an elevation): it closes by then.
+        let expires_at = (now + ttl * 60_000).min(caller.approved_until().unwrap_or(i64::MAX));
         let id = names::new_id("shr", 24);
         self.db.write(|c| {
             let env_id = match &from {
@@ -133,11 +135,11 @@ impl Secrets {
             }
             c.execute(
                 "INSERT INTO shares (id, project_id, note, ciphertext, views_left, created_by, created_at, expires_at, opened_at, env_id, path, key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
-                params![id, project, n.note, raw, views, caller.did(), now, now + ttl * 60_000, env_id, from.as_ref().map(|f| f.path.clone()), from.as_ref().map(|f| f.key.clone())],
+                params![id, project, n.note, raw, views, caller.did(), now, expires_at, env_id, from.as_ref().map(|f| f.path.clone()), from.as_ref().map(|f| f.key.clone())],
             )?;
             audit::record(c, self.keys()?, project, caller, "share.create", None, None, &[], &format!("shared a value ({views} open{}, {ttl} min): {}", if views == 1 { "" } else { "s" }, n.note), now)?;
             let link = self.web_url.as_ref().map(|w| format!("{}/share/{id}", w.trim_end_matches('/')));
-            Ok(Share { id: id.clone(), note: n.note.clone(), views_left: views, created_by: caller.did().to_string(), created_at: now, expires_at: now + ttl * 60_000, opened_at: None, open: true, link, from: from.clone() })
+            Ok(Share { id: id.clone(), note: n.note.clone(), views_left: views, created_by: caller.did().to_string(), created_at: now, expires_at, opened_at: None, open: true, link, from: from.clone() })
         })
     }
 

@@ -68,3 +68,17 @@ fn members_are_invited_listed_changed_and_removed() {
     assert!(roles.contains("developer") && roles.contains("where not protected"), "{roles}");
     assert!(s.roll(&["invites", "accept", "pit_x"]).contains("/dashboard/invites?token=pit_x"));
 }
+
+/// docs/members-v1-1.md, "Dashboard and CLI": a project's elevation policy is shown and changed
+/// with `roll projects elevation-policy`, and `roll access request` opens the dashboard's request
+/// sheet filled in (asking takes a session).
+#[test]
+fn an_elevation_policy_is_set_and_a_request_opens_the_dashboard() {
+    let s = server();
+    assert!(s.roll(&["projects", "elevation-policy", "-p", "shop"]).contains("elevation: off"), "off by default (D13)");
+    let set = s.roll(&["projects", "elevation-policy", "-p", "shop", "--enable", "--approvals", "1", "--approver", "role:owner", "--max", "4h"]);
+    assert!(set.contains("elevation: on") && set.contains("approvers: role:owner") && set.contains("longest:   4h"), "{set}");
+    let asked = s.roll(&["access", "request", "-p", "shop", "--role", "admin", "--env", "production", "--for", "1h", "--reason", "rotate the key"]);
+    assert!(asked.contains("/dashboard/projects/prj_") && asked.contains("elevate=admin") && asked.contains("env=production") && asked.contains("reason=rotate+the+key"), "{asked}");
+    assert!(asked.contains("your other tokens don't"), "{asked}");
+}

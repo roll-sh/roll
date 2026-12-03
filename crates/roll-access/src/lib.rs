@@ -17,6 +17,7 @@ mod bootstrap;
 pub mod catalog;
 pub mod checkup;
 pub mod decided;
+pub mod elevation;
 pub mod evaluate;
 pub mod flow;
 pub mod leaks;
@@ -81,6 +82,10 @@ pub enum Error {
     Db(#[from] code_sql::Error),
     #[error("{0}")]
     Internal(String),
+    /// A refusal with its own status and code (an elevation's `elevation_off`, `own_request`,
+    /// `limit`…).
+    #[error("{2}")]
+    Code(u16, &'static str, String),
 }
 
 impl IntoResponse for Error {
@@ -98,6 +103,7 @@ impl IntoResponse for Error {
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
             }
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
@@ -536,6 +542,9 @@ pub struct DecoyUse {
 }
 
 type DecoyHook = Box<dyn Fn(&DecoyUse) + Send + Sync>;
+/// What follows an elevation's start (`false`) or end (`true`), from its outbox
+/// ([`Access::on_elevation`]); an error has it told again.
+type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
 type EnvFn = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// A name a person or a client chose, fit for a chat message: letters, digits, spaces and plain
@@ -685,6 +694,7 @@ pub struct Access {
     revokers: std::sync::RwLock<Vec<(&'static str, Revoker)>>,
     /// Who else hears a decoy's use ([`Access::on_decoy`]).
     decoy_hooks: std::sync::RwLock<Vec<DecoyHook>>,
+    pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// Delivers audit sinks, when rolld can (it needs `ROLL_SECRET_KEY`).
@@ -741,7 +751,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -951,6 +961,13 @@ impl Access {
 
     /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
     /// audit row and the mail. `f` is called on the request's task: it hands any blocking work off.
+    /// Run `f` after every elevation's start (`false`) and end (`true`), from a durable outbox
+    /// (rolld: roll secrets' chain rows and its member re-check): at least once each; an `Err`
+    /// has it run again on the next round.
+    pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
+        self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
     pub fn on_decoy(&self, f: impl Fn(&DecoyUse) + Send + Sync + 'static) {
         self.decoy_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
@@ -1554,12 +1571,17 @@ impl Access {
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
+        if a.method == store::ELEVATE {
+            return a.state == "pending" && self.may_approve_elevation(a, user);
+        }
         a.state == "pending" && self.policy_now().gates(a).iter().any(|g| g.approvers.as_ref().is_some_and(|l| l.iter().any(|x| x == user)))
     }
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
     pub fn gated(&self, mut a: store::Approval) -> store::Approval {
-        if a.state == "pending" {
+        if a.state == "pending" && a.method == store::ELEVATE {
+            a.gates = self.elevation_gated(&a);
+        } else if a.state == "pending" {
             a.gates = self
                 .policy_now()
                 .gates(&a)
@@ -1575,6 +1597,10 @@ impl Access {
     /// once every rule has its approvals. Without one, one person decides.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        // An elevation is decided by its project's policy and the approval rules covering it.
+        if found.method == store::ELEVATE {
+            return self.decide_elevation(id, approve, by, reason);
+        }
         let gates = self.policy().gates(&found);
         if approve && !gates.is_empty() {
             let owner = self.store.get(&found.grant_id)?.user;
@@ -2201,6 +2227,26 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] for a person's token (D19): elevated only for `roll
+    /// login`'s connection.
+    fn try_within(&self, grant: &roll_auth::Grant) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(user) = grant.user.as_deref() else { return Ok(None) };
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.within_grant(&grant.id, user).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).
+    fn try_standing(&self, user: &str) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.standing_grant(user).map(Some).map_err(|e| e.to_string())
     }
 }
 

@@ -626,6 +626,12 @@ impl Wal {
         wait_mark(&self.sh.durable, lsn, &self.sh).await
     }
 
+    /// Resolves once `lsn` is in object storage, at the pace the WAL ships anyway (every
+    /// `ship_interval`): what a watcher waits on that must not add uploads of its own.
+    pub async fn shipped(&self, lsn: Lsn) -> anyhow::Result<()> {
+        wait_mark(&self.sh.remote, lsn, &self.sh).await
+    }
+
     /// Resolves once `lsn` is in object storage. Asks for the file holding it to be sealed now
     /// rather than at the next `ship_interval`.
     pub async fn durable_remote(&self, lsn: Lsn) -> anyhow::Result<()> {

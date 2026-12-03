@@ -4,6 +4,7 @@ import { useLocation } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
+import { toFix } from "@/lib/secrets-health";
 import { cachedHealth } from "@/lib/secrets-health-cache";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
@@ -11,8 +12,9 @@ import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
+import { ActiveElevations } from "./elevation";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 
 const row =
@@ -80,6 +82,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         </div>
         <MonthMeter elapsed={month.elapsed} days={month.days} />
       </Link>
+      <ActiveElevations />
       <AccountMenu />
     </div>
   );
@@ -191,12 +194,12 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
             <Link
               href={base}
               onClick={() => hideAgents()}
-              className={`${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
+              className={`group/proj ${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
             >
               <ProjectIcon project={p} className="size-6" />
               <span className="min-w-0 flex-1 leading-tight">
                 <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
-                <span className="flex items-center gap-1 truncate text-[10.5px] text-subtle">
+                <span className={`flex items-center gap-1 truncate text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>
                   {working > 0 ? (
                     <>
                       <i className="pulse-dot size-1.5 rounded-full bg-accent" />
@@ -213,7 +216,7 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
                   )}
                 </span>
               </span>
-              <span className="font-mono text-[10.5px] text-subtle">{p.resources.length ? usd(spend.usd) : ""}</span>
+              <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
             </Link>
             {inside && (
               <Link
@@ -261,14 +264,14 @@ function ProjectRowsSkeleton() {
   );
 }
 
-/** How many of a project's secrets findings need fixing now (expired, missing, exposed), looked at
+/** How many of a project's secrets findings need fixing now (open critical and serious ones), looked at
  *  again as the page changes (at most every 30 seconds); nothing while it's none or can't be read. */
 function SecretsToFix({ project, at }: { project: string; at: string }) {
   const [n, setN] = useState(0);
   useEffect(() => {
     let live = true;
     cachedHealth(project).then(
-        (found) => live && setN(found.filter((f) => f.issue === "decoy_used" || f.issue === "expired" || f.issue === "missing" || f.issue === "exposed" || f.issue === "public").length),
+        (found) => live && setN(toFix(found).length),
         () => live && setN(0),
       );
     return () => {

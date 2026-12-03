@@ -301,10 +301,11 @@ First and second query after the port opens; two starts each.
 2. **Searches wait behind indexing on a busy node.** Elasticsearch gives searches and writes
    separate thread pools. On roll, while a shard indexed at full speed, a top-10 match took
    0.3–0.6 s, and 91 ms at 20,000 docs/s, against 2.4 ms with nothing writing.
-3. **`search-dev`'s memory budget ignores the cgroup.** The breakers' node budget is half of
-   `/proc/meminfo`'s total, not the container's limit, so in an 8 GiB container they believe they
-   have 62 GiB. rolld has `--search-memory-mb`; reading `memory.max` would make the default safe
-   in containers.
+3. **`search-dev`'s memory budget ignored the cgroup** (fixed since). The breakers' node budget
+   was half of `/proc/meminfo`'s total, not the container's limit, so in an 8 GiB container they
+   believed they had 62 GiB. The node's memory is now the lower of `MemTotal` and the lowest
+   cgroup v2 `memory.max` from its own cgroup up, for `search-dev` and rolld alike (rolld's
+   `--search-memory-mb` still overrides it).
 4. **Still to measure:**
    - the cold start on S3 at 4–10 GiB;
    - several shards and several tenants on one node (`FairScheduler` hands out turns per request,
