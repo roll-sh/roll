@@ -1809,6 +1809,12 @@ pub enum SshCasCmd {
         principals: Vec<String>,
         #[arg(long)]
         ttl_minutes: Option<u64>,
+        /// Only from these addresses (CIDRs; repeat it): the certificate's source-address option.
+        #[arg(long = "source-address")]
+        source_address: Vec<String>,
+        /// The one command it runs: the certificate's force-command option.
+        #[arg(long)]
+        force_command: Option<String>,
     },
     Rm { id: String },
 }
@@ -4194,10 +4200,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("{}", s(&v["certificate"]));
                 eprintln!("sshd: HostCertificate <this file>; clients: {}", s(&v["known_hosts"]));
             }
-            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes } => {
+            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes, source_address, force_command } => {
                 let line = read_public_key(&public_key)?.0;
                 let ca = ca_named(&c, &id, "ssh-cas").await?;
-                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes }))).await?;
+                let body = json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes, "source_address": source_address, "force_command": force_command });
+                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
