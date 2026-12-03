@@ -252,7 +252,7 @@ fn split<'a>(rows: &'a [&'a [u8]]) -> Option<Split<'a>> {
         }
         for x in 0..c {
             let s = p;
-            super::row::skip_value_fast(v, &mut p).ok()?;
+            super::cols::skip(v, &mut p).ok()?;
             spans[x * n + r] = (s as u32, p as u32);
             tags[x * n + r] = v[s];
         }
