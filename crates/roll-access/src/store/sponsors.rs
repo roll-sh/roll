@@ -24,18 +24,29 @@ pub fn review_due_at(g: &Grant, every_ms: i64, since: i64) -> i64 {
     g.reviewed_at.unwrap_or(g.created_at).max(since) + every_ms
 }
 
-/// A live grant that isn't suspended, inside a write: `Ok(row)` or the refusal.
-fn live_row(c: &code_sql::Conn<'_>, id: &str, now: i64) -> Result<(Option<i64>, Option<String>, Option<String>, String, Option<String>)> {
-    let row: Option<(Option<i64>, Option<i64>, Option<i64>, Option<String>, Option<String>, String, Option<String>)> = c
-        .query_row("SELECT revoked_at, expires_at, suspended_at, suspended_why, user_id, kind, sponsor FROM grants WHERE id = ?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+/// What the writes here read of a grant first.
+struct Row {
+    suspended: Option<i64>,
+    why: Option<String>,
+    user: Option<String>,
+    kind: String,
+    sponsor: Option<String>,
+    decoy: bool,
+}
+
+/// A live grant (not revoked, not expired), inside a write: its row, or the refusal.
+fn live_row(c: &code_sql::Conn<'_>, id: &str, now: i64) -> Result<Row> {
+    let row = c
+        .query_row("SELECT revoked_at, expires_at, suspended_at, suspended_why, user_id, kind, sponsor, decoy FROM grants WHERE id = ?", [id], |r| {
+            let ended = r.get::<_, Option<i64>>(0)?.is_some() || r.get::<_, Option<i64>>(1)?.is_some_and(|e| e <= now);
+            Ok((ended, Row { suspended: r.get(2)?, why: r.get(3)?, user: r.get(4)?, kind: r.get(5)?, sponsor: r.get(6)?, decoy: r.get::<_, Option<bool>>(7)?.unwrap_or(false) }))
         })
         .optional()?;
-    let Some((revoked, expires, suspended, why, user, kind, sponsor)) = row else { return Err(Error::NotFound(format!("no token {id}"))) };
-    if revoked.is_some() || expires.is_some_and(|e| e <= now) {
-        return Err(Error::Conflict("the token is revoked or expired".into()));
+    match row {
+        None => Err(Error::NotFound(format!("no token {id}"))),
+        Some((true, _)) => Err(Error::Conflict("the token is revoked or expired".into())),
+        Some((false, row)) => Ok(row),
     }
-    Ok((suspended, why, user, kind, sponsor))
 }
 
 impl Store {
@@ -45,8 +56,7 @@ impl Store {
         let note: Option<String> = note.map(|n| n.chars().filter(|c| !c.is_control()).take(NOTE_MAX).collect::<String>()).filter(|n| !n.trim().is_empty());
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let (suspended, ..) = live_row(c, id, now)?;
-            if suspended.is_some() {
+            if live_row(c, id, now)?.suspended.is_some() {
                 return Err(Error::Conflict("the token is already suspended".into()));
             }
             c.execute("UPDATE grants SET suspended_at = ?, suspended_why = ?, suspended_by = ?, suspended_note = ? WHERE id = ?", params![now, why, by, note, id])?;
@@ -61,11 +71,11 @@ impl Store {
     pub fn resume(&self, id: &str, allowed: impl Fn(&str) -> Result<()>) -> Result<Grant> {
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let (suspended, why, ..) = live_row(c, id, now)?;
-            if suspended.is_none() {
+            let row = live_row(c, id, now)?;
+            if row.suspended.is_none() {
                 return Err(Error::Conflict("the token isn't suspended".into()));
             }
-            allowed(why.as_deref().unwrap_or(SUSPENDED_ADMIN))?;
+            allowed(row.why.as_deref().unwrap_or(SUSPENDED_ADMIN))?;
             lift(c, id, now)
         })?;
         self.get(id)
@@ -77,16 +87,15 @@ impl Store {
     pub fn set_sponsor(&self, id: &str, sponsor: &str) -> Result<Grant> {
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let (_, why, user, kind, _) = live_row(c, id, now)?;
-            let decoy: Option<bool> = c.query_row("SELECT decoy FROM grants WHERE id = ?", [id], |r| r.get(0))?;
-            if user.is_some() {
+            let row = live_row(c, id, now)?;
+            if row.user.is_some() {
                 return Err(Error::Conflict("a person's own token needs no sponsor: it's theirs, and it ends when they're offboarded".into()));
             }
-            if kind == "workload" || decoy.unwrap_or(false) {
+            if row.kind == "workload" || row.decoy {
                 return Err(Error::Conflict("a workload's or a decoy's token takes no sponsor".into()));
             }
             c.execute("UPDATE grants SET sponsor = ?, reviewed_at = ?, review_told = NULL WHERE id = ?", params![sponsor, now, id])?;
-            if why.as_deref() == Some(SUSPENDED_OFFBOARDED) {
+            if row.why.as_deref() == Some(SUSPENDED_OFFBOARDED) {
                 lift(c, id, now)?;
             }
             Ok(())
@@ -100,12 +109,12 @@ impl Store {
     pub fn confirm(&self, id: &str) -> Result<Grant> {
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            let (_, why, _, _, sponsor) = live_row(c, id, now)?;
-            if sponsor.is_none() {
+            let row = live_row(c, id, now)?;
+            if row.sponsor.is_none() {
                 return Err(Error::Conflict("the token has no sponsor to confirm it: an admin names one first".into()));
             }
             c.execute("UPDATE grants SET reviewed_at = ?, review_told = NULL WHERE id = ?", params![now, id])?;
-            if why.as_deref() == Some(SUSPENDED_REVIEW) {
+            if row.why.as_deref() == Some(SUSPENDED_REVIEW) {
                 lift(c, id, now)?;
             }
             Ok(())
