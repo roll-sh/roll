@@ -42,6 +42,12 @@
 //! - **Events** (`limits.events`): `search_click` and `roll_conversion` events about the
 //!   indices and search applications the key reaches, at most [`MAX_EVENT_BYTES`]; counted for
 //!   the key's own identity (`crate::xpack::entsearch::experiments`), never stored.
+//! - **Highlighting**: every highlighted field of every hit costs the query terms that can mark
+//!   it (all of them without `require_field_match`; a multi-term query, a fuzzy word, counts
+//!   [`MULTI_TERM_WEIGHT`]) × its `number_of_fragments` × the bytes analyzed (at least
+//!   [`MIN_HIGHLIGHT_BYTES`]), against `max_highlight_work` per request
+//!   ([`super::dls::ReadSecurity::spend_highlight`]): past it, a 400. A wildcard highlight with a
+//!   fuzzy query over every field grows with the square of the field count.
 //! - **Items**: an `_msearch`'s searches and an `_mget`'s documents, as the engine parsed them,
 //!   are charged to the key's rate limits before they run ([`charge_items`]); more than
 //!   `max_items` is a 429.
@@ -73,6 +79,14 @@ pub fn check_inference_text(text: &str) -> EsResult<()> {
     }
     Ok(())
 }
+
+/// What a multi-term query (a fuzzy word, a prefix) counts as against `max_highlight_work`: the
+/// highlighter runs its automaton over every analyzed token.
+pub const MULTI_TERM_WEIGHT: i64 = 8;
+
+/// The fewest bytes a highlighted field counts as against `max_highlight_work` (a short value
+/// still costs the query's rewrite for that field).
+pub const MIN_HIGHLIGHT_BYTES: i64 = 256;
 
 /// A `text_similarity_reranker` costs a browser key one item per this many documents reranked.
 pub const RERANK_DOCS_PER_ITEM: i64 = 10;
@@ -137,6 +151,8 @@ pub struct Policy {
     pub max_inference: i64,
     /// The most documents a `text_similarity_reranker` may rerank.
     pub max_rerank_window: i64,
+    /// The highlighting work one request may do ([`MULTI_TERM_WEIGHT`], [`MIN_HIGHLIGHT_BYTES`]).
+    pub max_highlight_work: i64,
     /// Inference endpoints the key may use besides those of its indices' `semantic_text` fields.
     pub inference_endpoints: Vec<String>,
     pub allow_scripts: bool,
@@ -159,6 +175,7 @@ impl Default for Policy {
             max_items: 100,
             max_inference: 4,
             max_rerank_window: 100,
+            max_highlight_work: 4_000_000,
             inference_endpoints: Vec::new(),
             allow_scripts: false,
             allow_expensive_queries: false,
@@ -199,6 +216,7 @@ impl Policy {
             max_items: n("max_items").map_or(d.max_items, |n| n as usize),
             max_inference: n("max_inference").unwrap_or(d.max_inference),
             max_rerank_window: n("max_rerank_window").unwrap_or(d.max_rerank_window),
+            max_highlight_work: n("max_highlight_work").unwrap_or(d.max_highlight_work),
             inference_endpoints: l.and_then(|l| l.get("inference_endpoints")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
             allow_scripts: b("allow_scripts"),
             allow_expensive_queries: b("allow_expensive_queries"),

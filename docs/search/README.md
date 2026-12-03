@@ -577,12 +577,19 @@ applications). A web page calls a cluster directly, with no backend of its own i
     its lines first (a header and a body line per search): past the limit it's refused before
     any line is parsed, and its admission token goes back. Once a body was parsed, a refused
     request keeps its admission token as payment.
+  - *Highlighting*: each highlighted field of each hit costs the query terms that can mark it
+    (all of them without `require_field_match`; a fuzzy word or prefix counts 8) × its
+    `number_of_fragments` × the bytes analyzed (at least 256), against
+    `limits.max_highlight_work` (4,000,000) per request; past it, a 400 that says so. A wildcard
+    highlight (`"*"`) with a fuzzy `highlight_query` over every field costs the square of the
+    field count: 40 string fields took seconds a search before this bound.
   - *Body*: at most `limits.max_body_bytes` (1 MiB), under the cluster's own `max_body_bytes`:
     one token never buys a parse of the cluster's whole body limit.
 
   The owner widens them in `limits` when making the key (`max_concurrent` 1-64,
   `max_result_window` up to 10,000, `max_buckets` up to 65,536, `max_items` up to 1,000,
-  `max_inference` up to 64, `max_rerank_window` up to 1,000, `max_body_bytes` up to 100 MiB,
+  `max_inference` up to 64, `max_rerank_window` up to 1,000, `max_highlight_work` up to
+  100,000,000, `max_body_bytes` up to 100 MiB,
   `inference_endpoints` up to 16 ids, the two `allow_` switches); the list shows them.
 - *Term statistics aren't filtered* (as in Elasticsearch): a filter (document level security)
   hides documents from searches and gets, and exact counts, but `_score` (idf, average field
@@ -1017,7 +1024,7 @@ origins (browser search), once they're on main.
 | DELETE | `/v1/search/clusters/{id}/keys/{key}` | revoke it (204; 404 when it's gone). On a deleted cluster (by its id) the revoke is kept and applied by its restore (204) |
 | GET | `/v1/search/clusters/{id}/browser-keys` | `{keys}`: the browser keys that still work, newest first, each `{id, name, indices or application, filter?, rate_limit, created_at, expires_at, usage_24h: {requests, throttled, refused, reasons}}` (no secret; `usage_24h` covers the hour in progress and the 23 before). Wakes the cluster |
 | GET | `/v1/search/clusters/{id}/browser-keys/{key}/usage?window=1h\|24h\|14d` | one browser key's usage (above; 24h by default): `{key, window, step_s, from, to, points: [{at, requests, throttled, refused, reasons}], totals: {requests, throttled, refused, reasons, users: [{user, requests, throttled}], origins: [{origin, refused}]}}`. `throttled` counts 429s, `refused` the other refusals, `reasons` both by name (`key_rate`, `address_rate`, `user_rate`, `concurrency`, `cluster_ceiling`, `origin`, `policy`, `body_too_large`, `invalid_key`); points only where the key made requests. 404 for a key that isn't one of the cluster's browser keys; 400 for another window |
-| POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?, chat?: {profiles, turns_per_minute?, input_tokens_per_minute?, output_tokens_per_minute?, max_concurrent?, max_history_turns?, cost?}}}` → the same fields plus `api_key` (once) and `url`. `limits.chat` lets the key run the chat profiles it names (rag.md, "Phase 2 as built"); without it the key can't chat. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
+| POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_highlight_work?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?, chat?: {profiles, turns_per_minute?, input_tokens_per_minute?, output_tokens_per_minute?, max_concurrent?, max_history_turns?, cost?}}}` → the same fields plus `api_key` (once) and `url`. `limits.chat` lets the key run the chat profiles it names (rag.md, "Phase 2 as built"); without it the key can't chat. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
 | POST | `/v1/search/clusters/{id}/chat/{profile}` | the cluster's `POST /_roll/chat/{profile}/_answer` as its owner ([rag.md](rag.md)): `{question, params?, messages?, stream?}` → `{answer (its markdown characters as numeric entities, rag.md), sources: [{n, _index, _id, _score, fields, passages}], cited, omitted, finish_reason, usage}`, or with `stream: true` its server-sent events (`sources`, `delta`, `done` or `error`). `read` on the cluster; `roll search chat` and the `search_chat` tool call it |
 | DELETE | `/v1/search/clusters/{id}/browser-keys/{key}` | revoke a browser key (204; 404 for any other key of the cluster; on a deleted cluster, a browser key of it is kept for the restore, which revokes it: 202) |
 | GET | `/v1/search/clusters/{id}/alerts` | health alert rules with their state ("Health alerts"): `{rules: [{id, name, metric, op, threshold, window, targets, state, reason, since, value, evaluated_at, created_at}]}` (`state`: ok, firing or maker_lost); a webhook target shows its origin only |

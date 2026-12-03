@@ -294,6 +294,8 @@ pub fn highlight_hit(
         _ if doc.is_some() => &empty,
         _ => return Ok(out),
     };
+    // A `highlight_query` is converted once per hit, not once per field it highlights.
+    let mut converted: Vec<(*const Value, QueryRef)> = Vec::new();
     for fs in &spec.fields {
         let names: Vec<String> = if fs.pattern.contains('*') {
             // Runtime keyword fields match wildcards too (`HighlightPhase` keeps keyword types).
@@ -365,10 +367,15 @@ pub fn highlight_hit(
                 o.matched_analyzers = mfs.iter().map(|x| x.analyzer.clone()).collect();
             }
             let q: QueryRef = match get(&fs.opts, &spec.global, "highlight_query") {
-                Some(hq) => {
-                    let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
-                    qctx.to_query(&parsed)?
-                }
+                Some(hq) => match converted.iter().find(|(p, _)| std::ptr::eq(*p, hq)) {
+                    Some((_, q)) => q.clone(),
+                    None => {
+                        let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
+                        let q = qctx.to_query(&parsed)?;
+                        converted.push((hq as *const Value, q.clone()));
+                        q
+                    }
+                },
                 None => query.clone(),
             };
             let q = match doc.and_then(|d| searcher.segment_of(d)) {
@@ -434,6 +441,7 @@ pub fn highlight_hit(
             if values.is_empty() {
                 continue;
             }
+            spend_highlight(qctx, &q, &f, &o, &values)?;
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             let analyzer = f.analyzer.clone().or_else(|| qctx.table.analysis.analyzer("keyword"));
             let frags = search_index::highlight::highlight_in(searcher, &q, &refs, analyzer.as_ref(), f.number, &o).map_err(crate::engine::convert::index_error)?;
@@ -444,6 +452,53 @@ pub fn highlight_hit(
     }
     // `HighlightPhase` collects the fields in a `HashMap`.
     Ok(crate::json::java_hash_map(out, 16))
+}
+
+/// The query terms that can mark each field: a term counts 1, a multi-term query (a fuzzy word,
+/// a prefix) [`MULTI_TERM_WEIGHT`](crate::xpack::security::browser::MULTI_TERM_WEIGHT).
+#[derive(Default)]
+struct TermCost {
+    by_field: std::collections::HashMap<u32, i64>,
+    total: i64,
+}
+
+impl TermCost {
+    fn add(&mut self, field: u32, n: i64) {
+        *self.by_field.entry(field).or_default() += n;
+        self.total += n;
+    }
+}
+
+impl search_index::search::QueryVisitor for TermCost {
+    fn term(&mut self, field: u32, _term: &[u8]) {
+        self.add(field, 1);
+    }
+    fn multi_term(&mut self, field: u32, _matcher: search_index::search::TermMatcher) {
+        self.add(field, crate::xpack::security::browser::MULTI_TERM_WEIGHT);
+    }
+}
+
+/// Charges highlighting field `f` of one hit to a browser key's `max_highlight_work`: the query
+/// terms that can mark it (every term of `q` without `require_field_match`) × its fragments × the
+/// bytes analyzed (at least [`MIN_HIGHLIGHT_BYTES`](crate::xpack::security::browser::MIN_HIGHLIGHT_BYTES)).
+fn spend_highlight(qctx: &QueryCtx, q: &QueryRef, f: &FieldInfo, o: &HighlightOptions, values: &[String]) -> EsResult<()> {
+    if qctx.browser().is_none() {
+        return Ok(());
+    }
+    let super::query::Reader::Restricted(sec) = &qctx.security else { return Ok(()) };
+    let mut cost = TermCost::default();
+    q.visit(&mut cost);
+    let terms = if o.require_field_match {
+        std::iter::once(&f.number).chain(o.matched_fields.iter()).map(|n| cost.by_field.get(n).copied().unwrap_or(0)).sum()
+    } else {
+        cost.total
+    };
+    if terms == 0 {
+        return Ok(());
+    }
+    let bytes = values.iter().map(|v| v.len() as i64).sum::<i64>().max(crate::xpack::security::browser::MIN_HIGHLIGHT_BYTES);
+    let fragments = (o.number_of_fragments as i64).max(1);
+    sec.spend_highlight(terms.saturating_mul(fragments).saturating_mul(bytes))
 }
 
 /// Highlights runtime keyword field `rt` in global doc `doc`: its values come from its script

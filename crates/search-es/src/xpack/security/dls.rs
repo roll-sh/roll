@@ -72,6 +72,8 @@ struct Inner {
     inference_left: std::sync::atomic::AtomicI64,
     /// The searches collapse's `inner_hits` may still expand under the policy.
     sub_searches_left: std::sync::atomic::AtomicI64,
+    /// The highlighting work the request may still do under the policy.
+    highlight_left: std::sync::atomic::AtomicI64,
     /// The lookups ([`ReadSecurity::authorize`]) the request's reader passed, by action and
     /// name: one check each per request (a `lookup` runtime field asks for every hit).
     authorized: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
@@ -261,6 +263,7 @@ impl ReadSecurity {
         let fetch_left = left(|b| b.max_result_window);
         let inference_left = left(|b| b.max_inference);
         let sub_searches_left = left(|_| super::browser::MAX_SUB_SEARCHES);
+        let highlight_left = left(|b| b.max_highlight_work);
         Some(ReadSecurity(Arc::new(Inner {
             principal: p.clone(),
             eff,
@@ -273,6 +276,7 @@ impl ReadSecurity {
             fetch_left,
             inference_left,
             sub_searches_left,
+            highlight_left,
             authorized: Default::default(),
         })))
     }
@@ -324,6 +328,19 @@ impl ReadSecurity {
             return Err(super::browser::refused(format!(
                 "fetching more than [{}] documents in one request (hits, top_hits and inner hits together; the key's max_result_window)",
                 b.max_result_window
+            )));
+        }
+        Ok(())
+    }
+
+    /// Takes `n` units of highlighting work from a browser key's `max_highlight_work`, shared by
+    /// every hit and field of the request ([`super::browser`], "Highlighting"): past it, 400.
+    pub fn spend_highlight(&self, n: i64) -> EsResult<()> {
+        let Some(b) = &self.0.browser else { return Ok(()) };
+        if self.0.highlight_left.fetch_sub(n, std::sync::atomic::Ordering::Relaxed) < n {
+            return Err(crate::error::EsError::illegal_argument(format!(
+                "this much highlighting isn't available to a browser key: the request's highlights would take more than [{}] units of work (each highlighted field of each hit costs the query terms that can mark it x its fragments x the bytes analyzed; the key's max_highlight_work). Highlight fewer fields, or ask for fewer hits",
+                b.max_highlight_work
             )));
         }
         Ok(())
