@@ -3454,7 +3454,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    gateway's phase 2 leftovers decided (a person's tokens stay in roll-access; no upstreams per
    group, since a group's role on a project reaches its upstreams). From a 2026-12-03 comparison
    (AgentCore, Cloudflare's portals, Docker's gateway, Teleport, Permit, Snyk, Okta and Entra for
-   agents, the MCP roadmap): item 6 (requiring DPoP), and six that landed from it: DPoP-bound tokens (docs/permissions.md, "DPoP: tokens bound to a key"), operator hooks ([Hooks](#hooks)), the adoption of an agent's other servers ([Adopting other servers](#adopting-other-servers)), definition scans before
+   agents, the MCP roadmap): item 5 (requiring DPoP), and six that landed from it: DPoP-bound tokens (docs/permissions.md, "DPoP: tokens bound to a key"), operator hooks ([Hooks](#hooks)), the adoption of an agent's other servers ([Adopting other servers](#adopting-other-servers)), definition scans before
    pinning (#1716, [Scanned before pinning](#scanned-before-pinning)), argument constraints on
    tools ([Argument constraints](#argument-constraints)) and a connection held for its person when
    its client changes (Permit's agent interrogation; docs/permissions.md, "When a client changes").
