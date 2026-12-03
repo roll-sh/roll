@@ -2030,6 +2030,10 @@ holding a tiny ACP agent that answers `initialize`.
 | behaviour | test |
 | --- | --- |
 | a person's token confined to a project is kept while a membership or another group still gives them it (`member.remove` and one of two groups going), and revoked once the last group goes (`group.lost`) | `access.rs::a_session_is_its_roles_and_a_removal_revokes_what_it_confines` |
+| time-boxed elevation as rules on the session: off until a project admin's policy (D13), never `owner` or past `max_for`; a developer reveals production through their session and their token only while elevated, the request naming the approval and its end (`Approved`, `rule.kind: "elevation"`); a `.standing()` route (a review) refuses it (D16); a guardrail still refuses it; at `until` the grant hasn't it (a test clock); ended early by their token, it's gone on the next request; `elevation.ask`, `.approve`, `.start`, `.end` audited | `access.rs::an_elevation_is_rules_on_the_session_for_a_while` |
+| an elevation decided as change requests are: 2 approvals on production (D14); never the requester (`own_request`), a stranger (404), a token or the operator's token (`not_approver`); never remembered; each approver counted as they are now (a demoted one stops counting); a `group:` approver counts; at most 5 pending or active (`limit`); an ask waits 24 hours; withdrawn by its requester | `access.rs::an_elevation_is_decided_as_change_requests_are` |
+| roll secrets under an elevation (D16): an elevated admin reveals, sees no decoys, never reviews or bypasses, and an approval counts only while its approver's standing role does | `roll-secrets/tests/api.rs::an_elevated_admin_does_the_work_and_never_decides_for_others` |
+| a person's token never asks for an elevation; a project's policy is off until its admin turns it on | `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` |
 
 ## Measurements
 
