@@ -242,9 +242,10 @@ parallel (to any node) can't get past a limit.
 - Wrong email codes: 5 per code (then it's dead), and 10 per user per 15 minutes across codes
   (then every code is refused until the window passes).
 - Wrong TOTP or recovery codes: 10 per user per 5 minutes.
-- SSH connections to roll apps' listener that offered no key on an account (or a username that
-  can't be one): 30 per client address per 10 minutes (`ssh:<ip>`), counted once a connection;
-  past it every key is refused from there ([SSH keys](#ssh-keys)).
+- SSH connections to roll apps' listener that ended without signing in after offering a key (or
+  a username that can't be one): 30 per client address per 10 minutes (`ssh:<ip>`), counted once
+  a connection; past it every key is refused from there ([SSH keys](#ssh-keys)). Rows past their
+  window are removed, at most once a minute.
 - A TOTP code is accepted once: its time step must be newer than the last one accepted.
 - Request-rate limits per client address are Cloudflare's (a rule on `/v1/accounts/*`).
 - Known limit: anyone can start challenges for an address and spend that user's 10 wrong codes

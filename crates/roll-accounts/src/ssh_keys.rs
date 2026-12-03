@@ -18,6 +18,8 @@ const PER_PERSON: usize = 20;
 /// Failed SSH sign-ins from one address in [`WINDOW_MS`] before every key is refused there.
 const FAILS: i64 = 30;
 const WINDOW_MS: i64 = 10 * 60_000;
+/// How often [`Accounts::ssh_failed`] removes counters past their window, at most.
+const PRUNE_EVERY_MS: i64 = 60_000;
 
 /// The key types roll takes: OpenSSH's current ones. Not DSA, not certificates, and not the `sk-`
 /// hardware forms yet: their signatures carry whether the key was touched, and neither the key
@@ -163,10 +165,14 @@ impl Accounts {
     }
 
     /// One failed SSH sign-in from `ip` counted: whether it's still within [`FAILS`] a window.
-    /// Counters past their window go with it, so addresses that tried once leave nothing behind.
+    /// Counters past their window go too, at most once a minute (a scan of the table), so
+    /// addresses that tried once leave nothing behind.
     pub fn ssh_failed(&self, ip: std::net::IpAddr) -> Result<bool> {
-        let since = self.db.now_ms()? - WINDOW_MS;
-        self.db.write(|c| c.execute("DELETE FROM throttle WHERE key LIKE 'ssh:%' AND since <= ?", [since]))?;
+        let now = self.db.now_ms()?;
+        let last = self.ssh_pruned.load(std::sync::atomic::Ordering::Relaxed);
+        if now - last >= PRUNE_EVERY_MS && self.ssh_pruned.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+            self.db.write(|c| c.execute("DELETE FROM throttle WHERE key LIKE 'ssh:%' AND since <= ?", [now - WINDOW_MS]))?;
+        }
         self.attempt(&throttle_key(ip), FAILS, WINDOW_MS)
     }
 
