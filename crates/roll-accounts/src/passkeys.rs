@@ -396,6 +396,11 @@ fn name_ok(name: &str) -> Result<String> {
     Ok(n)
 }
 
+/// The purpose a challenge bound to an approval is kept under.
+pub(crate) fn bound_purpose(binding: &str) -> String {
+    format!("approval:{binding}")
+}
+
 impl Accounts {
     /// The RP id and origin passkeys are made for: the dashboard's.
     pub(crate) fn webauthn_site(&self) -> Result<(String, String)> {
@@ -407,15 +412,38 @@ impl Accounts {
 
     /// A challenge for `purpose` (`register`, `signin`), used once within five minutes.
     fn new_challenge(&self, user: Option<&str>, purpose: &str) -> Result<(String, String)> {
+        self.keep_challenge(user, purpose, encode(&crate::random::<32>()), CHALLENGE_TTL_MS)
+    }
+
+    fn keep_challenge(&self, user: Option<&str>, purpose: &str, challenge: String, ttl_ms: i64) -> Result<(String, String)> {
         let id = crate::new_id("pkc");
-        let challenge = encode(&crate::random::<32>());
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute("DELETE FROM passkey_challenges WHERE expires_at <= ?", [now])?;
-            c.execute("INSERT INTO passkey_challenges (id, user_id, purpose, challenge, expires_at) VALUES (?, ?, ?, ?, ?)", params![id, user, purpose, challenge, now + CHALLENGE_TTL_MS])?;
+            c.execute("INSERT INTO passkey_challenges (id, user_id, purpose, challenge, expires_at) VALUES (?, ?, ?, ?, ?)", params![id, user, purpose, challenge, now + ttl_ms])?;
             Ok::<_, Error>(())
         })?;
         Ok((id, challenge))
+    }
+
+    /// A passkey challenge for `user` bound to `binding` (one approval and the request it decides,
+    /// docs/permissions.md "A fresh second factor"): SHA-256 of the binding and a random nonce,
+    /// kept under the purpose `approval:<binding>`, so only a check for that same binding takes
+    /// it, once, within `FRESH_FACTOR_TTL_MS`.
+    pub(crate) fn passkey_bound_options(&self, user: &str, binding: &str) -> Result<Value> {
+        let (rp, _) = self.webauthn_site()?;
+        let allow: Vec<Value> = self.credential_ids(user)?.into_iter().map(|c| json!({ "type": "public-key", "id": c })).collect();
+        let mut h = Sha256::new();
+        h.update(b"roll approval\n");
+        h.update(binding.as_bytes());
+        h.update(b"\n");
+        h.update(crate::random::<16>());
+        let ttl = roll_auth::roles::decisions::FRESH_FACTOR_TTL_MS;
+        let (id, challenge) = self.keep_challenge(Some(user), &bound_purpose(binding), encode(&h.finalize()), ttl)?;
+        Ok(json!({
+            "id": id,
+            "publicKey": { "challenge": challenge, "rpId": rp, "timeout": ttl, "userVerification": "preferred", "allowCredentials": allow }
+        }))
     }
 
     /// Take challenge `id` (whoever deletes it uses it): its user and challenge.

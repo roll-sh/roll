@@ -188,69 +188,71 @@ export function ApiKeys({ cluster }: { cluster: SearchCluster }) {
         )}
 
         {keys && (
-          <div className="overflow-x-auto rounded-lg border border-line">
-            <table className="w-full text-[13px]">
-              <thead className="text-left text-[11px] text-subtle">
-                <tr className="border-b border-line">
-                  <th className="px-3 py-2 font-normal">Name</th>
-                  <th className="px-3 py-2 font-normal">Access</th>
-                  <th className="px-3 py-2 font-normal">Created</th>
-                  <th className="px-3 py-2 font-normal">Expires</th>
-                  <th className="px-3 py-2" />
-                </tr>
-              </thead>
-              <tbody>
-                {keys.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="px-3 py-3 text-muted">
-                      No keys yet.
-                    </td>
+          <div className="overflow-hidden rounded-lg border border-line">
+            <div className="scroll-fade-x overflow-x-auto">
+              <table className="w-full text-[13px]">
+                <thead className="text-left text-[11px] text-subtle">
+                  <tr className="border-b border-line">
+                    <th className="px-3 py-2 font-normal">Name</th>
+                    <th className="px-3 py-2 font-normal">Access</th>
+                    <th className="px-3 py-2 font-normal">Created</th>
+                    <th className="px-3 py-2 font-normal">Expires</th>
+                    <th className="px-3 py-2" />
                   </tr>
-                )}
-                {keys.map((k) => {
-                  const by = madeBy(k.name);
-                  return (
-                    <tr key={k.id} className="border-b border-line last:border-0">
-                      <td className="max-w-72 px-3 py-2">
-                        <div className="truncate">{k.name ?? <span className="text-subtle">unnamed</span>}</div>
-                        <div className="truncate font-mono text-[11px] text-subtle">
-                          {k.id}
-                          {by && ` · made by ${by}`}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2 text-muted">{accessOf(k)}</td>
-                      <td className="px-3 py-2 font-mono text-[12px] text-muted">{k.creation ? day(k.creation) : "—"}</td>
-                      <td className="px-3 py-2 font-mono text-[12px] text-muted">{k.expiration ? day(k.expiration) : "never"}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right">
-                        {revoking === k.id ? (
-                          <span className="inline-flex items-center gap-2">
-                            <span className="text-[12px] text-muted">{by ? `Cuts off ${by}.` : "Clients using it fail at once."}</span>
-                            <button
-                              disabled={busy !== null}
-                              onClick={async () => {
-                                const r = await act("revoke", () => searchApi.revokeKey(cluster.id, k.id));
-                                setRevoking(null);
-                                if (r) await load();
-                              }}
-                              className={`${btn} hover:border-danger/50 hover:text-danger`}
-                            >
-                              {busy === "revoke" ? <span className="shimmer">Revoking…</span> : "Revoke"}
-                            </button>
-                            <button onClick={() => setRevoking(null)} className={btn}>
-                              Cancel
-                            </button>
-                          </span>
-                        ) : (
-                          <button onClick={() => setRevoking(k.id)} className={btn}>
-                            Revoke
-                          </button>
-                        )}
+                </thead>
+                <tbody>
+                  {keys.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-3 text-muted">
+                        No keys yet.
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  )}
+                  {keys.map((k) => {
+                    const by = madeBy(k.name);
+                    return (
+                      <tr key={k.id} className="border-b border-line last:border-0">
+                        <td className="max-w-72 px-3 py-2">
+                          <div className="truncate">{k.name ?? <span className="text-subtle">unnamed</span>}</div>
+                          <div className="truncate font-mono text-[11px] text-subtle">
+                            {k.id}
+                            {by && ` · made by ${by}`}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-muted">{accessOf(k)}</td>
+                        <td className="px-3 py-2 font-mono text-[12px] text-muted">{k.creation ? day(k.creation) : "—"}</td>
+                        <td className="px-3 py-2 font-mono text-[12px] text-muted">{k.expiration ? day(k.expiration) : "never"}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                          {revoking === k.id ? (
+                            <span className="inline-flex items-center gap-2">
+                              <span className="text-[12px] text-muted">{by ? `Cuts off ${by}.` : "Clients using it fail at once."}</span>
+                              <button
+                                disabled={busy !== null}
+                                onClick={async () => {
+                                  const r = await act("revoke", () => searchApi.revokeKey(cluster.id, k.id));
+                                  setRevoking(null);
+                                  if (r) await load();
+                                }}
+                                className={`${btn} hover:border-danger/50 hover:text-danger`}
+                              >
+                                {busy === "revoke" ? <span className="shimmer">Revoking…</span> : "Revoke"}
+                              </button>
+                              <button onClick={() => setRevoking(null)} className={btn}>
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button onClick={() => setRevoking(k.id)} className={btn}>
+                              Revoke
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

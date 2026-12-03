@@ -36,8 +36,17 @@ tanstack.com/start before relying on what you remember.
   `pendingComponent`, and everything they import, go in the entry every page downloads. Import a
   product's client there through `prefetchVia(() => import("@/lib/…-api"), …)` or an `await
   import()`, and give pending skeletons a small module of their own
-  (`components/repo/table-skeleton.tsx`). `src/lib/conventions.test.ts` holds the short list of
-  what those parts may import.
+  (`components/repo/table-skeleton.tsx`). Server functions are reached the same way: a
+  `createServerFn` anywhere in a route module puts the server-function runtime in every page's
+  first load, so they live in `src/lib/*-server.ts` and loaders call them through `await import()`.
+  `src/lib/conventions.test.ts` holds the short list of what those parts may import.
+- The app shell is on every page too. A dialog it can open from anywhere keeps its open state in a
+  small module and loads its code on first open or when the page is idle (`onDemand`): "New
+  project" is `workspace/new-project-open.tsx`. Import that, never the dialog's module.
+- Nothing the shell reaches without `import()` may import the motion library (as big again as
+  React's DOM half): the agents popup's frame (`agents/popup-frame.tsx`) loads with the surface,
+  and the shared Dialog's title crossfade with the first dialog that opens. `conventions.test.ts`
+  walks the shell's imports and names the path that brings it in.
 - Every new top-level route or file in `public/` is a reserved owner name
   (`lib/reserved-names.ts` and `crates/code-control/src/names.rs`); tests on both sides read
   `src/routes` and `public/`.
@@ -53,8 +62,9 @@ tanstack.com/start before relying on what you remember.
 ## Data
 
 - Dashboard pages are client components that talk to rolld from the browser (`lib/*-api.ts`).
-- Public pages (owners, repos, shares) load on the server: a route's loader calls a
-  `createServerFn` (in `lib/code-server.ts`, `lib/agents-server.ts` or the route file), which runs
+- Public pages (owners, repos, shares) load on the server: a route's loader `await import()`s a
+  `createServerFn` from `lib/*-server.ts` (`code-server`, `repo-server`, `secrets-server`,
+  `agents-server`; never the route file, see Routes), which runs
   in-process for the first request and over RPC on client navigations, always against
   `ROLL_API_URL`. Return plain JSON-shaped data (a server function's result is serialized; type
   untyped API JSON as `Json` and decode it in the loader). Include `now` so relative times match

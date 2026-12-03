@@ -1231,10 +1231,13 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     assert_eq!(again.app_password, main.app_password);
     assert_eq!(recorded(password.clone()).await, 0, "a statement with the password is still in pg_stat_statements");
     assert_eq!(recorded("AS password".into()).await, 1, "an app's statement that only says password keeps its statistics");
+    assert_eq!(recorded("SCRAM-SHA-256$".into()).await, 0, "the role's verifier, as this deploy set it, is in pg_stat_statements");
     a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap();
     // What a write-only token's SQL makes is `roll_owner`'s, a role made only now: the owner role
     // is its member (roll apps' data copies leave theirs to it too), so it stays the app's to change.
     h.control.query(&db.ep.id, "CREATE TABLE public.by_token (id int)", SqlAs::Writer { may_drop: false }).await.unwrap();
+    h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(recorded("SCRAM-SHA-256$".into()).await, 0, "a query role's verifier is in pg_stat_statements");
     a.batch_execute("ALTER TABLE by_token ADD COLUMN x int").await.unwrap();
     assert!(a.query_one("SELECT pg_has_role(current_user, 'roll_owner', 'MEMBER')", &[]).await.unwrap().get::<_, bool>(0));
 
@@ -1393,6 +1396,12 @@ async fn computes_reach_only_their_own_project() {
     let d = h.connect(&a, &dev_ep.id).await;
     assert_eq!(count(&d, "SELECT count(*) FROM pg_class WHERE relname = 'pg_class'").await, 1);
     assert_eq!(isready_from(&a_name, &container_name(&dev_ep.id), "5432").await, 0, "A's branch, from A");
+
+    // Each project's network is a /26 of roll's range, never one of Docker's shared pools.
+    for project in [&a.project.id, &b.project.id] {
+        let subnet = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &project_network(project)]).await;
+        assert!(subnet.starts_with("10.251.") && subnet.ends_with("/26"), "{project}: {subnet}");
+    }
 
     // Nothing of B's, by name or address: its compute, nor its front.
     let mut b_hosts = vec![b_name.clone()];

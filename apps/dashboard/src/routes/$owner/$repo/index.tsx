@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 import { LatestLandings } from "@/components/repo/live";
 import { Languages } from "@/components/repo/meta";
 import { QuickStart } from "@/components/repo/quick-start";
@@ -8,21 +7,14 @@ import { Directory } from "@/components/repo/sections";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { codeApi, type ChangesetSummary, type Repo } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { orNull, readDirectory, serverCode } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";
 import { formatCount } from "@/lib/redis-api";
 import { formatDate } from "@/lib/time";
 
-const loadHome = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; rev: string }) => d)
-  .handler(async ({ data: { repo, rev } }) => {
-    const [dir, log] = await Promise.all([readDirectory(repo, rev, ""), orNull(serverCode().log(repo, { rev, limit: 8 }))]);
-    return { dir, landings: log?.items ?? [] };
-  });
-
 export const Route = createFileRoute("/$owner/$repo/")({
   loader: async ({ context: { repo } }) => {
     if (!repo.head) return null;
+    const { loadHome } = await import("@/lib/repo-server");
     const { dir, landings } = await loadHome({ data: { repo: repo.full_name, rev: repo.default_branch } });
     return { dir: or404(dir), landings };
   },

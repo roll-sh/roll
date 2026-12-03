@@ -598,6 +598,14 @@ fn fresh(req: Request, uri: Uri) -> Request {
     if let Some(f) = parts.extensions.get::<Forwarded>() {
         out.extensions_mut().insert(f.clone());
     }
+    // What this node's gate decided for a grant (on a hop the leader's gate decides it again):
+    // a route that answers a credential asks it (`POST /v1/tasks/keys/rotate`).
+    if let Some(g) = parts.extensions.get::<roll_auth::Grant>() {
+        out.extensions_mut().insert(g.clone());
+    }
+    if let Some(c) = parts.extensions.get::<roll_auth::Capable>() {
+        out.extensions_mut().insert(c.clone());
+    }
     out
 }
 

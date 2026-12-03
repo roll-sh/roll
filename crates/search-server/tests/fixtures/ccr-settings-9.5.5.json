@@ -1,0 +1,59 @@
+{
+ "description": "Which of a leader index's changed settings reach its follower on Elasticsearch 9.5.5 (trial license, security off; one node following itself through remote `self`): `steps` change the leader index `logs` after `logs-copy` follows it, and `follower_settings` is what the follower then has of them (its own index identity left out). Captured by ~/.cache/rsearch/ccr1a/oracle/settings.sh; replayed against roll by search-server's tests/follow.rs.",
+ "steps": [
+  {
+   "req": "PUT /logs/_settings",
+   "body": {
+    "index.mapping.total_fields.limit": 2000,
+    "index.max_result_window": 20000,
+    "index.mapping.field_name_length.limit": 100,
+    "index.mapping.total_fields.ignore_dynamic_beyond_limit": true,
+    "index.mapping.depth.limit": 10,
+    "index.mapping.nested_fields.limit": 60,
+    "index.refresh_interval": "30s"
+   },
+   "status": 200
+  },
+  {
+   "req": "POST /logs/_close",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_settings",
+   "body": {
+    "index.mapping.ignore_malformed": true,
+    "index.mapping.coerce": false,
+    "index.mapping.ignore_above": 100
+   },
+   "status": 200
+  },
+  {
+   "req": "POST /logs/_open",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_settings",
+   "body": {
+    "index.mapping.field_name_length.ignore_dynamic_beyond_limit": true,
+    "index.max_ngram_diff": 3,
+    "index.max_shingle_diff": 5
+   },
+   "status": 200
+  }
+ ],
+ "follower_settings": {
+  "index.mapping.coerce": "false",
+  "index.mapping.depth.limit": "10",
+  "index.mapping.field_name_length.ignore_dynamic_beyond_limit": "true",
+  "index.mapping.field_name_length.limit": "100",
+  "index.mapping.ignore_above": "100",
+  "index.mapping.ignore_malformed": "true",
+  "index.mapping.nested_fields.limit": "60",
+  "index.mapping.total_fields.ignore_dynamic_beyond_limit": "true",
+  "index.mapping.total_fields.limit": "2000",
+  "index.max_ngram_diff": "3",
+  "index.max_shingle_diff": "5"
+ }
+}

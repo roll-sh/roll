@@ -10,7 +10,10 @@
 //! request's bearer (`bearer <path> <token>`), and counts
 //! the requests it answers at `/count`, `FAKE_EXIT=<code>` makes it a
 //! job that exits with that code (cron runs, workers). The fake builder fails a build whose tree
-//! has a file `FAIL_BUILD`, and takes as many milliseconds as a file `SLOW_BUILD` says.
+//! has a file `FAIL_BUILD`, and takes as many milliseconds as a file `SLOW_BUILD` says. An
+//! instance of an image built from a stdio MCP server's tree (a Dockerfile with roll's bridge,
+//! `apps_build::mcp_stdio`) answers MCP on `/mcp` instead, as the bridge would: one tool, `echo`,
+//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer.
 
 use super::{BuildJob, Builder, InstanceSpec, Runtime, Usage};
 use crate::logs::LogSink;
@@ -96,6 +99,12 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
+    exits: Arc<Mutex<HashMap<String, i32>>>,
+    /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
+    pub signals: Mutex<Vec<(String, super::ExecSignal)>>,
+    /// Streamed `sleep`s, which end only when signalled: what ends them, by exec id.
+    sleepers: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<i32>>>>,
     /// Where a browser check's page is loaded (the apps listener's router; `crate::browser`): its
     /// runner, faked, GETs the check's URL there with the run's token, then fails if the script
     /// says `throw`, saying the rest of that line.
@@ -121,6 +130,12 @@ pub struct Fake {
     pub loaded: Mutex<Vec<String>>,
     /// Images removed ([`Builder::remove_image`]).
     pub removed: Mutex<Vec<String>>,
+    /// Projects whose builders went ([`Runtime::remove_build_egress`]).
+    pub builders_removed: Mutex<Vec<String>>,
+    /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
+    mcp_images: Mutex<std::collections::HashSet<String>>,
+    /// Whether each request to such an instance carried its bearer, in order.
+    pub mcp_bearers: Arc<Mutex<Vec<bool>>>,
     /// Instances that answer 500 from now on (a running app that broke: [`Fake::sicken`]).
     sick: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Instances the kernel killed for their memory ([`Fake::oom`]).
@@ -378,7 +393,7 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             let request_start = req.headers().get("x-request-start").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
             // What roll hands an edge function (`crate::edge`).
             let edge: serde_json::Map<String, serde_json::Value> = ["x-edge-path", "x-edge-next"].iter().filter_map(|h| Some((h.to_string(), req.headers().get(*h)?.to_str().ok()?.into()))).collect();
-            let mut r = (status, axum::Json(serde_json::json!({ "instance": name, "deployment": dep, "port": port, "path": req.uri().path(), "query": req.uri().query(), "vars": vars, "forwarded_host": host, "cookie": cookie, "version": version, "te": te, "traceparent": traceparent, "edge": edge, "request_start": request_start, "visitor": req.headers().get("x-roll-visitor").and_then(|v| v.to_str().ok()), "visitor_jwt": req.headers().get("x-roll-visitor-jwt").and_then(|v| v.to_str().ok()) }))).into_response();
+            let mut r = (status, axum::Json(serde_json::json!({ "instance": name, "deployment": dep, "port": port, "path": req.uri().path(), "query": req.uri().query(), "vars": vars, "forwarded_host": host, "cookie": cookie, "version": version, "te": te, "traceparent": traceparent, "edge": edge, "request_start": request_start, "visitor": req.headers().get("x-roll-visitor").and_then(|v| v.to_str().ok()), "visitor_jwt": req.headers().get("x-roll-visitor-jwt").and_then(|v| v.to_str().ok()), "saw_oidc": req.headers().contains_key("x-roll-preview-oidc") }))).into_response();
             if let Some(c) = cache {
                 r.headers_mut().insert(axum::http::header::CACHE_CONTROL, c);
                 let seg = req.uri().path().trim_start_matches('/').split('/').next().unwrap_or("").to_string();
@@ -413,6 +428,40 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             }
         });
     }
+}
+
+/// A stdio MCP server behind roll's bridge, as its instance answers: `initialize` opens a
+/// session, every other request carries it, and `tools/list` has `echo`.
+async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, seen: Arc<Mutex<Vec<bool>>>) {
+    use axum::response::IntoResponse;
+    use serde_json::{Value, json};
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(msg): axum::Json<Value>| async move {
+            let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            let ok = token.as_deref().is_some_and(|t| t.len() >= 32 && bearer == Some(t));
+            seen.lock().push(ok);
+            if !ok {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let method = msg["method"].as_str().unwrap_or_default();
+            if method == "initialize" {
+                let result = json!({ "protocolVersion": msg["params"]["protocolVersion"], "capabilities": { "tools": {} }, "serverInfo": { "name": "fake-stdio", "version": "1" } });
+                return ([("mcp-session-id", "fake-session")], axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }))).into_response();
+            }
+            if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some("fake-session") {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            let result = match method {
+                _ if msg.get("id").is_none() => return axum::http::StatusCode::ACCEPTED.into_response(),
+                "tools/list" => json!({ "tools": [{ "name": "echo", "description": "Say the text back", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } }, "annotations": { "readOnlyHint": true } }] }),
+                "tools/call" => json!({ "content": [{ "type": "text", "text": msg["params"]["arguments"]["text"].as_str().unwrap_or_default() }] }),
+                _ => return axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "error": { "code": -32601, "message": "method not found" } })).into_response(),
+            };
+            axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response()
+        }),
+    );
+    let _ = axum::serve(listener, app).with_graceful_shutdown(killed.cancelled_owned()).await;
 }
 
 #[async_trait]
@@ -678,7 +727,13 @@ impl Runtime for Fake {
                     }
                     false => None,
                 };
-                let server = tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone()));
+                let server = match self.mcp_images.lock().contains(&spec.image) {
+                    true => {
+                        let token = spec.vars.iter().find(|(k, _)| k == "ROLL_BRIDGE_TOKEN").map(|(_, v)| v.clone());
+                        tokio::spawn(serve_mcp(l, killed.clone(), token, self.mcp_bearers.clone()))
+                    }
+                    false => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
+                };
                 let mut m = self.instances.lock();
                 let i = m.get_mut(name).expect("exists");
                 i.server = Some(server);
@@ -947,6 +1002,10 @@ impl Runtime for Fake {
         Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
     }
 
+    async fn remove_build_egress(&self, project: &str) {
+        self.builders_removed.lock().push(project.to_string());
+    }
+
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
         self.refused.lock().clone()
     }
@@ -990,6 +1049,64 @@ impl Runtime for Fake {
             }
         });
         Ok(super::Shell { id: format!("exec-{name}"), io: Box::new(ours) })
+    }
+
+    /// A command as a shell would take the ones the tests use: `echo <words>` (its stdout),
+    /// `cat` (its stdin back, to its end), `exit <n>`, `sleep <n>` (until it's signalled: 128 and
+    /// the signal's number); anything else isn't found (127, on stderr).
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        anyhow::ensure!(self.state(name) == Some(FakeState::Running), "{name} isn't running");
+        self.commands_run.lock().push((name.to_string(), command.to_string()));
+        let id = format!("exec-{name}-{}", self.commands_run.lock().len());
+        let (stdin, mut theirs) = tokio::io::duplex(64 << 10);
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        let (exits, eid, command) = (self.exits.clone(), id.clone(), command.to_string());
+        let slept = command.starts_with("sleep ").then(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.sleepers.lock().insert(id.clone(), tx);
+            rx
+        });
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let code = match command.split_once(' ').unwrap_or((command.as_str(), "")) {
+                ("echo", words) => {
+                    let _ = tx.send((1, bytes::Bytes::from(format!("{words}\n")))).await;
+                    0
+                }
+                ("cat", "") => {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = theirs.read(&mut buf).await {
+                        if n == 0 || tx.send((1, bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+                ("exit", n) => n.trim().parse().unwrap_or(1),
+                ("sleep", _) => match slept {
+                    Some(rx) => rx.await.unwrap_or(137),
+                    None => 0,
+                },
+                (other, _) => {
+                    let _ = tx.send((2, bytes::Bytes::from(format!("sh: {other}: not found\n")))).await;
+                    127
+                }
+            };
+            exits.lock().insert(eid, code);
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.exits.lock().get(id).copied()
+    }
+
+    async fn exec_signal(&self, id: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        self.signals.lock().push((id.to_string(), signal));
+        if let Some(tx) = self.sleepers.lock().remove(id) {
+            let _ = tx.send(128 + signal.number());
+        }
+        Ok(())
     }
 }
 
@@ -1041,6 +1158,9 @@ impl Builder for Fake {
             anyhow::bail!("the build failed");
         }
         let dockerfile = std::fs::read_to_string(job.context.join(&job.dockerfile)).map_err(|_| anyhow::anyhow!("no Dockerfile in the context"))?;
+        if dockerfile.contains("/usr/local/bin/roll-mcp-bridge") {
+            self.mcp_images.lock().insert(job.tag.clone());
+        }
         self.built.lock().push((job.no_cache, dockerfile));
         self.build_vars.lock().push(job.env.iter().map(|(k, _)| k.clone()).collect());
         self.build_networks.lock().push(job.egress.as_ref().map(|e| e.network.clone()));

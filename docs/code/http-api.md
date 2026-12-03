@@ -76,6 +76,8 @@ Repo = {
   clone_url /* https://roll.sh/owner/name.git */, web_url /* https://roll.sh/owner/name */,
   github: null | {installation_id, owner, repo, url,
                   default_branch_protected: bool | null,
+                  repository_id?: number, repository_owner_id?: number /* GitHub's ids, kept when connected
+                    (or from a delivery of the link's installation); absent on links from before */,
                   mirror: {state: "ok" | "pending" | "error" | "paused", last_push_at: number | null,
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
@@ -189,6 +191,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
+                          open_notes?: {required: boolean, open: number, outside: number} /* the project's notes rule: the roll/notes status, pending while open > 0; required also a blocker; outside: of them, from outside the team */,
                           earlier?: [{service, head, url, own_data}] /* earlier pushes still reachable, newest first; own_data: on its own copy of the data, as its head left it (else the preview's) */,
                           visual_change?: {since, percent, phone_percent?} /* how much the first service's page changed since the screenshot at an earlier head */,
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
@@ -221,7 +224,8 @@ Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "needs_approval"
                    | "secret_leak" /* it adds a roll secrets value; names keys, never values (docs/secrets.md) */
                    | "secret_missing" /* a notice, on a trusted change in a repo that isn't public: it reads an environment variable some roll secrets environment doesn't set (the key only) */
                    | "secret_unstored" /* a notice, or a blocker with roll.toml's [secrets] unstored_credentials = "block": it adds a credential
-                                          roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest) */
+                                          roll secrets doesn't hold (kind, path and line, never the value; the first 20, then one counting the rest);
+                                          one its provider said is revoked or invalid (validity.result "invalid") stays a notice */
                    /* more may come: show unknown kinds by message */,
              message,
              key?: string, environments?: string[] /* secret_leak, secret_missing: the roll secrets key and where */,

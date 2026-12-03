@@ -46,7 +46,7 @@ export function SmPolicies({
         {policies.length === 0 ? (
           <p className="px-5 py-4 text-[13px] text-muted">No policies. A snapshot management policy takes snapshots on a cron schedule and deletes the ones past its condition.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-left text-[11px] text-subtle">

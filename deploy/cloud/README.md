@@ -70,9 +70,23 @@
   node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
   the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting
   can't fix an instance that lingers that long: this needs the stack update (#1337).
+- **Zone rebalancing (2026-12-02, #1673):** ECS rebalances rolld across zones on its own
+  schedule, and the instance a rebalance brings up stands without a node for minutes. When that
+  lands in a deploy's bake, the old tcp-resets alarm fails it (78932cc9d: rebalance 18:13, about
+  970 resets a minute from 18:17), and when it lands just before, the preflight waits up to an
+  hour (525f7aeae). The stack update fixes both. Pausing the service's rebalancing during
+  deploys (`update-service --availability-zone-rebalancing`, within the deploy role's rights)
+  would also avoid it, but not without first checking on the stack that the change starts no new
+  deployment of the fleet.
+  The same again on 2026-12-03 (39e813a0d, #1730): its preflight began 18 s after the previous
+  roll ended, tcp-resets went to ALARM at 06:58 on that roll's leftovers, a rebalance at 07:12
+  kept it there, and the 60-minute wait ran out at 07:58. The runs queued behind it weren't hung:
+  each deploy waits for the one before it, and their builds run 32-45 minutes. **This needs the
+  user's AWS sign-in: the stack update (#1337, #1366).**
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
-  `deploy-failure`) with why. A green deploy closes it only if it contains every commit that
-  failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
+  `deploy-failure`) with why, or comments on the oldest open one (looked up through the REST
+  list, not search, whose index lagged into a duplicate: #1679). A green deploy closes it only if
+  it contains every commit that failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
   deploy finishing after newer builds had failed (#1569).
 
 How to stand up, deploy, scale and tear down roll cloud: every product on one fleet of `rolld`

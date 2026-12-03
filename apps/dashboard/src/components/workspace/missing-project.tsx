@@ -4,7 +4,7 @@ import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspac
 import { AppShell } from "../app-shell";
 import { LoadFailed, SkeletonCrumb } from "../loading";
 import { useMarkBusy } from "../mark-state";
-import { openNewProject } from "./new-project";
+import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 
 const btn =

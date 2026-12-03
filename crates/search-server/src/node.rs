@@ -473,8 +473,8 @@ pub struct Node {
     pub audit: Arc<crate::audit::AuditLogs>,
     /// What requests on every cluster hold together (aggregations, ES|QL, kept results),
     /// whatever the tenants set their `request` breakers to: one budget with the loaded clusters'
-    /// resident memory, the operator's `memory_budget` (or else half of the host's memory,
-    /// [`search_es::breaker::Breakers::node_budget`]). The reaper tells it what clusters hold
+    /// resident memory, the operator's `memory_budget` (or else half of the host's memory, or of
+    /// its cgroup's `memory.max` when lower: [`search_es::breaker::Breakers::node_budget`]). The reaper tells it what clusters hold
     /// resident ([`Node::enforce_memory`]); requests get the rest.
     pub request_memory: Arc<search_es::breaker::MemoryBudget>,
     /// What every cluster's caches hold together ([`NodeConfig::cache_memory`]): the parent of
@@ -1307,6 +1307,17 @@ impl Node {
 
     pub fn get_loaded(&self, name: &str) -> Option<Arc<Loaded>> {
         self.clusters.read().get(name).and_then(|s| s.get().cloned())
+    }
+
+    /// Cross-cluster replication: a leader shipped operations of its index `leader_index_uuid`,
+    /// and cluster `name` follows it. Its follower indices of it look now, when the cluster is
+    /// loaded here; otherwise nothing (its owner is elsewhere, and its fallback poll looks).
+    pub fn follow_notified(&self, name: &str, leader_index_uuid: &str) {
+        if let Some(l) = self.get_loaded(name)
+            && let Some(d) = l.data.as_ref()
+        {
+            d.follow_notified(&l.cluster, leader_index_uuid);
+        }
     }
 
     /// Loads (or returns the loaded) cluster described by `spec`.

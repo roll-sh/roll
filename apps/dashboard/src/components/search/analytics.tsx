@@ -119,7 +119,7 @@ function Rows({ list, rows, a, onAct }: { list: AnalyticsList; rows: QueryRow[];
   const clicks = a.totals.clicks > 0;
   return (
     // `relative`: the screen-reader-only header is positioned, and would widen the page.
-    <div className="relative overflow-x-auto">
+    <div className="relative scroll-fade-x overflow-x-auto">
       <table className="w-full min-w-[50rem] table-fixed text-[13px]">
         <colgroup>
           <col />
@@ -221,7 +221,7 @@ function Experiments({ cluster, list }: { cluster: SearchCluster; list: Experime
         const canPromote = status.kind === "running" || status.kind === "ended";
         const open = asking?.application === x.application && asking.experiment === x.experiment ? asking : null;
         return (
-          <div key={`${x.application}/${x.experiment}`} className="relative mb-4 overflow-x-auto">
+          <div key={`${x.application}/${x.experiment}`} className="relative mb-4 scroll-fade-x overflow-x-auto">
             <div className="flex items-center gap-2 pb-1 font-mono text-[12px] text-muted">
               {x.application} · {x.experiment}
               {status.kind !== "unknown" && (

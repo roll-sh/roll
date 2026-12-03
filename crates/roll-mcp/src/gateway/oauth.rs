@@ -48,6 +48,8 @@ pub(super) struct Server {
     /// It names itself on the redirect back (RFC 9207's `iss`).
     pub names_itself: bool,
     auth_methods: Vec<String>,
+    /// The grants it says it takes (`grant_types_supported`).
+    pub grant_types: Vec<String>,
 }
 
 /// roll as a client of one authorization server.
@@ -252,6 +254,7 @@ impl Gateway {
             documents: meta["client_id_metadata_document_supported"] == true,
             names_itself: meta["authorization_response_iss_parameter_supported"] == true,
             auth_methods: list("token_endpoint_auth_methods_supported"),
+            grant_types: list("grant_types_supported"),
         });
         let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
         if servers.len() >= SERVERS_MAX {
@@ -390,5 +393,29 @@ mod tests {
         assert_eq!(scopes(""), None);
         // RFC 7636's own example.
         assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    /// An authorization server's token endpoint is its choice, so a grant (an ID-JAG traded, or
+    /// any other) goes only through the guarded client: a private address written out is refused
+    /// before anything is sent, and a name that resolves to one isn't connected to.
+    #[tokio::test]
+    async fn a_private_token_endpoint_is_never_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap();
+        let access = roll_access::Access::with_db(db, roll_access::Config::default(), roll_access::Resolvers::default()).unwrap();
+        let settings = super::super::Settings { allow_private: false, seal: None, secrets: None, locked: true, live_for: Duration::ZERO, api_url: "https://roll.test".into(), web_url: "https://roll.test".into(), stdio: None };
+        let g = Gateway::new(access, settings).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client { id: "roll".into(), secret: Some(Secret("never-sent".into())) };
+        for endpoint in [format!("http://127.0.0.1:{port}/token"), format!("https://127.0.0.1:{port}/token"), format!("https://[::1]:{port}/token"), format!("https://localhost:{port}/token")] {
+            let server = Server { issuer: "https://auth.example.com".into(), authorization_endpoint: "https://auth.example.com/authorize".into(), token_endpoint: endpoint.clone(), registration_endpoint: None, revocation_endpoint: None, documents: false, names_itself: false, auth_methods: Vec::new(), grant_types: vec![super::super::ema::JWT_BEARER.into()] };
+            match g.grant(&server, &client, &[("grant_type", super::super::ema::JWT_BEARER), ("assertion", "an-id-jag")]).await {
+                Err(GrantError::Unreachable(why)) => assert!(why.contains("public address") || why.contains("private address"), "{endpoint}: {why}"),
+                _ => panic!("{endpoint} was asked"),
+            }
+        }
+        assert!(listener.accept().is_err(), "nothing reached the private address");
     }
 }

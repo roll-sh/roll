@@ -541,30 +541,32 @@ function RowsView({ r, more, pageState, onMore, busy }: { r: CqlRows; more?: (st
   return (
     <div className="mt-1.5">
       {r.columns.length > 0 && (
-        <div className="overflow-x-auto rounded-lg border border-line">
-          <table className="w-full border-collapse">
-            <thead>
-              <tr className="border-b border-line text-left">
-                {r.columns.map((c, i) => (
-                  <th key={i} className="px-3 py-1.5 align-bottom font-normal whitespace-nowrap">
-                    <span className="block text-fg">{c.name}</span>
-                    <span className="block text-[10px] text-subtle">{c.type}</span>
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row, i) => (
-                <tr key={i} className="border-b border-line last:border-0">
-                  {row.map((v, j) => (
-                    <td key={j} className="max-w-80 truncate px-3 py-1 align-top" title={v ?? "null"}>
-                      <CqlValue value={v} />
-                    </td>
+        <div className="overflow-hidden rounded-lg border border-line">
+          <div className="scroll-fade-x overflow-x-auto">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="border-b border-line text-left">
+                  {r.columns.map((c, i) => (
+                    <th key={i} className="px-3 py-1.5 align-bottom font-normal whitespace-nowrap">
+                      <span className="block text-fg">{c.name}</span>
+                      <span className="block text-[10px] text-subtle">{c.type}</span>
+                    </th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rows.map((row, i) => (
+                  <tr key={i} className="border-b border-line last:border-0">
+                    {row.map((v, j) => (
+                      <td key={j} className="max-w-80 truncate px-3 py-1 align-top" title={v ?? "null"}>
+                        <CqlValue value={v} />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
       <p className="mt-1 flex items-center gap-3 text-subtle">
@@ -595,7 +597,7 @@ function TraceView({ t, id }: { t: Trace; id: string | null }) {
         (t.events!.length === 0 ? (
           <p className="px-3 py-2 text-subtle">No trace events were recorded.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full border-collapse">
               <thead>
                 <tr className="border-b border-line text-left text-[10px] text-subtle">

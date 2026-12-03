@@ -72,7 +72,7 @@ export function ConfirmHost() {
             type="button"
             autoFocus={!shown.danger}
             onClick={() => settle(true)}
-            className={`flex h-8 items-center rounded-md px-3 text-[12.5px] font-medium transition-opacity hover:opacity-90 ${shown.danger ? "bg-danger text-white" : "bg-fg text-bg"}`}
+            className={`flex h-8 items-center rounded-md px-3 text-[12.5px] font-medium transition-opacity hover:opacity-90 ${shown.danger ? "bg-danger-fill text-white" : "bg-fg text-bg"}`}
           >
             {shown.action}
           </button>

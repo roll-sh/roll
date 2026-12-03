@@ -520,6 +520,21 @@ pub struct ClusterData {
     follow_task: AtomicBool,
     /// The cluster state version whose follow records were last settled.
     follows_at: AtomicU64,
+    /// Wakes the follow task: a leader said it shipped what a follower index reads.
+    follow_wake: tokio::sync::Notify,
+    /// As a leader: the uuids of this cluster's indices that have followers (its grants),
+    /// as of the last request.
+    followed: Mutex<Arc<HashSet<String>>>,
+    /// Whether `followed` names any index (a write of a cluster without followers looks no
+    /// further).
+    any_followed: AtomicBool,
+    /// As a leader: followed indices written since their followers were last told, and the
+    /// highest LSN those writes have.
+    to_notify: Mutex<(HashSet<String>, u64)>,
+    /// The task that tells them runs.
+    notifier: AtomicBool,
+    /// Statistics: looks follower indices of this cluster took at their leaders.
+    pub follow_looks: AtomicU64,
     /// Statistics: operations logged, their bytes, full commits, operations replayed at wake.
     pub records: AtomicU64,
     pub record_bytes: AtomicU64,
@@ -629,6 +644,12 @@ impl ClusterData {
             follow_cfg: Mutex::new(FollowConfig::default()),
             follow_task: AtomicBool::new(false),
             follows_at: AtomicU64::new(u64::MAX),
+            follow_wake: tokio::sync::Notify::new(),
+            followed: Mutex::new(Arc::new(HashSet::new())),
+            any_followed: AtomicBool::new(false),
+            to_notify: Mutex::new((HashSet::new(), 0)),
+            notifier: AtomicBool::new(false),
+            follow_looks: AtomicU64::new(0),
             records: AtomicU64::new(0),
             record_bytes: AtomicU64::new(0),
             full_commits: AtomicU64::new(0),
@@ -1055,6 +1076,7 @@ impl ClusterData {
             }
         }
         self.ensure_follow_task(cluster);
+        self.notify_followers(cluster);
         if !closed.is_empty() {
             // Elasticsearch flushes an index as it closes: its commit holds every document.
             self.commit_indices(cluster, &closed).await.map_err(|e| self.classify(e))?;
@@ -1299,6 +1321,7 @@ impl ClusterData {
                 Ok(lsn) => {
                     st.lsn.fetch_max(lsn, Ordering::SeqCst);
                     self.last_lsn.fetch_max(lsn, Ordering::SeqCst);
+                    self.note_followed_write(&st.id.index_uuid, lsn);
                 }
                 Err(e) => {
                     drop(g);

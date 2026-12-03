@@ -79,6 +79,10 @@ passkeys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, credential_id TEXT NOT NULL
          public_key TEXT NOT NULL,                                -- COSE, base64url
          sign_count INTEGER NOT NULL, name TEXT NOT NULL,
          created_at INTEGER NOT NULL, last_used_at INTEGER, synced INTEGER)
+ssh_keys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL,              -- SSH keys: roll apps' SSH
+         fingerprint TEXT NOT NULL UNIQUE,                        -- SHA256:…, one account each
+         public_key TEXT NOT NULL, name TEXT NOT NULL,            -- "<type> <base64>", no comment
+         created_at INTEGER NOT NULL, last_used_at INTEGER)
 sign_in_places(user_id TEXT, place TEXT, first_at INTEGER, last_at INTEGER,  -- new-sign-in mail
          PRIMARY KEY (user_id, place))                            -- place: sha256(browser, network)
 passkey_challenges(id TEXT PRIMARY KEY, user_id TEXT, purpose TEXT NOT NULL,  -- register | signin
@@ -102,6 +106,7 @@ account_offboardings(user_id TEXT PRIMARY KEY, at INTEGER NOT NULL,  -- (Deletin
 | recovery code (16 base32, `xxxx-xxxx-xxxx-xxxx`) | sha256 | until used or replaced |
 | TOTP seed (20 bytes) | AES-256-GCM under `ROLL_SECRET_KEY`, the user id as associated data | until disabled |
 | SSO client secret | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, the connection's id as associated data | until changed or removed |
+| an SSO provider's refresh and ID tokens (connections with enterprise-managed authorization on) | AES-256-GCM under a key of its own from `ROLL_SECRET_KEY`, on the session's row, the session, person and connection as associated data | the session; dropped when the toggle goes off or the connection is removed |
 | OAuth state, browser nonce | sha256 | 10 minutes, single use |
 | PKCE verifier, OIDC nonce | as is (useless without the state and the browser) | 10 minutes |
 
@@ -238,6 +243,10 @@ parallel (to any node) can't get past a limit.
 - Wrong email codes: 5 per code (then it's dead), and 10 per user per 15 minutes across codes
   (then every code is refused until the window passes).
 - Wrong TOTP or recovery codes: 10 per user per 5 minutes.
+- SSH connections to roll apps' listener that ended without signing in after offering a key (or
+  a username that can't be one): 30 per client address per 10 minutes (`ssh:<ip>`), counted once
+  a connection; past it every key is refused from there ([SSH keys](#ssh-keys)). Rows past their
+  window are removed, at most once a minute.
 - A TOTP code is accepted once: its time step must be newer than the last one accepted.
 - Request-rate limits per client address are Cloudflare's (a rule on `/v1/accounts/*`).
 - Known limit: anyone can start challenges for an address and spend that user's 10 wrong codes
@@ -452,6 +461,44 @@ by their email's domain, as Linear's, Vercel's and GitHub's enterprise sign-in d
   development and tests only). Failures are logged with their detail; the browser is told only
   that the provider didn't answer.
 - Removing a connection deletes its people's links; their accounts stay and sign in other ways.
+- **Enterprise-managed authorization** (`PATCH /v1/accounts/sso/{id} {ema: true}`, off by
+  default): see below.
+
+#### Enterprise-managed authorization
+
+MCP's Enterprise-Managed Authorization (formerly Cross App Access; the IETF's Identity Assertion JWT
+Authorization Grant, "ID-JAG"): a person signed in to roll through their organisation's provider
+gets their token at another app (an MCP server roll's gateway fronts) without a browser, because
+the provider vouches for them there. roll's MCP gateway is the client (docs/mcp.md, "Through a
+person's enterprise sign-in"); roll accounts holds the provider's half (`roll_accounts::ema`).
+
+- **Off until a connection's admin turns it on** (`ema: true`). Only then does its sign-in ask for
+  `offline_access`, and only then does it keep anything from the provider: the refresh token (what
+  mints a fresh ID token later; providers' ID tokens last about an hour) and the ID token. They're
+  sealed with `ROLL_SECRET_KEY` (a key of their own) on the session's own row
+  (`sessions.sso_grant`), bound to the session, the person and the connection. A second factor
+  passed seals them again for the session that replaces it.
+- **They end with the session**: sign-out, an admin or the person ending it, a back-channel logout,
+  an admin or SCIM disabling the person, deletion and expiry all delete the row. Turning the
+  toggle off or removing the connection clears them from every session at once. Whoever holds what
+  was made from them is told (`Accounts::on_sso_ended`: rolld's MCP gateway drops the tokens they
+  gave), and checks again on every use anyway.
+- **An ID-JAG** (`Accounts::id_jag`): for a person signed in through the connection, in the
+  session the request came from (a token of theirs: their newest live session from it). A fresh
+  ID token (the kept one while it has a minute left, else one its refresh token mints, checked as
+  a sign-in's is and for the same subject, the rotated refresh token kept), then RFC 8693's token
+  exchange at the provider's token endpoint as roll's client there: `subject_token` the ID token,
+  `requested_token_type` `urn:ietf:params:oauth:token-type:id-jag`, `audience` the other app's
+  authorization server, `resource` its MCP server. One exchange per session at a time on a node,
+  so a rotating refresh token is used once. A provider that gives no refresh token: the ID token
+  from sign-in while it's fresh, then none (the gateway falls back to Connect).
+- **Refusals**: the provider's error code at most, nothing else it says. A refresh it refuses with
+  `invalid_grant` (the person was signed out or the grant withdrawn there) drops what was kept.
+- **Never shown**: no route answers what's kept or an ID-JAG, and neither is logged or printed
+  (`Debug` redacts both). The provider is fetched through the same guarded client as sign-in.
+- **At the provider** (Okta's Cross App Access): the connection's app is the requesting app, and
+  the other app's authorization server is a resource app it may get ID-JAGs for; the admin enables
+  the token exchange grant and refresh tokens for roll's app.
 
 The same provider can sign people's agents in too (enterprise sign-in, docs/permissions.md,
 "Enterprise identity providers"): an enterprise identity provider with `sso` set to the
@@ -589,12 +636,34 @@ phished: a passkey works only on roll's own site.
 - A refused passkey sign-in is in the passkey owner's security log (by `anonymous` when no
   session owed a second factor); adding, renaming and removing one are there too.
 
+### SSH keys
+
+A person's SSH public keys (`src/ssh_keys.rs`) sign them in to roll apps' SSH listener
+(docs/apps/README.md, "Plain SSH, scp and rsync": their own `ssh`, `scp`, `sftp` and `rsync` to an
+instance). Only public keys come to roll.
+
+- `GET /v1/accounts/me/ssh-keys` lists them (`{ssh_keys: [{id, name, fingerprint, kind,
+  public_key, created_at, last_used_at}]}`); `POST /v1/accounts/me/ssh-keys {public_key, name?}`
+  adds the line of an `id_….pub` file (201; `name` defaults to its comment, at most 64
+  characters), in sudo mode as a passkey is; `DELETE /v1/accounts/me/ssh-keys/{id}` removes one
+  (204). The account page's "SSH keys" lists, adds and removes them when roll has the listener.
+- Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
+  not the `sk-` hardware forms yet (their signatures say whether the key was touched, and
+  neither ssh-key nor russh checks that, so "touch required" wouldn't hold), never a private key (400 says to paste the `.pub` line). At most 20 a
+  person. A key is on one account only (409 otherwise: it couldn't say who signed in).
+- The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
+  connection and asks for its person as they are now: a person who can't sign in any more
+  (disabled, deleted, outside the allowed domains) has no key. What they may reach is decided by
+  roll-access as their session would be, each time (docs/apps/README.md).
+- Adding and removing one are in their security log; the keys are in their data export and go
+  with a deleted account.
+
 ### Your data
 
 A person exports everything roll keeps about them, as GitHub's account data export does (and as
 the GDPR's right to portability asks): `POST /v1/accounts/me/export` answers one JSON file
 (`Content-Disposition: attachment`, "Export your data" on the account page) with their account and
-sign-in methods, sessions, passkeys (never a key), the places they signed in from (when only:
+sign-in methods, sessions, passkeys (never a key), SSH public keys, the places they signed in from (when only:
 roll keeps a hash of where), second-factor resets they asked for, their security log (the newest
 1000 lines), and their roll tokens (names, rules and dates through `Audit::tokens`; never a secret
 or its hint). It's sudo mode (a stolen cookie can't take it), and the export is in their security
@@ -714,7 +783,7 @@ session cookie alone can't add its own passkey or authenticator app, unlink the 
 or make someone an admin.
 
 - What needs it, from a person's own session: adding a passkey (`POST /me/passkeys/options` and
-  `POST /me/passkeys`), removing one, setting up an authenticator app (`POST /me/totp`), unlinking
+  `POST /me/passkeys`), removing one, adding an SSH key (`POST /me/ssh-keys`), setting up an authenticator app (`POST /me/totp`), unlinking
   a sign-in method, moving to another address, deleting the account. From an admin's session: changing a person's `admin` or `disabled`, an invite
   that makes an admin, and adding, changing or removing an SSO connection or its SCIM token. The
   operator's token has no session: it's exempt. Turning TOTP off and new recovery codes already
@@ -734,6 +803,12 @@ or make someone an admin.
   dialog (mounted by the app shell) takes the proof, and the call runs once more (`withReauth` in
   `lib/reauth.ts`, used by the accounts client and every product's `call` in `roll-api.ts`).
 - Each confirmation, and each refused one, is in the person's security log (`reauth`).
+- Approving a risky request is stricter than sudo mode (docs/permissions.md, "A fresh second
+  factor"): two hours of freshness don't count. Each such approval takes its own proof, bound to
+  it: a passkey challenge derived from the approval (`roll_auth::Sessions::fresh_factor`, kept in
+  `passkey_challenges` under the purpose `approval:<binding>`, 5 minutes, once), or a TOTP code for
+  someone with no passkey (its step used once, wrong codes counted as at sign-in). Recovery and
+  email codes don't approve.
 
 ### Your address
 
@@ -920,10 +995,10 @@ same callback; on success it redirects to `return_to` (default `/dashboard/accou
 | `GET /v1/accounts/users/{id}/sessions` | | `Session[]`: the person's sessions (none `current`) |
 | `DELETE /v1/accounts/users/{id}/sessions/{session}` | | 204: ends that one session (a lost laptop); 404 if it isn't theirs |
 | `GET /v1/accounts/users/{id}/activity` | query `before?`, `limit?` | `{events}`: the person's security log, the same events they see of themselves (Okta's per-user System Log); "Security log" on a person in People |
-| `GET /v1/accounts/sso` | | `SsoConnection[]` (`{id, name, issuer, client_id, domains, verified, enforce, provision, created_at, redirect_uri, dns: {name, value}, scim, groups}`; never the secret) |
-| `POST /v1/accounts/sso` | `{name?, issuer, client_id, client_secret, domains, enforce?, provision?}` | 201 `SsoConnection`; 400 when the issuer's discovery doesn't answer, `public_domain`; 409 a domain has a connection already; 503 `{code: "secret_key"}` without `ROLL_SECRET_KEY` |
+| `GET /v1/accounts/sso` | | `SsoConnection[]` (`{id, name, issuer, client_id, domains, verified, enforce, provision, created_at, redirect_uri, dns: {name, value}, scim, groups, ema}`; never the secret) |
+| `POST /v1/accounts/sso` | `{name?, issuer, client_id, client_secret, domains, enforce?, provision?, ema?}` | 201 `SsoConnection`; 400 when the issuer's discovery doesn't answer, `public_domain`; 409 a domain has a connection already; 503 `{code: "secret_key"}` without `ROLL_SECRET_KEY` |
 | `POST /v1/accounts/sso/{id}/verify` | | `SsoConnection`: its claimed domains whose `_roll-sso.<domain>` TXT record has its value are verified |
-| `PATCH /v1/accounts/sso/{id}` | `{name?, client_id?, client_secret?, domains?, enforce?, provision?, session_hours?, groups?}` | `SsoConnection` |
+| `PATCH /v1/accounts/sso/{id}` | `{name?, client_id?, client_secret?, domains?, enforce?, provision?, session_hours?, groups?, ema?}` | `SsoConnection` (`ema` off drops what its sessions kept for it) |
 | `DELETE /v1/accounts/sso/{id}` | | 204: its people's links go; their accounts stay; its SCIM token stops |
 | `POST /v1/accounts/sso/{id}/scim` | | 201 `{token, base_url}`: its SCIM token, shown once (replacing the old one) |
 | `DELETE /v1/accounts/sso/{id}/scim` | | 204: SCIM off (the token stops at once) |

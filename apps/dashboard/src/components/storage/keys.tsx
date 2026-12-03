@@ -137,7 +137,7 @@ export function KeysTab({ info, buckets }: { info: StorageInfo; buckets: Bucket[
                             await run(`del-${k.id}`, () => storageApi.deleteKey(k.id));
                             setConfirming(null);
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-danger px-2.5 py-1.5 text-[12px] font-medium text-white transition hover:opacity-85 disabled:opacity-40"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-danger-fill px-2.5 py-1.5 text-[12px] font-medium text-white transition hover:opacity-85 disabled:opacity-40"
                         >
                           {busy === `del-${k.id}` ? <span className="shimmer">Revoking…</span> : "Revoke"}
                         </button>

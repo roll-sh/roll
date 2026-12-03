@@ -1,26 +1,16 @@
 import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import { addRepo, needsOwner, pickKey, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { Dialog } from "../agents/ui/dialog";
 import { KindTile } from "./kind";
+import { RESUME, resumed, resuming, setNewProjectOpen, useNewProjectOpen } from "./new-project-open";
 import { IconEditor } from "./project-icon";
 import { OwnerField, RepoMark, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 
-// Whether the dialog is open, from anywhere (the sidebar's +, Home, an empty sidebar).
-let open = false;
-const listeners = new Set<() => void>();
-const setOpen = (v: boolean) => {
-  open = v;
-  for (const l of listeners) l();
-};
-export const openNewProject = () => setOpen(true);
-// Back from connecting GitHub (the repository list sent the person there): the list opens again.
-let resume = false;
-const RESUME = "new";
 /** What was typed before the trip, so the dialog comes back as it was left. */
 const DRAFT = "roll:new-project:draft";
 function draft(): { name?: string; description?: string } {
@@ -32,38 +22,23 @@ function draft(): { name?: string; description?: string } {
     return {};
   }
 }
-const useOpen = () =>
-  useSyncExternalStore(
-    (l) => (listeners.add(l), () => listeners.delete(l)),
-    () => open,
-    () => false,
-  );
-
 /**
  * "New project": a name, how it looks, the repositories it's built from (connected from GitHub or
  * made on roll as the project is) and what it starts with (staged on its canvas, made on Deploy).
  */
 export function NewProjectDialog() {
-  const shown = useOpen();
+  const shown = useNewProjectOpen();
   const [key, setKey] = useState(0);
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (url.searchParams.get(RESUME) !== "project") return;
-    url.searchParams.delete(RESUME);
-    window.history.replaceState(window.history.state, "", url);
-    resume = true;
-    setOpen(true);
-  }, []);
   return (
     <Dialog
       open={shown}
-      onClose={() => setOpen(false)}
+      onClose={() => setNewProjectOpen(false)}
       onExited={() => setKey((k) => k + 1)}
       title="New project"
       lead="One thing you build: its databases, storage, repositories and agents, on one canvas."
       className="w-[min(560px,100%)]"
     >
-      <Form key={key} onDone={() => setOpen(false)} />
+      <Form key={key} onDone={() => setNewProjectOpen(false)} />
     </Dialog>
   );
 }
@@ -78,17 +53,13 @@ const slug = (s: string) =>
 function Form({ onDone }: { onDone: () => void }) {
   const ws = useWorkspace();
   const navigate = useNavigate();
-  const [kept] = useState(() => (resume ? draft() : {}));
+  const [kept] = useState(() => (resuming() ? draft() : {}));
   const [name, setName] = useState(typeof kept.name === "string" ? slug(kept.name) : "");
   const [description, setDescription] = useState(typeof kept.description === "string" ? kept.description.slice(0, DESCRIPTION_MAX) : "");
   const [icon, setIcon] = useState<WorkspaceIcon | null>(null);
   const [kinds, setKinds] = useState<Set<ResourceKind>>(new Set());
   const [picks, setPicks] = useState<RepoPick[]>([]);
-  const [picking, setPicking] = useState(() => {
-    const again = resume;
-    resume = false;
-    return again;
-  });
+  const [picking, setPicking] = useState(resumed);
   const at = useRepoOwner();
   // The project, once it's made: a repository that failed after it is tried again, not the project.
   const [made, setMade] = useState<WorkspaceProject | null>(null);
@@ -243,7 +214,7 @@ function Form({ onDone }: { onDone: () => void }) {
                   <KindTile kind={k} size={22} />
                   <span className="min-w-0 flex-1 leading-tight">
                     <span className="block text-[12px] font-medium">{KIND_LABEL[k]}</span>
-                    <span className="block truncate text-[10.5px] text-subtle">{KIND_BLURB[k]}</span>
+                    <span className="block text-[10.5px] text-pretty text-subtle">{KIND_BLURB[k]}</span>
                   </span>
                   <Check className={`size-3.5 text-accent transition-opacity duration-150 ${on ? "opacity-100" : "opacity-0"}`} />
                 </button>

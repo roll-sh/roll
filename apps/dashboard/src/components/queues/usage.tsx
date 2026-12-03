@@ -120,7 +120,7 @@ function Compare({ u }: { u: Usage }) {
   const roll = u.projected_month_usd;
   return (
     <Panel title="Same workload elsewhere" meta="monthly, at list prices">
-      <div className="overflow-x-auto">
+      <div className="scroll-fade-x overflow-x-auto">
         <table className="w-full text-[13px]">
           <thead>
             <tr>

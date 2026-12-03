@@ -38,6 +38,11 @@ pub fn index_name(name: &str) -> std::result::Result<String, String> {
     if ok { Ok(format!("{PREFIX}{name}")) } else { Err(format!("a judgment list's name is 1 to 64 of a-z, 0-9, _ and -, starting with a letter or digit, not [{name}]")) }
 }
 
+/// Every list's index, as a pattern.
+pub fn all_lists() -> String {
+    format!("{PREFIX}*")
+}
+
 /// A rating's document id: the same query, index and document always land on one document.
 fn key(query: &str, index: &str, doc: &str) -> String {
     let mut h = Sha256::new();
@@ -428,10 +433,11 @@ impl Control {
         }
     }
 
-    /// `GET …/judgments`: the cluster's lists, each with how it was built.
-    pub async fn judgment_lists(&self, id: &str) -> Result<Value> {
-        let pattern = format!("{PREFIX}*");
-        let (_, v) = self.list_call(id, "GET", &format!("/{pattern}/_mapping?allow_no_indices=true"), &pattern, None).await?;
+    /// `GET …/judgments`: the cluster's lists, each with how it was built; with `scope`, only
+    /// those among its indices (index patterns, comma-separated: a grant's).
+    pub async fn judgment_lists(&self, id: &str, scope: Option<&str>) -> Result<Value> {
+        let pattern = all_lists();
+        let (_, v) = self.list_call(id, "GET", &format!("/{pattern}/_mapping?allow_no_indices=true"), scope.unwrap_or(&pattern), None).await?;
         let mut lists: Vec<Value> = v
             .as_object()
             .into_iter()

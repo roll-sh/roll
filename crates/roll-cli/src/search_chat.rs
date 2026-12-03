@@ -105,8 +105,9 @@ pub async fn run(api: &Api, as_json: bool, chat: Chat) -> anyhow::Result<()> {
     let (mut buf, mut sources, mut done) = (String::new(), Value::Null, Value::Null);
     // The last delta ended with a kept link's `<url> `: a space starting the next is that one.
     let mut spaced = false;
-    use std::io::Write;
+    use std::io::{IsTerminal, Write};
     let mut out = std::io::stdout();
+    let mut breaks = out.is_terminal().then(Breaks::default);
     while let Some(piece) = res.chunk().await? {
         buf.push_str(&String::from_utf8_lossy(&piece));
         while let Some(end) = buf.find("\n\n") {
@@ -125,7 +126,10 @@ pub async fn run(api: &Api, as_json: bool, chat: Chat) -> anyhow::Result<()> {
                     let text: String = plain(raw).chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
                     let text = if spaced { text.strip_prefix(' ').unwrap_or(&text) } else { &text };
                     spaced = raw.ends_with(")\u{FEFF}");
-                    print!("{text}");
+                    match breaks.as_mut() {
+                        Some(b) => print!("{}", b.show(text)),
+                        None => print!("{text}"),
+                    }
                     out.flush()?;
                 }
                 "done" => done = data,
@@ -253,6 +257,41 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// An answer's word joiners (U+2060, which roll puts inside every link-shaped token: rag.md,
+/// "Link-shaped tokens broken") made visible for a terminal, as `·`. Some terminals (iTerm2)
+/// delete default-ignorable characters before they get a cell, which would show
+/// `https:<U+2060>/<U+2060>/evil.<U+2060>com` as a link again; `https:·/·/evil.·com` is no URL
+/// to a terminal's link finder, and names no real host if one is made of it (`·` stands between
+/// the scheme's slashes and starts every label after a dot). A joiner beside whitespace or at
+/// either end of the answer is dropped instead, as whitespace already breaks a link:
+/// `end.<U+2060> Next` stays `end. Next`. Deltas split anywhere, so a trailing joiner waits for
+/// the next character.
+#[derive(Default)]
+struct Breaks {
+    /// The last character shown is one a joiner may follow (not whitespace).
+    after_word: bool,
+    /// A joiner came after it, shown only if the next character isn't whitespace.
+    pending: bool,
+}
+
+impl Breaks {
+    fn show(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c == '\u{2060}' {
+                self.pending |= self.after_word;
+                continue;
+            }
+            if std::mem::take(&mut self.pending) && !c.is_whitespace() {
+                out.push('·');
+            }
+            out.push(c);
+            self.after_word = !c.is_whitespace();
+        }
+        out
+    }
+}
+
 /// `text` with roll's thirteen entities decoded.
 fn decoded(text: &str) -> String {
     const LITERAL: [char; 13] = ['&', '\\', '`', '~', '|', '<', '>', '[', ']', '!', '*', '_', '#'];
@@ -282,5 +321,20 @@ mod tests {
     #[test]
     fn answers_print_as_text_and_kept_links_end_at_their_url() {
         assert_eq!(super::plain("[Reset &#42;now&#42;](https://help.acme.test/pw)\u{FEFF}?d=S &#91;1&#93; &#38;#91; &copy; &#091; &#+91;"), "Reset *now* <https://help.acme.test/pw> ?d=S [1] &#91; &copy; &#091; &#+91;");
+    }
+
+    /// On a terminal that deletes U+2060, a broken URL must still read broken, however the
+    /// answer was split into deltas.
+    #[test]
+    fn joiners_show_as_a_visible_break_on_a_terminal() {
+        let j = '\u{2060}';
+        let answer = format!("{j}See https:{j}/{j}/evil.{j}com/p?d=S, mail a{j}@b.{j}co or local{j}host.{j} Done.{j}{j}\nv3.{j}14.{j}");
+        let want = "See https:·/·/evil.·com/p?d=S, mail a·@b.·co or local·host. Done.\nv3.·14.";
+        let chars: Vec<char> = answer.chars().collect();
+        for at in 0..=chars.len() {
+            let mut b = super::Breaks::default();
+            let (x, y): (String, String) = (chars[..at].iter().collect(), chars[at..].iter().collect());
+            assert_eq!(b.show(&x) + &b.show(&y), want, "split at {at}");
+        }
     }
 }

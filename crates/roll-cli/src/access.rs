@@ -784,6 +784,34 @@ pub enum Mcp {
         #[arg(long)]
         all_tools: bool,
     },
+    /// Adopt the agents' other MCP servers here (Claude Code, Cursor, VS Code, Codex, Claude
+    /// Desktop) as roll's gateway upstreams, then put roll's server in their place. Lists what it
+    /// would register first; a credential found in a file moves only when you confirm it.
+    Adopt {
+        /// Only these clients (default: every one with a file here).
+        #[arg(long = "client", value_enum)]
+        clients: Vec<Client>,
+        /// Say what would be registered without registering or changing anything (the default
+        /// without a terminal, unless --yes).
+        #[arg(long)]
+        dry_run: bool,
+        /// Register every adoptable server and rewrite the files, without asking (a credential
+        /// still moves only with --move-credential).
+        #[arg(long)]
+        yes: bool,
+        /// Register them in this workspace project (prj_…); a stdio package runs on roll apps there.
+        #[arg(long)]
+        project: Option<String>,
+        /// Move this server's credential (its name in the file; repeat it) to roll, sealed, as its
+        /// upstream's. Read from the file, never the command line.
+        #[arg(long = "move-credential", value_name = "SERVER")]
+        move_credentials: Vec<String>,
+    },
+    /// Managed settings that hold an MCP client to roll's server alone.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// Requests waiting for your approval (--all: decided ones too).
     Approvals {
         #[arg(long)]
@@ -830,8 +858,10 @@ pub enum Mcp {
         what: Option<SinkCmd>,
     },
     /// Every request made with a token and every MCP tool call, newest first (--connection: one
-    /// agent session's).
+    /// agent session's); `verify` checks the log's hash chain and signed digests.
     Audit {
+        #[command(subcommand)]
+        what: Option<AuditCmd>,
         /// csv or jsonl: the matching events as that, for a spreadsheet or a log tool.
         #[arg(long)]
         format: Option<String>,
@@ -861,6 +891,148 @@ pub enum Mcp {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+}
+
+#[derive(Subcommand)]
+pub enum PolicyCmd {
+    /// Write the managed settings that allow roll's server alone, in the client's documented
+    /// format, to stdout (or a new file): an admin deploys them (docs/mcp.md says where).
+    Export {
+        #[arg(long = "for", value_enum)]
+        client: crate::mcp_adopt::PolicyClient,
+        /// A new file to write instead of stdout (never a system path).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+/// The audit log's chain (docs/permissions.md, "Tamper evidence").
+#[derive(Subcommand)]
+pub enum AuditCmd {
+    /// Walk the audit log's hash chain and check roll's signed digests here: where it breaks, if it
+    /// does (an edited row, a gap, rows cut from either end).
+    Verify {
+        /// Only from the last digest before this time (RFC 3339 or a date).
+        #[arg(long, conflicts_with = "file")]
+        since: Option<String>,
+        /// Check an export (`--save`, or `GET /v1/access/audit?format=jsonl&after=0`) on this machine
+        /// instead, with nothing but roll's public keys.
+        #[arg(long, requires = "jwks")]
+        file: Option<std::path::PathBuf>,
+        /// roll's digest keys, as saved earlier (`roll --json mcp audit digests`) and kept apart from
+        /// roll: keys fetched from the server being checked vouch for themselves. Without it the
+        /// server's own are used, and the answer says so.
+        #[arg(long)]
+        jwks: Option<std::path::PathBuf>,
+        /// Also write the rows checked to this file: an export `--file` checks later.
+        #[arg(long, conflicts_with = "file")]
+        save: Option<std::path::PathBuf>,
+    },
+    /// The chain's head, roll's digest keys and the newest digests. Save it (`--json`) to check an
+    /// export with later (`verify --jwks`).
+    Digests {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+}
+
+/// Rows an export page holds.
+const AUDIT_PAGE: usize = 10_000;
+
+/// The digest keys in a saved file: the digests' answer (`jwks` in it) or a JWKS.
+fn audit_keys(doc: &Value) -> roll_secrets_chain::Keys {
+    let jwks = if doc.get("jwks").is_some() { &doc["jwks"] } else { doc };
+    roll_secrets_chain::Keys::from_jwks(std::slice::from_ref(jwks))
+}
+
+/// `roll mcp audit verify`: an export (or the server's rows, page by page) walked here.
+async fn verify_audit(api: &Api, json_out: bool, since: Option<String>, file: Option<std::path::PathBuf>, jwks: Option<std::path::PathBuf>, save: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+    use roll_secrets_chain::access::{CHAIN, ExportRow, check_head};
+    let saved = match &jwks {
+        Some(f) => Some(serde_json::from_str::<Value>(&std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?).with_context(|| format!("{} isn't JSON", f.display()))?),
+        None => None,
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut head = Value::Null;
+    let keys = match &file {
+        Some(f) => {
+            lines = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+            audit_keys(saved.as_ref().context("--file needs --jwks")?)
+        }
+        None => {
+            // The head first: rows written while reading come after it.
+            let d = api.get("/v1/access/audit/digests?limit=1").await?;
+            if d["chained"] != true {
+                bail!("the audit log isn't chained on this server (it needs ROLL_SECRET_KEY)");
+            }
+            head = d["head"].clone();
+            let mut after = 0;
+            let from = since.as_deref().map(crate::secrets::parse_time).transpose()?;
+            loop {
+                let mut q = format!("/v1/access/audit?format=jsonl&after={after}&limit={AUDIT_PAGE}");
+                // From the digest before `since`: digests are hourly, so two hours back holds one.
+                if let Some(t) = from {
+                    q.push_str(&format!("&since={}", t - 2 * roll_secrets_chain::DIGEST_EVERY_MS));
+                }
+                let page: Vec<String> = api.get_text(&q).await?.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+                let n = page.len();
+                for l in page {
+                    let seq = serde_json::from_str::<Value>(&l).ok().and_then(|v| v["seq"].as_i64()).unwrap_or(after);
+                    after = after.max(seq);
+                    lines.push(l);
+                }
+                if n < AUDIT_PAGE {
+                    break;
+                }
+            }
+            match &saved {
+                Some(doc) => audit_keys(doc),
+                None => {
+                    if !json_out {
+                        println!("checked against the server's own digest keys: save them (roll --json mcp audit digests) and pass --jwks to check against keys kept apart from roll");
+                    }
+                    audit_keys(&d)
+                }
+            }
+        }
+    };
+    if let Some(path) = &save {
+        std::fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let mut rows = Vec::with_capacity(lines.len());
+    for (n, line) in lines.iter().enumerate() {
+        rows.push(ExportRow::from_export(line).map_err(|e| anyhow::anyhow!("line {}: {e}", n + 1))?);
+    }
+    rows.retain(|r| r.seq().is_some());
+    rows.sort_by_key(ExportRow::seq);
+    let upto = head["seq"].as_i64();
+    if let Some(upto) = upto {
+        rows.retain(|r| r.seq().is_some_and(|s| s <= upto));
+    }
+    if file.is_some() && !rows.iter().filter_map(ExportRow::digest).any(|jws| !matches!(keys.check(jws), roll_secrets_chain::Signed::Bad)) {
+        bail!("no digest in the file is signed by the keys given: there's nothing to start from");
+    }
+    // The whole log from the server; an export, or a walk from a time, from its first digest.
+    let mut walk = roll_secrets_chain::Walk::new(CHAIN, file.is_none() && since.is_none());
+    for r in &rows {
+        if !r.push(&mut walk, &keys) {
+            break;
+        }
+    }
+    if let (Some(seq), Some(hash)) = (upto, head["hash"].as_str()) {
+        if head["intact"] != true {
+            walk.broken(Some(seq), "head", "the chain's head isn't one roll wrote: rows were cut from the end or rewritten, and the head moved to match".into());
+        }
+        check_head(&mut walk, seq, hash);
+    }
+    let skipped = walk.skipped;
+    let v = walk.finish();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else if skipped > 0 {
+        println!("{skipped} rows before the first digest weren't checked");
+    }
+    crate::secrets::report_verification(&serde_json::to_value(&v)?, json_out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1102,6 +1274,9 @@ fn describe_rule(r: &Value) -> String {
     let mut env = r["environments"].as_array().map(|e| format!(" in {}", e.iter().map(s).collect::<Vec<_>>().join(", "))).unwrap_or_default();
     if let Some(k) = r["keys"].as_array() {
         env.push_str(&format!(", keys {}", k.iter().map(s).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(set) = r["within"].as_str() {
+        env.push_str(&format!(", only within constraint set {set}"));
     }
     let product = if r["product"] == "*" { "every product".to_string() } else { s(&r["product"]) };
     format!("{product}: {} on {resources}{env}", actions.join(", "))
@@ -1559,7 +1734,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
 }
 
 /// The MCP server's URL for an API base.
-fn server(api: &str) -> String {
+pub(crate) fn server(api: &str) -> String {
     format!("{}/v1/mcp", api.trim_end_matches('/'))
 }
 
@@ -1707,6 +1882,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
             }
         }
+        Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
+            let url = |client: Client| with_mode(&server(&api.base), &[], false, tool_limit(client).is_some(), false);
+            let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
+            return crate::mcp_adopt::adopt(api, json_out, a, url).await;
+        }
+        Mcp::Policy { cmd: PolicyCmd::Export { client, out } } => return crate::mcp_adopt::export(client, &server(&api.base), out),
         Mcp::Approvals { all } => {
             let path = if all { "/v1/access/approvals" } else { "/v1/access/approvals?state=pending" };
             let list = api.get(path).await?;
@@ -1779,7 +1960,27 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("approvals are also posted to {} in {}; decided there by {}", s(&v["chat"]["channel"]), s(&v["chat"]["install"]), who.join(", "));
             }
         }
-        Mcp::Audit { format, token, connection, user, source, product, decision, resource, action, limit } => {
+        Mcp::Audit { what: Some(AuditCmd::Verify { since, file, jwks, save }), .. } => return verify_audit(api, json_out, since, file, jwks, save).await,
+        Mcp::Audit { what: Some(AuditCmd::Digests { limit }), .. } => {
+            let d = api.get(&format!("/v1/access/audit/digests?limit={limit}")).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+                return Ok(());
+            }
+            if d["chained"] != true {
+                println!("the audit log isn't chained on this server (it needs ROLL_SECRET_KEY)");
+                return Ok(());
+            }
+            let h = &d["head"];
+            println!("head #{} ({}), the log starts at #{}{}", s(&h["seq"]), when(&h["at"]), s(&h["start"]), if h["intact"] == true { "" } else { "; the head isn't one roll wrote" });
+            for k in d["jwks"]["keys"].as_array().into_iter().flatten() {
+                println!("key {}{}", s(&k["kid"]), if k["retired_at"].is_null() { " (signs now)" } else { " (retired)" });
+            }
+            for g in d["digests"].as_array().into_iter().flatten() {
+                println!("digest #{}  {}", s(&g["seq"]), when(&g["at"]));
+            }
+        }
+        Mcp::Audit { what: None, format, token, connection, user, source, product, decision, resource, action, limit } => {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("limit", &limit.to_string());
             for (k, v) in [("grant", token), ("connection", connection), ("user", user), ("source", source), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {

@@ -269,14 +269,31 @@ fn encode(v: &[u8], upper: bool) -> String {
     out
 }
 
-/// `v` as a JSON string carries it, without the quotes: serde's escapes (`"`, `\`, control
-/// characters); with `slash`, `/` as `\/` too (PHP's `json_encode` default); with `html`, `<`, `>`,
-/// `&`, U+2028 and U+2029 as `<`… too (Go's `encoding/json`). Six bytes per byte at most.
-fn json_escaped(v: &str, slash: bool, html: bool) -> Zeroizing<Vec<u8>> {
+/// Whose escapes a JSON string uses ([`json_escaped`]): the encoders a response is likely to come
+/// from, each with its defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    /// serde's: `"`, `\` and control characters only.
+    Serde,
+    /// PHP's `json_encode`: serde's, and `/` as `\/`.
+    Php,
+    /// Go's `encoding/json`: serde's, and `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`….
+    Go,
+    /// .NET's `System.Text.Json` (its default encoder): `"`, `&`, `'`, `+`, `<`, `>`, `` ` ``,
+    /// DEL and everything past ASCII as `\u0022`… in upper case hex.
+    DotNet,
+    /// Python's `json.dumps` (`ensure_ascii`): serde's, and everything past ASCII as `\u00e9`….
+    Python,
+}
+
+/// `v` as a JSON string carries it in `how`'s escapes, without the quotes. Short escapes (`\n`)
+/// where every one of them uses them; `\uXXXX` otherwise, two (a surrogate pair) past the BMP.
+/// Twelve bytes per character at most.
+fn json_escaped(v: &str, how: Escapes) -> Zeroizing<Vec<u8>> {
     let short = |c: char| match c {
-        '"' => Some(b'"'),
+        '"' if how != Escapes::DotNet => Some(b'"'),
         '\\' => Some(b'\\'),
-        '/' if slash => Some(b'/'),
+        '/' if how == Escapes::Php => Some(b'/'),
         '\u{8}' => Some(b'b'),
         '\u{c}' => Some(b'f'),
         '\n' => Some(b'n'),
@@ -284,17 +301,29 @@ fn json_escaped(v: &str, slash: bool, html: bool) -> Zeroizing<Vec<u8>> {
         '\t' => Some(b't'),
         _ => None,
     };
-    let unicode = |c: char| (c < ' ' || (html && matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'))).then_some(c as u32);
+    let unicode = |c: char| {
+        c < ' '
+            || match how {
+                Escapes::Serde | Escapes::Php => false,
+                Escapes::Go => matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'),
+                Escapes::DotNet => !c.is_ascii() || matches!(c, '"' | '&' | '\'' | '+' | '<' | '>' | '`' | '\u{7f}'),
+                Escapes::Python => !c.is_ascii(),
+            }
+    };
+    let hex: &[u8; 16] = if how == Escapes::DotNet { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
     // Sized first, never grown: a reallocation would leave a copy of the value behind.
-    let len: usize = v.chars().map(|c| if short(c).is_some() { 2 } else if unicode(c).is_some() { 6 } else { c.len_utf8() }).sum();
+    let len: usize = v.chars().map(|c| if short(c).is_some() { 2 } else if unicode(c) { 6 * c.len_utf16() } else { c.len_utf8() }).sum();
     let mut out = Zeroizing::new(Vec::with_capacity(len));
     let mut utf8 = Zeroizing::new([0u8; 4]);
+    let mut utf16 = Zeroizing::new([0u16; 2]);
     for c in v.chars() {
         if let Some(b) = short(c) {
             out.extend_from_slice(&[b'\\', b]);
-        } else if let Some(n) = unicode(c) {
-            out.extend_from_slice(b"\\u");
-            out.extend([12, 8, 4, 0].map(|shift| b"0123456789abcdef"[(n >> shift & 0xf) as usize]));
+        } else if unicode(c) {
+            for &n in c.encode_utf16(&mut *utf16).iter() {
+                out.extend_from_slice(b"\\u");
+                out.extend([12, 8, 4, 0].map(|shift| hex[(n >> shift & 0xf) as usize]));
+            }
         } else {
             out.extend_from_slice(c.encode_utf8(&mut *utf8).as_bytes());
         }
@@ -326,7 +355,8 @@ struct Forms {
 
 /// The scrub of one request's response (docs/secrets.md, "the proxy's contract", step 6): the
 /// forms of each value [`filter`] swapped into it (as is, base64 standard and URL-safe, padded and
-/// not, percent-encoded, and escaped in a JSON string: [`json_escaped`]), looked for in the response's headers ([`Scrub::headers`]) and its
+/// not, percent-encoded, and escaped in a JSON string by each of [`Escapes`]'s encoders, as is or as
+/// standard base64: [`json_escaped`]; 16 at most), looked for in the response's headers ([`Scrub::headers`]) and its
 /// body as it arrives ([`Scrub::chunk`]), with the last (longest form − 1) bytes carried over so a
 /// value split between two reads is found. No I/O. In memory only: `Debug` shows no form, and
 /// they're wiped on drop. Bounded by the filter's [`Limits`]: at most 16 values of 16 KiB.
@@ -358,10 +388,14 @@ impl Scrub {
             if v.len() < SCRUB_MIN_BYTES || values.iter().any(|f| f.placeholder == s.placeholder) {
                 continue;
             }
-            let encoded = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD].map(|e| e.encode(v)).into_iter().chain([encode(v, true), encode(v, false)]).map(|f| Zeroizing::new(f.into_bytes()));
-            let escaped = [(false, false), (true, false), (false, true)].map(|(slash, html)| json_escaped(text, slash, html));
+            let encoded = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD].map(|e| Zeroizing::new(e.encode(v))).into_iter().chain([encode(v, true), encode(v, false)].map(Zeroizing::new));
+            let encoded: Vec<Zeroizing<String>> = encoded.collect();
+            let escaped = [Escapes::Serde, Escapes::Php, Escapes::Go, Escapes::DotNet, Escapes::Python].map(|how| json_escaped(text, how));
+            // Standard base64 has `/` and `+`, which PHP and .NET escape (URL-safe base64 and
+            // percent-encoding have nothing any of them escapes).
+            let escaped_b64 = encoded[..2].iter().flat_map(|b| [Escapes::Php, Escapes::DotNet].map(|how| json_escaped(b, how)));
             let mut forms: Vec<Zeroizing<Vec<u8>>> = vec![Zeroizing::new(v.to_vec())];
-            for f in encoded.chain(escaped) {
+            for f in encoded.iter().map(|f| Zeroizing::new(f.as_bytes().to_vec())).chain(escaped).chain(escaped_b64) {
                 if !forms.iter().any(|g| g.as_slice() == f.as_slice()) {
                     forms.push(f);
                 }
@@ -507,6 +541,23 @@ mod tests {
         let (f2, p2) = fake(&["fake\r\nx-injected: 1"]);
         let mut h = vec![("authorization".to_string(), p2[0].clone())];
         assert!(matches!(run(&f2, "api.example.com", "/", &mut h, None, &lim), Err(Blocked::Refused { why: Refusal::Unusable(_), .. })));
+    }
+
+    #[test]
+    fn a_value_is_found_as_each_json_encoder_escapes_it() {
+        // .NET escapes `+` and `'` in upper case hex; Python and .NET escape what's past ASCII,
+        // as a surrogate pair past the BMP; PHP's `\/` and .NET's `\u002B` reach base64 too.
+        let value = "fake+key/'é🔑??";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(value);
+        assert_eq!(b64, "ZmFrZStrZXkvJ8Op8J+UkT8/");
+        let echoes = [r#"fake\u002Bkey/\u0027\u00E9\uD83D\uDD11??"#, r#"fake+key/'\u00e9\ud83d\udd11??"#, r#"ZmFrZStrZXkvJ8Op8J+UkT8\/"#, r#"ZmFrZStrZXkvJ8Op8J\u002BUkT8/"#];
+        assert_eq!(&*json_escaped(value, Escapes::DotNet), echoes[0].as_bytes());
+        assert_eq!(&*json_escaped(value, Escapes::Python), echoes[1].as_bytes());
+        let scrub = || Scrub::new("api.example.com", vec![Swap { value: Value::new(value), key: "K".into(), placeholder: "phd_1".into() }]);
+        assert!(scrub().values[0].forms.len() <= 16);
+        for echo in echoes {
+            assert!(scrub().chunk(format!(r#"{{"echo":"{echo}"}}"#).as_bytes()).is_err(), "{echo}");
+        }
     }
 
     #[test]

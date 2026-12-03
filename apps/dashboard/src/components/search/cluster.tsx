@@ -705,7 +705,7 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys }
           </p>
         ) : (
           rows && (
-            <div className="overflow-x-auto">
+            <div className="scroll-fade-x overflow-x-auto">
               <table className="w-full text-[13px]">
                 <thead>
                   <tr className="border-b border-line text-left text-[11px] text-subtle">

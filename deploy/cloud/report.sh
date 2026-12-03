@@ -13,7 +13,9 @@ TITLE="Production deploys are failing"
 run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 commit=${TAG:-$GITHUB_SHA}
 
-open_issue() { gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq '.[0].number // empty'; }
+# The oldest open one, from the REST list: `gh issue list --label` goes through GitHub's search
+# index, which can lag minutes, and a second failure then opened a second issue (#1673, #1674).
+open_issue() { gh api "repos/$GITHUB_REPOSITORY/issues?labels=$LABEL&state=open&sort=created&direction=asc&per_page=1" --jq '.[0].number // empty'; }
 
 case "${1:-}" in
   failed)

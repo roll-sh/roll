@@ -15,9 +15,14 @@ use std::sync::Arc;
 const UNREAD_DAYS: i64 = 90;
 const READS_MAX: i64 = 100_000;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Issue {
+    /// A value found where it shouldn't be (docs/secrets.md, "Leak alerts"): in a roll code
+    /// repository, in text someone reported published, in a push let through with break glass.
+    /// Open while the key holds that value: rotating it or setting another resolves it. `leak`
+    /// says where it was found and whether roll can rotate it.
+    Leaked,
     /// A decoy key's credential was used (docs/secrets.md, "Decoys"): someone found it where it
     /// was planted. Only the project's admins see it, signed in or the operator, never a token.
     DecoyUsed,
@@ -39,6 +44,10 @@ pub enum Issue {
     /// a kind the policy leaves out, or storing a cloud key under `no_stored_cloud_keys` (`key`
     /// the sync's id, which then isn't `stored_cloud_key` too).
     OffPolicy,
+    /// An enabled workload identity that making one refuses now (saved before a rule, or before
+    /// the shared-issuer rule knew a spelling of its issuer): it doesn't log in until an admin
+    /// makes it again. `key` is its id, `environment` and `path` empty, `detail` the rule's reason.
+    IdentityRefused,
     /// Its value stopped working outside roll. A SaaS rotator's registered credential too (`key`
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
@@ -99,6 +108,32 @@ pub enum Issue {
     Unreferenced,
 }
 
+/// How much a finding matters: `critical` and `serious` are to fix now (the badges, Home,
+/// reminders' first lines, and `roll secrets health`'s exit code unless `--fail-on` says
+/// otherwise); `warning` is worth a look.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Critical,
+    Serious,
+    Warning,
+}
+
+impl Issue {
+    pub fn level(self) -> Level {
+        match self {
+            Issue::Leaked | Issue::DecoyUsed => Level::Critical,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public => Level::Serious,
+            _ => Level::Warning,
+        }
+    }
+
+    /// Its name on the wire (`leaked`, `exposed`…).
+    pub fn as_str(self) -> String {
+        serde_json::to_value(self).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+    }
+}
+
 /// roll code, as health needs it (rolld implements it over code-control): its search for the
 /// `code` check, from roll code's trigram index, and repositories' visibility. roll secrets reads
 /// no files and asks no other service.
@@ -116,7 +151,8 @@ pub trait CodeRefs: Send + Sync {
 /// The most keys one `code` check looks for.
 pub const CODE_KEYS_MAX: usize = 500;
 
-#[derive(Debug, Serialize, PartialEq)]
+/// A finding on the wire carries its issue's [`Level`] too.
+#[derive(Debug, PartialEq)]
 pub struct Finding {
     pub issue: Issue,
     pub environment: String,
@@ -125,12 +161,40 @@ pub struct Finding {
     /// What exactly (the other environments, the reason, the date).
     pub detail: String,
     /// Who supplies the key, when a required key names them.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// A `decoy_used` finding's decoy (only [`Secrets::sees_decoys`] callers get the finding): its
     /// uses and the last one's where. Never in a reminder: that lists issue, path, key and detail.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub decoy: Option<crate::decoys::Decoy>,
+    /// A `leaked` finding's leak: where it was found, and whether roll can rotate it.
+    pub leak: Option<crate::leak_alerts::Leak>,
+    /// Someone said it isn't to fix ([`crate::dismissals`]): listed, not counted.
+    pub dismissed: Option<crate::dismissals::Dismissal>,
+}
+
+impl Serialize for Finding {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("issue", &self.issue)?;
+        m.serialize_entry("level", &self.issue.level())?;
+        m.serialize_entry("environment", &self.environment)?;
+        m.serialize_entry("path", &self.path)?;
+        m.serialize_entry("key", &self.key)?;
+        m.serialize_entry("detail", &self.detail)?;
+        if let Some(o) = &self.owner {
+            m.serialize_entry("owner", o)?;
+        }
+        if let Some(d) = &self.decoy {
+            m.serialize_entry("decoy", d)?;
+        }
+        if let Some(l) = &self.leak {
+            m.serialize_entry("leak", l)?;
+        }
+        if let Some(d) = &self.dismissed {
+            m.serialize_entry("dismissed", d)?;
+        }
+        m.end()
+    }
 }
 
 /// One project's findings, for health across projects.
@@ -188,13 +252,13 @@ impl Secrets {
         let dek = self.project(project)?;
         let now = self.db.now_ms()?;
         let empty = dek.fingerprint("");
-        type Row = (String, String, String, String, Option<String>, Option<String>, i64, Option<i64>, Option<String>, Option<String>);
+        type Row = (String, String, String, String, Option<String>, Option<String>, i64, Option<i64>, Option<String>, Option<String>, String);
         let (envs, rows, reads) = self.db.read(|c| {
             let envs: Vec<envs::EnvRow> = envs::all(c, project)?.into_iter().filter(|e| e.kind == Kind::Standard).collect();
             let rows: Vec<Row> = c.query(
-                "SELECT env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public FROM secrets WHERE project_id = ? AND owner = '' ORDER BY path, key",
+                "SELECT env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags FROM secrets WHERE project_id = ? AND owner = '' ORDER BY path, key",
                 [project],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
             )?;
             let reads: Vec<(String, String, String)> = c.query(
                 "SELECT env, path, keys FROM audit WHERE project_id = ? AND at >= ? AND action IN ('secrets.reveal', 'secrets.export', 'secrets.resolve', 'secrets.revalidate', 'secrets.totp', 'sync.push') ORDER BY id DESC LIMIT ?",
@@ -214,12 +278,15 @@ impl Secrets {
                 read.insert((env.clone(), path.clone(), k));
             }
         }
-        // Plain values of unprotected environments, by fingerprint: where a protected one's also is.
+        // Plain keys (configuration, `names::PLAIN`) are never exposed, weak or in the browser.
+        let config = |tags: &str| crate::names::plain(&from_json::<Vec<String>>(tags));
+        // Stored values of unprotected environments, by fingerprint: where a protected one's also is.
         // (environment, folder) of each: access is checked where the copy actually is.
         let mut unprotected: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
-        for (env_id, at, _, fp, link, refs, ..) in &rows {
+        for (env_id, at, _, fp, link, refs, .., tags) in &rows {
             if let Some(e) = slug.get(env_id.as_str())
                 && !e.protected
+                && !config(tags)
                 && link.is_none()
                 && refs.as_deref().is_none_or(|r| r == "[]")
                 && *fp != empty
@@ -241,13 +308,30 @@ impl Secrets {
             let times = if u.uses == 1 { "once".to_string() } else { format!("{} times", u.uses) };
             let day = u.used_at.map(chrono_day).unwrap_or_default();
             let detail = format!("used {times}, last on {day}{from}{on}: cut it off and rotate what sits beside it");
-            out.push(Finding { issue: Issue::DecoyUsed, environment: env, path: d.path, key: d.key, detail, owner: None, decoy: Some(d.decoy) });
+            out.push(Finding { issue: Issue::DecoyUsed, environment: env, path: d.path, key: d.key, detail, owner: None, decoy: Some(d.decoy), leak: None, dismissed: None });
+        }
+        // Leaks whose value is still the key's (leak_alerts.rs), each with what to do.
+        let (alerts, dismissed) = self.db.read(|c| Ok::<_, crate::Error>((crate::leak_alerts::open(c, project)?, crate::dismissals::of(c, project)?)))?;
+        for a in alerts {
+            let Some(e) = slug.get(a.env_id.as_str()) else { continue };
+            if !caller.allows(Action::Read, &Scope::at(project, &e.slug, &a.path)) {
+                continue;
+            }
+            let day = chrono_day(a.leak.first_at);
+            let detail = if a.leak.rotatable {
+                format!("found in {} on {day}: rotate it (roll secrets rotate {}), then remove it from there", a.leak.found, a.key)
+            } else {
+                format!("found in {} on {day}: revoke it where it was issued, set a new value (roll secrets set {}), and remove it from there; this clears when the value changes", a.leak.found, a.key)
+            };
+            let id = (Issue::Leaked.as_str(), e.slug.clone(), a.path.clone(), a.key.clone());
+            let dismissal = dismissed.get(&id).filter(|(mark, _)| *mark == a.mark).map(|(_, d)| d.clone());
+            out.push(Finding { issue: Issue::Leaked, environment: e.slug.clone(), path: a.path, key: a.key, detail, owner: None, decoy: None, leak: Some(a.leak), dismissed: dismissal });
         }
         if let Some(e) = envs.iter().find(|e| e.slug == crate::PRODUCTION && !e.protected)
             && caller.allows(Action::Read, &Scope::env(project, &e.slug))
         {
             let detail = self.production_reach(project, now)?;
-            out.push(Finding { issue: Issue::ProductionUnprotected, environment: e.slug.clone(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::ProductionUnprotected, environment: e.slug.clone(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if caller.allows(Action::Admin, &Scope::whole(project)) {
             out.extend(self.backups_left(project, now)?);
@@ -258,16 +342,17 @@ impl Secrets {
         out.extend(self.public_repos_unrotated(project, caller, &floors)?);
         for name in self.kubernetes_unscoped(project)? {
             let detail = "registered before namespace allowlists: a link to it may name any namespace and make cluster-wide roles; set the namespaces it allows".to_string();
-            out.push(Finding { issue: Issue::KubernetesUnscoped, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::KubernetesUnscoped, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         let mut have: HashSet<(String, String, String)> = HashSet::new();
-        for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public) in &rows {
+        for (env_id, path, key, fp, link, refs, updated_at, expires_at, weak, public, tags) in &rows {
             let Some(e) = slug.get(env_id.as_str()) else { continue };
+            let config = config(tags);
             have.insert((e.slug.clone(), path.clone(), key.clone()));
             if !caller.allows(Action::Read, &Scope::at(project, &e.slug, path)) {
                 continue;
             }
-            let mut add = |issue: Issue, detail: String| out.push(Finding { issue, environment: e.slug.clone(), path: path.clone(), key: key.clone(), detail, owner: None, decoy: None });
+            let mut add = |issue: Issue, detail: String| out.push(Finding { issue, environment: e.slug.clone(), path: path.clone(), key: key.clone(), detail, owner: None, decoy: None, leak: None, dismissed: None });
             let day = |ms: i64| chrono_day(ms);
             if let Some(t) = expires_at {
                 if *t <= now {
@@ -277,6 +362,7 @@ impl Secrets {
                 }
             }
             if let Some(w) = weak
+                && !config
                 && caller.allows(Action::Reveal, &Scope::at(project, &e.slug, path))
             {
                 add(Issue::Weak, w.clone());
@@ -285,12 +371,13 @@ impl Secrets {
             // only for a name a framework sends to browsers.
             let linked = || link.as_deref().and_then(|l| serde_json::from_str::<crate::Link>(l).ok());
             let judged = || crate::strength::browser_exposure(key, None, self.secret_field(linked().as_ref()).as_deref());
-            if let Some(p) = public.clone().or_else(|| crate::strength::browser_named(key).then(judged).flatten()) {
+            if let Some(p) = public.clone().or_else(|| crate::strength::browser_named(key).then(judged).flatten()).filter(|_| !config) {
                 // What kind of credential it is comes from the value: only for whoever may reveal it.
                 let shown = if caller.allows(Action::Reveal, &Scope::at(project, &e.slug, path)) { p } else { crate::strength::public_without_reveal(&p) };
                 add(Issue::Public, shown);
             }
             if e.protected
+                && !config
                 && link.is_none()
                 && refs.as_deref().is_none_or(|r| r == "[]")
                 && *fp != empty
@@ -344,7 +431,7 @@ impl Secrets {
                     }
                     let name = names.get(r).map_or(r.as_str(), String::as_str);
                     let detail = format!("public certificate {name}'s private key is also linked into {}: {env}'s key is readable there (give it a public certificate of its own)", named.join(", "));
-                    out.push(Finding { issue: Issue::Exposed, environment: env.to_string(), path: path.to_string(), key: key.to_string(), detail, owner: None, decoy: None });
+                    out.push(Finding { issue: Issue::Exposed, environment: env.to_string(), path: path.to_string(), key: key.to_string(), detail, owner: None, decoy: None, leak: None, dismissed: None });
                 }
             }
         }
@@ -355,7 +442,7 @@ impl Secrets {
             let placed = serde_json::from_str::<crate::placeholders::Hosts>(&binding).map_or(true, |b| b.placed());
             if !placed && caller.allows(Action::Read, &Scope::at(project, &e.slug, &path)) {
                 let detail = format!("a placeholder for {key} may ride in any header, one its host might echo, and an untrusted consumer's doesn't swap: bind it again with a header (Authorization: Bearer {{}}) or a query parameter");
-                out.push(Finding { issue: Issue::Unplaced, environment: e.slug.clone(), path, key, detail, owner: None, decoy: None });
+                out.push(Finding { issue: Issue::Unplaced, environment: e.slug.clone(), path, key, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // Required keys a standard environment doesn't define (its imports and base included): each
@@ -367,7 +454,7 @@ impl Secrets {
                 }
                 let seen = self.view(project, &e.slug, &r.path, caller, false, Action::Read)?.iter().any(|x| x.row.key == r.key);
                 if !seen {
-                    out.push(Finding { issue: Issue::Missing, environment: e.slug.clone(), path: r.path.clone(), key: r.key.clone(), detail: "required".into(), owner: None, decoy: None });
+                    out.push(Finding { issue: Issue::Missing, environment: e.slug.clone(), path: r.path.clone(), key: r.key.clone(), detail: "required".into(), owner: None, decoy: None, leak: None, dismissed: None });
                 }
             }
         }
@@ -388,7 +475,7 @@ impl Secrets {
                 for (env_id, path, key, ..) in &rows {
                     let Some(e) = slug.get(env_id.as_str()) else { continue };
                     if unread_by_code.contains(key) && caller.allows(Action::Read, &Scope::at(project, &e.slug, path)) {
-                        out.push(Finding { issue: Issue::Unreferenced, environment: e.slug.clone(), path: path.clone(), key: key.clone(), detail: format!("not in {}", repos.join(", ")), owner: None, decoy: None });
+                        out.push(Finding { issue: Issue::Unreferenced, environment: e.slug.clone(), path: path.clone(), key: key.clone(), detail: format!("not in {}", repos.join(", ")), owner: None, decoy: None, leak: None, dismissed: None });
                     }
                 }
             }
@@ -403,7 +490,7 @@ impl Secrets {
         })?;
         for (ca, names, serial, end) in ending {
             let names = from_json::<Vec<String>>(&names).join(", ");
-            out.push(Finding { issue: Issue::CertificateExpiring, environment: String::new(), path: ca, key: names, detail: format!("ends {} (serial {serial}): sign a new CSR", chrono_day(end)), owner: None, decoy: None });
+            out.push(Finding { issue: Issue::CertificateExpiring, environment: String::new(), path: ca, key: names, detail: format!("ends {} (serial {serial}): sign a new CSR", chrono_day(end)), owner: None, decoy: None, leak: None, dismissed: None });
         }
         // SaaS rotators whose own credential ends: after that roll can't issue or revoke their keys.
         for (name, vendor, end) in self.saas_credentials_ending(project, now + EXPIRING_DAYS * 86_400_000)? {
@@ -412,7 +499,7 @@ impl Secrets {
             } else {
                 (Issue::Expiring, format!("its {vendor} credential expires {}: after that roll can't issue or revoke its keys", chrono_day(end)))
             };
-            out.push(Finding { issue, environment: String::new(), path: "/".into(), key: name, detail, owner: None, decoy: None });
+            out.push(Finding { issue, environment: String::new(), path: "/".into(), key: name, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         // What roll couldn't do for a key: rotate it on schedule, or revoke a credential it issued.
         type Failed = Vec<(String, String, String, String)>;
@@ -437,7 +524,7 @@ impl Secrets {
             for (env_id, path, key, why) in rows {
                 let Some(e) = slug.get(env_id.as_str()) else { continue };
                 if caller.allows(Action::Read, &Scope::at(project, &e.slug, &path)) {
-                    out.push(Finding { issue, environment: e.slug.clone(), path, key, detail: why, owner: None, decoy: None });
+                    out.push(Finding { issue, environment: e.slug.clone(), path, key, detail: why, owner: None, decoy: None, leak: None, dismissed: None });
                 }
             }
         }
@@ -452,7 +539,7 @@ impl Secrets {
                 )
             })?;
             for (name, serial, why) in pending {
-                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail: format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail: format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}"), owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // What acts later made as the operator account (syncs, identities, folder shares, open secret
@@ -489,7 +576,7 @@ impl Secrets {
                     "personal" => format!("a personal value of {id} made by the operator account: every admin's session and the operator's token shared it, so nobody reads it any more; whoever it was sets it again from their own session, and the operator's token deletes this one (DELETE …/secrets/{id}?type=personal)"),
                     _ => format!("placeholder for {what} taken by the operator account: it swaps whatever its taker's rights; revoke it and resolve again from a person's session or a token"),
                 };
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // Syncs that keep a cloud key where they could sign in without one.
@@ -508,24 +595,30 @@ impl Secrets {
             let Some(instead) = t.stored_cloud_key(&target) else { continue };
             let keys = t.credentials(&target).join(", ");
             let detail = format!("{kind} sync signs in with a cloud key stored in roll ({keys}): {instead}, and delete the key (\"Syncing without a cloud key\")");
-            out.push(Finding { issue: Issue::StoredCloudKey, environment: env, path, key: id, detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::StoredCloudKey, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if caller.allows(Action::Read, &Scope::whole(project)) {
+            for (id, detail) in self.refused_identities(project)? {
+                out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
+            }
             for (env, path, id, name) in identities {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("identity {name} made by the operator account: make it again (or set its pinned keys again) from a person's session to bind it to them"), owner: None, decoy: None, leak: None, dismissed: None });
             }
             for (env, path, id, note) in shares {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("share link \"{note}\" made by the operator account: revoke it and share again from a person's session, so it ends unopened when they may no longer reveal it"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("share link \"{note}\" made by the operator account: revoke it and share again from a person's session, so it ends unopened when they may no longer reveal it"), owner: None, decoy: None, leak: None, dismissed: None });
             }
             for (env, path, id, name) in gateways {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("gateway {name} added by the operator account: add it again from a person's session to bind it to them"), owner: None, decoy: None, leak: None, dismissed: None });
             }
             for (env, path, id, ca) in bindings {
-                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"), owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail: format!("ACME binding on CA {ca} made by the operator account: its key gets certificates whoever made it; make a new one from a person's session and revoke this one"), owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // Who to ask: the required key's owner, its folder's rule first, else the key's anywhere.
         let owners: Vec<crate::required::Required> = self.db.read(|c| crate::required::of(c, project))?.into_iter().filter(|r| r.owner.is_some()).collect();
+        for f in out.iter_mut().filter(|f| f.issue != Issue::Leaked) {
+            f.dismissed = dismissed.get(&(f.issue.as_str(), f.environment.clone(), f.path.clone(), f.key.clone())).map(|(_, d)| d.clone());
+        }
         for f in &mut out {
             f.owner = owners.iter().find(|r| r.key == f.key && r.path == f.path).or_else(|| owners.iter().find(|r| r.key == f.key)).and_then(|r| r.owner.clone());
         }
@@ -560,15 +653,15 @@ impl Secrets {
         {
             let has = if e.protected { format!("{} approval{}", e.approvals, if e.approvals == 1 { "" } else { "s" }) } else { "no protection".into() };
             let detail = format!("roll secrets' policy keeps production protected with at least {n} approval{}; it has {has}", if n == 1 { "" } else { "s" });
-            out.push(Finding { issue: Issue::OffPolicy, environment: e.slug.clone(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::OffPolicy, environment: e.slug.clone(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if floors.leaks_rotate == Some(crate::leaks::LeakRotate::Managed) && self.leak_rotate(project)? != crate::leaks::LeakRotate::Managed && caller.allows(Action::Read, &Scope::whole(project)) {
             let detail = "roll secrets' policy keeps leaks.rotate managed; it's off, so a leaked managed key isn't rotated".to_string();
-            out.push(Finding { issue: Issue::OffPolicy, environment: String::new(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::OffPolicy, environment: String::new(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if floors.no_breakglass && caller.allows(Action::Read, &Scope::whole(project)) && !self.breakglass(project)?.is_empty() {
             let detail = "roll secrets' policy allows no break glass; this project's breakglass list names someone (it's refused at the hook either way)".to_string();
-            out.push(Finding { issue: Issue::OffPolicy, environment: String::new(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::OffPolicy, environment: String::new(), path: "/".into(), key: String::new(), detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         let syncs: Vec<(String, String, String, String, String)> = self.db.read(|c| {
             c.query("SELECT e.slug, s.path, s.id, s.kind, s.target FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? ORDER BY s.id", [project], |r| {
@@ -583,13 +676,13 @@ impl Secrets {
             if let Some(kinds) = floors.sync_kinds.as_ref().filter(|ks| !t.internal() && !ks.contains(&kind)) {
                 let allowed = if kinds.is_empty() { "none".to_string() } else { kinds.join(", ") };
                 let detail = format!("{kind} sync: roll secrets' policy allows only these sync kinds ({allowed})");
-                out.push(Finding { issue: Issue::OffPolicy, environment: env.clone(), path: path.clone(), key: id.clone(), detail, owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OffPolicy, environment: env.clone(), path: path.clone(), key: id.clone(), detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
             let target: serde_json::Value = serde_json::from_str(&target).unwrap_or_default();
             if let (true, Some(instead)) = (floors.no_stored_cloud_keys, t.stored_cloud_key(&target)) {
                 let keys = t.credentials(&target).join(", ");
                 let detail = format!("{kind} sync signs in with a cloud key stored in roll ({keys}), which roll secrets' policy rules out: {instead}, and delete the key (\"Syncing without a cloud key\")");
-                out.push(Finding { issue: Issue::OffPolicy, environment: env, path, key: id, detail, owner: None, decoy: None });
+                out.push(Finding { issue: Issue::OffPolicy, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         Ok(out)
@@ -608,7 +701,7 @@ impl Secrets {
         for repo in repos.into_iter().filter(|r| self.counts_for_repo(project, r)) {
             let Some(at) = code.public(&repo) else { continue };
             let detail = format!("{repo} is public on {at}, and leaks.rotate is off: a value pushed there is world-readable at once, and roll only reports it. Rotate leaked managed keys at once: `roll secrets leaks managed`, or the dashboard's Leaked keys setting");
-            out.push(Finding { issue: Issue::PublicRepoNoLeakRotation, environment: String::new(), path: "/".into(), key: repo, detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::PublicRepoNoLeakRotation, environment: String::new(), path: "/".into(), key: repo, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         Ok(out)
     }
@@ -676,7 +769,7 @@ impl Secrets {
             }
             let advice: Vec<String> = carried.iter().map(|r| crate::backup::advice(r)).collect();
             let detail = format!("took a backup on {} and may no longer back the project up: {}", chrono_day(last), advice.join("; "));
-            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None });
+            out.push(Finding { issue: Issue::BackupLeft, environment: String::new(), path: "/".into(), key: user, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         Ok(out)
     }

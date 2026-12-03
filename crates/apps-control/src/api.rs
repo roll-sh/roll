@@ -75,7 +75,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/events", get(events))
         .route("/v1/apps/services/{id}/changes", get(changes))
         .route("/v1/apps/projects/{project}/notifications", get(targets).post(add_target))
+        .route("/v1/apps/projects/{project}/notifications/me", get(my_notifications).put(set_my_notifications))
         .route("/v1/apps/projects/{project}/limits", get(limits).put(set_limits))
+        .route("/v1/apps/projects/{project}/activity", get(project_activity))
         .route("/v1/apps/projects/{project}/signing", get(signing).put(set_signing).delete(delete_signing))
         .route("/v1/apps/projects/{project}/usage", get(project_usage))
         .route("/v1/apps/projects/{project}/drains", get(drains).post(add_drain))
@@ -175,6 +177,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/runs/{{run}}/logs"), get(run_logs))
         .route(&format!("{env}/runs/{{run}}/cancel"), post(cancel_run))
         .route(&format!("{env}/shell"), get(shell))
+        .route(&format!("{env}/exec"), get(exec))
         .route(&format!("{env}/tunnel"), get(tunnel))
         .route(&format!("{env}/shell/sessions"), post(open_session))
         .route(&format!("{env}/shell/sessions/{{sh}}"), axum::routing::delete(close_session))
@@ -203,7 +206,11 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps", get(overview))
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
+        .route("/v1/apps/ssh", get(ssh_info))
         .route("/v1/apps/import", post(import))
+        // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
+        // token the only credential.
+        .route("/v1/apps/unsubscribe", get(unsubscribe_page).post(unsubscribe))
         .route("/v1/apps/services", get(list_services).post(create_service))
         .route("/v1/apps/projects/{project}/services", get(project_services).post(create_project_service))
         .merge(service_routes)
@@ -652,22 +659,14 @@ async fn get_service(State(apps): S, Path(id): Path<String>) -> R {
     ok(apps.service(&id).await?)
 }
 
-/// The keys a JSON patch sets (`run.min_instances`, `name`), for the audit trail.
-fn changed(v: &Value) -> Vec<String> {
-    match v.as_object() {
-        Some(o) => o.iter().flat_map(|(k, v)| match v.as_object() {
-            Some(inner) if !inner.is_empty() => inner.keys().map(|i| format!("{k}.{i}")).collect::<Vec<_>>(),
-            _ => vec![k.clone()],
-        }).collect(),
-        None => Vec::new(),
-    }
-}
-
 async fn patch_service(State(apps): S, Path(id): Path<String>, ext: Extensions, b: Bytes) -> R {
     let patch = body(&b)?;
+    let before = serde_json::to_value(apps.service(&id).await?).unwrap_or_default();
     let s = apps.patch_service(&id, patch.clone()).await?;
     apps.settings_changed();
-    apps.audit("settings", &id, "", actor(&ext), json!({ "changed": changed(&patch) })).await;
+    // A service's settings hold no secret (its logins and variables have routes of their own).
+    let changes = crate::audit::changes(&patch, &before, &serde_json::to_value(&s).unwrap_or_default(), |_| true);
+    apps.audit("settings", &id, "", actor(&ext), json!({ "changed": crate::audit::keys(&patch), "changes": changes })).await;
     ok(s)
 }
 
@@ -696,6 +695,34 @@ async fn activity(State(apps): S, Path(id): Path<String>, Query(q): Query<Activi
     ok(apps.activity(&id, truthy(&q.all), q.before).await?)
 }
 
+#[derive(Deserialize)]
+struct ProjectActivityQuery {
+    /// One service's entries (its id).
+    service: Option<String>,
+    /// One actor's, as entries name them.
+    actor: Option<String>,
+    /// One kind without `audit.` (`settings`), or the start of several (`drain`).
+    action: Option<String>,
+    /// Older than this event (its `seq`): the next page back.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// A project's audit log: its own changes and every service's, newest first, a page at a time.
+async fn project_activity(State(apps): S, Path(project): Path<String>, Query(q): Query<ProjectActivityQuery>) -> R {
+    if let Some(a) = &q.action
+        && (a.is_empty() || a.len() > 64 || !a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'))
+    {
+        return Err(Error::BadRequest("action is an audit kind without audit. (settings, variables, drain)".into()));
+    }
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(Error::BadRequest("limit is 1 to 200".into()));
+    }
+    let f = crate::store::ActivityFilter { service: q.service, actor: q.actor, action: q.action, before: q.before };
+    ok(apps.project_activity(&project, f, limit).await?)
+}
+
 async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let l = apps.put_link(&id, &kind, &r, body(&b)?).await?;
     apps.settings_changed();
@@ -718,8 +745,25 @@ async fn delete_link(State(apps): S, Path((id, kind, r)): Path<(String, String, 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn update_drain(State(apps): S, Path((project, did)): Path<(String, String)>, b: Bytes) -> R {
-    ok(apps.update_drain(&project, &did, body(&b)?).await?)
+/// A drain's settings before→after: where it sends (its URL, header values) only by name.
+fn plain_drain_key(k: &str) -> bool {
+    !matches!(k, "url" | "headers" | "bucket" | "search")
+}
+
+/// What an audit entry says of a drain: never its URL's path or a header's value.
+fn drain_audited(d: &Value) -> Value {
+    json!({ "drain": d["id"], "host": d["host"], "format": d["format"], "sources": d["sources"] })
+}
+
+async fn update_drain(State(apps): S, Path((project, did)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == did).map(|d| serde_json::to_value(d).unwrap_or_default()).unwrap_or_default();
+    let d = apps.update_drain(&project, &did, patch.clone()).await?;
+    let after = serde_json::to_value(&d).unwrap_or_default();
+    let mut data = drain_audited(&after);
+    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_drain_key));
+    apps.audit_project("drain.changed", &project, actor(&ext), data).await;
+    ok(d)
 }
 
 async fn test_drain(State(apps): S, Path((project, did)): Path<(String, String)>) -> R {
@@ -734,12 +778,16 @@ async fn drains(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.drains(&project).await?)
 }
 
-async fn add_drain(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
-    Ok((StatusCode::CREATED, Json(apps.add_drain(&project, body(&b)?).await?)).into_response())
+async fn add_drain(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    let d = apps.add_drain(&project, body(&b)?).await?;
+    apps.audit_project("drain.added", &project, actor(&ext), drain_audited(&d)).await;
+    Ok((StatusCode::CREATED, Json(d)).into_response())
 }
 
-async fn delete_drain(State(apps): S, Path((project, id)): Path<(String, String)>) -> R {
+async fn delete_drain(State(apps): S, Path((project, id)): Path<(String, String)>, ext: Extensions) -> R {
+    let before = apps.drains(&project).await?.into_iter().find(|d| d.id == id).map(|d| serde_json::to_value(d).unwrap_or_default());
     apps.delete_drain(&project, &id).await?;
+    apps.audit_project("drain.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "drain": id }), drain_audited)).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -759,13 +807,13 @@ async fn signing(State(apps): S, Path(project): Path<String>) -> R {
 
 async fn set_signing(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
     let v = apps.set_signing(&project, body(&b)?).await?;
-    apps.audit("signing.set", "", "", actor(&ext), json!({ "project": project, "keys": v["keys"].as_array().map_or(0, Vec::len), "required": v["required"] })).await;
+    apps.audit_project("signing.set", &project, actor(&ext), json!({ "keys": v["keys"].as_array().map_or(0, Vec::len), "required": v["required"] })).await;
     ok(v)
 }
 
 async fn delete_signing(State(apps): S, Path(project): Path<String>, ext: Extensions) -> R {
     apps.delete_signing(&project).await?;
-    apps.audit("signing.removed", "", "", actor(&ext), json!({ "project": project })).await;
+    apps.audit_project("signing.removed", &project, actor(&ext), json!({})).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -773,16 +821,33 @@ async fn limits(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.limits(&project).await?)
 }
 
-async fn set_limits(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
-    ok(apps.set_limits(&project, body(&b)?).await?)
+async fn set_limits(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.limits(&project).await?;
+    let after = apps.set_limits(&project, patch.clone()).await?;
+    // Both are set each time: one left out is cleared, so both sides are said.
+    let both = json!({ "alert_usd": patch.get("alert_usd").cloned().unwrap_or(Value::Null), "hard_usd": patch.get("hard_usd").cloned().unwrap_or(Value::Null) });
+    apps.audit_project("limits", &project, actor(&ext), json!({ "changes": crate::audit::changes(&both, &before, &after, |_| true) })).await;
+    ok(after)
 }
 
 async fn targets(State(apps): S, Path(project): Path<String>) -> R {
     ok(apps.targets(&project).await?)
 }
 
-async fn add_target(State(apps): S, Path(project): Path<String>, b: Bytes) -> R {
+/// What an audit entry says of a notification target: never its URL's path, a key or a secret.
+fn target_audited(t: &Value) -> Value {
+    json!({ "target": t["id"], "kind": t["kind"], "host": t["host"], "events": t["events"] })
+}
+
+/// A target's settings before→after: its URL and keys only by name.
+fn plain_target_key(k: &str) -> bool {
+    !matches!(k, "url" | "routing_key" | "api_key")
+}
+
+async fn add_target(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
     let t = apps.add_target(&project, body(&b)?).await?;
+    apps.audit_project("notification.added", &project, actor(&ext), target_audited(&t)).await;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
@@ -799,16 +864,96 @@ async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions,
         _ => None,
     };
     let t = apps.bind_chat(&project, by, body(&b)?).await?;
-    apps.audit("chat.bound", "", "", actor(&ext), json!({ "project": project, "target": t.id, "to": t.host })).await;
+    apps.audit_project("chat.bound", &project, actor(&ext), json!({ "target": t.id, "to": t.host })).await;
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
-async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, b: Bytes) -> R {
-    ok(apps.update_target(&project, &nid, body(&b)?).await?)
+/// Who `…/notifications/me` is: the signed-in person, or the person whose own token it is. The
+/// operator, and a token that isn't a person's, get no project email: 400.
+fn me(ext: &Extensions) -> Result<String, Error> {
+    let none = || Error::BadRequest("no person: …/notifications/me is a person's own email (sign in, or use your own token); the operator gets none".into());
+    if let Some(g) = token(ext) {
+        return g.user.as_deref().filter(|u| u.starts_with("usr_")).map(str::to_string).ok_or_else(none);
+    }
+    ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone()).ok_or_else(none)
 }
 
-async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, String)>) -> R {
+async fn my_notifications(State(apps): S, Path(project): Path<String>, ext: Extensions) -> R {
+    ok(apps.my_notifications(&project, &me(&ext)?).await?)
+}
+
+async fn set_my_notifications(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    ok(apps.set_my_notifications(&project, &me(&ext)?, body(&b)?).await?)
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeQuery {
+    #[serde(default)]
+    t: String,
+}
+
+/// A small page of its own (no dashboard, no session), every value escaped.
+fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<&str>) -> Response {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let form = form.map_or(String::new(), |t| {
+        format!(
+            "<form method=\"post\" action=\"?t={}\"><input type=\"hidden\" name=\"List-Unsubscribe\" value=\"One-Click\"><button type=\"submit\">Unsubscribe</button></form>",
+            esc(t)
+        )
+    });
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
+         <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}\
+         @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}}}</style></head>\
+         <body><main><h1>{}</h1><p>{}</p>{form}</main></body></html>",
+        esc(heading),
+        esc(lead)
+    );
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], page).into_response()
+}
+
+fn bad_unsubscribe() -> Response {
+    unsubscribe_html(StatusCode::BAD_REQUEST, "This link doesn't work", "It isn't one roll made, or it's expired. Your notification settings in roll change what reaches you.", None)
+}
+
+/// `GET /v1/apps/unsubscribe?t=…`: what the link does and a button to do it. A GET never acts
+/// (mail scanners open links).
+async fn unsubscribe_page(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Response {
+    if apps.unsubscribe_token(&q.t).is_none() {
+        return bad_unsubscribe();
+    }
+    unsubscribe_html(StatusCode::OK, "Unsubscribe from this project's email?", "You won't get roll apps' email notifications from this project. Your notification settings in roll turn them back on.", Some(&q.t))
+}
+
+/// `POST /v1/apps/unsubscribe?t=…` with `List-Unsubscribe=One-Click` (RFC 8058; a mail program's
+/// one click, or the page's button): the link's person gets none of the project's email now.
+async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>, b: Bytes) -> Response {
+    let one_click = b.len() <= crate::notify::UNSUBSCRIBE_MAX && b.split(|c| *c == b'&').any(|kv| kv == b"List-Unsubscribe=One-Click");
+    if !one_click {
+        return unsubscribe_html(StatusCode::BAD_REQUEST, "Nothing was changed", "An unsubscribe is a POST of List-Unsubscribe=One-Click.", None);
+    }
+    match apps.unsubscribe(&q.t).await {
+        Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "This project's roll apps email won't reach you. Your notification settings in roll turn it back on.", None),
+        Err(Error::BadRequest(_)) => bad_unsubscribe(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let patch = body(&b)?;
+    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_default();
+    let t = apps.update_target(&project, &nid, patch.clone()).await?;
+    let after = serde_json::to_value(&t).unwrap_or_default();
+    let mut data = target_audited(&after);
+    data["changes"] = json!(crate::audit::changes(&patch, &before, &after, plain_target_key));
+    apps.audit_project("notification.changed", &project, actor(&ext), data).await;
+    ok(t)
+}
+
+async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions) -> R {
+    let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default());
     apps.delete_target(&project, &nid).await?;
+    apps.audit_project("notification.removed", &project, actor(&ext), before.as_ref().map_or_else(|| json!({ "target": nid }), target_audited)).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1000,11 +1145,13 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     // A preview's key and its trust are roll previews' (it holds the key, and knows whose code it
     // runs): anyone else's would open the preview to whoever holds a key of their own choosing,
     // or let a fork's code register a service worker.
-    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some()) && !operator {
-        return Err(Error::Forbidden("access.key_sha256 and access.untrusted are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    // CI's issuers too: roll previews resolves its project's `bypass_issuers` (set there by those
+    // who may set its access) for each preview; anyone else's would open it to CI of their choosing.
+    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some() || a.get("bypass_issuers").is_some()) && !operator {
+        return Err(Error::Forbidden("access.key_sha256, access.untrusted and access.bypass_issuers are the operator's to set (roll previews sets them on its pv- environments)".into()));
     }
     // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).
-    if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted) {
+    if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted || !a.bypass_issuers.is_empty()) {
         return Err(Error::Forbidden("this preview's access holds its key and trust, which are roll previews' to drop: change its way in instead".into()));
     }
     // A `pv-<id>` environment is roll previews' preview `pv_<id>` (its share links, notes and
@@ -1018,10 +1165,16 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
             return Err(Error::Forbidden(format!("{env}: a pv- environment is roll previews' own (it makes one for each preview)")));
         }
     }
+    let before = match apps.environment(&id, &env).await {
+        Ok(e) => serde_json::to_value(e).unwrap_or_default(),
+        Err(_) => Value::Null,
+    };
     let e = apps.put_environment_by(&id, &env, put.clone(), maker(&ext)).await?;
     apps.settings_changed();
-    // The access token is a secret: the trail says it changed, never what it is.
-    apps.audit("environment", &id, &env, actor(&ext), json!({ "changed": put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() })).await;
+    // Its access (a token, a password), runtime config and the like can hold a secret: the trail
+    // names them, never what they are.
+    let changes = crate::audit::changes(&put, &before, &serde_json::to_value(&e).unwrap_or_default(), crate::audit::plain_env_key);
+    apps.audit("environment", &id, &env, actor(&ext), json!({ "changed": put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(), "changes": changes })).await;
     ok(e)
 }
 
@@ -2016,6 +2169,46 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     // Keys and resizes are small: nothing near axum's 64 MiB default is held for a peer.
     let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
     Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
+}
+
+/// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
+/// `known_hosts` (`roll apps ssh-keyscan`).
+async fn ssh_info(State(apps): S) -> R {
+    let key = apps.ssh_host_key().await?;
+    ok(crate::ssh::info(&apps, &key))
+}
+
+#[derive(Deserialize)]
+struct ExecQuery {
+    instance: Option<String>,
+}
+
+/// `GET …/exec` (a WebSocket): a command or a shell streamed in a running instance, with its exit
+/// code (roll apps' SSH listener runs `ssh`, `scp`, `sftp` and `rsync` through it); see
+/// `Apps::bridge_exec`. Admin, behind roll secrets' reveal rule, as a shell is; each one is
+/// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
+/// which can hold a credential).
+async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let gone = apps.open_stream(&id).await?;
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    let slot = apps.shell_slot(&id, &env)?;
+    // A person's own share of them: one person's SSH sessions can't take every place.
+    let mine = ext.get::<roll_auth::SignedIn>().map(|u| apps.person_exec_slot(&id, &env, &u.user)).transpose()?;
+    let target = apps.shell_target(&id, &env, q.instance.as_deref()).await?;
+    let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
+    // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
+    let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            let instance = target.instance.clone();
+            // Opened now, ended below: a session cut short (the node going) still left a trail.
+            apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
+            let end = apps.clone().bridge_exec(socket, target, gone).await;
+            drop((slot, mine));
+            let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
+            apps.audit("exec.session", &id, &env, who, detail).await;
+        })
+        .into_response())
 }
 
 #[derive(Deserialize)]

@@ -114,7 +114,7 @@ export function QueueList() {
         ) : rows.length === 0 ? (
           <Empty>{total === 0 ? "No queues yet. Declare one, or connect a client and let it declare its own." : "No queues match these filters."}</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>

@@ -13,6 +13,7 @@
 //! runs its deploys, instances, cron and meter; other nodes forward to it.
 
 pub mod api;
+mod audit;
 pub mod challenge;
 pub mod chat;
 pub mod bots;
@@ -77,6 +78,7 @@ pub mod sandboxes;
 pub mod peering;
 pub mod signing;
 pub mod shell;
+pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
@@ -334,6 +336,9 @@ pub struct AppsConfig {
     /// UDP services' ports (`run.udp`), at `tcp_host` too (one node only).
     pub udp_ports: Option<(u16, u16)>,
     pub tcp_host: String,
+    /// Where people reach the SSH listener (`ROLL_APPS_SSH_LISTEN`): its host and port, as
+    /// `GET /v1/apps/ssh` shows them. None: no SSH listener.
+    pub ssh: Option<(String, u16)>,
     /// Domains users can't add as custom domains (roll's own).
     pub reserved: Vec<String>,
     /// What custom domains point a CNAME at (default: the environment's own hostname).
@@ -356,6 +361,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -402,6 +410,7 @@ impl AppsConfig {
             tcp_ports: None,
             udp_ports: None,
             tcp_host: "127.0.0.1".into(),
+            ssh: None,
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
@@ -414,6 +423,7 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
@@ -494,6 +504,8 @@ pub struct Apps {
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
     /// roll code's chat ops (`chat` targets), once rolld has roll code.
     chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// People's SSH keys, for the SSH listener ([`crate::ssh`]).
+    ssh_keys: std::sync::OnceLock<Arc<dyn integrations::SshKeys>>,
     /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
     gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
@@ -511,6 +523,11 @@ pub struct Apps {
     pub(crate) service_grants: std::sync::OnceLock<Arc<dyn integrations::ServiceGrants>>,
     /// Where visitors a provider vouches for start signing in (`access.sso`); none: not here.
     pub(crate) visitor_sign_in: std::sync::OnceLock<Arc<dyn integrations::VisitorSignIn>>,
+    /// How previews' `bypass_issuers`' keys are fetched (rolld's guarded client), set once; none:
+    /// no CI token opens anything.
+    oidc: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
+    /// Their issuers' keys, cached by roll-oidc's rules. A token's verdict is never kept.
+    oidc_keys: Arc<roll_oidc::Keys>,
     /// Log drains whose batch came back (the drainer sends the next).
     drain_done: Arc<Mutex<Vec<String>>>,
     /// Projects whose drains changed on this node: the drainer reads theirs again (only theirs).
@@ -635,10 +652,14 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
-    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
-    pub(crate) otlp_reads: tokio::sync::Semaphore,
-    /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
+    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503. A permit is
+    /// held until the read ends, even when its sender has gone.
+    pub(crate) otlp_reads: Arc<tokio::sync::Semaphore>,
+    /// Each environment's exports on this node, sent or being read ([`public`]): at most two.
     pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
+    /// Each project's exports whose bodies are coming in to this node ([`public`]): at most four,
+    /// so slow senders can't hold every place of the node's.
+    pub(crate) otlp_project_sends: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// What each environment's kept profiles take by hour, as this node counts it, against
@@ -680,6 +701,9 @@ pub struct Apps {
     sessions: Mutex<HashMap<String, Arc<shell::Session>>>,
     /// WebSocket shells open per environment (`env_key`), counted with the HTTP sessions.
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// Each person's execs open in an environment (`shell::PER_PERSON_EXECS`), by environment and
+    /// person.
+    exec_people: Mutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
@@ -949,6 +973,7 @@ impl Apps {
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
+            ssh_keys: std::sync::OnceLock::new(),
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
@@ -958,6 +983,8 @@ impl Apps {
             visitors: std::sync::OnceLock::new(),
             service_grants: std::sync::OnceLock::new(),
             visitor_sign_in: std::sync::OnceLock::new(),
+            oidc: std::sync::OnceLock::new(),
+            oidc_keys: Arc::default(),
             drain_done: Arc::new(Mutex::new(Vec::new())),
             drains_dirty: Mutex::new(Default::default()),
             preview_lines,
@@ -1013,8 +1040,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
-            otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_reads: Arc::new(tokio::sync::Semaphore::new(public::otlp_reads())),
             otlp_env_reads: Mutex::new(HashMap::new()),
+            otlp_project_sends: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
             profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
@@ -1022,6 +1050,7 @@ impl Apps {
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
+            exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             transfer_locks: Mutex::new(HashMap::new()),
@@ -1089,6 +1118,7 @@ impl Apps {
         let build: Build = merge(&Build::default(), o.get("build"), "build")?;
         build.check()?;
         let run = Run::default().merged(o.get("run"))?;
+        self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
         let variables = match o.get("variables") {
@@ -1235,7 +1265,9 @@ impl Apps {
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
         if !matches!(source, Source::Upload) && !await_connection {
-            self.deploy(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None).await?;
+            // Its branch's head, as a landing's deploy is: whichever of the two comes second
+            // answers the first's deployment.
+            self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
     }
@@ -1816,6 +1848,9 @@ impl Apps {
         row.build.check()?;
         let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
+        if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
+            self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
+        }
         // A TCP service's checks connect to its port, another's are HTTP: a switch with checks of
         // the old kind waits until they're changed.
         if row.run.tcp != was_tcp {
@@ -1845,6 +1880,35 @@ impl Apps {
         self.service(id).await
     }
 
+    /// `run.release_after` names another service of the project, and following leaders from it
+    /// never comes back to this one (`name`, `id` when it's made already): a 400 otherwise.
+    async fn check_release_after(self: &Arc<Self>, project: &str, id: Option<&str>, name: &str, run: &Run) -> Result<()> {
+        let Some(leader) = run.release_after.clone() else { return Ok(()) };
+        if leader == name {
+            return Err(Error::BadRequest("run.release_after names this service: name the one it goes live after".into()));
+        }
+        let p = project.to_string();
+        let others: Vec<ServiceRow> = self.db(move |s| s.services(Some(&p))).await?.into_iter().filter(|s| Some(s.id.as_str()) != id).collect();
+        if !others.iter().any(|s| s.name == leader) {
+            return Err(Error::BadRequest(format!("run.release_after: {leader} isn't a service of this project (a leader is in the same project)")));
+        }
+        let mut chain = vec![name.to_string(), leader.clone()];
+        let mut at = leader;
+        while let Some(next) = others.iter().find(|s| s.name == at).and_then(|s| s.run.release_after.clone()) {
+            if next == name {
+                chain.push(next);
+                return Err(Error::BadRequest(format!("run.release_after makes a cycle ({}): one of them has to go live first", chain.join(" after "))));
+            }
+            // A cycle among the others (made before this check) isn't this one's.
+            if chain.contains(&next) {
+                break;
+            }
+            chain.push(next.clone());
+            at = next;
+        }
+        Ok(())
+    }
+
     /// `DELETE …/services/{id}`: the service stops and is hidden, kept for
     /// [`DELETED_KEPT_MS`] (its environments, volumes, images, backups, domains and name) for
     /// [`Apps::restore_service`]; the prune sweep deletes it for good after that. A deleted
@@ -1859,6 +1923,11 @@ impl Apps {
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
             self.cancel(id, &d.environment, &d.id).await.ok();
+        }
+        // Nor one waiting for its leader's release.
+        let sid = id.to_string();
+        for (dep, _) in self.db(move |s| s.waiting_releases(&sid, None)).await? {
+            let _ = self.db(move |s| s.end_release_wait(&dep, DeployStatus::Canceled, "the service was deleted")).await;
         }
         let (sid, now) = (id.to_string(), self.store.now()?);
         if !self.db(move |s| s.set_deleted(&sid, Some(now))).await? {
@@ -2022,15 +2091,20 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's builders (closed builds' and the others'), with its last service (a
-        // deleted one counts).
-        let p = project.clone();
-        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
-            self.deps.runtime.remove_build_egress(&project).await;
-        }
+        self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
         Ok(())
+    }
+
+    /// The project's builders (closed builds' and the others') once it has no service left, a
+    /// deleted one counting: after its last one is purged or moves away. Other nodes' go by
+    /// their sweep ([`crate::runtime::Runtime::sweep_build_networks`]).
+    pub(crate) async fn drop_builders_if_empty(self: &Arc<Self>, project: &str) {
+        let p = project.to_string();
+        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
+            self.deps.runtime.remove_build_egress(project).await;
+        }
     }
 
     // ── environments ──
@@ -2209,6 +2283,7 @@ impl Apps {
         let preflight = gate.as_ref().map(|a| a.preflight.clone()).unwrap_or_default();
         let callers = gate.as_ref().map(|a| a.callers.clone()).unwrap_or_default();
         let webhook_paths = gate.as_ref().map(|a| a.webhooks.iter().map(|h| h.path.clone()).collect()).unwrap_or_default();
+        let bypass_issuers = gate.as_ref().map(|a| a.bypass_issuers.clone()).unwrap_or_default();
         let (sid, e) = (r.service.clone(), r.name.clone());
         let waiting_for_ci = self.db(move |s| s.ci_waits()).await?.into_iter().find(|(w, _)| w.service == sid && w.env == e).map(|(w, _)| w.sha);
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -2244,6 +2319,7 @@ impl Apps {
             preflight,
             callers,
             webhook_paths,
+            bypass_issuers,
             password,
             next_run_at,
             schedules: self.schedule_states(&svc, &r).await,
@@ -2765,7 +2841,7 @@ impl Apps {
             None => None,
             Some(Value::Null) => Some(None),
             Some(Value::Object(a)) => {
-                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks", "key_sha256", "untrusted"].contains(&k.as_str())) {
+                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks", "key_sha256", "untrusted", "bypass_issuers"].contains(&k.as_str())) {
                     return Err(Error::BadRequest(format!("access.{k} isn't a field")));
                 }
                 let signed_in = match a.get("signed_in") {
@@ -2839,8 +2915,8 @@ impl Apps {
                 // its code is from outside the repo: roll previews' (the API lets only the operator
                 // send them), a `pv-` environment's only. Left out, what it had stays (a client
                 // sending the rest of `access` again never drops them); null clears the key.
-                if !env.starts_with("pv-") && (a.contains_key("key_sha256") || a.contains_key("untrusted")) {
-                    return Err(Error::BadRequest("access.key_sha256 and access.untrusted are a preview's (a pv- environment roll previews makes)".into()));
+                if !env.starts_with("pv-") && (a.contains_key("key_sha256") || a.contains_key("untrusted") || a.contains_key("bypass_issuers")) {
+                    return Err(Error::BadRequest("access.key_sha256, access.untrusted and access.bypass_issuers are a preview's (a pv- environment roll previews makes)".into()));
                 }
                 let key_hash = match a.get("key_sha256") {
                     None => stored.as_ref().and_then(|a| a.key_hash.clone()),
@@ -2853,11 +2929,27 @@ impl Apps {
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err(Error::BadRequest("access.untrusted is a boolean".into())),
                 };
+                // CI's issuers (roll previews' `bypass_issuers`, each subject resolved for this
+                // preview), roll previews' too: left out, what it had stays; null clears them.
+                let bypass_issuers = match a.get("bypass_issuers") {
+                    None => stored.as_ref().map(|a| a.bypass_issuers.clone()).unwrap_or_default(),
+                    Some(Value::Null) => Vec::new(),
+                    Some(v) => {
+                        let list: Vec<crate::model::BypassIssuer> = serde_json::from_value(v.clone()).map_err(|e| Error::BadRequest(format!("access.bypass_issuers is [{{issuer, audience, subject, claims?}}]: {e}")))?;
+                        if list.len() > crate::model::MAX_BYPASS_ISSUERS || list.iter().enumerate().any(|(i, b)| list[..i].iter().any(|o| o.issuer == b.issuer && o.subject == b.subject)) {
+                            return Err(Error::BadRequest(format!("access.bypass_issuers is at most {} issuers, each issuer and subject once", crate::model::MAX_BYPASS_ISSUERS)));
+                        }
+                        for b in &list {
+                            b.check().map_err(Error::BadRequest)?;
+                        }
+                        list
+                    }
+                };
                 // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let preflight = stored.map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted }))
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted, bypass_issuers }))
             }
-            Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
+            Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?, bypass_issuers?} or null".into())),
         };
         // A new environment may start with another's variables (cloning staging from production).
         let variables_from = match o.get("variables_from") {
@@ -4978,6 +5070,27 @@ impl Apps {
         self.changed(service);
     }
 
+    /// The audit entry for a project's own change (`audit.<what>`, no service): signing, drains,
+    /// limits, notification targets. Never a value.
+    pub async fn audit_project(self: &Arc<Self>, what: &str, project: &str, actor: Option<String>, mut data: Value) {
+        data["actor"] = json!(actor);
+        data["project"] = json!(project);
+        let (kind, p) = (format!("audit.{what}"), project.to_string());
+        let text = json!({ "event": kind, "data": data }).to_string();
+        if let Err(err) = self.db(move |s| s.add_project_event(&kind, &p, &data)).await {
+            tracing::warn!(project, error = %err, "apps: an audit entry wasn't written");
+        } else {
+            let line = crate::logs::LogLine { t: code_sql::now_ms(), stream: crate::logs::Stream::System, instance: None, deployment: None, text, level: None, trace: None };
+            self.logs.to_drains(&format!("audit-project:{project}"), line);
+        }
+    }
+
+    /// `GET /v1/apps/projects/{project}/activity`: its own changes and every service's, newest first.
+    pub async fn project_activity(self: &Arc<Self>, project: &str, q: crate::store::ActivityFilter, limit: usize) -> Result<Vec<Event>> {
+        let p = project.to_string();
+        self.db(move |s| s.project_activity(&p, &q, limit)).await
+    }
+
     /// `GET /v1/apps/services/{id}/activity`: its audit trail, newest first.
     pub async fn activity(self: &Arc<Self>, service: &str, all: bool, before: Option<i64>) -> Result<Vec<Event>> {
         let sid = service.to_string();
@@ -5265,6 +5378,44 @@ impl Apps {
         let _ = self.visitor_sign_in.set(v);
     }
 
+    /// How a preview's `bypass_issuers`' keys are fetched: rolld's guarded client (public
+    /// addresses, no redirects, bounded). Without one, no CI token opens a preview.
+    pub fn set_oidc_fetch(&self, f: Arc<dyn roll_oidc::Fetch + Send + Sync>) {
+        let _ = self.oidc.set(f);
+    }
+
+    /// Whether CI's OIDC `token` is one `rules` (a preview's `bypass_issuers`) takes: roll-oidc's
+    /// one verifier (the signature against the issuer's keys, `iss` exactly, `aud`, `exp`, `nbf`),
+    /// its shared-issuer rule asked again at every use, then the subject's pattern and the claims.
+    /// Only an issuer a rule names is ever fetched from, never one the token names.
+    pub(crate) async fn oidc_admits(&self, rules: &[crate::model::BypassIssuer], token: &str) -> bool {
+        let Some(fetch) = self.oidc.get().cloned() else { return false };
+        let Some(iss) = roll_oidc::Jwt::parse(token).ok().and_then(|j| j.str("iss").map(|i| i.trim_end_matches('/').to_string())) else { return false };
+        let rules: Vec<_> = rules.iter().filter(|b| b.issuer == iss).cloned().collect();
+        if rules.is_empty() {
+            return false;
+        }
+        let (keys, token, now) = (self.oidc_keys.clone(), token.to_string(), code_sql::now_ms() / 1000);
+        // A key fetch is blocking I/O (bounded by the guarded client).
+        tokio::task::spawn_blocking(move || {
+            let Ok(jwt) = roll_oidc::Jwt::parse(&token) else { return false };
+            rules.iter().any(|rule| {
+                if roll_oidc::check_identity(&rule.issuer, &rule.subject, &rule.claims).is_err() {
+                    return false;
+                }
+                if let Err(e) = keys.verify(Some(&*fetch), None, &jwt, &rule.issuer, &rule.audience, now) {
+                    if !matches!(e, roll_oidc::Error::Invalid(_)) {
+                        tracing::warn!(issuer = %rule.issuer, "a preview's bypass issuer's keys couldn't be had: {e}");
+                    }
+                    return false;
+                }
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// How email reaches people (roll-accounts' mailer). Set once.
     pub fn set_mailbox(&self, mail: Arc<dyn integrations::Mailbox>) {
         let _ = self.mail.set(mail);
@@ -5277,6 +5428,15 @@ impl Apps {
 
     pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
         self.chat.get().cloned()
+    }
+
+    /// Who holds which SSH key, for the SSH listener. Set once.
+    pub fn set_ssh_keys(&self, keys: Arc<dyn integrations::SshKeys>) {
+        let _ = self.ssh_keys.set(keys);
+    }
+
+    pub(crate) fn ssh_keys(&self) -> Option<Arc<dyn integrations::SshKeys>> {
+        self.ssh_keys.get().cloned()
     }
 
     /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
@@ -5329,6 +5489,13 @@ impl Apps {
         // Waiting for its approvals: nothing of it runs (with the environment's values) before.
         if row.approvals > 0 && d.status == DeployStatus::Ready {
             return Err(Error::Refused(Code::NeedsApproval, format!("{dep} waits for {} approval(s): it runs once approved", row.approvals)));
+        }
+        // Nor before its leader's release (the migration it may need) went live.
+        if d.status == DeployStatus::Ready {
+            let id = dep.to_string();
+            if let Some(r) = self.db(move |s| s.release_wait(&id)).await?.filter(|r| r.state == ReleaseState::Waiting) {
+                return Err(Error::Conflict(format!("{dep} waits for {}'s release ({}): it runs once that went live", r.leader_name, r.leader)));
+            }
         }
         // A view with values of its own is kept while its URL is visited (once an hour is enough).
         let touch = { let mut seen = self.viewed_touched.lock(); let stale = seen.get(dep).is_none_or(|at| at.elapsed() > Duration::from_secs(3600)); if stale { if seen.len() > 4096 { seen.retain(|_, at| at.elapsed() < Duration::from_secs(3600)); } seen.insert(dep.to_string(), std::time::Instant::now()); } stale };

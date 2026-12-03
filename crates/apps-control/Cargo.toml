@@ -33,6 +33,7 @@ croner.workspace = true
 flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+libc.workspace = true
 argon2.workspace = true
 zeroize.workspace = true
 crc32fast.workspace = true
@@ -52,9 +53,11 @@ code-git.workspace = true
 roll-cluster.workspace = true
 roll-auth.workspace = true
 roll-net.workspace = true
+roll-oidc.workspace = true
 roll-fetch.workspace = true
 roll-workspace.workspace = true
 rustls-native-certs.workspace = true
+russh.workspace = true
 s3-image.workspace = true
 # SigV4 for Route 53's ChangeResourceRecordSets and AWS's XML answers (no I/O).
 s3-proto.workspace = true
@@ -67,6 +70,8 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+# The SSH listener's exec stream: a WebSocket through the gated API, in process.
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 tower.workspace = true
@@ -76,4 +81,3 @@ zip.workspace = true
 
 [dev-dependencies]
 code-review.workspace = true
-tokio-tungstenite.workspace = true
