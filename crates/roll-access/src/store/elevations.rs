@@ -12,6 +12,8 @@ pub const ELEVATE: &str = "ELEVATE";
 pub const ELEVATIONS_ROUTE: &str = "/v1/access/elevations";
 /// How long an ask waits for its approvers (other approvals keep the policy's minutes).
 pub const ELEVATION_WAIT_MS: i64 = 24 * 3_600_000;
+/// How long a node holds its claim on telling an elevation's start or end before another retakes it.
+pub const CLAIM_MS: i64 = 5 * 60_000;
 /// Pending and active elevations one person may have at once.
 pub const ELEVATIONS_PER_PERSON: i64 = 5;
 
@@ -191,7 +193,10 @@ impl Store {
     /// Decide an elevation's approval. As [`Store::decide`], and once `enough` says the approvers
     /// are enough, the `elevations` row in the same write: live from now for the length asked,
     /// or ended at once with `not_member` as why when the person isn't a member any more.
-    pub fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, not_member: Option<&str>) -> Result<Approval> {
+    /// `before`: the approvals the caller counted over; another landed since is "moved" (409), and
+    /// the caller counts again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, before: &[String], enough: &dyn Fn(&[String]) -> bool, not_member: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
             let found: Option<Deciding> = c
@@ -217,6 +222,9 @@ impl Store {
             let mut who: Vec<String> = so_far.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             if who.iter().any(|w| w == by) {
                 return Err(Error::Conflict("you've approved this already: it needs someone else too".into()));
+            }
+            if who != before {
+                return Err(Error::Code(409, "moved", "another approval landed meanwhile".into()));
             }
             who.push(by.to_string());
             let list = serde_json::to_string(&who).unwrap_or_default();
@@ -290,27 +298,37 @@ impl Store {
     }
 
     /// The outbox of what follows a start or an end (roll secrets' chain rows): up to 100 starts
-    /// and 100 ends nobody has told yet, claimed in one write so one node tells each. `false`: a
-    /// start, `true`: an end (ended early, or past `until`).
+    /// and 100 ends nobody has told yet, claimed in one write (a claim time, so one node tells each
+    /// while it holds it; one older than [`CLAIM_MS`] is retaken, its node having stopped). They're
+    /// marked told only after telling ([`Store::told_elevation`]). `false`: a start, `true`: an end
+    /// (ended early, or past `until`).
     pub fn claim_untold_elevations(&self, now: i64) -> Result<Vec<(ElevationRow, bool)>> {
+        let stale = now - CLAIM_MS;
         self.db.write(|c| {
             let mut out = Vec::new();
-            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_start = 0 ORDER BY granted_at LIMIT 100"), (), row)? {
-                c.execute("UPDATE elevations SET told_start = 1 WHERE id = ?", [&r.id])?;
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_start = 0 AND (claim_start IS NULL OR claim_start < ?) ORDER BY granted_at LIMIT 100"), [stale], row)? {
+                c.execute("UPDATE elevations SET claim_start = ? WHERE id = ?", params![now, r.id])?;
                 out.push((r, false));
             }
-            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_end = 0 AND (ended_at IS NOT NULL OR until <= ?) ORDER BY until LIMIT 100"), [now], row)? {
-                c.execute("UPDATE elevations SET told_end = 1 WHERE id = ?", [&r.id])?;
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_end = 0 AND (ended_at IS NOT NULL OR until <= ?) AND (claim_end IS NULL OR claim_end < ?) ORDER BY until LIMIT 100"), params![now, stale], row)? {
+                c.execute("UPDATE elevations SET claim_end = ? WHERE id = ?", params![now, r.id])?;
                 out.push((r, true));
             }
             Ok::<_, Error>(out)
         })
     }
 
-    /// A claimed start or end whose telling failed: told again on the next round.
-    pub fn untell_elevation(&self, id: &str, end: bool) -> Result<()> {
+    /// A claimed start or end told: never claimed again.
+    pub fn told_elevation(&self, id: &str, end: bool) -> Result<()> {
         let col = if end { "told_end" } else { "told_start" };
-        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = 0 WHERE id = ?"), [id]))?;
+        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = 1 WHERE id = ?"), [id]))?;
+        Ok(())
+    }
+
+    /// A claimed start or end whose telling failed: its claim dropped, told again on the next round.
+    pub fn untell_elevation(&self, id: &str, end: bool) -> Result<()> {
+        let col = if end { "claim_end" } else { "claim_start" };
+        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = NULL WHERE id = ?"), [id]))?;
         Ok(())
     }
 
