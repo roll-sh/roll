@@ -361,6 +361,9 @@ pub async fn adopt(api: &Api, json_out: bool, a: Adopt, url: impl Fn(Client) -> 
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("no home directory (HOME)"))?;
     let claude = |args: &[&str]| std::process::Command::new("claude").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
     let here = Here { home: home.clone(), on_path: &mcp_install::on_path, claude: &claude };
+    if a.clients.contains(&Client::Json) {
+        bail!("json is a config to print (roll mcp config json), not a client with servers to adopt");
+    }
     let clients = if a.clients.is_empty() { vec![Client::ClaudeCode, Client::Cursor, Client::Vscode, Client::Codex, Client::ClaudeDesktop] } else { a.clients.clone() };
     let terminal = std::io::stdin().is_terminal();
     // Without a terminal nobody can confirm: a dry run unless --yes.
