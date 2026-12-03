@@ -2379,6 +2379,11 @@ the rest are skipped by the tests' own prerequisites.
 
 ## Known gaps in the document and search APIs
 
+- A search application's `_render_query` renders the template, checks it and puts the query and
+  sorts in their canonical form, but not aggregations or the highlight: Elasticsearch fills in a
+  `terms` aggregation's defaults (`min_doc_count`, `order` …), and writes `highlight_query` in
+  canonical form, first among the highlight's options. The search it runs is the same.
+
 - roll adds one index setting Elasticsearch and OpenSearch don't have,
   `index.roll.analytics.enabled` (search analytics, README "Search analytics"; dynamic, boolean,
   no default, so `include_defaults` lists nothing new). Elasticsearch refuses it as an unknown

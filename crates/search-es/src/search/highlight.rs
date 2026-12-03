@@ -336,6 +336,15 @@ pub fn highlight_hit(
                 continue;
             }
             let Some(f) = qctx.field(&name) else { continue };
+            // A pattern highlights only text, keyword and match_only_text fields (`HighlightPhase`,
+            // by type name: not a `search_as_you_type` field or its subfields); a field named
+            // outright is highlighted whatever its type.
+            if fs.pattern.contains('*')
+                && let Some(crate::mapping::MapperRef::Field(sf)) = qctx.idx.mapping.lookup(&name)
+                && !matches!(sf.ty, "text" | "keyword" | "match_only_text")
+            {
+                continue;
+            }
             if !highlightable(&f) || (fs.pattern.contains('*') && f.name.rsplit('.').next().is_some_and(|l| l.starts_with('_'))) {
                 continue;
             }
