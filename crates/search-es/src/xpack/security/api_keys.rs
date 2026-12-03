@@ -110,9 +110,10 @@ pub(super) fn principal_of(id: &str, k: &Value) -> Principal {
         full_name: k.get("owner_full_name").cloned().unwrap_or(Value::Null),
         email: k.get("owner_email").cloned().unwrap_or(Value::Null),
         metadata: k.get("owner_metadata").cloned().unwrap_or_else(Value::object),
-        realm_name: "_es_api_key",
+        realm_name: std::borrow::Cow::Borrowed("_es_api_key"),
         realm_type: "_es_api_key",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ApiKey(Box::new(super::ApiKeyAuth {
             id: id.to_string(),
             name: k.get("name").cloned().unwrap_or(Value::Null),
@@ -164,9 +165,10 @@ pub fn authenticate_link(cluster: &Cluster, value: &str, access: &str) -> EsResu
         full_name: k.get("owner_full_name").cloned().unwrap_or(Value::Null),
         email: k.get("owner_email").cloned().unwrap_or(Value::Null),
         metadata: k.get("owner_metadata").cloned().unwrap_or_else(Value::object),
-        realm_name: "_es_api_key",
+        realm_name: std::borrow::Cow::Borrowed("_es_api_key"),
         realm_type: "_es_api_key",
         authenticating: None,
+        mapped_from: None,
         kind: AuthKind::ApiKey(Box::new(super::ApiKeyAuth {
             id: id.to_string(),
             name: k.get("name").cloned().unwrap_or(Value::Null),
@@ -249,7 +251,7 @@ async fn store_key(ctx: &Ctx<'_>, owner: &Principal, k: NewKey) -> EsResult<Repl
     let limited = if k.cross_cluster.is_some() { Value::object() } else { limited_by(&super::file_roles(ctx.cluster), &st, owner) };
     let (realm, realm_type) = match &owner.kind {
         AuthKind::ApiKey(_) => ("_es_api_key", "_es_api_key"),
-        _ => (owner.realm_name, owner.realm_type),
+        _ => (&*owner.realm_name, owner.realm_type),
     };
     let mut doc = Map::new();
     doc.insert("id".into(), id.clone().into());
@@ -535,7 +537,7 @@ fn manages_all(ctx: &Ctx) -> bool {
 fn owned_by(k: &Value, p: &Principal) -> bool {
     match &p.kind {
         AuthKind::ApiKey(a) => k.get("id").and_then(Value::as_str) == Some(a.id.as_str()),
-        _ => k.get("username").and_then(Value::as_str) == Some(p.username.as_str()) && k.get("realm").and_then(Value::as_str) == Some(p.realm_name),
+        _ => k.get("username").and_then(Value::as_str) == Some(p.username.as_str()) && k.get("realm").and_then(Value::as_str) == Some(&*p.realm_name),
     }
 }
 

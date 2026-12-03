@@ -83,6 +83,11 @@ pub struct Policy {
     /// The longest a certificate lives, in days (397 at most, the browsers' limit).
     #[serde(default = "max_days")]
     pub max_days: u32,
+    /// The environments a link to it may be in, each linked by whoever may write that
+    /// environment. None: any environment, linked by whoever may write the whole project, as
+    /// `…/sign` asks (its names are every environment's services').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 fn max_days() -> u32 {
@@ -171,7 +176,7 @@ impl Policy {
         if !(1..=397).contains(&self.max_days) {
             return Err(Error::BadRequest("max_days is 1–397".into()));
         }
-        Ok(())
+        crate::links::check_environments(&self.environments)
     }
 
     /// Whether the CA signs for `name` (a DNS name, a wildcard one level under a domain, or an IP).
@@ -313,6 +318,15 @@ impl LinkProvider for Provider {
             }
         }
         Ok(())
+    }
+
+    /// What `…/sign` asks (write), on the whole project unless the CA names the environments it
+    /// links in: a link's certificates and keys are good for its names wherever they're served.
+    fn link_needs(&self, link: &Link, env: &str) -> Result<Option<crate::links::LinkNeeds>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM cas WHERE id = ?", [&link.r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (name, policy) = row.ok_or_else(|| Error::Link(format!("CA {} doesn't exist any more", link.r#ref)))?;
+        let policy: Policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
+        crate::links::needs_in(&policy.environments, env, &[Action::Write], &format!("CA {name}"))
     }
 
     /// An intermediate's chain too.

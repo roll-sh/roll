@@ -8,6 +8,7 @@ mod repo;
 #[cfg(windows)]
 pub mod service;
 
+use crate::login::RollAuth as _;
 use crate::Api;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -1779,6 +1780,10 @@ pub enum SshCasCmd {
         /// The longest a host certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_host_days: Option<u32>,
+        /// An environment it links in, linked by whoever may reveal and write there (repeatable).
+        /// None: any, linked by whoever may reveal and write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
     },
     /// Print an SSH CA's public key, for servers' TrustedUserCAKeys.
     Key { id: String },
@@ -1804,6 +1809,12 @@ pub enum SshCasCmd {
         principals: Vec<String>,
         #[arg(long)]
         ttl_minutes: Option<u64>,
+        /// Only from these addresses (CIDRs; repeat it): the certificate's source-address option.
+        #[arg(long = "source-address")]
+        source_address: Vec<String>,
+        /// The one command it runs: the certificate's force-command option.
+        #[arg(long)]
+        force_command: Option<String>,
     },
     Rm { id: String },
 }
@@ -1823,6 +1834,10 @@ pub enum CasCmd {
         /// The longest a certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_days: Option<u32>,
+        /// An environment it links in, linked by whoever may write there (repeatable). None: any,
+        /// linked by whoever may write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
         /// An intermediate under your own root: prints its CSR (or writes it to --csr) for the root
         /// to sign; it signs nothing until `roll secrets cas chain` installs the certificate.
         #[arg(long)]
@@ -3470,7 +3485,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             }
             let mut req = c.api.http.get(url);
             if let Some(k) = &c.api.bearer().await? {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let res = req.send().await?;
             let status = res.status();
@@ -4149,8 +4164,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}  up to {} h", s(&a["id"]), s(&a["name"]), p.join(","), a["max_hours"]);
                 }
             }
-            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days } => {
-                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains });
+            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days, environments } => {
+                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains, "environments": environments });
                 if let Some(h) = max_hours {
                     body["max_hours"] = json!(h);
                 }
@@ -4185,10 +4200,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("{}", s(&v["certificate"]));
                 eprintln!("sshd: HostCertificate <this file>; clients: {}", s(&v["known_hosts"]));
             }
-            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes } => {
+            SshCasCmd::SignUser { id, public_key, principals, ttl_minutes, source_address, force_command } => {
                 let line = read_public_key(&public_key)?.0;
                 let ca = ca_named(&c, &id, "ssh-cas").await?;
-                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes }))).await?;
+                let body = json!({ "public_key": line.trim(), "principals": principals, "ttl_minutes": ttl_minutes, "source_address": source_address, "force_command": force_command });
+                let v = c.call(Method::POST, &format!("{}/ssh-cas/{}/sign-user", c.base(), enc(&ca)), Some(body)).await?;
                 if json_out {
                     return print(&v);
                 }
@@ -4216,8 +4232,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}{}  up to {} days", s(&a["id"]), s(&a["name"]), domains.join(","), if a["allow_ip"] == true { " +IPs" } else { "" }, a["max_days"]);
                 }
             }
-            CasCmd::Add { name, domains, allow_ip, max_days, intermediate, csr } => {
-                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "intermediate": intermediate });
+            CasCmd::Add { name, domains, allow_ip, max_days, environments, intermediate, csr } => {
+                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "environments": environments, "intermediate": intermediate });
                 if let Some(d) = max_days {
                     body["max_days"] = json!(d);
                 }
@@ -5735,7 +5751,7 @@ fn import_body(text: &str, path: &str, overwrite: bool, request: bool) -> anyhow
 async fn text_of(api: &Api, path: &str) -> anyhow::Result<String> {
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.bearer().await? {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await?;
     let status = res.status();

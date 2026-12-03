@@ -819,6 +819,23 @@ static TOOLS: &[Tool] = &[
             breq("reason", Ty::Str, "Why: the person deciding reads it"),
         ],
     ),
+    t(
+        "access_request",
+        "Ask for a time-boxed elevation for your person",
+        "Ask for a role (developer or admin) on one of your person's projects, or one environment of it, for a while, saying why: someone other than them approves it under the project's policy. It's named as asked through this connection, and waits (unconfirmed, 15 minutes) for your person to confirm it in their own session: tell them to open the answer's confirm_url. Only then do its approvers see it. It never reaches this connection: their session and roll login use it (D19). For more for this connection itself, use access_request_access.",
+        "access",
+        "POST",
+        "/v1/access/elevations",
+        &[
+            breq("project", Ty::Str, "The project (prj_…), one your person is a member of"),
+            breq("role", Ty::Choice(&["developer", "admin"]), "The role asked for (within the project's policy)"),
+            b("environment", Ty::Str, "Only this environment (every environment when left out)"),
+            breq("for", Ty::Choice(&["15m", "1h", "4h", "8h", "1d"]), "For how long (within the project's policy)"),
+            breq("reason", Ty::Str, "Why: the approvers read it"),
+        ],
+    ),
+    t("access_elevations", "List your person's elevations", "Your person's time-boxed elevations, newest first: unconfirmed (an ask of this connection's, waiting for your person to confirm it at confirm_url), pending, active (until when), ended, denied or expired, with who approved and why.", "access", "GET", "/v1/access/elevations", &[q("project", Ty::Str, "Only this project's (prj_…)"), q("state", Ty::Choice(&["unconfirmed", "pending", "active", "ended", "denied", "expired"]), "Only elevations in this state"), q("limit", Ty::Int, "At most this many (default 100, up to 500)")]),
+    t("access_end", "End an elevation", "End one of your person's elevations now, or withdraw one still waiting: ending only narrows.", "access", "DELETE", "/v1/access/elevations/{id}", &[req("id", "The elevation (apr_…)"), b("why", Ty::Str, "Why it ends (kept with it)")]),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
     t(
         "access_audit_log",
@@ -872,6 +889,7 @@ static TOOLS: &[Tool] = &[
     t("access_token_networks", "Where a token was used from", "The networks (an IPv4 /24 or IPv6 /48) a token was used from, with the first and last time: a leaked token shows up somewhere new.", "access", "GET", "/v1/access/tokens/{id}/networks", &[req("id", "Token id (tok_…)")]),
     // ── the gateway (gateway.rs): its upstreams' own tools are listed from their pins ──
     t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke, when the operator last reviewed its tools, how many calls a minute the operator lets through to it (limits: calls_per_minute in all, per_caller_per_minute for each caller, null for none; past one a call is a tool error that says when to try again), and the tools pinned for it that this connection's rules reach (tools: each one's name here, listed_as, action, and resource_arg when a call of it is about that argument's value, which a rule can name). For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again. A server registered in a workspace project names it (project): that project's members reach it as their role there allows (a viewer calls its read-only tools, a developer also the ones that write, an admin every one).", "mcp", "GET", "/v1/mcp/upstreams", &[q("project", Ty::Str, "Only the servers at home in this workspace project (prj_…)")]),
+    t("mcp_list_upstream_recordings", "List an MCP server's recorded calls", "The calls of one of the MCP servers roll fronts that roll recorded, newest first, when its manager turned recording on: each record's id, when, who called (grant, person, or the operator), the tool, prompt or resource by its own name, the method, how it went (outcome: answered, tool_error, or roll's refusal such as hook_denied), the HTTP status, how long it took, the id of its row in the audit log, its size, how many bytes were cut to fit, and when it expires. Never what was sent or answered: reading a record's content is reveal, and a person's call in roll's dashboard or CLI. Whoever manages the server or may reveal on it sees every caller's records (whose: all); anyone else only their own calls (whose: own). recording is how long records are kept, or null when it's off.", "mcp", "GET", "/v1/mcp/upstreams/{id}/recordings", &[req("id", "The MCP server's id (mcpu_…) or name"), q("limit", Ty::Int, "At most this many (default 50, up to 200)"), q("before", Ty::Int, "Only records from before this time (unix milliseconds): the page after the last one shown")]),
     // ── workspace ──
     t("workspace_list_projects", "List projects", "Workspace projects, each with the resources on its canvas (kind, ref, position).", "workspace", "GET", "/v1/workspace/projects", &[]),
     t("workspace_get_project", "Get a project", "A workspace project and its resources.", "workspace", "GET", "/v1/workspace/projects/{id}", &[WS]),
@@ -2182,6 +2200,9 @@ mod tests {
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
+                ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),
+                ("access_request", "for", roll_workspace::elevation::LENGTHS.iter().map(|(n, _)| n.to_string()).collect()),
+                ("access_elevations", "state", roll_access::store::ELEVATION_STATES.iter().map(|s| s.to_string()).collect()),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };

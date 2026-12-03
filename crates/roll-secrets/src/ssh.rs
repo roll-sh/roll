@@ -9,7 +9,9 @@
 //!   `…-cert.pub` line) and `private_key` (an unencrypted OpenSSH key) are one credential. Each issue
 //!   makes a new Ed25519 key and a user certificate for it, for the lease's TTL plus five minutes
 //!   and at most the CA's `max_hours` (`dynamic` only: a certificate lives hours, and a managed
-//!   rotation counts in days).
+//!   rotation counts in days). Linking it asks what `…/sign-user` does, reveal and write on the
+//!   whole project, unless the CA names the `environments` it links in (then that environment's);
+//!   each issue asks it again of whoever wrote the link, as they are now.
 //! - A key someone already has (in an agent, on a hardware token) gets a user certificate too
 //!   (`…/sign-user`, `reveal`, as resolving a linked one is; audited): only its public key comes
 //!   to roll.
@@ -63,6 +65,11 @@ pub struct SshPolicy {
     /// The longest a host certificate lives, in days (397 at most).
     #[serde(default = "max_host_days")]
     pub max_host_days: u32,
+    /// The environments a link to it may be in, each linked by whoever may reveal and write that
+    /// environment. None: any environment, linked by whoever may reveal and write the whole
+    /// project, as `…/sign-user` asks (its logins are every environment's servers').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 impl SshPolicy {
@@ -91,7 +98,7 @@ impl SshPolicy {
         if !(1..=397).contains(&self.max_host_days) {
             return Err(Error::BadRequest("max_host_days is 1–397".into()));
         }
-        Ok(())
+        crate::links::check_environments(&self.environments)
     }
 }
 
@@ -181,10 +188,10 @@ fn b64(b: &[u8]) -> String {
 }
 
 /// A user certificate for `public`, signed by `ca` (PROTOCOL.certkeys).
-fn certificate(ca: &SigningKey, public: &[u8; 32], key_id: &str, principals: &[String], valid_after: u64, valid_before: u64) -> String {
+fn certificate(ca: &SigningKey, public: &[u8; 32], key_id: &str, principals: &[String], critical: &Critical, valid_after: u64, valid_before: u64) -> String {
     let mut fields = Vec::new();
     put_string(&mut fields, public);
-    let cert = Cert { key_type: "ssh-ed25519", key_fields: &fields, host: false, key_id, principals, valid_after, valid_before };
+    let cert = Cert { key_type: "ssh-ed25519", key_fields: &fields, host: false, key_id, principals, critical, valid_after, valid_before };
     sign_cert(ca, &cert, &serial()).0
 }
 
@@ -202,8 +209,64 @@ struct Cert<'a> {
     host: bool,
     key_id: &'a str,
     principals: &'a [String],
+    critical: &'a Critical,
     valid_after: u64,
     valid_before: u64,
+}
+
+/// A user certificate's critical options (PROTOCOL.certkeys), as Vault's SSH roles take them:
+/// `source-address` (the addresses it logs in from, CIDRs) and `force-command` (the one command it
+/// runs). sshd refuses a certificate whose options it can't honour, so they only ever narrow it.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Critical {
+    source_address: Vec<String>,
+    force_command: Option<String>,
+}
+
+impl Critical {
+    /// From a link's options or a `sign-user` request, checked: 1–32 addresses (an IP or
+    /// IP/prefix each) and a command of printable text (1,024 characters at most).
+    fn read(source_address: Vec<String>, force_command: Option<String>) -> Result<Critical> {
+        let cidr = |c: &str| {
+            let (ip, prefix) = c.split_once('/').unwrap_or((c, ""));
+            match ip.parse::<std::net::IpAddr>() {
+                Ok(ip) => prefix.is_empty() || prefix.parse::<u8>().is_ok_and(|p| p <= if ip.is_ipv4() { 32 } else { 128 }),
+                Err(_) => false,
+            }
+        };
+        if source_address.len() > 32 || !source_address.iter().all(|c| cidr(c)) {
+            return Err(Error::BadRequest("source_address is the addresses a certificate logs in from (10.0.0.0/8, 203.0.113.7), 32 at most".into()));
+        }
+        if force_command.as_ref().is_some_and(|c| c.trim().is_empty() || c.chars().count() > 1024 || c.chars().any(char::is_control)) {
+            return Err(Error::BadRequest("force_command is the one command a certificate runs: one line of text, 1,024 characters at most".into()));
+        }
+        Ok(Critical { source_address, force_command })
+    }
+
+    /// A link's: `options.source_address` (a list, or comma-separated) and `options.force_command`.
+    fn of(link: &Link) -> Result<Critical> {
+        let addresses = match link.options.get("source_address") {
+            Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            Some(Json::String(s)) => s.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            _ => vec![],
+        };
+        Critical::read(addresses, link.options.get("force_command").and_then(Json::as_str).map(String::from))
+    }
+
+    /// Encoded as the certificate carries them: sorted by name, each value a string inside a string.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let options = [("force-command", self.force_command.clone()), ("source-address", (!self.source_address.is_empty()).then(|| self.source_address.join(",")))];
+        for (name, value) in options {
+            if let Some(v) = value {
+                let mut data = Vec::new();
+                put_string(&mut data, v.as_bytes());
+                put_string(&mut out, name.as_bytes());
+                put_string(&mut out, &data);
+            }
+        }
+        out
+    }
 }
 
 /// The `<type>-cert-v01@openssh.com …` line, and its serial (hex).
@@ -226,7 +289,7 @@ fn sign_cert(ca: &SigningKey, c: &Cert<'_>, serial: &[u8; 8]) -> (String, String
     put_string(&mut body, &packed);
     body.extend_from_slice(&valid_after.to_be_bytes());
     body.extend_from_slice(&valid_before.to_be_bytes());
-    put_string(&mut body, b""); // no critical options
+    put_string(&mut body, &c.critical.encode()); // a host certificate's are empty
     // A user's extensions, sorted by name: an interactive session and port forwarding. A host
     // certificate has none.
     let mut ext = Vec::new();
@@ -342,6 +405,12 @@ pub struct UserKey {
     pub principals: Vec<String>,
     #[serde(default)]
     pub ttl_minutes: Option<u64>,
+    /// The addresses it logs in from (CIDRs); none: anywhere.
+    #[serde(default)]
+    pub source_address: Vec<String>,
+    /// The one command it runs; none: whatever the login asks.
+    #[serde(default)]
+    pub force_command: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -481,7 +550,17 @@ impl LinkProvider for Provider {
     /// The logins the CA signs for: refused when the link is written.
     fn check(&self, link: &Link) -> Result<()> {
         let (name, _, policy) = self.open(&link.r#ref)?;
-        allowed(&name, &principals_of(link), &policy)
+        allowed(&name, &principals_of(link), &policy)?;
+        Critical::of(link).map(|_| ())
+    }
+
+    /// What `…/sign-user` asks (reveal and write), on the whole project unless the CA names the
+    /// environments it links in: a link's certificates are logins on every server that trusts it.
+    fn link_needs(&self, link: &Link, env: &str) -> Result<Option<crate::links::LinkNeeds>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM ssh_cas WHERE id = ?", [&link.r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (name, policy) = row.ok_or_else(|| Error::Link(format!("SSH CA {} doesn't exist any more", link.r#ref)))?;
+        let policy: SshPolicy = serde_json::from_str(&policy).map_err(|_| Error::Internal("an SSH CA's policy isn't JSON".into()))?;
+        crate::links::needs_in(&policy.environments, env, &[Action::Reveal, Action::Write], &format!("SSH CA {name}"))
     }
 
     fn issue(&self, r#ref: &str, _credential: &str, link: &Link, label: &str, ttl_minutes: Option<u64>) -> Result<Issued> {
@@ -494,7 +573,7 @@ impl LinkProvider for Provider {
         let user = new_key();
         // The key id names the lease's label (what it's for), as sshd logs it.
         let key_id: String = label.chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
-        let cert = certificate(&ca, &user.verifying_key().to_bytes(), &key_id, &principals, after, before);
+        let cert = certificate(&ca, &user.verifying_key().to_bytes(), &key_id, &principals, &Critical::of(link)?, after, before);
         let key = private_key(&user, &key_id);
         let parts = BTreeMap::from([("certificate".to_string(), Value::new(cert)), ("private_key".to_string(), Value::new(key.to_string()))]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "principals": principals, "valid_before": before }) })
@@ -574,8 +653,8 @@ impl Secrets {
     /// Certify a user's own key for logins the CA allows: `reveal`, as resolving an SSH link is
     /// (a certificate is a login), and audited.
     pub fn sign_user_key(&self, project: &str, id: &str, req: UserKey, caller: &Caller) -> Result<UserCert> {
-        // Reveal (a certificate is a login) and write: without this route, a login for a principal
-        // takes a link, which someone who may write names.
+        // Reveal (a certificate is a login) and write, on the whole project: what linking the CA
+        // asks too (`link_needs`), since a link's resolves get the same logins.
         caller.need(Action::Reveal, &Scope::project(project))?;
         caller.need(Action::Write, &Scope::project(project))?;
         self.project(project)?;
@@ -588,12 +667,13 @@ impl Secrets {
         if !(5..=u64::from(policy.max_hours) * 60).contains(&minutes) {
             return Err(Error::BadRequest(format!("a certificate from {name} lives 5 minutes to {} hours", policy.max_hours)));
         }
+        let critical = Critical::read(req.source_address.clone(), req.force_command.clone())?;
         let (key_type, key_fields) = parse_public_key(&req.public_key)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let (after, before) = (now.saturating_sub(60), now + minutes * 60);
         // The key id names who asked, as sshd logs it: an admin account's session as its person.
         let key_id: String = format!("roll-secrets:{name}:{}", caller.did()).chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
-        let (certificate, serial) = sign_cert(&ca, &Cert { key_type: &key_type, key_fields: &key_fields, host: false, key_id: &key_id, principals: &principals, valid_after: after, valid_before: before }, &serial());
+        let (certificate, serial) = sign_cert(&ca, &Cert { key_type: &key_type, key_fields: &key_fields, host: false, key_id: &key_id, principals: &principals, critical: &critical, valid_after: after, valid_before: before }, &serial());
         self.audit_or_fail(project, caller, "ssh_ca.sign_user", &format!("{name} signed a {key_type} key for {} (serial {serial}, {minutes} min)", principals.join(", ")))?;
         Ok(UserCert { certificate, serial, principals, valid_before: before as i64 * 1000 })
     }
@@ -624,7 +704,7 @@ impl Secrets {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let (after, before) = (now.saturating_sub(300), now + u64::from(days) * 86_400);
         let key_id = format!("roll-secrets:{name}:{}", hosts[0]);
-        let (certificate, serial) = sign_cert(&ca, &Cert { key_type: &key_type, key_fields: &key_fields, host: true, key_id: &key_id, principals: &hosts, valid_after: after, valid_before: before }, &serial());
+        let (certificate, serial) = sign_cert(&ca, &Cert { key_type: &key_type, key_fields: &key_fields, host: true, key_id: &key_id, principals: &hosts, critical: &Critical::default(), valid_after: after, valid_before: before }, &serial());
         self.audit_or_fail(project, caller, "ssh_ca.sign_host", &format!("{name} signed a {key_type} host key for {} (serial {serial})", hosts.join(", ")))?;
         Ok(HostCert { certificate, known_hosts: known_hosts(&ca_public, &policy).expect("host domains"), serial, hosts, valid_before: before as i64 * 1000 })
     }

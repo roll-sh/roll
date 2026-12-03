@@ -12,6 +12,13 @@ pub const ELEVATE: &str = "ELEVATE";
 pub const ELEVATIONS_ROUTE: &str = "/v1/access/elevations";
 /// How long an ask waits for its approvers (other approvals keep the policy's minutes).
 pub const ELEVATION_WAIT_MS: i64 = 24 * 3_600_000;
+/// The states an elevation reads as (`Access::elevation_view`).
+pub const ELEVATION_STATES: &[&str] = &["unconfirmed", "pending", "active", "ended", "denied", "expired"];
+/// How long a token's ask waits for its person to confirm it in their session
+/// (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`).
+pub const UNCONFIRMED_MS: i64 = 15 * 60_000;
+/// How long a node holds its claim on telling an elevation's start or end before another retakes it.
+pub const CLAIM_MS: i64 = 5 * 60_000;
 /// Pending and active elevations one person may have at once.
 pub const ELEVATIONS_PER_PERSON: i64 = 5;
 
@@ -100,6 +107,11 @@ pub struct ElevationAsk<'a> {
     pub length: &'a str,
     pub reason: &'a str,
     pub summary: String,
+    /// The person's token that asked for them (its name), when one did.
+    pub via: Option<&'a str>,
+    /// Filed `unconfirmed`: it waits [`UNCONFIRMED_MS`] for its person to confirm it in their
+    /// session ([`Store::confirm_elevation`]) before anyone else sees it.
+    pub unconfirmed: bool,
 }
 
 /// The session grant id an elevation's approval is filed under: the person, not one session, so
@@ -114,11 +126,11 @@ impl Store {
     pub fn ask_elevation(&self, a: &ElevationAsk<'_>) -> Result<(Approval, bool)> {
         let now = code_sql::now_ms();
         let grant = session_of(a.user);
-        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason }).to_string();
+        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason, "via": a.via }).to_string();
         let found = self.db.write(|c| {
             let same: Option<String> = c
                 .query_row(
-                    "SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1",
+                    "SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1",
                     params![grant, ELEVATE, now, a.project, a.role, a.environment.unwrap_or("")],
                     |r| r.get(0),
                 )
@@ -126,15 +138,16 @@ impl Store {
             if let Some(id) = same {
                 return Ok((id, false));
             }
-            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
             let active: i64 = c.query_row("SELECT COUNT(*) FROM elevations WHERE user_id = ? AND until > ? AND ended_at IS NULL", params![a.user, now], |r| r.get(0))?;
             if pending + active >= ELEVATIONS_PER_PERSON {
                 return Err(Error::Code(409, "limit", format!("you have {ELEVATIONS_PER_PERSON} elevations waiting or active: end one, or wait for one to be decided")));
             }
             let id = new_id("apr");
+            let (state, wait) = if a.unconfirmed { ("unconfirmed", UNCONFIRMED_MS) } else { ("pending", ELEVATION_WAIT_MS) };
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
-                params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, now, now + ELEVATION_WAIT_MS, format!("elevate:{id}"), a.environment],
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+                params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, state, now, now + wait, format!("elevate:{id}"), a.environment],
             )?;
             Ok((id, true))
         })?;
@@ -174,7 +187,7 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(|mut a| {
-                if a.state == "pending" && a.expires_at <= now {
+                if matches!(a.state.as_str(), "pending" | "unconfirmed") && a.expires_at <= now {
                     a.state = "expired".into();
                 }
                 a
@@ -191,7 +204,10 @@ impl Store {
     /// Decide an elevation's approval. As [`Store::decide`], and once `enough` says the approvers
     /// are enough, the `elevations` row in the same write: live from now for the length asked,
     /// or ended at once with `not_member` as why when the person isn't a member any more.
-    pub fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, not_member: Option<&str>) -> Result<Approval> {
+    /// `before`: the approvals the caller counted over; another landed since is "moved" (409), and
+    /// the caller counts again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, before: &[String], enough: &dyn Fn(&[String]) -> bool, not_member: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
             let found: Option<Deciding> = c
@@ -217,6 +233,9 @@ impl Store {
             let mut who: Vec<String> = so_far.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             if who.iter().any(|w| w == by) {
                 return Err(Error::Conflict("you've approved this already: it needs someone else too".into()));
+            }
+            if who != before {
+                return Err(Error::Code(409, "moved", "another approval landed meanwhile".into()));
             }
             who.push(by.to_string());
             let list = serde_json::to_string(&who).unwrap_or_default();
@@ -262,12 +281,30 @@ impl Store {
         self.elevation_row(id)
     }
 
+    /// Confirm `user`'s own unconfirmed ask (their session's call): it's `pending` from now, and
+    /// waits [`ELEVATION_WAIT_MS`] for its approvers. `Ok(None)`: not theirs, not unconfirmed, or
+    /// past its 15 minutes.
+    pub fn confirm_elevation(&self, id: &str, user: &str) -> Result<Option<Approval>> {
+        let now = code_sql::now_ms();
+        let n = self.db.write(|c| {
+            c.execute(
+                "UPDATE approvals SET state = 'pending', expires_at = ? WHERE id = ? AND method = ? AND grant_id = ? AND state = 'unconfirmed' AND expires_at > ?",
+                params![now + ELEVATION_WAIT_MS, id, ELEVATE, session_of(user), now],
+            )
+        })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        self.approval(id).map(Some)
+    }
+
     /// Withdraw a pending ask (its requester ending it before anyone decided): denied by them.
     pub fn withdraw_elevation(&self, id: &str, by: &str, why: Option<&str>) -> Result<bool> {
         let now = code_sql::now_ms();
         let n = self.db.write(|c| {
             c.execute(
-                "UPDATE approvals SET state = 'denied', decided_at = ?, decided_by = ?, reason = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ? AND method = ? AND state = 'pending' AND expires_at > ?",
+                "UPDATE approvals SET state = 'denied', decided_at = ?, decided_by = ?, reason = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ?",
                 params![now, by, why.unwrap_or("withdrawn"), now + APPROVAL_TTL_MS, id, ELEVATE, now],
             )
         })?;
@@ -290,27 +327,37 @@ impl Store {
     }
 
     /// The outbox of what follows a start or an end (roll secrets' chain rows): up to 100 starts
-    /// and 100 ends nobody has told yet, claimed in one write so one node tells each. `false`: a
-    /// start, `true`: an end (ended early, or past `until`).
+    /// and 100 ends nobody has told yet, claimed in one write (a claim time, so one node tells each
+    /// while it holds it; one older than [`CLAIM_MS`] is retaken, its node having stopped). They're
+    /// marked told only after telling ([`Store::told_elevation`]). `false`: a start, `true`: an end
+    /// (ended early, or past `until`).
     pub fn claim_untold_elevations(&self, now: i64) -> Result<Vec<(ElevationRow, bool)>> {
+        let stale = now - CLAIM_MS;
         self.db.write(|c| {
             let mut out = Vec::new();
-            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_start = 0 ORDER BY granted_at LIMIT 100"), (), row)? {
-                c.execute("UPDATE elevations SET told_start = 1 WHERE id = ?", [&r.id])?;
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_start = 0 AND (claim_start IS NULL OR claim_start < ?) ORDER BY granted_at LIMIT 100"), [stale], row)? {
+                c.execute("UPDATE elevations SET claim_start = ? WHERE id = ?", params![now, r.id])?;
                 out.push((r, false));
             }
-            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_end = 0 AND (ended_at IS NOT NULL OR until <= ?) ORDER BY until LIMIT 100"), [now], row)? {
-                c.execute("UPDATE elevations SET told_end = 1 WHERE id = ?", [&r.id])?;
+            for r in c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE told_end = 0 AND (ended_at IS NOT NULL OR until <= ?) AND (claim_end IS NULL OR claim_end < ?) ORDER BY until LIMIT 100"), params![now, stale], row)? {
+                c.execute("UPDATE elevations SET claim_end = ? WHERE id = ?", params![now, r.id])?;
                 out.push((r, true));
             }
             Ok::<_, Error>(out)
         })
     }
 
-    /// A claimed start or end whose telling failed: told again on the next round.
-    pub fn untell_elevation(&self, id: &str, end: bool) -> Result<()> {
+    /// A claimed start or end told: never claimed again.
+    pub fn told_elevation(&self, id: &str, end: bool) -> Result<()> {
         let col = if end { "told_end" } else { "told_start" };
-        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = 0 WHERE id = ?"), [id]))?;
+        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = 1 WHERE id = ?"), [id]))?;
+        Ok(())
+    }
+
+    /// A claimed start or end whose telling failed: its claim dropped, told again on the next round.
+    pub fn untell_elevation(&self, id: &str, end: bool) -> Result<()> {
+        let col = if end { "claim_end" } else { "claim_start" };
+        self.db.write(|c| c.execute(&format!("UPDATE elevations SET {col} = NULL WHERE id = ?"), [id]))?;
         Ok(())
     }
 

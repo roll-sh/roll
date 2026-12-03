@@ -183,10 +183,58 @@ fn invalid_token(access: &Access) -> Response {
 /// isn't revoked (the policy may allow it again), it just doesn't work.
 pub(crate) const CLIENT_NOT_ALLOWED: &str = "roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients)";
 
+/// 401 `client_changed`: a held connection's access token (docs/permissions.md, "When a client
+/// changes"), naming the fields that changed and the approval its person decides. An MCP client
+/// reads `invalid_token` in the challenge, so it refreshes, and its refresh is held too.
+pub(crate) fn client_changed(access: &Access, g: &crate::store::Grant, approval: &crate::store::Approval) -> Response {
+    let fields = g.client_changed.as_ref().map(|c| c.fields.clone()).unwrap_or_default();
+    let url = access.approval_url(&approval.id);
+    let mut r = deny(
+        StatusCode::UNAUTHORIZED,
+        "client_changed",
+        format!("this connection is held: its client changed since its person consented ({}). They approve it to keep it, or deny it to revoke it, at {url}", fields.join(", ")),
+        json!({ "approval": approval.id, "url": url, "changed": fields }),
+    );
+    let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
+    if let Ok(v) = HeaderValue::from_str(&meta) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
 fn invalid_token_because(access: &Access, why: &str) -> Response {
     let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", why.into(), json!({}));
     let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
     if let Ok(v) = HeaderValue::from_str(&meta) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// A request's DPoP proof (its one `DPoP` header) for a token bound to `jkt`: for this method and
+/// URL (roll's public API URL and the path), this token, that key, and a `jti` not seen before.
+fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<(), &'static str> {
+    let proof = crate::dpop::header(req.headers()).ok_or("a DPoP-bound token needs one DPoP proof (the DPoP header) with each request")?;
+    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
+    let htu = format!("{}{path}", access.config.api_url.trim_end_matches('/'));
+    let now = code_sql::now_ms() / 1000;
+    let p = crate::dpop::check(proof, req.method().as_str(), &htu, Some(token), now)?;
+    if !roll_auth::constant_eq(p.jkt.as_bytes(), jkt.as_bytes()) {
+        return Err("the DPoP proof's key isn't the one this token is bound to");
+    }
+    access.dpop_seen.first(&crate::dpop::ath(token), &p, now)
+}
+
+/// A 401 for a DPoP-bound token (RFC 9449 7.1): `invalid_token` sent as Bearer, or
+/// `invalid_dpop_proof`, with the algorithms a proof may use.
+fn dpop_refused(access: &Access, error: &str, why: &str) -> Response {
+    let mut r = deny(StatusCode::UNAUTHORIZED, error, why.into(), json!({}));
+    let challenge = format!(
+        "DPoP error=\"{error}\", error_description=\"{why}\", algs=\"{}\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"",
+        crate::dpop::ALGS.join(" "),
+        access.config.api_url.trim_end_matches('/')
+    );
+    if let Ok(v) = HeaderValue::from_str(&challenge) {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     r
@@ -372,6 +420,8 @@ struct Ctx {
     session: bool,
     /// Whose row a session's request is, when it's one ([`crate::audit::By::of`]).
     by: Option<crate::audit::By>,
+    /// The id the next row takes, when it was named before the route ran (`roll_auth::AuditRow`).
+    row_id: Option<String>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -403,11 +453,13 @@ impl Ctx {
                 client: self.client.as_deref(),
             };
             // A time-boxed elevation's approval, when only it allowed the request.
-            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
+            let e = e.event();
+            let id = self.row_id.clone().unwrap_or(e.id.clone());
+            crate::audit::write(&self.access, AuditEvent { id, rule, approval: approval.map(Into::into), ..e });
             return;
         }
         let e = AuditEvent {
-            id: new_id("aud"),
+            id: self.row_id.clone().unwrap_or_else(|| new_id("aud")),
             at: code_sql::now_ms(),
             grant_id: Some(self.grant.id.clone()),
             grant_name: Some(self.grant.name.clone()),
@@ -482,6 +534,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
+            // Held for its person (docs/permissions.md, "When a client changes"): answered once a
+            // bound token's proof has passed, below.
+            crate::Standing::ClientChanged => g,
             // Unused longer than the operator's policy allows, it stops (making it again is a
             // person's choice, not an agent's).
             crate::Standing::Unusable | crate::Standing::Idle => return invalid_token(&access),
@@ -503,6 +558,32 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         }
         Err(e) => return e.into_response(),
     };
+    // DPoP (RFC 9449; `crate::dpop`): a token bound to a key works only as `DPoP <token>` with a
+    // fresh proof by that key for this very request, checked before anything is decided; a
+    // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
+    // another node decided) were checked where the request came in.
+    if acting.is_none() {
+        let inner = req.extensions().get::<McpCall>().is_some() || req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()).is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
+        match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
+            (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
+            (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
+            (Some(jkt), true) if !inner => {
+                if let Err(why) = dpop_ok(&access, &req, &token, jkt) {
+                    return dpop_refused(&access, "invalid_dpop_proof", why);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Held for its person (docs/permissions.md, "When a client changes"): the approval it waits
+    // on, asked once per version of the client. After the proof, so a bad one is still a bad one.
+    if grant.client_changed.is_some() {
+        let (a, g2) = (access.clone(), grant.clone());
+        return match blocking(move || a.hold(&g2)).await {
+            Ok(approval) => client_changed(&access, &grant, &approval),
+            Err(e) => e.into_response(),
+        };
+    }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)
@@ -543,7 +624,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false };
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -676,7 +757,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
     judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
@@ -685,7 +766,10 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
 /// what their role lacks. `named`: the resource as the path names it. A 404 echoes only that (or
 /// the project the caller named), never the id it resolved to or the project it's in, so a
 /// stranger's resource answers exactly as a missing one.
-fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>) -> Response {
+///
+/// `offer`: the time-boxed elevation the project's policy would let them ask for (docs/members-v1-1.md,
+/// "Asking"), carried as `request` on the 403.
+fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>, offer: Option<Value>) -> Response {
     let gone = |what: String| (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("no {what}") }))).into_response();
     let project = match target {
         // A resource in none of their projects (or in one that doesn't trust it): its project
@@ -711,10 +795,26 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
                 Some(r) => format!(": {} {} may; a project admin changes members' roles", if r == Role::Admin { "an" } else { "a" }, r.as_str()),
                 None => String::new(),
             };
-            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), json!({ "needs": { "product": about, "action": action, "resource": p } }))
+            let mut more = json!({ "needs": { "product": about, "action": action, "resource": p } });
+            if let Some(o) = offer {
+                more["request"] = o;
+            }
+            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), more)
         }
         (None, _) => deny(StatusCode::FORBIDDEN, "forbidden", format!("your roles can't {action} {about}"), json!({ "needs": { "product": about, "action": action } })),
     }
+}
+
+/// The elevation a refused person could ask for instead (`refuse_session`'s `offer`): only for a
+/// person (never the operator or an admin account), through what an elevation reaches (D19: their
+/// session, `roll login`'s connection), never an agent's call through roll's MCP server.
+async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_auth::SignedIn>, target: &Target, action: Action, product: &'static str) -> Option<Value> {
+    let p = person.filter(|p| !p.admin)?;
+    if ctx.mcp.is_some() || !crate::elevation::reaches(&ctx.grant) {
+        return None;
+    }
+    let (a, user, target) = (access.clone(), p.user.clone(), target.clone());
+    blocking(move || Ok(a.elevation_offer(&user, &target, action, product))).await.ok().flatten()
 }
 
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
@@ -1073,7 +1173,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (o, a, _) = weakest(&needs, &w.scope, &target);
         if o != Outcome::Allow {
             ctx.audit(Some(row), Some(a), describe(&target), "deny", None, StatusCode::FORBIDDEN);
-            return refuse_session(&w.scope, &target, a, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, a, row.product).await;
+            return refuse_session(&w.scope, &target, a, row.product, named.as_deref(), offer);
         }
     }
     // What it hands this resource from others (a branch's parent, a remote) its session must
@@ -1101,7 +1202,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
         } else if outcome == Outcome::Deny {
-            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, action, row.product).await;
+            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref(), offer);
             // The row says what decided it, as a token's refusal does (a lent resource, when one did).
             ctx.about = lent.as_ref().map(|(p, _)| *p);
             ctx.audit(Some(row), Some(action), lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target)), "deny", None, refusal.status());
@@ -1534,6 +1636,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Some(b), false) => Body::from(b),
         _ => body.take().unwrap_or_default(),
     };
+    // The row this request's allow is written as, named before the route runs, so what the route
+    // keeps about it can say which row is its (`roll_auth::AuditRow`). A person's read writes none.
+    let mut row_id = (!decided_before && (!session || ctx.by.is_some())).then(|| new_id("aud"));
+    if let Some(id) = &row_id {
+        parts.extensions.insert(roll_auth::AuditRow(id.clone()));
+    }
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
@@ -1565,7 +1673,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
+        ctx.row_id = row_id.take();
         ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
+        ctx.row_id = None;
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {
@@ -1955,7 +2065,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         None => None,
     };
     // Approved by fewer people than roll's policy asks now (a gate came since): it asks again.
-    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| g.met(&approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
+    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| access.rule_met(g, &approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
     let approval = match approval {
         Some(found) => found,
         None => {

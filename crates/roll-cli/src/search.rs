@@ -1,5 +1,6 @@
 //! `roll search …`: Elasticsearch-compatible search clusters.
 
+use crate::login::RollAuth as _;
 use crate::{Api, ago, bytes, s};
 use anyhow::{Context, bail};
 use clap::Subcommand;
@@ -1131,7 +1132,7 @@ async fn cluster_call(api: &Api, as_json: bool, method: reqwest::Method, cluster
     let path = format!("/v1/search/clusters/{}{rest}{q}", urlencoding::encode(&s(&c["id"])));
     let mut req = api.http.request(method, format!("{}{path}", api.base));
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     for (k, v) in &api.headers {
         req = req.header(k, v);
