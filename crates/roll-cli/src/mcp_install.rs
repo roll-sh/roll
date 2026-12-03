@@ -69,16 +69,48 @@ pub fn install(here: &Here<'_>, client: Client, url: &str, dry: bool) -> anyhow:
             }
             Ok(Outcome::Added(format!("Claude Code (claude mcp add --scope user roll {url}; it asks you to sign in)")))
         }
-        Client::Cursor => json_file(&here.home.join(".cursor/mcp.json"), json!({ "url": url }), "Cursor", dry),
-        Client::Vscode => json_file(&here.home.join(".copilot/mcp-config.json"), json!({ "type": "http", "url": url }), "VS Code", dry),
-        Client::Codex => codex(&here.home.join(".codex/config.toml"), url, dry),
+        Client::Cursor | Client::Vscode => json_file(&file(&here.home, client), url, client, &[], dry),
+        Client::Codex => codex(&file(&here.home, client), url, &[], dry),
         Client::ClaudeDesktop => Ok(Outcome::Skipped(format!("Claude Desktop connects in Settings → Connectors → Add custom connector: {url}"))),
         Client::Json => Ok(Outcome::Skipped("json is a config to print (roll mcp config json), not a client".into())),
     }
 }
 
-/// Merge `roll` into a `{"mcpServers": {…}}` file, written whole only after it's read and changed.
-fn json_file(path: &Path, entry: Value, name: &str, dry: bool) -> anyhow::Result<Outcome> {
+/// The file a client keeps its MCP servers in (Claude Code's user scope is `~/.claude.json`;
+/// Claude Desktop's is its config file, by platform).
+pub fn file(home: &Path, client: Client) -> PathBuf {
+    match client {
+        Client::ClaudeCode => home.join(".claude.json"),
+        Client::Cursor => home.join(".cursor/mcp.json"),
+        Client::Vscode => home.join(".copilot/mcp-config.json"),
+        Client::Codex => home.join(".codex/config.toml"),
+        Client::ClaudeDesktop if cfg!(target_os = "macos") => home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+        Client::ClaudeDesktop if cfg!(windows) => std::env::var_os("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from).join("Claude/claude_desktop_config.json"),
+        Client::ClaudeDesktop | Client::Json => home.join(".config/Claude/claude_desktop_config.json"),
+    }
+}
+
+/// A client's own name, for what's printed.
+pub fn label(client: Client) -> &'static str {
+    match client {
+        Client::ClaudeCode => "Claude Code",
+        Client::Cursor => "Cursor",
+        Client::Vscode => "VS Code",
+        Client::Codex => "Codex",
+        Client::ClaudeDesktop => "Claude Desktop",
+        Client::Json => "json",
+    }
+}
+
+/// roll's entry in a `{"mcpServers": {…}}` file of `client`'s.
+fn entry(client: Client, url: &str) -> Value {
+    if client == Client::Vscode { json!({ "type": "http", "url": url }) } else { json!({ "url": url }) }
+}
+
+/// Merge `roll` into a `{"mcpServers": {…}}` file, taking out the servers in `drop` (ones roll's
+/// gateway now fronts), written whole only after it's read and changed.
+fn json_file(path: &Path, url: &str, client: Client, drop: &[String], dry: bool) -> anyhow::Result<Outcome> {
+    let name = label(client);
     let mut doc: Value = match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => json!({}),
         Ok(text) => serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} isn't JSON ({e}): left as it is", path.display()))?,
@@ -88,42 +120,137 @@ fn json_file(path: &Path, entry: Value, name: &str, dry: bool) -> anyhow::Result
     let Some(top) = doc.as_object_mut() else { anyhow::bail!("{} isn't a JSON object: left as it is", path.display()) };
     let servers = top.entry("mcpServers").or_insert_with(|| json!({}));
     let Some(servers) = servers.as_object_mut() else { anyhow::bail!("{}'s mcpServers isn't an object: left as it is", path.display()) };
-    if servers.contains_key("roll") {
+    let dropped = drop.iter().filter(|n| servers.remove(n.as_str()).is_some()).count();
+    let had_roll = servers.contains_key("roll");
+    if had_roll && dropped == 0 {
         return Ok(Outcome::Already(format!("{name} ({} has a server named roll)", path.display())));
     }
-    servers.insert("roll".into(), entry);
+    if !had_roll {
+        servers.insert("roll".into(), entry(client, url));
+    }
     if !dry {
         write(path, &format!("{}\n", serde_json::to_string_pretty(&doc)?))?;
     }
     Ok(Outcome::Added(format!("{name} ({}; it asks you to sign in)", path.display())))
 }
 
-/// Append `[mcp_servers.roll]` to Codex's config, unless it has one.
-fn codex(path: &Path, url: &str, dry: bool) -> anyhow::Result<Outcome> {
+/// Append `[mcp_servers.roll]` to Codex's config, unless it has one, taking out the servers in
+/// `drop` (each one's sections; the rest of the file stays as written).
+fn codex(path: &Path, url: &str, drop: &[String], dry: bool) -> anyhow::Result<Outcome> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
     let parsed: toml::Table = text.parse().map_err(|e| anyhow::anyhow!("{} isn't TOML ({e}): left as it is", path.display()))?;
-    if parsed.get("mcp_servers").and_then(|m| m.get("roll")).is_some() {
+    let text = if drop.is_empty() { text } else { without_sections(&text, drop).ok_or_else(|| anyhow::anyhow!("{} names those servers in a way roll can't take out by its sections: left as it is", path.display()))? };
+    let had_roll = parsed.get("mcp_servers").and_then(|m| m.get("roll")).is_some();
+    if had_roll && drop.is_empty() {
         return Ok(Outcome::Already(format!("Codex ({} has [mcp_servers.roll])", path.display())));
     }
-    let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
-    let next = format!("{text}{gap}[mcp_servers.roll]\nurl = {}\n", toml::Value::String(url.to_string()));
+    let next = if had_roll {
+        text
+    } else {
+        let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
+        format!("{text}{gap}[mcp_servers.roll]\nurl = {}\n", toml::Value::String(url.to_string()))
+    };
     if !dry {
         write(path, &next)?;
     }
     Ok(Outcome::Added(format!("Codex ({}; then: codex mcp login roll)", path.display())))
 }
 
+/// `text` without the `[mcp_servers.<name>]` sections (and their sub-tables) of each of `names`,
+/// or None when the result still names one (an inline table, a dotted key): then nothing changes.
+fn without_sections(text: &str, names: &[String]) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    for l in text.split_inclusive('\n') {
+        let t = l.trim();
+        if t.starts_with('[') {
+            // A header's path, read by parsing it alone (quoted names, spaces, `[[…]]`).
+            let header: Option<toml::Table> = format!("{t}\n").parse().ok();
+            let mut at = header.as_ref();
+            let mut path = Vec::new();
+            while let Some(table) = at.filter(|t| t.len() == 1) {
+                let (k, v) = table.iter().next()?;
+                path.push(k.clone());
+                at = v.as_table().or_else(|| v.as_array().and_then(|a| a.first()).and_then(toml::Value::as_table));
+            }
+            skipping = path.len() >= 2 && path[0] == "mcp_servers" && names.contains(&path[1]);
+        }
+        if !skipping {
+            out.push_str(l);
+        }
+    }
+    let left: toml::Table = out.parse().ok()?;
+    let servers = left.get("mcp_servers");
+    (!names.iter().any(|n| servers.and_then(|m| m.get(n)).is_some())).then_some(out)
+}
+
+/// Take the servers named in `drop` out of `client`'s file and put roll's entry for `url` in, as
+/// `install` does, keeping a copy of the file as it was beside it first. Claude Code is told
+/// through `claude mcp remove`; Claude Desktop's file holds no remote server, so it's left as it is.
+pub fn replace(here: &Here<'_>, client: Client, url: &str, drop: &[String]) -> anyhow::Result<(Outcome, Option<PathBuf>)> {
+    let path = file(&here.home, client);
+    if client == Client::ClaudeDesktop {
+        return Ok((Outcome::Skipped(format!("Claude Desktop reaches a remote server as a connector: add {url} in Settings → Connectors → Add custom connector, then take {} out of {} yourself", drop.join(", "), path.display())), None));
+    }
+    if client == Client::ClaudeCode && !(here.on_path)("claude") {
+        return Ok((Outcome::Skipped("Claude Code: no claude on PATH".into()), None));
+    }
+    let saved = backup(&path)?;
+    let outcome = match client {
+        Client::ClaudeCode => {
+            for name in drop {
+                if !(here.claude)(&["mcp", "remove", "--scope", "user", name]) {
+                    anyhow::bail!("claude mcp remove --scope user {name} failed (a copy of {} is at {})", path.display(), saved.display());
+                }
+            }
+            install(here, client, url, false)?
+        }
+        Client::Codex => codex(&path, url, drop, false)?,
+        _ => json_file(&path, url, client, drop, false)?,
+    };
+    Ok((outcome, Some(saved)))
+}
+
+/// A copy of `path` beside it (`<file>.roll-backup`, then `.roll-backup-2`, …), never over another.
+fn backup(path: &Path) -> anyhow::Result<PathBuf> {
+    let text = std::fs::read(path)?;
+    for n in 1.. {
+        let suffix = if n == 1 { String::new() } else { format!("-{n}") };
+        let to = PathBuf::from(format!("{}.roll-backup{suffix}", path.display()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                // The copy holds what the file did (a credential too): only its owner reads it.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                f.write_all(&text)?;
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
 /// Write a whole file through a temporary one beside it, so a failure never leaves half of it.
-fn write(path: &Path, text: &str) -> anyhow::Result<()> {
+pub fn write(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("roll-tmp");
     std::fs::write(&tmp, text)?;
+    // The file keeps who may read it (a client's config can hold other servers' credentials).
+    if let Ok(was) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, was.permissions())?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
