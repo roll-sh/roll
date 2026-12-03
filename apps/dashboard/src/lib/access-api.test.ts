@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, grantMatches, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, grantMatches, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },
@@ -318,5 +318,20 @@ describe("describeAlert", () => {
       grant: "tok_d",
     });
     expect(describeAlert({ seq: 3, at: 0, kind: "checkup_finding", grant: "tok_b", name: "ci", why: "it never expires" }).text).toBe('"ci": it never expires.');
+    expect(describeAlert({ seq: 4, at: 0, kind: "suspended", grant: "tok_c", name: "nightly", why: "review_missed" })).toEqual({ text: '"nightly" was suspended: its access review was missed.', grant: "tok_c" });
+  });
+});
+
+describe("sponsors", () => {
+  it("names who answers for a grant no person owns, and asks for one when nobody does", () => {
+    expect(sponsorOf({ sponsor: "usr_sam", user: null, kind: "token" })).toBe("sponsored by usr_sam");
+    expect(sponsorOf({ sponsor: null, user: null, kind: "oauth" })).toBe("no sponsor");
+    // A person's own, a workload's and a decoy need none.
+    expect(sponsorOf({ user: "usr_ada", kind: "token" })).toBeNull();
+    expect(sponsorOf({ kind: "workload" })).toBeNull();
+    expect(sponsorOf({ kind: "token", decoy: true })).toBeNull();
+    // A suspended token leads the checkup; one without a sponsor trails it.
+    const c = (id: string, ...kinds: string[]) => ({ grant: { id }, findings: kinds.map((kind) => ({ kind })) }) as never;
+    expect(byConcern([c("a", "no_sponsor"), c("b", "narrower"), c("c", "suspended")]).map((x: { grant: { id: string } }) => x.grant.id)).toEqual(["c", "b", "a"]);
   });
 });

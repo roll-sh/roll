@@ -2078,7 +2078,10 @@ thirty-fourth review found them in the clear.
     such as a push). Only a connected mirror counts: a repo whose mirror is disconnected, or
     that doesn't mirror GitHub, opens to none, and neither does one whose ids roll doesn't know
     yet; a token GitHub signed that's refused for one of those says why in the preview's
-    activity, once. A fork's preview never opens to a token, as it never does to the secret. Services on
+    activity, once. A fork's preview never opens to a token, as it never does to the secret, and
+    no rule takes a GitHub token from a `pull_request_target` run (the base repo's workflow, started
+    by anyone's pull request, a fork's too) unless its `claims` name `event_name` (`"*"` takes every
+    event; `roll_oidc::unasked_pull_request_target`, at both gates). Services on
     roll apps take it at roll apps' gate: each trusted private preview's environment gets the
     rules resolved as roll's own gate resolves them (`access.bypass_issuers`: the subject, and
     under GitHub's default the two ids as exact claims, `/repository_id` and

@@ -567,6 +567,12 @@ impl Apps {
     /// `from`: the deployment the caller saw live (a crash loop's card in chat): only while it
     /// still is, with no rollback on its way, so what was asked once walks back once.
     pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool, from: Option<&str>) -> Result<Deployment> {
+        let id = self.previous_target(service, env, from).await?;
+        self.rollback(service, env, &id, actor, keep_variables, false).await
+    }
+
+    /// The deployment [`Apps::rollback_previous`] goes back to.
+    pub(crate) async fn previous_target(self: &Arc<Self>, service: &str, env: &str, from: Option<&str>) -> Result<String> {
         let (sid, e) = (service.to_string(), env.to_string());
         let (row, all) = self.db(move |s| Ok((s.environment(&sid, &e)?, s.deployments(&sid, &e, 100, None)?))).await?;
         let Some(active) = row.active.and_then(|a| all.iter().find(|d| d.id == a).cloned()) else {
@@ -601,8 +607,7 @@ impl Apps {
             .filter(|d| d.status == DeployStatus::Inactive)
             .max_by_key(|d| d.created_at)
             .ok_or_else(|| Error::Conflict(format!("{env} has no earlier deployment to roll back to")))?;
-        let id = target.id.clone();
-        self.rollback(service, env, &id, actor, keep_variables, false).await
+        Ok(target.id.clone())
     }
 
     pub async fn cancel(self: &Arc<Self>, service: &str, env: &str, dep: &str) -> Result<Deployment> {
@@ -759,6 +764,8 @@ impl Apps {
         d.git = self.db(move |s| s.upload_git(&id)).await?;
         let id = dep.to_string();
         d.release = self.db(move |s| s.release_wait(&id)).await?;
+        let id = dep.to_string();
+        d.restore_points = self.db(move |s| s.restore_points(&id)).await?.unwrap_or_default();
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         d.url = self.deployment_url(&svc, &row, &d);
@@ -1010,9 +1017,9 @@ impl Apps {
         still
     }
 
-    /// The leader's deployment a push's deploy goes live after (`run.release_after`): one made
-    /// for the same push (its revision, a push too) in the same environment, which it waits for
-    /// at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
+    /// The leader's deployment a push's deploy goes live after (`run.release_after`): its newest
+    /// of the same revision in the same environment, whatever made it (a push, or a manual or
+    /// API deploy the landing matched), which it waits for at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
     /// (a deploy of its own, a rollback): it goes live as it would.
     async fn leader_of(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, run: &Run, log: &LogSink) -> anyhow::Result<Option<Release>> {
         let Some(name) = run.release_after.clone() else { return Ok(None) };
@@ -1026,7 +1033,7 @@ impl Apps {
                     return Ok(None);
                 }
                 let Some(leader) = s.services(Some(&project))?.into_iter().find(|x| x.name == n && x.id != sid) else { return Ok(Some(Err(()))) };
-                Ok(Some(Ok((leader.clone(), s.push_deployment(&leader.id, &env, &rev)?, s.now()?))))
+                Ok(Some(Ok((leader.clone(), s.leader_deployment(&leader.id, &env, &rev)?, s.now()?))))
             })
             .await?;
         let sys = log.stream(Stream::System);
@@ -1435,6 +1442,11 @@ impl Apps {
             }
             _ => None,
         };
+        // Where each linked database is before anything of this deployment can change it: what
+        // a rollback with its data to the deployment before goes back to.
+        if !no_traffic && !env.ephemeral {
+            self.record_restore_points(&svc.id, &env.name, &d.id, log).await;
+        }
         if let Some(cmd) = tpl.run.pre_deploy.clone().filter(|_| !no_traffic) {
             match &shared {
                 Some(r) => log.stream(Stream::System).line(format!("pre-deploy: {}'s release ran the same command ({}): not run again", r.leader_name, r.leader)),
@@ -2633,6 +2645,8 @@ impl Apps {
         // A transfer accepted here whose after-steps a crash left: finished first, so what ran
         // with its old project's secrets is stopped before anything of it is kept.
         self.settle_transfers(service).await;
+        // A rollback with its data a crash left midway: driven on from its last step.
+        self.settle_data_rollbacks(service);
         // The database's now: what started before is a previous owner's (or nobody's).
         let Ok(took) = self.db(|s| s.now()).await else { return };
         let mut known: Vec<String> = self.lives().iter().filter(|l| l.service == service).flat_map(|l| l.instances().into_iter().map(|i| i.name.clone())).collect();
@@ -3300,7 +3314,7 @@ impl Apps {
                     let always = svc.run.kind != RunType::Web || floor;
                     let sid = svc.id.clone();
                     // Pending deploys, or the GitHub App's events waiting to run there.
-                    let pending = self.db(move |s| Ok(!s.pending_deployments(&sid)?.is_empty() || s.has_github_events(&sid)?)).await.unwrap_or(false);
+                    let pending = self.db(move |s| Ok(!s.pending_deployments(&sid)?.is_empty() || s.has_github_events(&sid)? || !s.unfinished_data_rollbacks(&sid)?.is_empty())).await.unwrap_or(false);
                     if !(always || pending) {
                         continue;
                     }
@@ -3308,6 +3322,11 @@ impl Apps {
                     let mine = self.deps.cluster.preferred(&key).is_none_or(|n| n.id == self.deps.cluster.node_id());
                     if mine && !self.deps.cluster.owns(&key) {
                         let _ = self.deps.cluster.lease(&key).await;
+                    }
+                    // A rollback with its data that nothing here drives (its driver gave up on a
+                    // store error): driven on.
+                    if self.deps.cluster.owns(&key) {
+                        self.settle_data_rollbacks(&svc.id);
                     }
                 }
             }

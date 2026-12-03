@@ -44,6 +44,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
 pub mod upstreams;
@@ -199,6 +200,9 @@ mod policy_tests {
                 consented: false,
                 taint: Default::default(),
                 client_changed: None,
+                sponsor: None,
+                suspended: None,
+                reviewed_at: None,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -873,6 +877,59 @@ impl Access {
         g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether who roll acts for in process may make `method path` now, as the gate would decide
+    /// that request: `acting` is a person (`usr_…`, as their session is now: `ActAsPerson`) or a
+    /// grant's id (`ActAs`: a token or a connection, and for a person's own token the person
+    /// too). The catalogue's row for the route says the action and the resource, resolved as the
+    /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
+    /// What a product asks before it acts on another product's resources for someone, so a
+    /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
+    /// database's restore route). The call itself still goes through the gate. Blocking; never
+    /// cached.
+    pub fn acting_may(&self, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        let Some(found) = catalog::by_path(method, path) else { return false };
+        let (row, params) = (found.row, found.params.unwrap_or_default());
+        if !matches!(row.target, catalog::Tgt::Param(..)) {
+            return false;
+        }
+        let action = row.action(method, &params, body);
+        let headers = axum::http::HeaderMap::new();
+        let target = |person: bool| evaluate::target(self, row, path, &params, None, &headers, row.env_in_body(body), person);
+        // The policy's `never` binds everyone the gate would hold, admins too unless they're
+        // exempt: a guardrail the gate meets on a later call would leave the caller's work half done.
+        // An in-process call isn't an agent's (no MCP context), as the gate decides it.
+        let policy = self.policy_now();
+        let guarded = |admin: bool, person: bool| crate::guardrails::Guard::new(&policy, false, policy.exempt_admins && admin).refuses(&target(person), action).is_some();
+        let person_may = |user: &str| -> bool {
+            let Some(people) = self.people.get() else { return false };
+            let Ok(Some(p)) = people.person_now(user) else { return false };
+            if guarded(p.admin, true) {
+                return false;
+            }
+            if p.admin {
+                return true;
+            }
+            let Ok(g) = self.session_grant(user, None) else { return false };
+            let mut scope = (*g.scope).clone();
+            scope.0.extend(self.own_rule(row.product, user));
+            scope.outcome(&target(true), action) == roll_auth::scope::Outcome::Allow
+        };
+        if acting.starts_with("usr_") {
+            return person_may(acting);
+        }
+        let Ok(g) = self.store.get(acting) else { return false };
+        let admin = g.user.as_deref().is_some_and(|u| self.people.get().is_some_and(|people| matches!(people.person_now(u), Ok(Some(p)) if p.admin)));
+        if guarded(admin, g.user.is_some()) {
+            return false;
+        }
+        let now = code_sql::now_ms();
+        if self.standing(&g, now) != Standing::Honoured || g.rules.at(now).outcome(&target(g.user.is_some()), action) != roll_auth::scope::Outcome::Allow {
+            return false;
+        }
+        // A person's own token reaches only what they do themselves.
+        g.user.as_deref().is_none_or(person_may)
+    }
+
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
@@ -1216,7 +1273,7 @@ impl Access {
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {
-            for f in r["findings"].as_array().into_iter().flatten() {
+            for f in r["findings"].as_array().into_iter().flatten().filter(|f| !checkup::NOT_NEWS.contains(&f["kind"].as_str().unwrap_or_default())) {
                 let key = format!("{}:{}", r["grant"]["id"].as_str().unwrap_or_default(), f["kind"].as_str().unwrap_or_default());
                 current.insert(key.clone());
                 found.push((key, r, f));
@@ -1775,11 +1832,15 @@ impl Access {
 /// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
 /// list of grants, `crate::reach`).
 pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
-    if !g.usable(now) {
+    if !g.started(now) {
         return Standing::Unusable;
     }
     if g.decoy {
         return Standing::Decoy;
+    }
+    // Before every rule (docs/permissions.md, "Suspending a grant"): kept whole, refused.
+    if g.suspended.is_some() {
+        return Standing::Suspended;
     }
     let policy = policy();
     let policy = policy.borrow();
@@ -1802,6 +1863,9 @@ pub enum Standing {
     Unusable,
     /// A decoy token: never honoured, and its use is reported.
     Decoy,
+    /// Suspended (by a person, a missed access review, or its sponsor's offboarding): refused with
+    /// 401 `suspended` until someone resumes it.
+    Suspended,
     /// Unused longer than the policy's `max_idle_days`.
     Idle,
     /// An OAuth connection whose client the policy no longer lets connect.
@@ -1881,6 +1945,34 @@ pub struct Policy {
     /// Off: guardrails bind admins (decided 2026-12-01, reversible).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exempt_admins: bool,
+    /// Access reviews (docs/permissions.md, "Access reviews"): each sponsor confirms the grants
+    /// they sponsor every `every_days`; one not confirmed within a quarter of that after it's due
+    /// is suspended. Off when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Reviews>,
+}
+
+/// The policy's access reviews ([`Policy::reviews`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reviews {
+    /// 1 to 365 days between confirmations.
+    pub every_days: u32,
+    /// When reviews were turned on (unix ms; set by roll, whatever is sent): no clock starts
+    /// before it, so turning reviews on finds nothing overdue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+}
+
+impl Reviews {
+    pub fn every_ms(&self) -> i64 {
+        i64::from(self.every_days) * 86_400_000
+    }
+
+    /// A review missed: suspended once this long past due (a quarter of the period).
+    pub fn grace_ms(&self) -> i64 {
+        self.every_ms() / 4
+    }
 }
 
 /// The longest a request waits for its people: a day.
@@ -2100,6 +2192,9 @@ impl Policy {
     pub fn problems(&self) -> Option<String> {
         if self.max_days == Some(0) || self.max_idle_days == Some(0) {
             return Some("max_days and max_idle_days are at least 1 (or null for no limit)".into());
+        }
+        if self.reviews.as_ref().is_some_and(|r| !(1..=365).contains(&r.every_days)) {
+            return Some("reviews.every_days is 1 to 365".into());
         }
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));

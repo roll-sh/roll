@@ -174,6 +174,8 @@ impl Apps {
             let _ = ws_tx.send(Message::Close(None)).await;
         };
         let (runtime, id) = (self.deps.runtime.clone(), shell.id.clone());
+        let resizes = Resizes::new();
+        let resizer = resizes.run(&runtime, &id, (cols, rows));
         let keys = async {
             while let Some(Ok(m)) = ws_rx.next().await {
                 *used.lock() = std::time::Instant::now();
@@ -189,7 +191,7 @@ impl Apps {
                             resize: (u16, u16),
                         }
                         if let Ok(Resize { resize: (c, r) }) = serde_json::from_str(&t) {
-                            let _ = runtime.resize_shell(&id, c.clamp(10, 1000), r.clamp(2, 500)).await;
+                            resizes.ask(c, r);
                         }
                     }
                     Message::Close(_) => break,
@@ -208,6 +210,7 @@ impl Apps {
         tokio::select! {
             _ = screen => {}
             _ = keys => {}
+            _ = resizer => {}
             _ = idle => {}
             _ = gone.cancelled() => {}
         }
@@ -258,6 +261,43 @@ struct ExecControl {
 
 /// The most often a client's signals go to its command ([`Apps::bridge_exec`]).
 const SIGNAL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The most often a terminal's size goes to the runtime ([`Resizes`]).
+const RESIZE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A terminal's resizes, coalesced (each is a call to the node's Docker): the latest size wins,
+/// one goes at most every [`RESIZE_EVERY`], and one the same as the last sent is dropped.
+struct Resizes {
+    next: parking_lot::Mutex<Option<(u16, u16)>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Resizes {
+    fn new() -> Resizes {
+        Resizes { next: parking_lot::Mutex::new(None), wake: tokio::sync::Notify::new() }
+    }
+
+    fn ask(&self, cols: u16, rows: u16) {
+        *self.next.lock() = Some((cols.clamp(10, 1000), rows.clamp(2, 500)));
+        self.wake.notify_one();
+    }
+
+    /// Sends them to shell `id`, whose size is `last`, until the session ends (never returns).
+    async fn run(&self, runtime: &Arc<dyn crate::runtime::Runtime>, id: &str, mut last: (u16, u16)) {
+        loop {
+            self.wake.notified().await;
+            let Some(size) = self.next.lock().take() else { continue };
+            if size == last {
+                continue;
+            }
+            if let Err(e) = runtime.resize_shell(id, size.0, size.1).await {
+                tracing::debug!(error = %e, "apps: a terminal's resize");
+            }
+            last = size;
+            tokio::time::sleep(RESIZE_EVERY).await;
+        }
+    }
+}
 
 /// The longest an exec runs, however busy it is.
 pub const EXEC_MAX: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
@@ -345,6 +385,8 @@ impl Apps {
             (ws_tx, true)
         };
         let resize_id = id.clone();
+        let resizes = Resizes::new();
+        let resizer = resizes.run(&runtime, &resize_id, (cols, rows));
         // A client's signals, one at a time and at most one each [`SIGNAL_EVERY`] (each is an
         // inspect and maybe an exec in the instance): one sent while another is on its way waits,
         // and a newer one waiting takes its place.
@@ -374,9 +416,7 @@ impl Apps {
                         Ok(ExecControl { eof: true, .. }) => {
                             let _ = input.shutdown().await;
                         }
-                        Ok(ExecControl { resize: Some((c, r)), .. }) if start.tty => {
-                            let _ = runtime.resize_shell(&resize_id, c.clamp(10, 1000), r.clamp(2, 500)).await;
-                        }
+                        Ok(ExecControl { resize: Some((c, r)), .. }) if start.tty => resizes.ask(c, r),
                         Ok(ExecControl { signal: Some(name), .. }) => {
                             if let Some(sig) = crate::runtime::ExecSignal::from_client(&name) {
                                 *signal.0.lock() = Some(sig);
@@ -403,6 +443,7 @@ impl Apps {
             r = screen => Some(r),
             _ = keys => None,
             _ = signaller => None,
+            _ = resizer => None,
             _ = idle => None,
             _ = tokio::time::sleep(EXEC_MAX) => None,
             _ = gone.cancelled() => None,

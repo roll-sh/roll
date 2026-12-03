@@ -161,7 +161,7 @@ pub(crate) fn oidc_admits(rules: &[crate::settings::BypassIssuer], keys: &roll_o
             continue;
         }
         let pinned = id.github_ids.is_none_or(|(repo, owner)| jwt.matches("/repository_id", &repo.to_string()) && jwt.matches("/repository_owner_id", &owner.to_string()));
-        if jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&id.subject, sub)) && pinned && jwt.unmatched(&rule.claims).is_none() {
+        if jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&id.subject, sub)) && pinned && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims) {
             return Ok(());
         }
     }

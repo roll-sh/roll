@@ -385,6 +385,13 @@ pub(crate) fn otlp_reads() -> usize {
 /// The most an OTLP export sends.
 const OTLP_MAX: usize = 8 << 20;
 
+/// The most of OTLP bodies a node holds as they come in, in KiB, whatever project they're for:
+/// each frame takes its share before it's kept, and a body that can't is a 503 (its SDK sends it
+/// again). The per-project places alone let a node hold one 8 MiB body per place a project has,
+/// across every project.
+const OTLP_INFLIGHT_KIB: u32 = 256 << 10;
+static OTLP_INFLIGHT: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(OTLP_INFLIGHT_KIB as usize)));
+
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
 /// response; 503 with `Retry-After` while the node, the environment or its project on it has as
@@ -418,7 +425,7 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             let Ok(project) = apps.db(move |s| Ok(s.service(&sid)?.project)).await else { return (StatusCode::NOT_FOUND, "").into_response() };
             let Some(its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
             let Some(sending) = Place::take(&apps, |a| &a.otlp_project_sends, project, OTLP_PROJECT_SENDS) else { return busy() };
-            let body = match otlp_body(req.into_body()).await {
+            let (body, _held) = match otlp_body(req.into_body()).await {
                 Ok(b) => b,
                 Err(e) => return e.into_response(),
             };
@@ -434,21 +441,34 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
 }
 
 /// An OTLP export's body: at most [`OTLP_MAX`], in at most half a minute, and past its first
-/// second never slower than [`OTLP_MIN_RATE`] (a 408 the moment it falls behind).
-async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
+/// second never slower than [`OTLP_MIN_RATE`] (a 408 the moment it falls behind); with its share
+/// of [`OTLP_INFLIGHT_KIB`], held until it's dropped.
+async fn otlp_body(body: axum::body::Body) -> Result<(bytes::Bytes, Option<tokio::sync::OwnedSemaphorePermit>), (StatusCode, &'static str)> {
     use http_body_util::BodyExt;
     let start = tokio::time::Instant::now();
     let mut body = http_body_util::Limited::new(body, OTLP_MAX);
     let mut got = bytes::BytesMut::new();
+    let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     loop {
         let behind = std::time::Duration::from_secs(1) + std::time::Duration::from_secs_f64(got.len() as f64 / OTLP_MIN_RATE as f64);
         let by = start + behind.min(std::time::Duration::from_secs(30));
         match tokio::time::timeout_at(by, body.frame()).await {
             Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the export came too slowly: send it at 64 KiB/s or more, in under 30 s")),
-            Ok(None) => return Ok(got.freeze()),
+            Ok(None) => return Ok((got.freeze(), held)),
             Ok(Some(Err(_))) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB")),
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
+                    // The KiB this frame takes the body to, past what it holds already.
+                    let need = (got.len() + data.len()).div_ceil(1024) as u32 - held.as_ref().map_or(0, |h| h.num_permits() as u32);
+                    if need > 0 {
+                        let Ok(more) = OTLP_INFLIGHT.clone().try_acquire_many_owned(need) else {
+                            return Err((StatusCode::SERVICE_UNAVAILABLE, "too many exports at once; send it again"));
+                        };
+                        match &mut held {
+                            Some(h) => h.merge(more),
+                            None => held = Some(more),
+                        }
+                    }
                     got.extend_from_slice(&data);
                 }
             }

@@ -6,6 +6,7 @@
 GET /v1/apps/services/{id}/activity
 GET /v1/apps/services/{id}/changes
 GET /v1/apps/services/{id}/environments
+GET /v1/apps/services/{id}/environments/{env}/data-rollback
 GET /v1/apps/services/{id}/environments/{env}/diff
 GET /v1/apps/services/{id}/environments/{env}/deploys
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}
