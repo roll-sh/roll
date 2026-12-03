@@ -5966,17 +5966,20 @@ open it.
   `GET …/shares` lists a project's shares (never their ciphertext); `DELETE …/shares/{id}` revokes
   one. A project has at most 200 open at once.
 - **It opens at its maker's rights now.** Opening checks that whoever made it may still `reveal`
-  in the project, and where it came from (`registration_reaches`: a person's token stands for its
-  person). One whose maker was removed, demoted or disabled ends unopened (404, a `share.revoke`
-  audit row). An admin account's session is recorded as the person (their `usr_…`, not
+  where it came from, or in the project for one without `from` (`registration_reaches`: a
+  person's token stands for its person). One whose maker was removed, demoted or disabled ends
+  unopened (404, a `share.revoke` audit row). An admin account's session is recorded as the person (their `usr_…`, not
   `operator`); open shares an admin's session made before this are `operator`, which always
   passes, and health flags them (`operator_made`). A member removed or an account disabled ends
   their shares at once too (docs/accounts.md, "Offboarding").
 - **Where it came from.** A share of a stored key (the CLI's `share KEY`, a key's "Share once" in
   the dashboard) says so: `from: {environment, path, key}`, checked against the caller's `reveal`
-  there (a `key` that isn't a key's name is a 400: it would never meet a key's cut-off). The server can't see that the ciphertext holds that value; it records the claim so an
-  incident's cut-off of that key or folder expires the share ([Reach](#reach)). A share without
-  `from` (a value typed or piped in) is counted by reach as `unattributed_shares`.
+  there, and only there (rolld's gate decides it in that environment and folder too, so a token
+  limited to `development` shares from there and never from `production`). A `key` that isn't a
+  key's name is a 400: it would never meet a key's cut-off. The server can't see that the
+  ciphertext holds that value; it records the claim so an incident's cut-off of that key or folder
+  expires the share ([Reach](#reach)). A share without `from` (a value typed or piped in) is
+  counted by reach as `unattributed_shares`.
 
 ### Asking for a value
 
