@@ -439,6 +439,14 @@ impl Source for CodeSource {
         Ok(Some(self.info(&r, &c)))
     }
 
+    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
+        if repo.starts_with("git:") {
+            return Ok(None);
+        }
+        let link = self.repo(repo)?.github.and_then(|v| serde_json::from_value::<code_control::github::Link>(v).ok());
+        Ok(link.map(|l| l.full_name()))
+    }
+
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
         let r = match self.repo(repo) {
             Ok(r) => r,

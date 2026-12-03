@@ -57,6 +57,13 @@ impl Drop for Rolld {
                     let _ = Command::new("docker").args(["rm", "-f"]).args(&ids).output();
                 }
             }
+            // Its projects' networks too: each holds a subnet of the host's.
+            if let Ok(out) = Command::new("docker").args(["network", "ls", "-q", "--filter", &label]).output() {
+                let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+                if !ids.is_empty() {
+                    let _ = Command::new("docker").args(["network", "rm"]).args(&ids).output();
+                }
+            }
         }
     }
 }
@@ -314,6 +321,22 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     let a = r.http.post(format!("{}/v1/secrets/projects/{}/environments/production/secrets/REDIS_URL/rotate", r.api, p.id)).bearer_auth(&token).json(&json!({})).send().await.unwrap();
     assert_eq!(a.status().as_u16(), 403, "{}", a.text().await.unwrap());
     assert_eq!(p.value("REDIS_URL").await, rotated, "a refused rotation keeps the password");
+    // A new password straight from roll Redis cuts every client: admin on the database, and reveal
+    // for the answer. `reveal` alone (who reads its URL) is refused at the gate, `admin` alone by
+    // roll Redis, before anything changes.
+    let on_redis = |actions: Value| {
+        let rules = json!([{ "product": "redis", "resources": "*", "actions": actions }]);
+        let (r, id) = (&r, id.to_string());
+        async move {
+            let token = r.post("/v1/access/tokens", json!({ "name": "redis-rotator", "rules": rules })).await["token"].as_str().unwrap().to_string();
+            r.http.post(format!("{}/v1/redis/databases/{id}/password", r.api)).bearer_auth(&token).json(&json!({})).send().await.unwrap().status().as_u16()
+        }
+    };
+    assert_eq!(on_redis(json!({ "read": "allow", "reveal": "allow" })).await, 403, "reveal alone");
+    assert_eq!(on_redis(json!({ "read": "allow", "admin": "allow" })).await, 403, "admin alone");
+    assert_eq!(p.value("REDIS_URL").await, rotated, "a refused rotation keeps the password");
+    assert_eq!(on_redis(json!({ "read": "allow", "admin": "allow", "reveal": "allow" })).await, 200, "admin and reveal");
+    assert_ne!(p.value("REDIS_URL").await, rotated, "the link follows the new password");
 
     if !docker {
         eprintln!("postgres: skipped (its computes run in Docker; ROLL_SECRETS_DOCKER=1 links it)");

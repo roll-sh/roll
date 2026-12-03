@@ -12,10 +12,12 @@
 
 pub mod api;
 pub mod audit;
+pub mod audit_chain;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
 pub mod decided;
+pub mod elevation;
 pub mod evaluate;
 pub mod flow;
 pub mod leaks;
@@ -80,6 +82,10 @@ pub enum Error {
     Db(#[from] code_sql::Error),
     #[error("{0}")]
     Internal(String),
+    /// A refusal with its own status and code (an elevation's `elevation_off`, `own_request`,
+    /// `limit`…).
+    #[error("{2}")]
+    Code(u16, &'static str, String),
 }
 
 impl IntoResponse for Error {
@@ -97,6 +103,7 @@ impl IntoResponse for Error {
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
             }
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
@@ -302,6 +309,9 @@ pub struct Config {
     pub github_keys_url: String,
     /// How often a device signing in may poll (RFC 8628's `interval`; tests shorten it).
     pub device_interval: std::time::Duration,
+    /// What chains the audit log, from `ROLL_SECRET_KEY` (docs/permissions.md, "Tamper
+    /// evidence"); without it rows aren't chained.
+    pub audit_key: Option<audit_chain::AuditKey>,
 }
 
 impl Default for Config {
@@ -319,6 +329,7 @@ impl Default for Config {
             metadata_allow_private: false,
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
+            audit_key: None,
         }
     }
 }
@@ -736,7 +747,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::new(db)?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -852,7 +863,7 @@ impl Access {
             return None;
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
     }
 }
 
@@ -875,7 +886,7 @@ impl Access {
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions })
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions })
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -1549,12 +1560,17 @@ impl Access {
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
+        if a.method == store::ELEVATE {
+            return a.state == "pending" && self.may_approve_elevation(a, user);
+        }
         a.state == "pending" && self.policy_now().gates(a).iter().any(|g| g.approvers.as_ref().is_some_and(|l| l.iter().any(|x| x == user)))
     }
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
     pub fn gated(&self, mut a: store::Approval) -> store::Approval {
-        if a.state == "pending" {
+        if a.state == "pending" && a.method == store::ELEVATE {
+            a.gates = self.elevation_gated(&a);
+        } else if a.state == "pending" {
             a.gates = self
                 .policy_now()
                 .gates(&a)
@@ -1570,6 +1586,10 @@ impl Access {
     /// once every rule has its approvals. Without one, one person decides.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        // An elevation is decided by its project's policy and the approval rules covering it.
+        if found.method == store::ELEVATE {
+            return self.decide_elevation(id, approve, by, reason);
+        }
         let gates = self.policy().gates(&found);
         if approve && !gates.is_empty() {
             let owner = self.store.get(&found.grant_id)?.user;
@@ -2113,7 +2133,7 @@ impl Access {
         roll_auth::scope::PRODUCTS
             .iter()
             .filter_map(|p| {
-                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
+                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
                 cap(&roll_auth::scope::Scope(vec![rule])).map(|(d, why)| (*p, d, why))
             })
             .collect()
@@ -2196,6 +2216,15 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).
+    fn try_standing(&self, user: &str) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.standing_grant(user).map(Some).map_err(|e| e.to_string())
     }
 }
 

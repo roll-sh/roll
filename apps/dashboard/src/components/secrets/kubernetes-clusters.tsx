@@ -1,4 +1,4 @@
-import { Plus, Ship, Trash2 } from "lucide-react";
+import { Pencil, Plus, Ship, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { KubernetesCluster } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
@@ -9,7 +9,15 @@ import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field
  * short-lived token per lease, through the TokenRequest API, of an existing service account (it
  * can't be revoked: it lives until it expires) or of one made for the lease with a role of the
  * link's rules (deleted when the lease ends). The admin token and the cluster's CA are sealed.
+ * Each cluster says which namespaces its links may name and whether their roles may be
+ * cluster-wide; only a project admin sets that, so a folder admin's link stays inside it.
  */
+
+/** A namespace links may name: a name, a prefix and `*` (`team-*`), or `*`. */
+const NAMESPACE = /^(\*|[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?|[a-z0-9][-a-z0-9]{0,61}\*)$/;
+/** The namespaces typed in one field, split on commas and spaces. */
+const parseNamespaces = (text: string) => text.split(/[\s,]+/).filter(Boolean);
+const namespacesOk = (list: string[]) => list.length > 0 && list.length <= 64 && list.every((n) => NAMESPACE.test(n));
 export function KubernetesClusters() {
   const { api } = useSecrets();
   const list = useLoad(() => api.kubernetesClusters(), [api]);
@@ -18,21 +26,40 @@ export function KubernetesClusters() {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [ca, setCa] = useState("");
+  const [namespaces, setNamespaces] = useState("");
+  const [wide, setWide] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; namespaces: string; wide: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
-  const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && /^https:\/\/[^\s/@?#]+(\/\S*)?$/.test(url.trim()) && /^\S+$/.test(token.trim());
+  const ok = /^[A-Za-z0-9_-]{1,64}$/.test(name) && /^https:\/\/[^\s/@?#]+(\/\S*)?$/.test(url.trim()) && /^\S+$/.test(token.trim()) && namespacesOk(parseNamespaces(namespaces));
 
   const add = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api.addKubernetesCluster({ name, api_url: url.trim(), token: token.trim(), ca_pem: ca.trim() || undefined });
+      await api.addKubernetesCluster({ name, api_url: url.trim(), token: token.trim(), ca_pem: ca.trim() || undefined, namespaces: parseNamespaces(namespaces), cluster_wide: wide });
       setAdding(false);
       setName("");
       setUrl("");
       setToken("");
       setCa("");
+      setNamespaces("");
+      setWide(false);
+      list.reload();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = async () => {
+    if (!editing) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.updateKubernetesCluster(editing.id, { namespaces: parseNamespaces(editing.namespaces), cluster_wide: editing.wide });
+      setEditing(null);
       list.reload();
     } catch (e) {
       setError(errorText(e));
@@ -80,6 +107,13 @@ export function KubernetesClusters() {
             <span className="mb-1 block text-[11px] font-medium text-subtle">Admin token (kept sealed; a service account that may create tokens)</span>
             <input type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="a service account token" spellCheck={false} autoComplete="off" className={`${field} font-mono text-[12px]`} />
           </label>
+          <label className="sm:col-start-2">
+            <span className="mb-1 block text-[11px] font-medium text-subtle">Namespaces links may name (team-* for a prefix, * for any)</span>
+            <input value={namespaces} onChange={(e) => setNamespaces(e.target.value)} placeholder="ci, staging, team-*" spellCheck={false} autoComplete="off" className={`${field} font-mono text-[12px]`} />
+          </label>
+          <label className="sm:col-start-2 flex items-center gap-2 text-[12px] text-muted">
+            <input type="checkbox" checked={wide} onChange={(e) => setWide(e.target.checked)} className="accent-[var(--accent)]" /> Links&apos; roles may be cluster-wide
+          </label>
           <details className="sm:col-start-2">
             <summary className="cursor-pointer text-[11px] text-subtle select-none">Cluster CA certificate (when the API server&apos;s isn&apos;t publicly trusted)</summary>
             <textarea value={ca} onChange={(e) => setCa(e.target.value)} rows={4} placeholder="-----BEGIN CERTIFICATE-----" spellCheck={false} className={`${field} mt-1 font-mono text-[11px]`} />
@@ -105,6 +139,16 @@ export function KubernetesClusters() {
                 <span className="font-mono text-[12px]">{k.name}</span>
                 <span title={k.api_url} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{k.api_url}</span>
                 {k.has_ca && <span className="text-[11px] text-muted">its own CA</span>}
+                {k.namespaces ? (
+                  <span className="font-mono text-[11px] text-muted" title="The namespaces its links may name">
+                    {k.namespaces.join(", ")}
+                    {k.cluster_wide && <span className="font-sans"> · cluster-wide roles</span>}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-muted" title="Registered before namespace allowlists: a link to it may name any namespace and make cluster-wide roles">
+                    any namespace: set the ones it allows
+                  </span>
+                )}
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(k.created_at)} · <ActorMark who={k.created_by} />
                 </span>
@@ -118,9 +162,34 @@ export function KubernetesClusters() {
                     </button>
                   </span>
                 ) : (
-                  <button className={ghost} onClick={() => setDeleting(k.id)} aria-label={`Delete the cluster ${k.name}`}>
-                    <Trash2 className="size-3.5" />
-                  </button>
+                  <span className="flex gap-1">
+                    <button className={ghost} onClick={() => setEditing({ id: k.id, namespaces: (k.namespaces ?? []).join(", "), wide: k.namespaces ? k.cluster_wide : false })} aria-label={`Change where the cluster ${k.name}'s links may reach`}>
+                      <Pencil className="size-3.5" />
+                    </button>
+                    <button className={ghost} onClick={() => setDeleting(k.id)} aria-label={`Delete the cluster ${k.name}`}>
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </span>
+                )}
+                {editing?.id === k.id && (
+                  <form
+                    className="rise flex w-full flex-wrap items-center gap-2 pt-1"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (namespacesOk(parseNamespaces(editing.namespaces)) && !busy) void save();
+                    }}
+                  >
+                    <input autoFocus value={editing.namespaces} onChange={(e) => setEditing({ ...editing, namespaces: e.target.value })} placeholder="ci, staging, team-*" aria-label="Namespaces links may name" spellCheck={false} autoComplete="off" className={`${field} min-w-0 flex-1 font-mono text-[12px]`} />
+                    <label className="flex items-center gap-2 text-[12px] text-muted">
+                      <input type="checkbox" checked={editing.wide} onChange={(e) => setEditing({ ...editing, wide: e.target.checked })} className="accent-[var(--accent)]" /> Cluster-wide roles
+                    </label>
+                    <button type="submit" className={primary} disabled={!namespacesOk(parseNamespaces(editing.namespaces)) || busy}>
+                      Save
+                    </button>
+                    <button type="button" className={ghost} onClick={() => setEditing(null)}>
+                      Cancel
+                    </button>
+                  </form>
                 )}
               </div>
             ))}

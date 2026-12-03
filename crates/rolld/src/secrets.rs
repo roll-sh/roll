@@ -597,9 +597,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes), and live ones whose node stopped midway: a task of their own, so neither of the
-    // others waits for them, and often, so a leak's rotation starts within seconds.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_rotations, 5);
+    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
+    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
+    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
+    // each project at most one at a time, so one slow project holds up no other.
+    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
+    for _ in 0..LEAK_ROTATIONS_PER_NODE {
+        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
+    }
     // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
     // new one or a renewal asked for starts within seconds.
     sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
@@ -699,6 +704,9 @@ fn issuer_url(args: &crate::Args) -> String {
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     format!("{}/v1/secrets/oidc", api.trim_end_matches('/'))
 }
+
+/// How many leaked live links' rotations one node runs at once (each waits on its product).
+const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
 fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     sweeper_every(s, what, pass, 30)
@@ -3675,7 +3683,7 @@ mod tests {
         let keys = ["DB_URL".to_string()];
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
-        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+        let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
@@ -3912,7 +3920,7 @@ mod tests {
         let code = super::ForCode::default();
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
-            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
+            let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
             roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
