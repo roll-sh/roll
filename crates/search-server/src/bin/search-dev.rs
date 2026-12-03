@@ -17,7 +17,8 @@
 //! S3 with `--s3-bucket`; the WAL and the local cache under `cache/`): every acknowledged write survives a restart or a
 //! crash (`kill -9`). `--idle-unload <s>` (or `--idle-unload-ms`) unloads the cluster when idle (it wakes on the next
 //! request); `--sync-objects` acknowledges writes once they are in object storage. SIGINT and
-//! SIGTERM stop gracefully: requests in flight finish, the cluster is flushed.
+//! SIGTERM stop gracefully: requests in flight finish, the cluster is flushed. SIGUSR1 logs the
+//! requests served and the CPU charged to them since the last SIGUSR1 (metering's figures).
 
 use clap::Parser;
 use search_es::Dialect;
@@ -218,10 +219,23 @@ async fn run() -> anyhow::Result<()> {
     let shutdown = search_server::Shutdown::new();
     let server = tokio::spawn(search_server::serve_until(listener, node.clone(), opts, shutdown.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    // SIGUSR1 logs what metering would bill since the last time (and stopping logs the rest):
+    // requests and the CPU charged to them (docs/search/README.md, "Metering and pricing"), to
+    // read against the process's own CPU time.
+    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+    let metered = |node: &Node| {
+        let requests: u64 = node.take_request_counts().iter().map(|(_, n)| n).sum();
+        let cpu: Duration = node.take_request_cpu().iter().map(|(_, d)| *d).sum();
+        tracing::info!(requests, request_cpu_us = cpu.as_micros() as u64, "metered");
+    };
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            _ = usr1.recv() => metered(&node),
+        }
     }
+    metered(&node);
     tracing::info!("shutting down");
     shutdown.trigger();
     let _ = tokio::time::timeout(Duration::from_secs(30), server).await;

@@ -69,15 +69,17 @@ fn grow<R, F: FnOnce() -> R>(f: F) -> R {
     // thread-local references) across a level.
     unsafe impl<T> Send for AssertSend<T> {}
     let job = AssertSend(f);
-    // The request's dialect follows the work onto the continuation thread.
+    // The request's dialect follows the work onto the continuation thread, and so does the CPU
+    // sink it's charged to (`search_index::cpu`).
     let opensearch = crate::opensearch::active();
+    let sink = search_index::cpu::current();
     let out = std::thread::scope(|s| {
         let handle = std::thread::Builder::new()
             .name("search-deep".into())
             .stack_size(GROWN)
             .spawn_scoped(s, move || {
                 let job = job;
-                AssertSend(crate::opensearch::with(opensearch, job.0))
+                search_index::cpu::charge(sink, || AssertSend(crate::opensearch::with(opensearch, job.0)))
             })
             .expect("spawning a thread for deeply nested input");
         match handle.join() {
