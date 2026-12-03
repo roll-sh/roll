@@ -1355,6 +1355,8 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
         ("ROLL_PRODUCTS", "search".to_string()),
         ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+        // Seals Bob's authenticator app's seed.
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-cli-login-test".to_string()),
     ];
     let mut cmd = rolld(home.path(), &[], &env);
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
@@ -1445,8 +1447,21 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let id = pending.expect("production's reveal asks");
+    // Revealing in a protected environment takes a person's fresh second factor (docs/permissions.md,
+    // "A fresh second factor"): never the operator's token; Bob approves with his app's code.
     let r = http.post(format!("{api}/v1/access/approvals/{id}/approve")).bearer_auth(TOKEN).json(&serde_json::json!({})).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap_or_default());
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("fresh_factor_required"));
+    let (s, app) = does(bob, reqwest::Method::POST, "/v1/accounts/me/totp".into(), serde_json::Value::Null).await;
+    assert_eq!(s, 200, "{app}");
+    let seed = roll_auth::totp::base32_decode(app["secret"].as_str().unwrap()).unwrap();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let code = |s: i64| format!("{:06}", roll_auth::totp::totp(&seed, s));
+    assert_eq!(does(bob, reqwest::Method::POST, "/v1/accounts/me/totp/confirm".into(), serde_json::json!({ "code": code(step - 1) })).await.0, 200);
+    let (s, start) = does(bob, reqwest::Method::POST, format!("/v1/access/approvals/{id}/factor"), serde_json::Value::Null).await;
+    assert_eq!((s, start["factor"].as_str()), (200, Some("totp")), "{start}");
+    let (s, a) = does(bob, reqwest::Method::POST, format!("/v1/access/approvals/{id}/approve"), serde_json::json!({ "proof": { "totp": code(step) } })).await;
+    assert_eq!((s, a["fresh_factors"].as_object().map(|m| m.values().cloned().collect::<Vec<_>>())), (200, Some(vec![serde_json::json!("totp")])), "{a}");
     let r = held.await.unwrap().unwrap();
     let status = r.status();
     let text = r.text().await.unwrap();
