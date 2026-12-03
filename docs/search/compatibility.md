@@ -1185,6 +1185,8 @@ escaped and date-math names, mixed multi-item requests, scroll continuation):
   `os_security_tenants_more.json`): a tenant user's `.kibana` item in a mixed bulk lands in the
   global `.kibana`, and one in a mixed multi-get is read as a missing index. A refused item of a
   user without the tenant names the tenant's index in roll, `.kibana` on OpenSearch.
+- A request that also names another tenant's index (`.kibana_<hash>_<name>`) is refused as a
+  whole on OpenSearch; roll refuses those items one by one and answers the rest.
 - A tenant's scroll continues as on OpenSearch: its user may continue it with or without the
   tenant header, and continuing or clearing a scroll needs the cluster actions
   `indices:data/read/scroll` and `indices:data/read/scroll/clear` (`cluster_composite_ops_ro`
