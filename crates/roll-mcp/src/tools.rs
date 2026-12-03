@@ -819,6 +819,23 @@ static TOOLS: &[Tool] = &[
             breq("reason", Ty::Str, "Why: the person deciding reads it"),
         ],
     ),
+    t(
+        "access_request",
+        "Ask for a time-boxed elevation for your person",
+        "Ask for a role (developer or admin) on one of your person's projects, or one environment of it, for a while, saying why: someone other than them approves it under the project's policy. It's named as asked through this connection, and waits (unconfirmed, 15 minutes) for your person to confirm it in their own session: tell them to open the answer's confirm_url. Only then do its approvers see it. It never reaches this connection: their session and roll login use it (D19). For more for this connection itself, use access_request_access.",
+        "access",
+        "POST",
+        "/v1/access/elevations",
+        &[
+            breq("project", Ty::Str, "The project (prj_…), one your person is a member of"),
+            breq("role", Ty::Choice(&["developer", "admin"]), "The role asked for (within the project's policy)"),
+            b("environment", Ty::Str, "Only this environment (every environment when left out)"),
+            breq("for", Ty::Choice(&["15m", "1h", "4h", "8h", "1d"]), "For how long (within the project's policy)"),
+            breq("reason", Ty::Str, "Why: the approvers read it"),
+        ],
+    ),
+    t("access_elevations", "List your person's elevations", "Your person's time-boxed elevations, newest first: unconfirmed (an ask of this connection's, waiting for your person to confirm it at confirm_url), pending, active (until when), ended, denied or expired, with who approved and why.", "access", "GET", "/v1/access/elevations", &[q("project", Ty::Str, "Only this project's (prj_…)"), q("state", Ty::Choice(&["unconfirmed", "pending", "active", "ended", "denied", "expired"]), "Only elevations in this state"), q("limit", Ty::Int, "At most this many (default 100, up to 500)")]),
+    t("access_end", "End an elevation", "End one of your person's elevations now, or withdraw one still waiting: ending only narrows.", "access", "DELETE", "/v1/access/elevations/{id}", &[req("id", "The elevation (apr_…)"), b("why", Ty::Str, "Why it ends (kept with it)")]),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
     t(
         "access_audit_log",
@@ -2182,6 +2199,9 @@ mod tests {
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
+                ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),
+                ("access_request", "for", roll_workspace::elevation::LENGTHS.iter().map(|(n, _)| n.to_string()).collect()),
+                ("access_elevations", "state", roll_access::store::ELEVATION_STATES.iter().map(|s| s.to_string()).collect()),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };

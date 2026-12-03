@@ -356,6 +356,8 @@ fn print_elevation(e: &Value) {
     let at = e["environment"].as_str().map(|v| format!(" ({v})")).unwrap_or_default();
     let when = match e["state"].as_str() {
         Some("active") => format!("until {}", until(e["until"].as_i64().unwrap_or(0))),
+        // A token's ask: its person confirms it, signed in, before approvers see it.
+        Some("unconfirmed") => format!("confirm it in your session: {}", s(&e["confirm_url"])),
         Some("pending") => {
             let gates: Vec<String> = e["gates"].as_array().into_iter().flatten().map(|g| format!("{}/{}", g["approved"], g["approvals"])).collect();
             format!("approvals {}", gates.join(", "))

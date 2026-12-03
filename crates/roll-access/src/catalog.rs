@@ -526,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/elevations/{id}/confirm", "a person confirms an elevation their token asked for in their own session, never with a token"),
     ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
@@ -1330,6 +1331,9 @@ static ROWS: &[Row] = &[
     // A person's elevations (docs/members-v1-1.md): a token of theirs lists, reads and ends them
     // (ending only narrows); the handler keeps it to its person's own.
     row("GET", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
+    // A person's token asks for its person (`TOKENS_ASK_FOR_ELEVATION`, named on the ask); the
+    // elevation never reaches that token (D19).
+    row("POST", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("DELETE", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),

@@ -63,6 +63,17 @@ pub mod decisions {
     /// within their standing rules: an approver approves a person doing a job, not every
     /// credential that person handed out. An agent that needs more asks with its own token.
     pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
+    /// A person's own token (an agent's over MCP, `access_request`) may ask for an elevation for
+    /// them, named on the ask ("asked through token …") so its approvers see it. Since D19 the
+    /// elevation never reaches that token, so asking gains it nothing; their session and `roll
+    /// login` get it once someone else approves. `false`: asking takes their session only.
+    pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
+    /// A token's ask waits, `unconfirmed`, for its person to confirm it in their own session (one
+    /// click in the dashboard; a token is refused) before any approver sees it or is mailed; it
+    /// lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which
+    /// agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's
+    /// yes, and use it. A session's ask doesn't wait.
+    pub const TOKEN_ELEVATION_ASKS_NEED_THE_PERSON: bool = true;
 
     // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
     // each the safest option (decided 2026-12-03).
