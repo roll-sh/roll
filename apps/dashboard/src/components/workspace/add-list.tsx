@@ -1,4 +1,4 @@
-import { ChevronRight, KeyRound, Search } from "lucide-react";
+import { ChevronRight, ClipboardPaste, KeyRound, Search } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { walkArrows } from "@/components/ui";
@@ -11,9 +11,9 @@ import { KindTile } from "./kind";
 /**
  * Everything a project can take, as one searchable list (Railway's "What can we help with?", Linear's
  * command menu): deploy your code (a service, a template), a repository (from GitHub, or a new
- * one on roll), a database or storage, the project's secrets and variables, an MCP server for its agents (its admins), or (in the menu) something
- * already made that's in no project yet. The empty
- * project shows it inline; "Add" opens it as a menu.
+ * one on roll), a database or storage, a secret or a pasted .env, an MCP server for its agents
+ * (its admins), or (in the menu) something already made that's in no project yet. The empty
+ * project shows it inline; "Add", a right-click or a double-click on the canvas opens it as a menu.
  */
 export function AddList({
   ws,
@@ -24,6 +24,7 @@ export function AddList({
   onAttach,
   onRepo,
   onMcp,
+  onSecret,
 }: {
   ws: WorkspaceState;
   project: WorkspaceProject;
@@ -37,6 +38,8 @@ export function AddList({
   onRepo: () => void;
   /** Registers an MCP server in the project: only for its admins (absent otherwise). */
   onMcp?: () => void;
+  /** Adds a secret, or pastes a .env, on the canvas (absent where the canvas can't read the project's secrets: the list links to their page). */
+  onSecret?: (how: "secret" | "paste") => void;
 }) {
   const [q, setQ] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -73,6 +76,7 @@ export function AddList({
             if (e.key !== "Enter") return;
             if (kinds[0]) onNew(kinds[0]);
             else if (repo) onRepo();
+            else if (secrets && onSecret) onSecret("secret");
             else if (mcp) onMcp!();
             else if (loose[0]) onAttach(loose[0]);
           }}
@@ -116,16 +120,14 @@ export function AddList({
         {secrets && (
           <>
             <Group>Configuration</Group>
-            <Option
-              icon={
-                <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">
-                  <KeyRound className="size-3.5" />
-                </span>
-              }
-              title="Secrets and variables"
-              sub="Per environment: development, staging, production"
-              href={`/dashboard/projects/${project.id}/secrets`}
-            />
+            {onSecret ? (
+              <div className={inline ? "grid sm:grid-cols-2" : ""}>
+                <Option icon={<Tile><KeyRound className="size-3.5" /></Tile>} title="Secret or variable" sub="One value per environment, sealed" onClick={() => onSecret("secret")} />
+                <Option icon={<Tile><ClipboardPaste className="size-3.5" /></Tile>} title="Paste a .env" sub="Many at once, or a Doppler export" onClick={() => onSecret("paste")} />
+              </div>
+            ) : (
+              <Option icon={<Tile><KeyRound className="size-3.5" /></Tile>} title="Secrets and variables" sub="Per environment: development, staging, production" href={`/dashboard/projects/${project.id}/secrets`} />
+            )}
           </>
         )}
         {mcp && (
@@ -144,10 +146,12 @@ export function AddList({
   );
 }
 
-const Group = ({ children }: { children: ReactNode }) => <div className="px-2 pt-2 pb-1 text-[10.5px] font-medium text-subtle first:pt-1">{children}</div>;
+export const Tile = ({ children }: { children: ReactNode }) => <span className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">{children}</span>;
+
+export const Group = ({ children }: { children: ReactNode }) => <div className="px-2 pt-2 pb-1 text-[10.5px] font-medium text-subtle first:pt-1">{children}</div>;
 
 /** A row: a button, or a link when it goes to another page (`href`). */
-function Option({ icon, title, sub, right, onClick, href }: { icon: ReactNode; title: string; sub: string; right?: string; onClick?: () => void; href?: string }) {
+export function Option({ icon, title, sub, right, onClick, href }: { icon: ReactNode; title: string; sub: string; right?: string; onClick?: () => void; href?: string }) {
   const body = (
     <>
       {icon}

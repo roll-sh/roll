@@ -31,8 +31,10 @@ export interface ResourceView {
   note?: string;
   /** Small mono figure on the card's right (memory, size, topics). */
   meta: string;
-  /** A tab under the card (a database's storage), like a volume. */
+  /** What's in flight, after the state on the card (an import's progress). */
   attached?: string;
+  /** The card's figures, at most three: what a glance should answer for this kind. */
+  stats: [string, string][];
   /** How to reach it, secrets masked. */
   connect?: string;
   /** What Copy puts on the clipboard: `connect` with its secret. */
@@ -92,7 +94,11 @@ function pg(p: PgProject): ResourceView {
     state,
     stateLabel: state === "online" ? "Running" : state === "starting" ? "Starting" : "Scaled to zero",
     meta: ep ? `${ep.min_cu}–${ep.max_cu} CU` : "",
-    attached: main ? `${main.name} · ${formatBytes(main.storage_bytes)}` : undefined,
+    stats: [
+      ["compute", ep ? `${ep.min_cu}–${ep.max_cu} CU` : "—"],
+      ["connections", ep ? String(ep.connections) : "0"],
+      ["storage", main ? formatBytes(main.storage_bytes) : "—"],
+    ],
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
     href: "/dashboard/databases",
@@ -116,6 +122,11 @@ function redis(d: RedisDb): ResourceView {
     state: active ? "online" : "idle",
     stateLabel: active ? "Active" : "Scaled to zero",
     meta: d.status.used_memory != null ? formatBytes(d.status.used_memory) : `${d.max_memory_mb} MB max`,
+    stats: [
+      ["memory", d.status.used_memory != null ? formatBytes(d.status.used_memory) : "—"],
+      ["keys", d.status.keys != null ? formatCount(d.status.keys) : "—"],
+      ["limit", `${d.max_memory_mb} MB`],
+    ],
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
     href: `/dashboard/redis/${encodeURIComponent(d.id)}`,
@@ -138,6 +149,11 @@ function stream(s: StreamInfo): ResourceView {
     state: "online",
     stateLabel: "Ready",
     meta: `${s.topics} ${s.topics === 1 ? "topic" : "topics"}`,
+    stats: [
+      ["topics", String(s.topics)],
+      ["partitions", String(s.partitions)],
+      ["in", formatBytes(s.throughput.total_in_bytes)],
+    ],
     connect: s.bootstrap,
     href: "/dashboard/streams",
     facts: [
@@ -159,7 +175,11 @@ function bucket(b: Bucket): ResourceView {
     state: "online",
     stateLabel: b.public ? "Public" : "Private",
     meta: formatBytes(b.bytes),
-    attached: `${b.objects.toLocaleString("en-US")} objects`,
+    stats: [
+      ["objects", formatCount(b.objects)],
+      ["size", formatBytes(b.bytes)],
+      ["trash", `${b.recover_days} d`],
+    ],
     connect: b.endpoint,
     href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
     facts: [
@@ -183,6 +203,11 @@ function nosql(d: NosqlDb): ResourceView {
     state: running ? "online" : "idle",
     stateLabel: running ? "Running" : "Scaled to zero",
     meta: formatBytes(d.storage_bytes),
+    stats: [
+      ["storage", formatBytes(d.storage_bytes)],
+      ["connections", String(d.connections)],
+      ["datacenter", d.datacenter],
+    ],
     connect: d.endpoints.cql,
     href: `/dashboard/nosql/${encodeURIComponent(d.id)}`,
     facts: [
@@ -205,7 +230,11 @@ function search(c: SearchCluster): ResourceView {
     state: loaded ? "online" : "idle",
     stateLabel: loaded ? "Loaded" : "Scaled to zero",
     meta: formatBytes(c.stored_bytes),
-    attached: `${c.indices} ${c.indices === 1 ? "index" : "indices"} · ${formatCount(c.docs)} docs`,
+    stats: [
+      ["indices", String(c.indices)],
+      ["documents", formatCount(c.docs)],
+      ["stored", formatBytes(c.stored_bytes)],
+    ],
     connect: c.url,
     href: `/dashboard/search/${encodeURIComponent(c.id)}`,
     facts: [
@@ -229,8 +258,13 @@ export function repo(r: Repo): ResourceView {
     state: importing ? "starting" : "online",
     stateLabel: importing ? "Importing" : r.default_branch,
     meta: r.source === "github" ? "GitHub" : r.visibility,
-    // The tab under the card says what's in flight: an import's progress, or changes waiting.
-    attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : r.stats.open_changes ? changes : undefined,
+    // An import's progress, while it runs (open changes are one of the card's figures).
+    attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : undefined,
+    stats: [
+      ["branch", r.default_branch],
+      ["changes", String(r.stats.open_changes)],
+      ["work items", String(r.stats.open_work)],
+    ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
     href: `/dashboard/code/${r.full_name}`,
@@ -255,6 +289,11 @@ function vhost(v: VHost): ResourceView {
     state: asleep ? "idle" : "online",
     stateLabel: asleep ? "Scaled to zero" : "Running",
     meta: formatBytes(v.stored_bytes),
+    stats: [
+      ["queues", String(v.queues)],
+      ["messages", formatCount(v.messages_ready + v.messages_unacked)],
+      ["connections", String(v.connections)],
+    ],
     connect: maskUri(v.amqp_url),
     href: `/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`,
     facts: [
@@ -289,6 +328,11 @@ export function service(s: Service): ResourceView {
     // Asleep or frozen meters nothing: say so where the state is.
     note: !pending && (st === "stopped" || st === "suspended") ? "$0.00/h" : undefined,
     meta: latest && !pending ? latest.label : `${instances} ${instances === "1" ? "instance" : "instances"}`,
+    stats: [
+      ["instances", instances],
+      ["cpu", `${s.run.cpu} vCPU`],
+      ["memory", `${s.run.memory_mb} MB`],
+    ],
     connect: env?.url ?? undefined,
     href: `/dashboard/apps/${encodeURIComponent(s.id)}`,
     toDeploy: s.environments.filter((e) => e.needs_deploy && e.active && !e.ephemeral).map((e) => e.name),
@@ -296,8 +340,6 @@ export function service(s: Service): ResourceView {
       ["source", sourceLabel(s.source)],
       ["type", s.run.type],
       ["environments", s.environments.map((e) => e.name).join(", ") || "—"],
-      ["instances", instances],
-      ["size", `${s.run.cpu} vCPU · ${s.run.memory_mb} MB`],
     ],
   };
 }
@@ -314,6 +356,10 @@ export function mcpUpstream(u: Upstream): ResourceView {
     state: reviewed ? "online" : "idle",
     stateLabel: reviewed ? "Reviewed" : "Not reviewed",
     meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,
+    stats: [
+      ["tools", String(u.tools.length)],
+      ["calls carry", u.auth === "oauth" ? "each sign-in" : "project key"],
+    ],
     // Opened in MCP & access: its review for the project's admins, its tools for its members.
     href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
     facts: [
@@ -333,6 +379,7 @@ function tenant(id: string): ResourceView {
     state: "online",
     stateLabel: "Tenant",
     meta: "",
+    stats: [],
     href: "/dashboard/tasks",
     facts: [["api", `/t/${id}/v1/tasks`]],
   };
@@ -348,6 +395,7 @@ export function missing(p: { kind: ResourceKind; ref: string }): ResourceView {
     state: "missing",
     stateLabel: "Missing",
     meta: "",
+    stats: [],
     href: "/dashboard",
     facts: [],
   };
@@ -476,6 +524,9 @@ export function monthOf(now: Date): Month {
 /** The month's total at the rate so far. */
 export const projectMonth = (spent: number, m: Month) => (m.elapsed ? (spent / m.elapsed) * m.days : spent);
 
+/** Whether a kind has a bill of its own (the rest are counted in what they use). */
+export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream";
+
 /** This month's spend so far on one resource, in USD (0 for kinds without a bill). */
 export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month): Promise<number> {
   const days = m.elapsed;
@@ -507,22 +558,60 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
 
 // ── canvas geometry ──
 
-export const CARD_W = 208;
-export const CARD_H = 96;
-const GAP_X = 56;
-const GAP_Y = 44;
+/** A card on the canvas: wide enough for an address and three figures. The grid a new card lands on is
+ *  looser than the one before it (208 × 96 at a 264 × 140 pitch), so cards placed then still clear each other. */
+export const CARD_W = 248;
+export const CARD_H = 124;
+export const GAP_X = 56;
+const GAP_Y = 48;
+
+type Spot = { x: number; y: number };
+
+const clearOf = (taken: Spot[], x: number, y: number) => taken.every((t) => Math.abs(t.x - x) >= CARD_W + 16 || Math.abs(t.y - y) >= CARD_H + 16);
 
 /** A free spot for a new card: the first cell of a grid, row by row, no card overlaps. */
-export function freeSpot(taken: { x: number; y: number }[], cols = 3): { x: number; y: number } {
-  const clear = (x: number, y: number) =>
-    taken.every((t) => Math.abs(t.x - x) >= CARD_W + 16 || Math.abs(t.y - y) >= CARD_H + 24);
+export function freeSpot(taken: Spot[], cols = 3): Spot {
   for (let row = 0; row < 50; row++)
     for (let col = 0; col < cols; col++) {
       const x = 48 + col * (CARD_W + GAP_X);
       const y = 48 + row * (CARD_H + GAP_Y);
-      if (clear(x, y)) return { x, y };
+      if (clearOf(taken, x, y)) return { x, y };
     }
   return { x: 48, y: 48 };
+}
+
+/** Where a card asked for at `at` (a right-click, a double-click) goes: there, its corner under the
+ *  pointer, or the nearest clear spot below when a card is in the way. */
+export function spotAt(taken: Spot[], at: Spot): Spot {
+  const x = Math.max(0, Math.round(at.x));
+  let y = Math.max(0, Math.round(at.y));
+  for (let i = 0; i < 50 && !clearOf(taken, x, y); i++) y += CARD_H + GAP_Y;
+  return { x, y };
+}
+
+/**
+ * Where a card asked for with no spot of its own (the dock, a key) goes: `at` when it's clear, else
+ * the clear spot nearest to it that lines up with a card already there (beside, above or below one),
+ * so what's added lands in view and in the grid the others keep.
+ */
+export function spotNear(taken: Spot[], at: Spot): Spot {
+  const want = { x: Math.max(0, Math.round(at.x)), y: Math.max(0, Math.round(at.y)) };
+  if (clearOf(taken, want.x, want.y)) return want;
+  const [dx, dy] = [CARD_W + GAP_X, CARD_H + GAP_Y];
+  let best: Spot | undefined;
+  let near = Infinity;
+  for (const t of taken)
+    for (const s of [
+      { x: t.x + dx, y: t.y },
+      { x: t.x - dx, y: t.y },
+      { x: t.x, y: t.y + dy },
+      { x: t.x, y: t.y - dy },
+    ]) {
+      if (s.x < 0 || s.y < 0 || !clearOf(taken, s.x, s.y)) continue;
+      const far = Math.hypot(s.x - want.x, s.y - want.y);
+      if (far < near) [best, near] = [s, far];
+    }
+  return best ?? spotAt(taken, want);
 }
 
 /** Where a placed resource's card is, as the canvas and the sidebar's map draw it. */
