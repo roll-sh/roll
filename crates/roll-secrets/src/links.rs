@@ -322,7 +322,7 @@ impl Links {
             return Err(Error::BadRequest(format!("{} {} is {}, not {}", l.kind, l.field, f.modes.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(" or "), l.mode.as_str())));
         }
         for k in l.options.keys() {
-            if !["ttl_minutes", "grace_minutes", "rotate_days", "rotate_window", "branch", "permission", "names", "principals", "roles", "cluster", "repositories", "permissions", "namespace", "service_account", "audiences", "role_rules", "cluster_wide"].contains(&k.as_str()) {
+            if !["ttl_minutes", "grace_minutes", "rotate_days", "rotate_window", "branch", "permission", "names", "principals", "source_address", "force_command", "roles", "cluster", "repositories", "permissions", "namespace", "service_account", "audiences", "role_rules", "cluster_wide"].contains(&k.as_str()) {
                 return Err(Error::BadRequest(format!("unknown link option {k}")));
             }
         }

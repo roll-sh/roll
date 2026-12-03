@@ -960,8 +960,6 @@ impl Access {
         self.revokers.write().unwrap_or_else(|e| e.into_inner()).push((prefix, Box::new(revoke)));
     }
 
-    /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
-    /// audit row and the mail. `f` is called on the request's task: it hands any blocking work off.
     /// Run `f` after every elevation's start (`false`) and end (`true`), from a durable outbox
     /// (rolld: roll secrets' chain rows and its member re-check): at least once each; an `Err`
     /// has it run again on the next round.
@@ -969,6 +967,8 @@ impl Access {
         self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
+    /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
+    /// audit row and the mail. `f` is called on the request's task: it hands any blocking work off.
     pub fn on_decoy(&self, f: impl Fn(&DecoyUse) + Send + Sync + 'static) {
         self.decoy_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
