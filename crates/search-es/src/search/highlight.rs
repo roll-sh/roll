@@ -20,11 +20,14 @@ use std::sync::Arc;
 pub struct MatchWeights {
     weights: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, LeafWeight)>>,
     converted: parking_lot::Mutex<Vec<(Value, QueryRef)>>,
-    parts: parking_lot::Mutex<std::collections::HashMap<(usize, Vec<u32>), (QueryRef, Option<(QueryRef, TermCost)>)>>,
+    parts: parking_lot::Mutex<std::collections::HashMap<(usize, Vec<u32>), (QueryRef, Option<Part>)>>,
     whole: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, TermCost)>>,
 }
 
 type LeafWeight = Arc<dyn search_index::Weight>;
+
+/// A query cut down to some fields' clauses, and its terms.
+type Part = (QueryRef, TermCost);
 
 impl MatchWeights {
     fn get(&self, searcher: &search_index::Searcher, q: &QueryRef) -> search_index::Result<LeafWeight> {
@@ -63,7 +66,7 @@ impl MatchWeights {
 
     /// `q` cut down to the clauses on `fields` ([`field_part`]) and their terms, once per page:
     /// `None` when no clause is on them.
-    fn part(&self, q: &QueryRef, fields: Vec<u32>) -> Option<(QueryRef, TermCost)> {
+    fn part(&self, q: &QueryRef, fields: Vec<u32>) -> Option<Part> {
         let key = (Arc::as_ptr(q).cast::<()>() as usize, fields);
         if let Some((_, p)) = self.parts.lock().get(&key) {
             return p.clone();
