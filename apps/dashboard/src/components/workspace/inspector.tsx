@@ -1,24 +1,62 @@
-import { Check, Copy, ExternalLink, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { Check, Copy, ExternalLink, MoreHorizontal, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { KIND_BLURB, KIND_LABEL, monthOf, projectMonth, usd, type ResourceView } from "@/lib/workspace-resources";
+import { KIND_BLURB, KIND_LABEL, metered, monthOf, projectMonth, usd, type ResourceView } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 import { KindTile } from "./kind";
 
 /**
  * The sheet that slides in over the canvas's right side for the selected card: a resource's
- * address and facts, its spend this month, the way to its product's page; or a staged resource's
- * settings before Deploy makes it.
+ * address, figures and facts, its spend this month, the way to its product's page; a staged
+ * resource's settings before Deploy makes it; or (`wide`) the project's secrets, edited there.
  */
-export function Inspector({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
+export function Inspector({
+  open,
+  wide = false,
+  roomy = false,
+  hug = false,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  /** Room for an editor (the project's secrets), not a summary. */
+  wide?: boolean;
+  /** Room for a list to pick from and a short form (New service). */
+  roomy?: boolean;
+  /** A summary (a resource, a staged one): the sheet ends where its content does, not at the canvas's foot. */
+  hug?: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const el = useRef<HTMLElement>(null);
+  // While it slides away it keeps the shape it had: what it showed is gone by then.
+  const shape = useRef(hug);
+  if (open) shape.current = hug;
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Escape closes it from wherever the keyboard is: the card that opened it keeps the focus, not the panel.
+  useEffect(() => {
+    if (!open) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const from = e.target as HTMLElement | null;
+      // A field being typed in, a dialog and a menu have their own Escape: anywhere outside the panel, and in
+      // the editor (its form closes itself first; the panel closes on the next).
+      if ((wide || !el.current?.contains(from)) && from?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
+      close.current();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [open, wide]);
   return (
     <aside
+      ref={el}
       data-panel
       aria-hidden={!open}
-      className={`absolute top-2 right-2 bottom-2 z-20 flex w-[340px] max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-transform duration-300 ease-drawer motion-reduce:transition-none ${
+      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden ${shape.current ? "max-h-[calc(100%-1rem)] min-h-24" : "bottom-2"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[transform,width] duration-300 ease-drawer motion-reduce:transition-none ${wide ? "w-[760px]" : roomy ? "w-[460px]" : "w-[340px]"} ${
         open ? "translate-x-0" : "pointer-events-none translate-x-[calc(100%+1rem)]"
       }`}
-      onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
       {children}
     </aside>
@@ -101,16 +139,24 @@ export function CopyField({ shown, value }: { shown: string; value: string }) {
 export function ResourceSheet({
   view,
   spent,
+  links = [],
+  onOpen,
   onClose,
   onRemove,
 }: {
   view: ResourceView;
   spent: number | null | undefined;
+  /** The cards it's joined to on the canvas (a service and its databases). */
+  links?: ResourceView[];
+  /** Opens one of them. */
+  onOpen?: (v: ResourceView) => void;
   onClose: () => void;
   onRemove: () => void;
 }) {
-  const [tab, setTab] = useState<"Overview" | "Usage">("Overview");
   const month = monthOf(new Date());
+  // What the figures already say isn't said again under them.
+  const facts = view.facts.filter(([k]) => !view.stats.some(([s]) => s === k));
+  const dot = (v: ResourceView) => (v.state === "online" ? "bg-ok" : v.state === "missing" || v.state === "failed" ? "bg-danger" : v.state === "starting" ? "bg-accent" : "bg-subtle");
   return (
     <>
       <Head
@@ -118,59 +164,114 @@ export function ResourceSheet({
         title={view.name}
         sub={
           <>
-            <i className={`size-1.5 shrink-0 rounded-full ${view.state === "online" ? "bg-ok" : view.state === "missing" || view.state === "failed" ? "bg-danger" : view.state === "starting" ? "bg-accent" : "bg-subtle"}`} />
+            <i className={`size-1.5 shrink-0 rounded-full ${dot(view)}`} />
             {view.stateLabel} · {KIND_LABEL[view.kind]}
           </>
         }
         actions={
-          view.state !== "missing" && (
-            <Link
-              href={view.href}
-              className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
-            >
-              Open <ExternalLink className="size-3.5" />
-            </Link>
-          )
+          <>
+            {view.state !== "missing" && (
+              <Link
+                href={view.href}
+                className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
+              >
+                Open <ExternalLink className="size-3.5" />
+              </Link>
+            )}
+            <Menu>
+              <MenuTrigger className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg" aria-label={`More for ${view.name}`}>
+                <MoreHorizontal className="size-3.5" />
+              </MenuTrigger>
+              <MenuPopup align="end" className="w-60">
+                <MenuItem onClick={onRemove}>
+                  <span className="leading-tight">
+                    Remove from project
+                    <span className="block text-[11px] text-subtle">The {KIND_LABEL[view.kind].toLowerCase()} itself stays</span>
+                  </span>
+                </MenuItem>
+              </MenuPopup>
+            </Menu>
+          </>
         }
         onClose={onClose}
       />
-      <Tabs tabs={["Overview", "Usage"] as const} value={tab} onChange={setTab} />
-      <div key={tab} className="rise flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+      <div className="rise min-h-0 flex-1 overflow-y-auto border-t border-line p-3 [scrollbar-width:none]">
         {view.state === "missing" ? (
           <p className="text-[12px] leading-relaxed text-muted">
             {KIND_LABEL[view.kind]} <span className="font-mono text-fg">{view.ref}</span> isn't there any more. It was deleted outside this project.
           </p>
-        ) : tab === "Overview" ? (
-          <>
-            {view.connect && (
-              <>
-                <Label>Connect</Label>
-                <CopyField shown={view.connect} value={view.copy ?? view.connect} />
-              </>
-            )}
-            <Label>Details</Label>
-            <Rows rows={view.facts} />
-          </>
         ) : (
           <>
-            <Label>{month.label}</Label>
-            <div className="grid grid-cols-2 gap-2">
-              <Stat label="So far" value={spent == null ? "—" : usd(spent)} note={`day ${month.elapsed} of ${month.days}`} />
-              <Stat label="Projected" value={spent == null ? "—" : `≈ ${usd(projectMonth(spent, month))}`} note={`by ${month.end}`} />
-            </div>
-            <p className="mt-3 text-[11.5px] leading-relaxed text-subtle">
-              {spent === null
-                ? `${KIND_LABEL[view.kind]} didn't report usage.`
-                : "The projection carries this month's rate to its end. Idle time costs nothing: it scales to zero."}
-            </p>
+            {view.kind === "service" && (view.state === "starting" || view.stateLabel === "Deploy failed") && (
+              <Link
+                href={view.href}
+                className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[12px] inset-shadow-highlight transition-colors hover:border-line-3"
+              >
+                <i className={`size-1.5 shrink-0 rounded-full ${view.state === "starting" ? "pulse-dot bg-accent" : "bg-danger"}`} />
+                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : "The deploy failed: its log says why"}</span>
+                <span className="shrink-0 text-accent">{view.state === "starting" ? "Follow the build" : "Open the log"}</span>
+              </Link>
+            )}
+            {view.connect && <CopyField shown={view.connect} value={view.copy ?? view.connect} />}
+            {view.stats.length > 0 && (
+              // One strip, not a box a figure: they're read together.
+              <div className={`grid divide-x divide-line rounded-lg border border-line-2 bg-raised inset-shadow-highlight ${view.connect ? "mt-2" : ""}`} style={{ gridTemplateColumns: `repeat(${view.stats.length}, minmax(0, 1fr))` }}>
+                {view.stats.map(([k, v]) => (
+                  <div key={k} className="min-w-0 px-2.5 py-2">
+                    <div className="truncate text-[10.5px] text-subtle">{k}</div>
+                    <div title={v} className="mt-0.5 truncate font-mono text-[12.5px] font-medium tracking-[-0.01em]">{v}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {metered(view.kind) && (
+              <div className="mt-2 rounded-lg border border-line-2 bg-raised px-2.5 pt-2 pb-2.5 inset-shadow-highlight" title={spent === null ? undefined : "The projection carries this month's rate to its end. Idle time costs nothing: it scales to zero."}>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[10.5px] text-subtle">{month.label}</span>
+                  {spent == null ? (
+                    <span className="ml-auto text-[11px] text-subtle">{spent === null ? "no usage reported" : "—"}</span>
+                  ) : (
+                    <>
+                      <span className="font-mono text-[12.5px] font-semibold tracking-[-0.01em]">{usd(spent)}</span>
+                      <span className="ml-auto font-mono text-[11px] text-muted">≈ {usd(projectMonth(spent, month))} by {month.end}</span>
+                    </>
+                  )}
+                </div>
+                {/* How far the month is: what the projection is carried over. */}
+                <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-fg/[0.08]" role="img" aria-label={`Day ${month.elapsed} of ${month.days}`}>
+                  <div className="h-full rounded-full bg-fg/50" style={{ width: `${Math.min(100, (month.elapsed / month.days) * 100)}%` }} />
+                </div>
+              </div>
+            )}
+            {facts.length > 0 && (
+              <dl className="mt-3 px-0.5">
+                {facts.map(([k, v]) => (
+                  <div key={k} className="flex items-baseline gap-3 py-[3px]">
+                    <dt className="w-24 shrink-0 text-[11.5px] text-subtle">{k}</dt>
+                    <dd className="min-w-0 flex-1 truncate text-right font-mono text-[11.5px] text-soft">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {links.length > 0 && (
+              <>
+                <Label>{view.kind === "service" ? "Uses" : "Used by"}</Label>
+                <div className="-mx-1 flex flex-col">
+                  {links.map((l) => (
+                    <button key={`${l.kind}:${l.ref}`} type="button" onClick={() => onOpen?.(l)} className="flex items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-fg/[0.05]">
+                      <KindTile kind={l.kind} size={22} />
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{l.name}</span>
+                      <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted">
+                        <i className={`size-1.5 rounded-full ${dot(l)}`} />
+                        {l.stateLabel}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </>
         )}
-      </div>
-      <div className="flex items-center justify-between border-t border-line px-3 py-2">
-        <span className="text-[11px] text-subtle">Removing keeps the resource.</span>
-        <button onClick={onRemove} className="rounded-md px-2 py-1 whitespace-nowrap text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
-          Remove from project
-        </button>
       </div>
     </>
   );
@@ -188,59 +289,60 @@ export function Stat({ label, value, note }: { label: string; value: string; not
 
 export function StagedSheet({
   staged,
+  linked,
   onClose,
   onRename,
   onRemove,
   onDeploy,
 }: {
   staged: Staged;
+  /** The service it's linked to once made (it was asked for from that card). */
+  linked?: string;
   onClose: () => void;
   onRename: (name: string) => void;
   onRemove: () => void;
   onDeploy: () => void;
 }) {
+  const busy = staged.phase === "creating";
   return (
     <>
       <Head
         tile={<KindTile kind={staged.kind} size={30} />}
-        title={staged.name}
+        title={`New ${KIND_LABEL[staged.kind]}`}
         sub={
           <>
-            <i className="size-1.5 rounded-full shadow-[inset_0_0_0_1.25px_var(--accent)]" />
-            {staged.phase === "creating" ? "Creating" : staged.phase === "failed" ? "Failed" : "Staged"} · {KIND_LABEL[staged.kind]}
+            <i className={`size-1.5 rounded-full ${busy ? "pulse-dot bg-accent" : staged.phase === "failed" ? "bg-danger" : "shadow-[inset_0_0_0_1.25px_var(--accent)]"}`} />
+            {busy ? "Creating" : staged.phase === "failed" ? "It wasn't made" : "Not made yet"} · {KIND_BLURB[staged.kind]}
           </>
         }
         onClose={onClose}
       />
-      <Tabs tabs={["Configure"] as const} value="Configure" onChange={() => {}} />
-      <div className="flex-1 overflow-y-auto p-3">
+      <div className="rise min-h-0 flex-1 overflow-y-auto border-t border-line p-3">
         {staged.error && <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{staged.error}</p>}
         <Label>Name</Label>
         <input
+          // Named for them; typing replaces it, Enter makes it.
+          autoFocus
+          onFocus={(e) => e.currentTarget.select()}
+          onKeyDown={(e) => e.key === "Enter" && !busy && staged.name && (e.preventDefault(), onDeploy())}
           value={staged.name}
-          disabled={staged.phase === "creating"}
+          disabled={busy}
           onChange={(e) => onRename(e.target.value.toLowerCase())}
+          aria-label="Name"
+          spellCheck={false}
           className="h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none focus:border-accent/60"
         />
-        <Label>Runs as</Label>
-        <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 inset-shadow-highlight">
-          <div className="text-[12px]">Serverless</div>
-          <div className="text-[11px] text-subtle">Scales to zero when idle; you pay for what it uses.</div>
-        </div>
-        <Label>What it is</Label>
-        <p className="text-[11.5px] leading-relaxed text-muted">{KIND_BLURB[staged.kind]}. Its address and settings show here once it's made.</p>
+        <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
+          Serverless: it scales to zero when idle, and you pay for what it uses.{linked ? ` Linked to ${linked} as soon as it's made.` : ""}
+        </p>
       </div>
       <div className="flex items-center gap-2 border-t border-line px-3 py-2">
-        <span className="mr-auto text-[11px] text-subtle">Nothing is made until you deploy.</span>
+        <span className="mr-auto text-[11px] text-subtle max-sm:hidden">↵ creates it</span>
         <button onClick={onRemove} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Remove
         </button>
-        <button
-          onClick={onDeploy}
-          disabled={staged.phase === "creating"}
-          className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          Deploy
+        <button onClick={onDeploy} disabled={busy || !staged.name} className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50">
+          {busy ? "Creating…" : "Create"}
         </button>
       </div>
     </>
