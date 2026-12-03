@@ -42,6 +42,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/approvals/{id}/deny", post(deny))
         .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
         .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
+        .route("/v1/access/elevations/{id}/confirm", post(crate::elevation::confirm))
         .route("/v1/access/audit", get(audit))
         .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))

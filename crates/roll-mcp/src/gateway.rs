@@ -38,6 +38,9 @@
 //! - **Hooks.** Whoever manages an upstream may set a hook on it: an https endpoint asked about
 //!   every call before it's sent and about its answer before anyone reads it, which may only
 //!   allow, refuse or redact, and fails closed ([`hook`]).
+//! - **Recording.** Whoever may set an upstream's hook may have its calls recorded: each one's
+//!   arguments and answer, credentials out, sealed, kept for a retention and read as `reveal`
+//!   ([`recording`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
@@ -57,6 +60,7 @@ mod ema;
 mod health;
 mod hook;
 mod oauth;
+mod recording;
 mod scan;
 pub mod stdio;
 
@@ -518,6 +522,9 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}", get(one).patch(limit).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
         .route("/v1/mcp/upstreams/{id}/hook", put(set_hook).delete(remove_hook))
+        .route("/v1/mcp/upstreams/{id}/recording", put(recording::set).delete(recording::off))
+        .route("/v1/mcp/upstreams/{id}/recordings", get(recording::list))
+        .route("/v1/mcp/upstreams/{id}/recordings/{rec}", get(recording::one))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
         .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/get", post(get_prompt))
@@ -991,6 +998,14 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
 /// has one; here the pin is read again and must be the one decided (its hash, its action and
 /// its resource argument as curated now), and what the upstream lists now must still hash to it.
 async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = call_seen(&g, id, tool, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+/// [`call`], saying in `seen` when the call got as far as being sent, for its record.
+async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let decided = ext.get::<roll_access::evaluate::DecidedPin>();
     // The gate parsed the body once to decide the call: what goes out is that same parse, never
     // the bytes read again (a second reader could take another of two `repo` keys).
@@ -1069,6 +1084,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
     let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext };
+    *seen = recording::Seen::of(&hooked);
     if let Err(r) = g.hook_before(&hooked).await {
         return Ok(*r);
     }
@@ -1255,14 +1271,21 @@ async fn item_for(g: &Gateway, id: &str, kind: ItemKind, name: &str, ext: &Exten
 /// prompt, outside, upstream_description, messages: [{role, block}]}`. Read as a call is: the
 /// gate decided it (a read, `{prompt}` the resource's `index`), and the operator's limits, the
 /// pin's check against what the upstream lists now and the counts apply.
-async fn get_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn get_prompt(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = get_prompt_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn get_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let arguments = prompt_arguments(fields.get("arguments"))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
-    let r = match g.read_item(&up, &lane, &item, &ext, "prompts/get", json!({ "name": item.name, "arguments": arguments })).await {
+    let r = match g.read_item(&up, &lane, &item, &ext, ("prompts/get", json!({ "name": item.name, "arguments": arguments })), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
@@ -1274,14 +1297,21 @@ async fn get_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext
 /// {arguments}}`: what the upstream suggests for one argument of a pinned prompt
 /// (`completion/complete`), each value marked as its text: `{upstream, prompt, outside, values:
 /// [{upstream_text, outside}], has_more}`. An upstream that offers no completions suggests none.
-async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn complete_prompt(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = complete_prompt_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn complete_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let arg = &fields.get("argument").cloned().unwrap_or(Value::Null);
     let (Some(name), Some(value)) = (arg["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 128), arg["value"].as_str().filter(|v| v.len() <= 1024)) else {
         return Err(Error::BadRequest("argument is {name, value}: the argument's name and what's typed so far (at most 1 KiB)".into()));
     };
     let context = prompt_arguments(fields.get("context").and_then(|c| c.get("arguments")))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1290,7 +1320,7 @@ async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>
         return none();
     }
     let params = json!({ "ref": { "type": "ref/prompt", "name": item.name }, "argument": { "name": name, "value": value }, "context": { "arguments": context } });
-    let r = match g.read_item(&up, &lane, &item, &ext, "completion/complete", params).await {
+    let r = match g.read_item(&up, &lane, &item, &ext, ("completion/complete", params), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
@@ -1302,10 +1332,17 @@ async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>
 /// own URI, or at one its pinned template stands for ([`upstreams::template_matches`]): `{upstream,
 /// resource, uri, outside, contents: [{mime, upstream_text | upstream_blob, outside}]}`. Any other
 /// URI is a 400: the gate decided a read of this resource, not of whatever the upstream serves.
-async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn read_resource(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = read_resource_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn read_resource_seen(g: &Gateway, (id, resource): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let uri = fields.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Resource, &resource, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Resource, &resource, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1316,7 +1353,7 @@ async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>
     if !fits || uri.len() > upstreams::URI_MAX || uri.chars().any(|c| c.is_control() || c.is_whitespace() || lockdown::invisible(c)) {
         return Ok(refuse(StatusCode::BAD_REQUEST, "uri", format!("uri isn't {}'s resource {}'s URI, nor one its pinned template stands for", up.name, item.name)));
     }
-    let r = match g.read_item(&up, &lane, &item, &ext, "resources/read", json!({ "uri": uri })).await {
+    let r = match g.read_item(&up, &lane, &item, &ext, ("resources/read", json!({ "uri": uri })), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
@@ -1852,7 +1889,7 @@ impl Gateway {
     /// One read of a pinned prompt or resource, limited, checked and counted as a call is: the
     /// operator's limits and an upstream's hold first, then the pin against what the upstream
     /// lists now, then the request. Its result, or roll's answer instead.
-    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, method: &str, params: Value) -> Result<Value, Box<Response>> {
+    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, (method, params): (&str, Value), seen: &mut Option<recording::Seen>) -> Result<Value, Box<Response>> {
         if let Some(r) = self.too_many(up, lane, ext) {
             return Err(Box::new(r));
         }
@@ -1884,6 +1921,7 @@ impl Gateway {
         // ([`hook`]), as for a tool's call; for a prompt or a resource what's sent is the request's
         // `params`.
         let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext };
+        *seen = recording::Seen::of(&hooked);
         self.hook_before(&hooked).await?;
         let sent = Instant::now();
         match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {

@@ -388,6 +388,8 @@ fn raise_open_files_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A FIPS build refuses to start unless aws-lc's FIPS module is in FIPS mode (roll-tls).
+    roll_tls::require_fips().map_err(anyhow::Error::msg)?;
     // Return freed memory to the OS right away (mimalloc's default waits 1 s), and have each worker
     // collect its heap when it goes idle: otherwise memory freed after a burst stays with threads
     // that are parked. Measured: no throughput cost; idle footprint after 256 MB of writes 36–56 MB

@@ -105,7 +105,7 @@ pub struct Served {
 
 /// TLS to the host upstream, verified against `roots`, HTTP/1.1.
 pub fn upstream_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let mut c = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("ring's TLS versions").with_root_certificates(roots).with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(c)
@@ -460,7 +460,7 @@ async fn one(req: Request<Incoming>, i: Arc<dyn Interception>, host: String, aut
 fn server_config(leaf: &Leaf) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let certs = rustls_pemfile::certs(&mut leaf.cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut leaf.key_pem.as_bytes())?.ok_or_else(|| anyhow::anyhow!("a leaf without its key"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let mut c = rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(certs, key)?;
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(c))
