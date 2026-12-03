@@ -651,6 +651,8 @@ pub async fn execute_watch(ctx: &Ctx<'_>) -> EsResult<Reply> {
         metadata: watch.get("metadata").cloned(),
         modes,
         throttle_ms: watch.get("throttle_period_in_millis").and_then(Value::as_i64).unwrap_or(DEFAULT_THROTTLE_MS),
+        // A manual execution is bounded as a scheduled one is.
+        deadline: std::time::Instant::now() + RUN_MAX,
     };
     let ignore = body.get("ignore_condition").and_then(Value::as_bool).unwrap_or(false);
     let out = match internal::principal_refusal(ctx.cluster, owner.as_ref()) {
@@ -759,10 +761,14 @@ pub fn next_due(st: &crate::meta::ClusterState) -> Option<i64> {
     st.metadata.xpack.iter(WATCHES).filter_map(|(_, w)| due_at(w)).min()
 }
 
-/// The longest a scheduled execution may take, whatever its watch's inputs and actions do (each
-/// request is bounded too, [`http::MAX_CONNECT_MS`] and [`http::MAX_READ_MS`]): past it the run
-/// ends without recording, and the watch fires again at its next time.
+/// The longest an execution may take, scheduled or `_execute`d, whatever its watch's inputs and
+/// actions do (each request is bounded too, [`http::MAX_CONNECT_MS`] and [`http::MAX_READ_MS`]):
+/// no action (or `foreach` iteration) starts past it, and the execution is recorded with what it
+/// did ([`exec::Run::deadline`]). Monitors' runs share it.
 pub const RUN_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+/// A scheduled execution's hard stop: [`RUN_MAX`], plus the longest one request may take after it
+/// started in time, plus room to record.
+const RUN_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(300 + 90 + 30);
 
 /// Triggers every watch that is due (the job scheduler's turn), each on a task of its own (at
 /// most four at once, as monitors run): its next fire time is set first, so a run waiting on a
@@ -811,7 +817,7 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
                     let id = id.clone();
                     async move {
                         let _slot = Slot(c.clone(), id.clone());
-                        let _ = tokio::time::timeout(RUN_MAX, trigger(&c, &id, scheduled)).await;
+                        let _ = tokio::time::timeout(RUN_BACKSTOP, trigger(&c, &id, scheduled)).await;
                     }
                 });
                 runs.track(&id, task.abort_handle());
@@ -870,6 +876,7 @@ async fn trigger(cluster: &Cluster, id: &str, scheduled_ms: i64) {
         metadata: watch.get("metadata").cloned(),
         modes: Map::new(),
         throttle_ms: watch.get("throttle_period_in_millis").and_then(Value::as_i64).unwrap_or(DEFAULT_THROTTLE_MS),
+        deadline: started + RUN_MAX,
     };
     // Unless that user or API key can no longer act: the execution fails without running.
     let out = match internal::principal_refusal(cluster, owner.as_ref()) {

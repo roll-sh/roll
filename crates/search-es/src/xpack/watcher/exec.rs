@@ -45,6 +45,14 @@ pub struct Run<'a> {
     pub modes: Map,
     /// The watch's throttle period (default `xpack.watcher.execution.default_throttle_period`).
     pub throttle_ms: i64,
+    /// When the execution's time is spent ([`super::RUN_MAX`] from its start): actions not begun
+    /// by then aren't run, and the execution is recorded as it is.
+    pub deadline: std::time::Instant,
+}
+
+/// Why an action wasn't run past [`Run::deadline`].
+fn spent() -> String {
+    format!("not run: the execution's {} s were spent", super::RUN_MAX.as_secs())
 }
 
 /// What an execution produced.
@@ -490,6 +498,15 @@ impl Run<'_> {
             m.insert("reason".into(), reason.into());
             return Value::Obj(m);
         }
+        // Past the execution's deadline nothing more is sent; the record says so, and the
+        // actions that did go out count for throttling.
+        if std::time::Instant::now() >= self.deadline {
+            let reason = spent();
+            set_execution(status, id, now, false, &reason);
+            let mut m = head("failure");
+            m.insert("reason".into(), reason.into());
+            return Value::Obj(m);
+        }
         let mut cond_result = None;
         if let Some(c) = action.get("condition") {
             match self.condition(c, payload) {
@@ -587,7 +604,13 @@ impl Run<'_> {
         };
         let mut results = Vec::new();
         let mut statuses = std::collections::BTreeSet::new();
-        for item in list.into_iter().take(max.max(0) as usize) {
+        let total = list.len().min(max.max(0) as usize);
+        for (done, item) in list.into_iter().take(max.max(0) as usize).enumerate() {
+            if std::time::Instant::now() >= self.deadline {
+                statuses.insert("failure");
+                results.push(obj! { "type" => ty, "status" => "failure", "reason" => format!("{}; {} of {total} iterations not run", spent(), total - done) });
+                break;
+            }
             let mut p = match item {
                 Value::Obj(_) => item,
                 other => obj! { "_value" => other },

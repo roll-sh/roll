@@ -755,6 +755,8 @@ pub struct Runs {
     running: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// The task of each run started with [`Runs::track`].
     aborts: parking_lot::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>,
+    /// Set by [`Runs::abort_all`] (the cluster is being unloaded): no run starts after it.
+    closed: std::sync::atomic::AtomicBool,
     finished: tokio::sync::Notify,
 }
 
@@ -765,6 +767,9 @@ impl Runs {
 
     pub(crate) fn begin(&self, id: &str) -> bool {
         let mut r = self.running.lock();
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         r.len() < MAX_RUNNING && r.insert(id.to_string())
     }
 
@@ -778,6 +783,11 @@ impl Runs {
     /// ended already is left alone.
     pub(crate) fn track(&self, id: &str, task: tokio::task::AbortHandle) {
         let running = self.running.lock();
+        // A run begun just before an unload closed the runs ends at once.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            task.abort();
+            return;
+        }
         if running.contains(id) {
             self.aborts.lock().insert(id.to_string(), task);
         }
@@ -786,6 +796,12 @@ impl Runs {
     /// Ends every run now (the cluster is being unloaded): their tasks stop at their next await,
     /// dropping what they hold of the cluster. Returns how many there were.
     pub fn abort_all(&self) -> usize {
+        // Under `running`'s lock, so a `begin` or `track` either came before (its task is drained
+        // here or aborted by `track`) or sees the runs closed.
+        {
+            let _running = self.running.lock();
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let tasks: Vec<tokio::task::AbortHandle> = self.aborts.lock().drain().map(|(_, t)| t).collect();
         for t in &tasks {
             t.abort();
@@ -847,14 +863,15 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
                     let id = id.clone();
                     async move {
                         let _slot = Slot(c.clone(), id.clone());
-                        run::scheduled(&c, &id, now).await;
+                        // A run's whole time is bounded, as a watch's is.
+                        let _ = tokio::time::timeout(crate::xpack::watcher::RUN_MAX, run::scheduled(&c, &id, now)).await;
                     }
                 });
                 runs.track(&id, task.abort_handle());
             }
             // A cluster not shared behind a handle (tests): run here.
             None => {
-                run::scheduled(cluster, &id, now).await;
+                let _ = tokio::time::timeout(crate::xpack::watcher::RUN_MAX, run::scheduled(cluster, &id, now)).await;
                 runs.end(&id);
             }
         }

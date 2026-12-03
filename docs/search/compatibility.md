@@ -782,13 +782,18 @@ and `xpack::watcher::notify`'s test checks roll against the same records and byt
   PagerDuty), not only one per read. **Difference:** a webhook's or `http` input's own
   `connection_timeout` is held to 30 s and its `read_timeout` to 60 s (Elasticsearch takes any
   value; the watch keeps and prints what it was given). One Slack action takes at most 30 s for all
-  its recipients, an email session 30 s, and a scheduled execution 5 minutes in all (past it, it
-  ends unrecorded and fires again at its next time), so a server answering a byte at a time can't
-  hold a run. Scheduled watches run on tasks of their own (four at once per cluster, their next
-  fire time set first), as monitors do, so ISM, ILM, SLM and other watches never wait on a
-  notification; a cluster that's unloaded (deleted, handed over, put to sleep, over its spend cap
-  or evicted for memory) ends its watch and monitor runs at once. `jira` actions are simulated but
-  never sent.
+  its recipients, an email session 30 s, and an execution, scheduled or `_execute`d, 5 minutes: no
+  action or `foreach` iteration starts after that (each is recorded `failure` with "not run: the
+  execution's 300 s were spent"), and the execution is recorded as usual, so the actions that went
+  out count for throttling and show in `.watcher-history-*` (Elasticsearch takes as long as the
+  servers do). An alerting monitor's run, scheduled or `_execute`d, has the same 5 minutes (an
+  `_execute` past it answers 504). So a server answering a byte at a time can't hold a run.
+  Scheduled watches run on tasks of their own (four at once per cluster, their next fire time set
+  first), as monitors do, so ISM, ILM, SLM and other watches never wait on a notification. A
+  cluster that's unloaded (deleted, handed over, put to sleep, over its spend cap or evicted for
+  memory) ends its watch and monitor runs at once and starts no more: an execution ended that way
+  isn't recorded and isn't run again (its next fire time was set when it started; Elasticsearch
+  runs a triggered watch again after a restart). `jira` actions are simulated but never sent.
 
 Task results: on the Elasticsearch dialect `.tasks` is a hidden, restricted system index (as
 `TaskResultsService` creates it); the OpenSearch dialect keeps it an ordinary index, which its

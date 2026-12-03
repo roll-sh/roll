@@ -893,6 +893,68 @@ mod tests {
         assert_eq!(Arc::strong_count(&c), 1, "the run still holds the cluster");
     }
 
+    /// Once an unload ended a cluster's runs, the job loop (which runs until the cluster drops)
+    /// starts no more: a due watch stays due, and nothing escapes the unload.
+    #[tokio::test]
+    async fn no_run_starts_after_abort_runs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let mut cfg = ClusterConfig::new("u");
+        cfg.unsealed_secrets = true;
+        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+        c.enable_background_tasks();
+        let w = format!(r#"{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{}}}},"actions":{{"h":{{"webhook":{{"method":"post","url":"http://127.0.0.1:{port}/x","body":"b"}}}}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_watcher/watch/late", &w).await.0, 201);
+        let now = crate::time::now_millis();
+        super::super::run_due(&c, now).await;
+        assert_eq!(crate::xpack::abort_runs(&c).await, 0);
+        assert_eq!(super::super::run_due(&c, now + 2 * 3_600_000).await, 0, "a run started after the unload ended them");
+    }
+
+    /// Past its deadline an execution starts no more actions or `foreach` iterations: nothing is
+    /// sent, and the record says why, so the execution is saved with what it did.
+    #[tokio::test]
+    async fn past_its_deadline_an_execution_sends_nothing_more() {
+        let (hook, mut posts) = testing::http().await;
+        let mut cfg = ClusterConfig::new("d");
+        cfg.unsealed_secrets = true;
+        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
+        let w = json(&format!(
+            r#"{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{"items":[1,2]}}}},"actions":{{
+            "one":{{"webhook":{{"method":"post","url":"http://127.0.0.1:{hook}/a","body":"b"}}}},
+            "each":{{"foreach":"ctx.payload.items","webhook":{{"method":"post","url":"http://127.0.0.1:{hook}/b","body":"b"}}}}}}}}"#
+        ));
+        let run = super::super::exec::Run {
+            cluster: &c,
+            watch_id: "late".into(),
+            record_id: "late_1".into(),
+            execution: crate::time::Instant::from_millis(crate::time::now_millis()),
+            triggered_ms: 0,
+            scheduled_ms: 0,
+            metadata: None,
+            modes: crate::json::Map::new(),
+            throttle_ms: 0,
+            deadline: std::time::Instant::now(),
+        };
+        let status = json(r#"{"actions":{"one":{},"each":{}}}"#).as_object().cloned().unwrap();
+        let out = run.execute(&w, status, None, false).await;
+        assert_eq!(out.actions.len(), 2);
+        for (id, a) in &out.actions {
+            assert_eq!(a.get("status").and_then(Value::as_str), Some("failure"), "{id}: {}", a.to_json());
+            assert!(a.to_json().contains("were spent"), "{id}: {}", a.to_json());
+        }
+        assert!(posts.try_recv().is_err(), "sent past the deadline");
+        assert!(out.status.get("actions").is_some_and(|a| a.to_json().contains("were spent")), "not recorded: {:?}", out.status.get("actions"));
+    }
+
     /// Without the private-address setting, accounts pointing at loopback aren't reached, and a
     /// node without a sealing key keeps no secure setting in the clear.
     #[tokio::test]
