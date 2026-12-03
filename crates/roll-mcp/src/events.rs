@@ -89,7 +89,7 @@ const FEEDS: &[Feed] = &[
                 "project": { "type": "string" },
                 "preview": { "type": "string", "description": "The preview's id: previews_get has its issues and URLs" },
                 "change": { "type": ["string", "null"] },
-                "data": { "type": "object", "description": "head: the commit it was built from; a note's also id, reply_to (the note a reply answers), path, branch, by, outside and note (its first 280 characters)" },
+                "data": { "type": "object", "description": "head: the commit it was built from; a note's also id, reply_to (the note a reply answers), path, branch, by, outside, note (its first 280 characters) and mentions (the handles it mentions of people on the project)" },
             } })
         },
         waits: true,
