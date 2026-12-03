@@ -103,8 +103,7 @@ impl AzureKeyVault {
                     Credentials::Secret { tenant, client, secret: Zeroizing::new(secret) }
                 } else if let Some(path) = env("AZURE_CLIENT_CERTIFICATE_PATH") {
                     let pem = Zeroizing::new(std::fs::read_to_string(&path).map_err(|e| format!("reading AZURE_CLIENT_CERTIFICATE_PATH ({path}): {e}"))?);
-                    let (cert, key, pkcs8) = certificate(&pem)?;
-                    Credentials::Certificate { tenant, client, cert, key, pkcs8 }
+                    certificate(tenant, client, &pem)?
                 } else if let Some(file) = env("AZURE_FEDERATED_TOKEN_FILE") {
                     Credentials::Federated { tenant, client, file }
                 } else {
@@ -314,8 +313,9 @@ fn form(pairs: &[(&str, &str)]) -> Zeroizing<String> {
     Zeroizing::new(pairs.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect::<Vec<_>>().join("&"))
 }
 
-/// A PEM file's certificate (DER) and RSA key (PKCS#8, else PKCS#1). Errors never quote it.
-fn certificate(pem: &str) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>, bool), String> {
+/// A service principal's certificate from a PEM file: the certificate (DER) and its RSA key
+/// (PKCS#8, else PKCS#1). Errors never quote it.
+fn certificate(tenant: String, client: String, pem: &str) -> Result<Credentials, String> {
     let block = |label: &str| -> Option<Zeroizing<Vec<u8>>> {
         let begin = format!("-----BEGIN {label}-----");
         let start = pem.find(&begin)? + begin.len();
@@ -330,7 +330,7 @@ fn certificate(pem: &str) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>, bool), String>
         _ => return Err("AZURE_CLIENT_CERTIFICATE_PATH has no private key (PEM, beside the certificate)".into()),
     };
     rsa_pair(&key, pkcs8)?;
-    Ok((cert, key, pkcs8))
+    Ok(Credentials::Certificate { tenant, client, cert, key, pkcs8 })
 }
 
 fn rsa_pair(key: &[u8], pkcs8: bool) -> Result<ring::signature::RsaKeyPair, String> {
