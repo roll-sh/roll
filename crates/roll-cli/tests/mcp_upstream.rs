@@ -191,6 +191,17 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
     assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
 
+    // Its hook is set from the terminal: its secret is printed that once, `show` names where it
+    // is (never the secret), and --off takes it off. Anything but https is refused (plain http
+    // on loopback is this server's development switch).
+    assert!(refused(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--url", "ftp://hooks.example/roll"], None)).contains("https"));
+    let set = json_of(&roll(&api, &["--json", "mcp", "upstream", "hook", "tracker", "--url", "http://127.0.0.1:9/roll"], None));
+    let secret = set["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_") && set["hook"]["origin"] == "http://127.0.0.1:9", "{set}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("hook: http://127.0.0.1:9 (before each call") && !shown.contains(&secret), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--off"], None)).contains("tracker: no hook"));
+
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).
     out(&roll(&api, &["mcp", "upstream", "add", "linear", &upstream, "--auth", "oauth", "--scopes", "read"], None));

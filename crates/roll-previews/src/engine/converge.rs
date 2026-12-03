@@ -599,10 +599,12 @@ impl Engine {
             _ => None,
         };
         // CI's issuers (`bypass_issuers`), for a backend whose own gate serves the service (roll
-        // apps): each subject resolved for this preview, never a fork's (as the runtime's gate).
+        // apps): each resolved for this preview as the runtime's gate resolves it (its subject, and
+        // under GitHub's default the repo's and owner's ids as exact claims, which a rename never
+        // hands on), never a fork's. A rule that opens nothing here isn't sent.
         let bypass_issuers: Vec<crate::settings::BypassIssuer> = if (access_token.is_some() || signed_in) && r.trusted && !s.bypass_issuers.is_empty() {
             let github = if s.bypass_issuers.iter().any(|b| b.subject.is_none()) { self.github_repo(&r.repo).await } else { None };
-            s.bypass_issuers.iter().filter_map(|b| Some(crate::settings::BypassIssuer { subject: Some(b.subject_for(github.as_deref())?), ..b.clone() })).collect()
+            s.bypass_issuers.iter().filter_map(|b| b.resolved(github.as_ref())).collect()
         } else {
             Vec::new()
         };

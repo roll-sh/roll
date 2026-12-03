@@ -173,7 +173,13 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // How a person's tokens were got (`ema`: through their enterprise sign-in; NULL: Connect),
     // and for `ema` the roll session whose sign-in they came through.
     db.add_column("mcp_upstream_connections", "via", "TEXT")?;
-    db.add_column("mcp_upstream_connections", "session_id", "TEXT")
+    db.add_column("mcp_upstream_connections", "session_id", "TEXT")?;
+    // The operator's hook on its calls ([`HookView`]; docs/mcp.md, "Hooks"): where it is, its
+    // signing secret sealed to the upstream (never in COLUMNS: never answered), when and by whom.
+    db.add_column("mcp_upstreams", "hook_url", "TEXT")?;
+    db.add_column("mcp_upstreams", "hook_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "hook_at", "INTEGER")?;
+    db.add_column("mcp_upstreams", "hook_by", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -375,6 +381,24 @@ pub struct Upstream {
     /// its `url` is then `apps://<service>/<environment>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdio: Option<Value>,
+    /// The operator's hook on its calls (docs/mcp.md, "Hooks"), or `None`: off.
+    pub hook: Option<HookView>,
+}
+
+/// An upstream's hook as an answer shows it: its origin (a path can hold a key, as an upstream's
+/// can), when it was set and by whom, never its secret.
+#[derive(Clone, Debug, Serialize)]
+pub struct HookView {
+    #[serde(rename = "origin", serialize_with = "origin")]
+    pub url: String,
+    pub set_at: i64,
+    pub set_by: String,
+}
+
+/// What a hook's secret is sealed to: its upstream, and that it's a hook's (it opens as no
+/// credential of the same upstream).
+pub fn hook_bound(upstream: &str) -> String {
+    format!("{upstream}\nhook")
 }
 
 impl Upstream {
@@ -385,6 +409,26 @@ impl Upstream {
     pub fn deployment_wide(&self) -> bool {
         !self.in_project && self.project.is_none()
     }
+}
+
+/// What an upstream's hook decided about one call, for its audit row ([`Access::hook_audit`]).
+pub struct HookAudit<'a> {
+    pub upstream: &'a str,
+    /// The tool, prompt or resource, by the upstream's own name.
+    pub name: &'a str,
+    /// The MCP method the call was (`tools/call`, `prompts/get`, …).
+    pub method: &'a str,
+    /// `before` (the call wasn't sent) or `after` (it was, and its answer was looked at).
+    pub phase: &'a str,
+    /// `denied`, `failed` or `redacted`.
+    pub outcome: &'a str,
+    /// For `redacted`: how many replacements were made, in how many strings.
+    pub replaced: Option<(usize, usize)>,
+    pub status: u16,
+    pub grant_id: Option<&'a str>,
+    pub grant_name: Option<&'a str>,
+    pub user: Option<&'a str>,
+    pub duration_ms: i64,
 }
 
 /// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
@@ -798,7 +842,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref, stdio, ema_connection, ema_issuer, hook_url, hook_at, hook_by";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -834,6 +878,10 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         project: None,
         in_project: r.get::<_, i64>(17)? != 0,
         stdio: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
+        hook: match (r.get::<_, Option<String>>(22)?, r.get::<_, Option<i64>>(23)?, r.get::<_, Option<String>>(24)?) {
+            (Some(url), Some(set_at), Some(set_by)) => Some(HookView { url, set_at, set_by }),
+            _ => None,
+        },
     })
 }
 
@@ -1068,6 +1116,68 @@ impl Access {
             Ok(Upstream { limits, ..up })
         })?;
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// Set an upstream's hook (its URL and its secret, sealed to [`hook_bound`]), or take it off
+    /// (`None`), by id: the upstream as it is then.
+    pub fn set_upstream_hook(&self, id: &str, hook: Option<(&str, &str)>, by: &str) -> Result<Upstream> {
+        let now = self.store.db.now_ms()?;
+        let up = self.store.db.write(|c| {
+            let n = match hook {
+                Some((url, sealed)) => c.execute("UPDATE mcp_upstreams SET hook_url = ?, hook_sealed = ?, hook_at = ?, hook_by = ? WHERE id = ?", params![url, sealed, now, by, id])?,
+                None => c.execute("UPDATE mcp_upstreams SET hook_url = NULL, hook_sealed = NULL, hook_at = NULL, hook_by = NULL WHERE id = ?", [id])?,
+            };
+            if n == 0 {
+                return Err(Error::NotFound(format!("no upstream {id}")));
+            }
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row)?)
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// An upstream's hook as stored, by id: its URL and its sealed secret, or `None` when it has
+    /// none. Read at every call, so a hook taken off counts at the next one.
+    pub fn upstream_hook(&self, id: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = self.store.db.read(|c| c.query_row("SELECT hook_url, hook_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(match row {
+            Some((Some(url), Some(sealed))) => Some((url, sealed)),
+            _ => None,
+        })
+    }
+
+    /// One row of the audit log for what an upstream's hook decided about a call (source
+    /// `gateway`, route `mcp.hook`, `rule: {kind: "hook", …}`): it refused it, it failed (so the
+    /// call was refused), or it redacted the answer, with how much. Never the call's arguments
+    /// or the answer's content.
+    pub fn hook_audit(&self, e: HookAudit<'_>) {
+        let decision = if e.outcome == "redacted" { "allow" } else { "deny" };
+        let args = e.replaced.map(|(replaced, strings)| serde_json::json!({ "hook": "redacted", "replaced": replaced, "strings": strings }));
+        let event = crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: e.grant_id.map(str::to_string),
+            grant_name: e.grant_name.map(str::to_string),
+            source: "gateway".into(),
+            tool: Some(e.name.to_string()),
+            method: e.method.to_string(),
+            route: "mcp.hook".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(e.upstream.to_string()),
+            decision: decision.into(),
+            approval: None,
+            status: e.status,
+            args,
+            ip: None,
+            duration_ms: e.duration_ms,
+            client: None,
+            connection: None,
+            rule: Some(crate::decided::Decided::Hook { phase: e.phase.to_string(), outcome: e.outcome.to_string(), replaced: e.replaced.map(|r| r.0) }),
+            user: e.user.map(str::to_string),
+        };
+        if let Some(event) = self.store.queue_audit(event) {
+            self.store.audit(&event);
+        }
     }
 
     /// Where a stdio upstream runs (`url`, `apps://…`) and what it runs (`stdio`), by id: the
