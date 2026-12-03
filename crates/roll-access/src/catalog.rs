@@ -1363,6 +1363,11 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Its hook (docs/mcp.md, "Hooks"): managing it, as a review is. The route takes it only from
+    // the operator or a person in their own session (never a token: a token choosing where every
+    // call is sent would be a way out), so the secret its PUT answers once reaches no token.
+    row("PUT", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
