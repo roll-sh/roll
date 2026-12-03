@@ -158,7 +158,11 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "cred_ref", "TEXT")?;
     db.add_column("mcp_upstreams", "cred_maker", "TEXT")?;
     // A stdio server run on roll apps ([`Upstream::stdio`]): what runs, and its service.
-    db.add_column("mcp_upstreams", "stdio", "TEXT")
+    db.add_column("mcp_upstreams", "stdio", "TEXT")?;
+    // Its bridge's bearer (docs/mcp.md, "stdio servers"), sealed: the current one, and the one
+    // before it while a new deployment takes over. Never in COLUMNS: never answered.
+    db.add_column("mcp_upstreams", "bridge_sealed", "TEXT")?;
+    db.add_column("mcp_upstreams", "bridge_prev_sealed", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -1013,6 +1017,23 @@ impl Access {
             Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row)?)
         })?;
         Ok(Upstream { project: self.upstream_home(id)?, ..up })
+    }
+
+    /// A stdio upstream's bridge's new bearer, sealed; the one it replaces is kept as the previous
+    /// until the next.
+    pub fn set_upstream_bridge(&self, id: &str, sealed: &str) -> Result<()> {
+        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE mcp_upstreams SET bridge_prev_sealed = bridge_sealed, bridge_sealed = ? WHERE id = ?", params![sealed, id])?))?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        Ok(())
+    }
+
+    /// A stdio upstream's bridge bearers, sealed: the current one and the previous one (the
+    /// instance still running may have it until its new deployment takes over).
+    pub fn upstream_bridge(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        let got = self.store.db.read(|c| c.query_row("SELECT bridge_sealed, bridge_prev_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        got.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))
     }
 
     /// Remove an upstream, its pins and every person's connection to it, by id: the people whose

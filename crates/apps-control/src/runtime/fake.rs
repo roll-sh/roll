@@ -12,7 +12,8 @@
 //! job that exits with that code (cron runs, workers). The fake builder fails a build whose tree
 //! has a file `FAIL_BUILD`, and takes as many milliseconds as a file `SLOW_BUILD` says. An
 //! instance of an image built from a stdio MCP server's tree (a Dockerfile with roll's bridge,
-//! `apps_build::mcp_stdio`) answers MCP on `/mcp` instead, as the bridge would: one tool, `echo`.
+//! `apps_build::mcp_stdio`) answers MCP on `/mcp` instead, as the bridge would: one tool, `echo`,
+//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer.
 
 use super::{BuildJob, Builder, InstanceSpec, Runtime, Usage};
 use crate::logs::LogSink;
@@ -125,6 +126,8 @@ pub struct Fake {
     pub removed: Mutex<Vec<String>>,
     /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
     mcp_images: Mutex<std::collections::HashSet<String>>,
+    /// Whether each request to such an instance carried its bearer, in order.
+    pub mcp_bearers: Arc<Mutex<Vec<bool>>>,
     /// Instances that answer 500 from now on (a running app that broke: [`Fake::sicken`]).
     sick: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Instances the kernel killed for their memory ([`Fake::oom`]).
@@ -421,12 +424,18 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
 
 /// A stdio MCP server behind roll's bridge, as its instance answers: `initialize` opens a
 /// session, every other request carries it, and `tools/list` has `echo`.
-async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken) {
+async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, seen: Arc<Mutex<Vec<bool>>>) {
     use axum::response::IntoResponse;
     use serde_json::{Value, json};
     let app = axum::Router::new().route(
         "/mcp",
-        axum::routing::post(|headers: axum::http::HeaderMap, axum::Json(msg): axum::Json<Value>| async move {
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(msg): axum::Json<Value>| async move {
+            let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+            let ok = token.as_deref().is_some_and(|t| t.len() >= 32 && bearer == Some(t));
+            seen.lock().push(ok);
+            if !ok {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
             let method = msg["method"].as_str().unwrap_or_default();
             if method == "initialize" {
                 let result = json!({ "protocolVersion": msg["params"]["protocolVersion"], "capabilities": { "tools": {} }, "serverInfo": { "name": "fake-stdio", "version": "1" } });
@@ -711,7 +720,10 @@ impl Runtime for Fake {
                     false => None,
                 };
                 let server = match self.mcp_images.lock().contains(&spec.image) {
-                    true => tokio::spawn(serve_mcp(l, killed.clone())),
+                    true => {
+                        let token = spec.vars.iter().find(|(k, _)| k == "ROLL_BRIDGE_TOKEN").map(|(_, v)| v.clone());
+                        tokio::spawn(serve_mcp(l, killed.clone(), token, self.mcp_bearers.clone()))
+                    }
                     false => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
                 };
                 let mut m = self.instances.lock();

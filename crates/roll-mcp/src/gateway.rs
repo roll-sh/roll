@@ -1893,11 +1893,12 @@ impl Gateway {
 
     /// One JSON-RPC message to the upstream: its HTTP status, the session it names, and the answer
     /// to the message's id, from a JSON body or an event stream. At most `limit` bytes are read.
-    async fn post(&self, url: &str, credential: &Option<(String, reqwest::header::HeaderValue)>, headers: Vec<(String, String)>, msg: &Value, limit: usize, timeout: Duration) -> Result<Posted, Failure> {
+    async fn post(&self, up: &Upstream, credential: &Option<(String, reqwest::header::HeaderValue)>, headers: Vec<(String, String)>, msg: &Value, limit: usize, timeout: Duration) -> Result<Posted, Failure> {
         // A stdio server is reached through roll apps, never the outbound client.
-        if url.starts_with(upstreams::STDIO_SCHEME) {
-            return self.stdio_post(url, headers, msg, Bounds { limit, timeout }).await;
+        if up.url.starts_with(upstreams::STDIO_SCHEME) {
+            return self.stdio_post(up, headers, msg, Bounds { limit, timeout }).await;
         }
+        let url = up.url.as_str();
         // Checked on every request, as it was when it was registered.
         self.check_url(url).map_err(Failure::Unreachable)?;
         let category = |e: &reqwest::Error| Failure::Unreachable(if e.is_timeout() { "it timed out" } else if e.is_connect() { "it couldn't be connected to (a private address is never one)" } else { "the connection failed" }.to_string());
@@ -1946,7 +1947,7 @@ impl Gateway {
         let client = json!({ "name": "roll-gateway", "title": "roll", "version": env!("CARGO_PKG_VERSION") });
         if up.protocol.as_deref() != Some(MODERN) {
             let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": client_capabilities(), "clientInfo": client } });
-            let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+            let p = self.post(up, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
             if p.status == 429 {
                 return Err(Failure::Busy(p.retry_after));
             }
@@ -1965,13 +1966,13 @@ impl Gateway {
                 let caps = p.answer.as_ref().map_or(Value::Null, |a| a["result"]["capabilities"].clone());
                 let s = Session { protocol: v.to_string(), id: p.session, caps };
                 let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-                self.post(&up.url, credential, s.headers("notifications/initialized", &Value::Null), &note, 0, HANDSHAKE_TIMEOUT).await?;
+                self.post(up, credential, s.headers("notifications/initialized", &Value::Null), &note, 0, HANDSHAKE_TIMEOUT).await?;
                 return Ok(s);
             }
         }
         let mut s = Session { protocol: MODERN.to_string(), id: None, caps: Value::Null };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
-        let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+        let p = self.post(up, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
         if p.status == 429 {
             return Err(Failure::Busy(p.retry_after));
         }
@@ -2045,7 +2046,7 @@ impl Gateway {
             if session.protocol == MODERN {
                 headers.extend(extra.iter().cloned());
             }
-            let mut p = self.post(&up.url, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
+            let mut p = self.post(up, credential, headers, &msg, bounds.limit, bounds.timeout).await?;
             if p.status == 404 && session.id.is_some() && attempt == 0 {
                 self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
                 continue;

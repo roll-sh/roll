@@ -12,6 +12,11 @@
 //!   to an upstream that runs here. Its notifications aren't passed on (nothing streams back).
 //! - **The child's end is the bridge's.** When its output ends, the bridge exits, so roll apps
 //!   starts the instance again; every session is gone, and the gateway opens one again (404).
+//! - **Only roll's gateway calls it.** Every request carries `Authorization: Bearer
+//!   $ROLL_BRIDGE_TOKEN` (compared in constant time) or gets a 401: the closed network an
+//!   instance is on is shared by its project's other closed services, which never pass the
+//!   gateway's rules, lockdown or audit. Without a token of at least 32 bytes the bridge doesn't
+//!   start, and the server's process never sees it.
 //! - **Bounded.** A request body is at most 8 MiB, a line from the child at most 16 MiB; a request
 //!   waits five minutes for its answer at most.
 //!
@@ -32,6 +37,9 @@ const HEAD_MAX: usize = 64 << 10;
 const WAIT: Duration = Duration::from_secs(300);
 const SESSIONS_MAX: usize = 4096;
 const DEPTH_MAX: usize = 128;
+/// As `roll_mcp_bridge::TOKEN_VAR` and `TOKEN_MIN` (this file is built alone, without the crate).
+const TOKEN_VAR: &str = "ROLL_BRIDGE_TOKEN";
+const TOKEN_MIN: usize = 32;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,8 +51,15 @@ fn main() {
         eprintln!("roll-mcp-bridge: usage: roll-mcp-bridge -- <command> [arguments…]");
         std::process::exit(2);
     }
+    let token = match std::env::var(TOKEN_VAR) {
+        Ok(t) if t.len() >= TOKEN_MIN => t,
+        _ => {
+            eprintln!("roll-mcp-bridge: ${TOKEN_VAR} isn't set to a token of at least {TOKEN_MIN} bytes: not starting (only roll's gateway may call the server)");
+            std::process::exit(2);
+        }
+    };
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.trim().parse().ok()).unwrap_or(8080);
-    let bridge = match Bridge::start(cmd, || {
+    let bridge = match Bridge::start(cmd, token, || {
         eprintln!("roll-mcp-bridge: the server's output ended (it exited): stopping");
         std::process::exit(1);
     }) {
@@ -77,6 +92,8 @@ fn serve(listener: TcpListener, bridge: Arc<Bridge>) {
 }
 
 struct Bridge {
+    /// The bearer every request must carry.
+    token: String,
     stdin: Mutex<ChildStdin>,
     /// Requests sent to the child, by the id the bridge gave them: who waits for the answer.
     pending: Mutex<HashMap<u64, mpsc::Sender<Json>>>,
@@ -90,11 +107,12 @@ struct Bridge {
 
 impl Bridge {
     /// Start `cmd` (its first word the program, never through a shell) with this process's
-    /// environment, and read what it writes. `ended` runs when its output ends.
-    fn start(cmd: &[String], ended: impl FnOnce() + Send + 'static) -> std::io::Result<Arc<Bridge>> {
-        let mut child = Command::new(&cmd[0]).args(&cmd[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    /// environment but the bridge's token, and read what it writes. `ended` runs when its output
+    /// ends.
+    fn start(cmd: &[String], token: String, ended: impl FnOnce() + Send + 'static) -> std::io::Result<Arc<Bridge>> {
+        let mut child = Command::new(&cmd[0]).args(&cmd[1..]).env_remove(TOKEN_VAR).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let bridge = Arc::new(Bridge { stdin: Mutex::new(stdin), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), init: Mutex::new(None), told: AtomicBool::new(false), sessions: Mutex::new(HashSet::new()) });
+        let bridge = Arc::new(Bridge { token, stdin: Mutex::new(stdin), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), init: Mutex::new(None), told: AtomicBool::new(false), sessions: Mutex::new(HashSet::new()) });
         let reader = bridge.clone();
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
@@ -237,6 +255,8 @@ struct Asked {
     method: String,
     path: String,
     session: Option<String>,
+    /// `Authorization: Bearer <this>`.
+    bearer: Option<String>,
     body: Vec<u8>,
 }
 
@@ -271,6 +291,7 @@ impl Answer {
             200 => "OK",
             202 => "Accepted",
             400 => "Bad Request",
+            401 => "Unauthorized",
             404 => "Not Found",
             405 => "Method Not Allowed",
             411 => "Length Required",
@@ -282,6 +303,9 @@ impl Answer {
         let mut head = format!("HTTP/1.1 {} {reason}\r\nConnection: close\r\nContent-Length: {}\r\n", self.status, self.body.len());
         if !self.body.is_empty() {
             head.push_str("Content-Type: application/json\r\n");
+        }
+        if self.status == 401 {
+            head.push_str("WWW-Authenticate: Bearer\r\n");
         }
         if self.status == 405 {
             head.push_str("Allow: POST, DELETE\r\n");
@@ -296,7 +320,19 @@ impl Answer {
     }
 }
 
+/// Whether `given` is `expected`, in time that depends on `expected`'s length alone.
+fn same(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = u8::from(given.len() != expected.len());
+    for (i, e) in expected.iter().enumerate() {
+        diff |= e ^ given.get(i).copied().unwrap_or(!e);
+    }
+    diff == 0
+}
+
 fn route(bridge: &Bridge, req: Asked) -> Answer {
+    if !req.bearer.as_deref().is_some_and(|b| same(b.as_bytes(), bridge.token.as_bytes())) {
+        return Answer::error(401, "only roll's gateway calls this server");
+    }
     if req.path.split('?').next() != Some("/mcp") {
         return Answer::error(404, "this is an MCP server: POST /mcp");
     }
@@ -367,7 +403,7 @@ fn read_request(conn: &mut TcpStream) -> Result<Asked, (u16, &'static str)> {
     let mut lines = head.lines();
     let mut first = lines.next().unwrap_or("").split(' ');
     let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
-    let (mut length, mut chunked, mut session) = (None, false, None);
+    let (mut length, mut chunked, mut session, mut bearer) = (None, false, None, None);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
@@ -375,6 +411,7 @@ fn read_request(conn: &mut TcpStream) -> Result<Asked, (u16, &'static str)> {
             "content-length" => length = Some(v.parse::<usize>().map_err(|_| (400, "a Content-Length that isn't a number"))?),
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "mcp-session-id" => session = Some(v.to_string()),
+            "authorization" => bearer = v.split_once(' ').filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim().to_string()),
             _ => {}
         }
     }
@@ -389,7 +426,7 @@ fn read_request(conn: &mut TcpStream) -> Result<Asked, (u16, &'static str)> {
         r.read_exact(&mut b).map_err(|_| (400, "the body ended early"))?;
         b
     };
-    Ok(Asked { method, path, session, body })
+    Ok(Asked { method, path, session, bearer, body })
 }
 
 fn read_chunked(r: &mut impl BufRead) -> Result<Vec<u8>, (u16, &'static str)> {
@@ -742,15 +779,24 @@ for line in sys.stdin:
         continue
     elif m["params"]["name"] == "token":
         r = {"content": [{"type": "text", "text": "set" if os.environ.get("TOKEN") else "unset"}]}
+    elif m["params"]["name"] == "bridge-token":
+        r = {"content": [{"type": "text", "text": "set" if "ROLL_BRIDGE_TOKEN" in os.environ else "unset"}]}
     else:
         r = {"content": [{"type": "text", "text": str(inits)}]}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#;
 
+    const BEARER: &str = "0123456789abcdef0123456789abcdef-bridge";
+
     fn post(addr: std::net::SocketAddr, session: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+        post_as(addr, Some(BEARER), session, body)
+    }
+
+    fn post_as(addr: std::net::SocketAddr, bearer: Option<&str>, session: Option<&str>, body: &str) -> (u16, Option<String>, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         let session = session.map(|s| format!("Mcp-Session-Id: {s}\r\n")).unwrap_or_default();
-        write!(c, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{session}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let auth = bearer.map(|b| format!("Authorization: Bearer {b}\r\n")).unwrap_or_default();
+        write!(c, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{auth}{session}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut out = String::new();
         c.read_to_string(&mut out).unwrap();
         let (head, body) = out.split_once("\r\n\r\n").unwrap();
@@ -768,14 +814,21 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("server.py"), SERVER).unwrap();
         // SAFETY: set before the child starts, read only by it.
-        unsafe { std::env::set_var("TOKEN", "s3cret") };
+        unsafe {
+            std::env::set_var("TOKEN", "s3cret");
+            std::env::set_var(TOKEN_VAR, BEARER);
+        }
         let cmd = ["python3".to_string(), "-u".into(), dir.join("server.py").to_string_lossy().into_owned()];
-        let bridge = Bridge::start(&cmd, || {}).unwrap();
+        let bridge = Bridge::start(&cmd, BEARER.to_string(), || {}).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || serve(listener, bridge));
 
         let init = r#"{"jsonrpc":"2.0","id":"init-a","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        // Only roll's gateway's bearer gets through: none, or a wrong one, is a 401.
+        assert_eq!(post_as(addr, None, None, init).0, 401);
+        assert_eq!(post_as(addr, Some(&BEARER[..BEARER.len() - 1]), None, init).0, 401);
+        assert_eq!(post_as(addr, Some(&format!("{BEARER}x")), None, init).0, 401);
         let (status, a, body) = post(addr, None, init);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("\"id\":\"init-a\"") && body.contains("\"tiny\""), "{body}");
@@ -793,6 +846,8 @@ for line in sys.stdin:
         let (status, _, body) = call(&a, "12", "roots");
         assert!(status == 200 && body.contains("\"id\":12") && body.contains("roots refused"), "{body}");
         assert!(call(&a, "13", "token").2.contains("\"set\""));
+        // The server's process never sees the bridge's token.
+        assert!(call(&a, "15", "bridge-token").2.contains("\"unset\""));
         assert_eq!(call("nobody", "14", "inits").0, 404);
         assert_eq!(post(addr, Some(&a), "[1]").0, 400);
         std::fs::remove_dir_all(&dir).unwrap();

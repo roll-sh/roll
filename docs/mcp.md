@@ -847,7 +847,13 @@ What was decided, and why (2026-12-02):
    `check_fetches`: no `ADD <url>`); a package is installed in a `RUN` step through the build's
    egress proxy and run offline (`npx --offline`, `UV_OFFLINE`), so a running server fetches no
    code (checked on ai-server with real Docker and `--network none`: an npm and a PyPI server
-   answered `initialize` and `tools/list` through the bridge). Arguments are at most 32 of 1 KiB,
+   answered `initialize` and `tools/list` through the bridge). Only the named package's version is
+   pinned: its dependencies resolve when the image is built, within the ranges it declares. A
+   deployment is immutable after that, so what was reviewed keeps running until the upstream's
+   command changes and the image is built again (when a dependency may have moved). An image
+   pinned by digest pins everything. npm's install scripts never run (`--ignore-scripts`, and
+   `npm_config_ignore_scripts` for `npx`): MCP servers published to npm need none, and a
+   dependency's would run code nobody reviewed. Arguments are at most 32 of 1 KiB,
    without control characters, and one that holds a key (the credential guard's kinds) is a 400:
    arguments are shown to whoever reads the project. Its tools are pinned and reviewed exactly as
    a remote upstream's are.
@@ -866,6 +872,19 @@ What was decided, and why (2026-12-02):
 7. **It's visible in its project.** The service is named `mcp-<upstream>` and stays on the
    project's canvas and in its service list, with no flag that hides it. Why: people should see
    what runs in their project and what it costs.
+8. **Only the gateway reaches its bridge.** The bridge takes a request only with
+   `Authorization: Bearer $ROLL_BRIDGE_TOKEN`, compared in constant time; anything else is a 401,
+   and it doesn't start without a token of at least 32 bytes. The gateway makes the token (32
+   random bytes per upstream), keeps it sealed beside the upstream (bound to it, apart from its
+   credential), sets it on the service as a sealed roll apps variable, and sends it on every
+   request; it's never answered, logged or in a `Debug`. The bridge takes it out of the server's
+   environment, so the third-party server never sees it. A new one is made whenever what runs
+   changes (`PATCH … {stdio}`); the one before it is kept and tried once when the instance still
+   running answers 401, until the new deployment takes over. Removing the upstream drops it. Why:
+   the closed network is shared by the project's closed services (docs/apps/README.md, "Egress"),
+   so without it any of them could call the server's tools with its credential and never pass the
+   gateway's rules, lockdown or audit. The credential's value is set on the service's variable
+   (roll apps), which the gateway doesn't see, so it rotates with a redeploy, not with that.
 
 And after it's registered:
 

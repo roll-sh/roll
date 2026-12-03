@@ -1581,6 +1581,15 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     let inst = fake.instances(&service).into_iter().map(|(n, _, _)| n).next().expect("an instance woke");
     let spec = fake.spec(&inst).unwrap();
     assert!(spec.vars.iter().any(|(k, v)| k == "TRACKER_TOKEN" && v == UPSTREAM_KEY) && spec.command.is_none());
+    // Its bridge takes only the gateway's bearer (its project's other closed services share its
+    // network): a sealed variable of 32 random bytes, sent on every request.
+    let bridge = |spec: &apps_control::runtime::InstanceSpec| spec.vars.iter().find(|(k, _)| k == roll_mcp_bridge::TOKEN_VAR).map(|(_, v)| v.clone());
+    let first = bridge(&spec).expect("its bridge's token");
+    assert!(first.len() == 64 && first != UPSTREAM_KEY, "{}", first.len());
+    {
+        let seen = fake.mcp_bearers.lock();
+        assert!(!seen.is_empty() && seen.iter().all(|ok| *ok), "every request carried the bearer: {seen:?}");
+    }
 
     // A new version is deployed again; its credential stays.
     let newer = json!({ "stdio": { "package": "npm:@acme/tracker-mcp@1.5.0", "env": "TRACKER_TOKEN", "hosts": [] } });
@@ -1588,6 +1597,18 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     assert_eq!((s, &patched["stdio"]["package"]), (StatusCode::OK, &json!("npm:@acme/tracker-mcp@1.5.0")), "{patched}");
     d.deployed(&service, 2).await;
     assert!(fake.built.lock()[1].1.contains("@acme/tracker-mcp@1.5.0"));
+    // Deployed again with a new bearer; calls go on, whichever instance answers meanwhile.
+    let mut rotated = false;
+    for _ in 0..200 {
+        let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "again" } }))).await;
+        assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("again")), "{out}");
+        if fake.instances(&service).into_iter().filter_map(|(n, _, _)| fake.spec(&n)).any(|s| bridge(&s).is_some_and(|t| t != first)) {
+            rotated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(rotated, "a redeploy makes a new bearer");
     let (_, env) = d.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/production")).await;
     assert_eq!(env["egress"], json!({ "mode": "roll", "hosts": [] }), "{env}");
 
@@ -1595,7 +1616,7 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     assert_eq!(d.person("usr_ada", Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
     assert!(!list.to_string().contains(&service), "{list}");
-    assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(UPSTREAM_KEY)), "the credential is never answered");
+    assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(UPSTREAM_KEY) || s.contains(&first)), "the credential and the bridge's token are never answered");
 }
 
 /// What a stdio server can't be: the deployment's, a person's own sign-in, unpinned, a URL, or

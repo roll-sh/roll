@@ -113,7 +113,9 @@ pub fn dockerfile(run: &Run, args: &[String]) -> String {
         Run::Image(image) => (image, String::new(), Vec::new()),
         Run::Npm { name, version } => (
             NODE,
-            format!("WORKDIR /opt/mcp\nENV npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false\nRUN npm init -y >/dev/null && npm install --save-exact '{name}@{version}'\n"),
+            // No package's install scripts run, at the build or after (npx): MCP servers published
+            // to npm need none, and a dependency's would run code nobody reviewed.
+            format!("WORKDIR /opt/mcp\nENV npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false npm_config_ignore_scripts=true\nRUN npm init -y >/dev/null && npm install --ignore-scripts --save-exact '{name}@{version}'\n"),
             vec!["npx".into(), "--offline".into(), "--yes".into(), format!("{name}@{version}")],
         ),
         Run::Pypi { name, version } => (

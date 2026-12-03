@@ -11,6 +11,11 @@
 //!   and a request goes through apps' waking proxy ([`Apps::serve`]), which wakes it: never a
 //!   public address, never the outbound client. Everything else (sessions, pins, limits, health,
 //!   lockdown) is a remote upstream's.
+//! - **Only the gateway reaches its bridge.** Its project's other closed services share its
+//!   closed network, so the bridge takes a request only with a bearer of the gateway's: 32 random
+//!   bytes per upstream, sealed beside it (bound to it), set on the service as the sealed variable
+//!   `ROLL_BRIDGE_TOKEN` and sent on every request. A new one is made at every redeploy; the one
+//!   before it is tried when the instance still running answers 401. Never answered or logged.
 //! - **Its credential is an apps variable.** Sealed, under the name the operator gave, given to its
 //!   instances as an environment variable: never an argument, a log line or an answer. One
 //!   process holds one credential, so a stdio upstream is `shared`, never `oauth`.
@@ -37,6 +42,18 @@ pub trait Apps: Send + Sync + 'static {
     /// A request to a service's environment through apps' waking proxy (`public::serve`), which
     /// wakes it and reaches a closed instance through apps' ingress.
     fn serve(&self, service: String, env: String, req: Request) -> BoxFuture<Response>;
+}
+
+/// What a stdio upstream's bridge bearer is sealed to: its id, apart from its credential's.
+fn bridge_bound(upstream: &str) -> String {
+    format!("bridge\n{upstream}")
+}
+
+/// A new bridge bearer: 32 random bytes, hex.
+fn new_bridge_token() -> Secret {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("system randomness");
+    Secret::new(b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
 /// The environment a stdio server runs in.
@@ -182,6 +199,14 @@ impl Gateway {
     }
 
     /// Its environment's egress (closed, the listed hosts), then a deploy of its tree.
+    /// A new bridge bearer for upstream `id`, sealed to it: the bearer and its sealed form.
+    fn bridge_token(&self, id: &str) -> Result<(Secret, String), Error> {
+        let token = new_bridge_token();
+        let seal = self.settings.seal.as_ref().ok_or_else(|| Error::BadRequest("stdio servers need this server's ROLL_SECRET_KEY: their bridge's token is sealed with it".into()))?;
+        let sealed = seal.seal(&bridge_bound(id), &token.0).map_err(Error::Internal)?;
+        Ok((token, sealed))
+    }
+
     async fn stdio_deploy(&self, service: &str, server: &Server, upstream: &str) -> Result<(), Error> {
         let egress = json!({ "egress": { "mode": "roll", "hosts": server.hosts } });
         self.apps_call("PUT", &format!("/v1/apps/services/{service}/environments/{ENV}"), "application/json", egress.to_string().into_bytes(), None).await?;
@@ -194,11 +219,19 @@ impl Gateway {
     /// A new stdio upstream (registered already, `up`): its service made, closed and deployed,
     /// then kept on the upstream. Anything that fails removes what was made, the upstream too.
     pub(super) async fn stdio_create(&self, up: Upstream, server: Server, credential: Option<Secret>) -> Result<Upstream, Error> {
-        let made = self.stdio_make(&up, &server, credential).await;
+        let made = match self.bridge_token(&up.id) {
+            Ok((token, sealed)) => self.stdio_make(&up, &server, credential, token).await.map(|s| (s, sealed)),
+            Err(e) => Err(e),
+        };
         let kept = match made {
-            Ok(service) => {
+            Ok((service, sealed)) => {
                 let (a, id, url, view) = (self.access.clone(), up.id.clone(), format!("{STDIO_SCHEME}{service}/{ENV}"), server.view(&service));
-                match super::blocking(move || a.set_upstream_stdio(&id, &url, &view)).await {
+                match super::blocking(move || {
+                    a.set_upstream_bridge(&id, &sealed)?;
+                    a.set_upstream_stdio(&id, &url, &view)
+                })
+                .await
+                {
                     Ok(up) => return Ok(up),
                     Err(e) => {
                         let _ = self.apps_call("DELETE", &format!("/v1/apps/services/{service}"), "application/json", Vec::new(), None).await;
@@ -213,7 +246,7 @@ impl Gateway {
         kept
     }
 
-    async fn stdio_make(&self, up: &Upstream, server: &Server, credential: Option<Secret>) -> Result<String, Error> {
+    async fn stdio_make(&self, up: &Upstream, server: &Server, credential: Option<Secret>, bridge: Secret) -> Result<String, Error> {
         let project = up.project.clone().ok_or_else(|| Error::BadRequest("a stdio server runs on roll apps in its project: register it in one (project)".into()))?;
         let mut new = json!({
             "project": project,
@@ -221,10 +254,13 @@ impl Gateway {
             "source": { "kind": "upload" },
             "run": { "type": "web", "port": apps_build::mcp_stdio::PORT, "public": false, "min_instances": 0, "max_instances": 1 },
         });
+        // Its bridge's bearer, and its credential under the name given: sealed, its instances' alone.
+        let mut variables = serde_json::Map::from_iter([(roll_mcp_bridge::TOKEN_VAR.to_string(), json!(bridge.0))]);
         if let (Some(env), Some(value)) = (&server.env, credential) {
-            new["variables"] = json!({ env: value.0 });
-            new["sealed"] = json!([env]);
+            variables.insert(env.clone(), json!(value.0));
         }
+        new["sealed"] = json!(variables.keys().collect::<Vec<_>>());
+        new["variables"] = Value::Object(variables);
         let svc = self.apps_call("POST", "/v1/apps/services", "application/json", new.to_string().into_bytes(), None).await?;
         let service = svc["id"].as_str().ok_or_else(|| Error::Internal("roll apps answered no service id".into()))?.to_string();
         if let Err(e) = self.stdio_deploy(&service, server, &up.name).await {
@@ -242,6 +278,14 @@ impl Gateway {
             return Err(Error::BadRequest("stdio.env stays as it was registered: register it again to move its credential".into()));
         }
         let service = service.to_string();
+        // A new bearer for what's deployed next: set on the service and kept (the old one stays
+        // the previous, for the instance still running) before the deploy starts, so a failed
+        // deploy leaves both working.
+        let (token, sealed) = self.bridge_token(&up.id)?;
+        let vars = json!({ "set": { roll_mcp_bridge::TOKEN_VAR: token.0 }, "seal": [roll_mcp_bridge::TOKEN_VAR] });
+        self.apps_call("PATCH", &format!("/v1/apps/services/{service}/environments/{ENV}/variables"), "application/json", vars.to_string().into_bytes(), None).await?;
+        let (a, id) = (self.access.clone(), up.id.clone());
+        super::blocking(move || a.set_upstream_bridge(&id, &sealed)).await?;
         self.stdio_deploy(&service, &server, &up.name).await?;
         let (a, id, url, view) = (self.access.clone(), up.id.clone(), up.url.clone(), server.view(&service));
         let up = super::blocking(move || a.set_upstream_stdio(&id, &url, &view)).await?;
@@ -259,16 +303,42 @@ impl Gateway {
     }
 
     /// One message to a stdio upstream, through apps' waking proxy to its bridge.
-    pub(super) async fn stdio_post(&self, url: &str, headers: Vec<(String, String)>, msg: &Value, bounds: Bounds) -> Result<Posted, Failure> {
-        let (service, env) = service_of(url).ok_or_else(|| Failure::Unreachable("it's still being made on roll apps".into()))?;
-        let apps = self.settings.stdio.as_deref().ok_or_else(|| Failure::Unreachable("roll apps isn't on this server".into()))?;
-        let mut req = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").header("accept", "application/json, text/event-stream");
-        for (k, v) in headers {
-            req = req.header(k, v);
+    /// Its bridge's bearers, opened: the current one, then the previous one.
+    async fn bridge_bearers(&self, id: &str) -> Result<Vec<Secret>, Failure> {
+        let (a, uid) = (self.access.clone(), id.to_string());
+        let (current, prev) = super::blocking(move || a.upstream_bridge(&uid)).await.map_err(|_| Failure::Unreachable("its bridge's token couldn't be read".into()))?;
+        let seal = self.settings.seal.as_ref().ok_or_else(|| Failure::Unreachable("this server has no ROLL_SECRET_KEY to open its bridge's token with".into()))?;
+        let opened: Vec<Secret> = [current, prev].into_iter().flatten().filter_map(|s| seal.open(&bridge_bound(id), &s).ok()).map(Secret::new).collect();
+        if opened.is_empty() {
+            return Err(Failure::Unreachable("its bridge's token can't be opened with this server's ROLL_SECRET_KEY: register it again".into()));
         }
-        let req = req.body(Body::from(msg.to_string())).map_err(|_| Failure::Unreachable("its request couldn't be made".into()))?;
+        Ok(opened)
+    }
+
+    pub(super) async fn stdio_post(&self, up: &Upstream, headers: Vec<(String, String)>, msg: &Value, bounds: Bounds) -> Result<Posted, Failure> {
+        let (service, env) = service_of(&up.url).ok_or_else(|| Failure::Unreachable("it's still being made on roll apps".into()))?;
+        let apps = self.settings.stdio.as_deref().ok_or_else(|| Failure::Unreachable("roll apps isn't on this server".into()))?;
+        let bearers = self.bridge_bearers(&up.id).await?;
+        let request = |bearer: &Secret| -> Result<Request, Failure> {
+            let mut auth = axum::http::HeaderValue::from_str(&format!("Bearer {}", bearer.0)).map_err(|_| Failure::Unreachable("its bridge's token isn't a header value".into()))?;
+            auth.set_sensitive(true);
+            let mut req = Request::builder().method("POST").uri("/mcp").header("content-type", "application/json").header("accept", "application/json, text/event-stream").header("authorization", auth);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            req.body(Body::from(msg.to_string())).map_err(|_| Failure::Unreachable("its request couldn't be made".into()))
+        };
         let read = async move {
-            let resp = apps.serve(service.to_string(), env.to_string(), req).await;
+            // The current bearer; the previous one when the instance still running has it (401).
+            let mut resp = apps.serve(service.to_string(), env.to_string(), request(&bearers[0])?).await;
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && let Some(prev) = bearers.get(1)
+            {
+                resp = apps.serve(service.to_string(), env.to_string(), request(prev)?).await;
+            }
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                return Err(Failure::Unreachable("its bridge refused roll's token: change it (PATCH its stdio) to deploy it again with a new one".into()));
+            }
             let status = resp.status().as_u16();
             let (head, body) = resp.into_parts();
             let header = |k: &str| head.headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
