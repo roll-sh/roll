@@ -191,6 +191,11 @@ impl Code {
                 _ => {}
             }
         }
+        // The project's previews hold it while reviewers' notes on its preview are open (`notes =
+        // "required"`, the project's rule): resolved on its preview, it's free.
+        if let Some(n) = c.preview.as_ref().and_then(|p| p.environment.as_ref()).and_then(|e| e.open_notes.as_ref()).filter(|n| n.required && n.open > 0) {
+            out.push(Blocker::new("notes", format!("{} on its preview: resolve them there", n.said())));
+        }
         // The project's previews check its release at each head (`release_checks = "required"`):
         // rehearsed on the parents' data as it is now, and main's code on its migrated data
         // (pgroll's expand/contract), both at its head, before it lands.

@@ -445,6 +445,10 @@ pub struct PreviewEnvironment {
     /// The `roll/visual` status (the project's `github.visual_review`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_review: Option<PreviewVisualReview>,
+    /// The project's `notes` rule (`check`: the `roll/notes` status; `required`: also a blocker)
+    /// and the notes on its preview's pages nobody resolved, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_notes: Option<PreviewOpenNotes>,
     /// The notes left with the preview page's Feedback button that nobody resolved (the newest
     /// first, a few): untrusted text, and a public preview's signed picture of each one's element.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -455,6 +459,29 @@ pub struct PreviewEnvironment {
     /// Linear issue"). At most 3.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<String>,
+}
+
+/// A change's preview's open notes under the project's `notes` rule: every note nobody resolved,
+/// the team's and guests' alike; `outside` of them from outside the team (a share link's guest, a
+/// fork's preview).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewOpenNotes {
+    pub required: bool,
+    pub open: u32,
+    pub outside: u32,
+}
+
+impl PreviewOpenNotes {
+    /// "2 open notes (1 from outside the team)": how many, and how many of them nobody on the
+    /// team wrote, so a reader knows whose words hold the change.
+    pub fn said(&self) -> String {
+        let n = if self.open == 1 { "1 open note".to_string() } else { format!("{} open notes", self.open) };
+        match self.outside {
+            0 => n,
+            o if o == self.open => format!("{n} (from outside the team)"),
+            o => format!("{n} ({o} from outside the team)"),
+        }
+    }
 }
 
 /// A note on a preview's page, as roll code's surfaces show it.
