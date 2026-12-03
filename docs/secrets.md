@@ -7389,8 +7389,7 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
-**Time-boxed elevation for people (decided 2026-12-02; the API and enforcement are built, the
-dashboard and CLI next).** This is the design in docs/members-v1-1.md, with option (a) of each of
+**Time-boxed elevation for people (decided 2026-12-02, built).** This is the design in docs/members-v1-1.md, with option (a) of each of
 its open decisions (docs/permissions.md, "Time-boxed elevation for people", has the routes):
 - **D13, off by default:** a project admin enables an elevation policy per project.
 - **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
@@ -7399,6 +7398,10 @@ its open decisions (docs/permissions.md, "Time-boxed elevation for people", has 
 - **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
   accepts, `approve-run`, approvers, members, tokens, decoys).
 - **D17, length:** 8 hours by default, at most a day.
+- **D19, who it reaches (decided 2026-12-03):** the person's sessions and `roll login`; their other
+  tokens (CI tokens, agents' connections) act within their standing role. What roll secrets issues
+  under one (a dynamic lease, a one-time share) ends by its `until`, and each start and end is an
+  `elevation.start` / `elevation.end` row in the project's chain.
 
 Why: least privilege until someone asks for more, the same approval count as change requests, and
 no way for an elevation to approve its own escalations. These are Infisical's access requests',

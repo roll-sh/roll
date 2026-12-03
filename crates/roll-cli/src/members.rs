@@ -378,7 +378,7 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
             if let Some(e) = &env {
                 q.append_pair("env", e);
             }
-            let url = format!("{}/dashboard/projects/{p}?{}", web(api), q.finish());
+            let url = format!("{}/dashboard/projects/{p}/members?{}", web(api), q.finish());
             let started = chrono::Utc::now().timestamp_millis() - 5_000;
             if as_json && !wait {
                 println!("{}", json!({ "url": url }));
