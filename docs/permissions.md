@@ -1585,6 +1585,9 @@ not a second system:
   protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
   `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
   plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  Such an entry that names no approvers counts the accounts the operator linked to chat approvers
+  too ("Who counts" above), in every project it covers: linking one who isn't roll's admin lets them
+  approve those elevations everywhere, which is the operator's choice to make.
   The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
   nor a token (403). Each approval is counted again when the next one lands: an approver demoted
   meanwhile stops counting. It can't be remembered (400).
