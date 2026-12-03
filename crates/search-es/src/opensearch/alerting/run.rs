@@ -1117,7 +1117,7 @@ pub async fn execute(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 }
             }
             let _slot = Slot(runs, id, !dryrun);
-            let out = run_monitor(ctx.cluster, Some(id.to_string()), stored.version, stored.monitor, owner, denied, !dryrun, now).await?;
+            let out = bounded(run_monitor(ctx.cluster, Some(id.to_string()), stored.version, stored.monitor, owner, denied, !dryrun, now)).await?;
             if out.context.is_some() {
                 super::finished(ctx.cluster, id, None, out.context.clone(), now).await;
             }
@@ -1127,10 +1127,16 @@ pub async fn execute(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let body = ctx.body_map()?.unwrap_or_default();
             let user = internal::stored_user(crate::xpack::security::principal(ctx));
             let monitor = super::parse_monitor(&body, None, now)?;
-            run_monitor(ctx.cluster, None, 1, monitor, user, None, false, now).await?
+            bounded(run_monitor(ctx.cluster, None, 1, monitor, user, None, false, now)).await?
         }
     };
     Reply::ok(out.answer)
+}
+
+/// An `_execute` run held to a scheduled run's ceiling ([`crate::xpack::watcher::RUN_MAX`]).
+async fn bounded<T>(run: impl std::future::Future<Output = EsResult<T>>) -> EsResult<T> {
+    let max = crate::xpack::watcher::RUN_MAX;
+    tokio::time::timeout(max, run).await.unwrap_or_else(|_| Err(EsError::new(504, "timeout_exception", format!("the monitor's run took longer than {} s", max.as_secs()))))
 }
 
 /// A scheduled run of monitor `id` (its next run already set): its alerts kept, and how it ended

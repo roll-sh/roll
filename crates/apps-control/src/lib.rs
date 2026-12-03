@@ -45,6 +45,7 @@ pub mod registry;
 pub mod config;
 pub mod cron;
 pub mod data_copy;
+pub mod data_follow;
 pub mod redis_copy;
 pub mod ci_hosts;
 pub mod deploy;
@@ -375,6 +376,10 @@ pub struct AppsConfig {
     /// registries whose names resolve to one (local development and tests only:
     /// `ROLL_APPS_ALLOW_PRIVATE`).
     pub allow_private: bool,
+    /// How long a copy may follow its source (`data_follow`) before the minute's pass ends it
+    /// as abandoned: a slot left on the source keeps its WAL. A warning event goes out a day
+    /// before (a seventh of it, when it's shorter than a week). Seven days.
+    pub copy_follow_max: Duration,
     /// An open daemon (no admin token: rolld's gate puts no `Operator` on a request): a request
     /// that's neither a user's token nor a signed-in person's is the operator's, as roll-mcp reads it.
     pub open: bool,
@@ -427,6 +432,7 @@ impl AppsConfig {
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
+            copy_follow_max: Duration::from_secs(7 * 86_400),
             open: false,
             oncall_apis: OncallApis::default(),
             dns_apis: dns::DnsApis::default(),
@@ -470,6 +476,10 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
+    /// minute's pass leaves them alone. And when it next tries to end one whose end failed.
+    pub(crate) follows_busy: Mutex<std::collections::HashSet<String>>,
+    pub(crate) follow_retry_at: Mutex<HashMap<String, i64>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -957,6 +967,8 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            follows_busy: Mutex::default(),
+            follow_retry_at: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
@@ -1919,6 +1931,9 @@ impl Apps {
         if deleted.is_some() {
             return self.purge_service(id).await;
         }
+        // Not while a copy follows a source into it: only its environment reaches the source to
+        // drop the slot there.
+        self.refuse_followed(id, None).await?;
         // Nothing it queued builds or goes live behind the delete.
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
@@ -3536,6 +3551,7 @@ impl Apps {
     pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        self.refuse_followed(service, Some(env)).await?;
         // A preview's `run.teardown` first, while its deployment and variables are still there.
         if row.ephemeral {
             self.teardown_command(service, env).await;
@@ -5409,7 +5425,7 @@ impl Apps {
                     }
                     return false;
                 }
-                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims)
             })
         })
         .await

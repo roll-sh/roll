@@ -43,5 +43,5 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static> I
 /// Make ring the process's rustls provider, for clients built with `ClientConfig::builder()`
 /// (the ACME client's). Harmless when one is installed already.
 pub fn install_crypto_provider() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    roll_tls::install(tokio_rustls::rustls::crypto::ring::default_provider);
 }

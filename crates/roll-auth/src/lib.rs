@@ -35,13 +35,14 @@
 
 pub mod audit;
 pub mod credentials;
+pub mod dpop;
 pub mod lockdown;
 pub mod mcp;
 pub mod roles;
 pub mod scope;
 pub mod totp;
 
-pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, McpConnection, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -96,10 +97,18 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("bearer") && !t.is_empty())
 }
 
-/// A grant's token as a request presents it: `Authorization: Bearer <token>`, or as the password
-/// of `Basic` (what git sends). Only grant tokens are taken from `Basic`.
+/// The token in `Authorization: DPoP <token>` (RFC 9449 7.1): a token bound to a key, whose
+/// request carries a `DPoP` proof the authorizer checks.
+pub fn dpop_bound(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    Some(token.trim()).filter(|t| scheme.eq_ignore_ascii_case("dpop") && !t.is_empty())
+}
+
+/// A grant's token as a request presents it: `Authorization: Bearer <token>`, `DPoP <token>`
+/// ([`dpop_bound`]), or as the password of `Basic` (what git sends). Only grant tokens are taken
+/// from `Basic`.
 pub fn grant_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(t) = bearer(headers) {
+    if let Some(t) = bearer(headers).or_else(|| dpop_bound(headers)) {
         return Some(t.to_string());
     }
     use base64::Engine;
@@ -871,7 +880,11 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     if acting.is_some() && gate.sessions.is_none() {
         return error(StatusCode::FORBIDDEN, "roll has no accounts here to act for a person with", "no_accounts");
     }
+    // A public route's request is nobody's: its session isn't looked up (a plain form's POST
+    // from a signed-in person, such as an unsubscribe page's, carries no CSRF header, and isn't
+    // held to the person's networks or second factor either).
     if !authorization
+        && !public
         && let Some(sessions) = &gate.sessions
     {
         let session = match &acting {

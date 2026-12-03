@@ -1,8 +1,7 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
-import { ApiError } from "@/lib/roll-api";
-import { appsApi, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, since, SureButton, type Runner } from "./shared";
 
@@ -44,6 +43,8 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "domain.tls_failed", label: "Certificate failed" },
   { value: "volume.backup_failed", label: "Backup failed" },
   { value: "volume.full", label: "Volume 90% full" },
+  { value: "data.copy_expiring", label: "Database copy about to stop following" },
+  { value: "data.copy_slot_left", label: "Database copy's slot left on its source" },
   { value: "check.down", label: "Uptime check down" },
   { value: "check.slow", label: "Uptime check slow" },
   { value: "heartbeat.missed", label: "Heartbeat missed" },
@@ -74,22 +75,25 @@ const EMAIL_TO: { value: NotifyEmailTo; label: string; hint: string }[] = [
 ];
 
 /** A project's notification targets: where its services' failed deploys and crash loops go. */
-export function NotificationsPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
+/** `ownOnly`: the caller isn't roll's admin (`ProjectApps` asked), so only their own settings are
+ *  read: the project's targets, services and alerts would each be a 403. */
+export function NotificationsPanel({ project, projectName, runner, ownOnly = false }: { project: string; projectName: string; runner: Runner; ownOnly?: boolean }) {
   const [targets, setTargets] = useState<NotifyTarget[] | null>(null);
   const [kind, setKind] = useState<NotifyTarget["kind"]>("slack");
   const [url, setUrl] = useState("");
   const [region, setRegion] = useState<"us" | "eu">("us");
   const [to, setTo] = useState<NotifyEmailTo>("owner");
   const oncall = kind === "pagerduty" || kind === "opsgenie";
-  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"]);
+  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left"]);
   const [envs, setEnvs] = useState("");
   const [previews, setPreviews] = useState(false);
   // Only some of the project's services (none chosen: every one).
   const [all, setAll] = useState<{ id: string; name: string }[]>([]);
   const [only, setOnly] = useState<string[]>([]);
   useEffect(() => {
+    if (ownOnly) return;
     appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name }))), () => setAll([]));
-  }, [project]);
+  }, [project, ownOnly]);
   const [secret, setSecret] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   // The target whose events are being changed (in place: its URL and secret stay).
@@ -99,22 +103,25 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
-  // A member who isn't roll's admin reads none of the project's targets (403): only their own.
-  const [own, setOwn] = useState(false);
+  // A member who isn't roll's admin reads none of the project's targets (403 operator_only): only
+  // their own. Any other refusal is said as an error.
+  const [own, setOwn] = useState(ownOnly);
   const load = useCallback(
     () =>
-      appsApi.notifyTargets(project).then(
-        (t) => {
-          setTargets(t);
-          setFailed(null);
-          setOwn(false);
-        },
-        (e: unknown) => {
-          if (e instanceof ApiError && e.status === 403) setOwn(true);
-          else setFailed(e instanceof Error ? e.message : String(e));
-        },
-      ),
-    [project],
+      ownOnly
+        ? Promise.resolve()
+        : appsApi.notifyTargets(project).then(
+            (t) => {
+              setTargets(t);
+              setFailed(null);
+              setOwn(false);
+            },
+            (e: unknown) => {
+              if (isOperatorOnly(e)) setOwn(true);
+              else setFailed(e instanceof Error ? e.message : String(e));
+            },
+          ),
+    [project, ownOnly],
   );
   useEffect(() => {
     void load();
@@ -261,14 +268,7 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
             )}
           </>
         )}
-        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted">
-          {EVENTS.map((e) => (
-            <label key={e.value} className="inline-flex items-center gap-1">
-              <input type="checkbox" checked={events.includes(e.value)} onChange={(x) => setEvents((es) => (x.target.checked ? [...es, e.value] : es.filter((v) => v !== e.value)))} />
-              {e.label}
-            </label>
-          ))}
-        </div>
+        <EventChecks events={events} onChange={setEvents} />
         <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" title="Only these environments' events (comma-separated); empty: every environment" spellCheck={false} autoComplete="off" className={`${input} w-44 font-mono text-[12px]`} />
         {all.length > 1 && (
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these services (none: every one)">
@@ -434,13 +434,8 @@ function Deliveries({ project, target }: { project: string; target: string }) {
 function EditEvents({ current, busy, onSave }: { current: NotifyEvent[]; busy: boolean; onSave: (events: NotifyEvent[]) => void }) {
   const [events, setEvents] = useState<NotifyEvent[]>(current);
   return (
-    <div className="rise mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
-      {EVENTS.map((e) => (
-        <label key={e.value} className="inline-flex items-center gap-1">
-          <input type="checkbox" checked={events.includes(e.value)} onChange={(x) => setEvents((es) => (x.target.checked ? [...es, e.value] : es.filter((v) => v !== e.value)))} />
-          {e.label}
-        </label>
-      ))}
+    <div className="rise mt-3 space-y-3">
+      <EventChecks events={events} onChange={setEvents} />
       <button type="button" className={btn} disabled={busy || events.length === 0} onClick={() => onSave(events)}>
         Save
       </button>
@@ -595,5 +590,61 @@ export function AlertRow({ alert: a, busy, onAck }: { alert: OpenAlert; busy: bo
         </button>
       )}
     </li>
+  );
+}
+
+/** The events, under what they're about (Vercel's and Linear's notification settings group theirs);
+ *  one not listed here is under Other, so a new event shows before it's placed. */
+const GROUPS: { title: string; events: NotifyEvent[] }[] = [
+  { title: "Deploys", events: ["deploy.started", "deploy.ready", "rollout.waiting", "deploy.active", "deploy.failed", "crash_loop", "deploy.base_updated", "deploy.vulnerable"] },
+  { title: "Alerts", events: ["alert.errors", "alert.latency", "alert.memory", "alert.cpu", "alert.capacity", "alert.metric", "alert.route", "alert.anomaly", "alert.slo", "alert.log", "alert.acked"] },
+  { title: "Errors", events: ["error.new", "error.regressed"] },
+  { title: "Instances", events: ["instance.crashed", "scale.out", "scale.in"] },
+  { title: "Jobs and uptime", events: ["cron.failed", "job.failed", "heartbeat.missed", "check.down", "check.slow"] },
+  { title: "Domains", events: ["domain.active", "domain.expiring", "domain.expired", "domain.tls_failed"] },
+  { title: "Data", events: ["volume.backup_failed", "volume.full"] },
+  { title: "Spend", events: ["spend.alert", "spend.spike", "spend.limit"] },
+  { title: "Security and access", events: ["alert.csp", "attack.mode", "visit.admitted", "visit.denied", "link.revoke_failed", "audit"] },
+];
+
+/** Every event as a checkbox, a fieldset per group; a group's title ticks or clears all of it. */
+function EventChecks({ events, onChange }: { events: NotifyEvent[]; onChange: (events: NotifyEvent[]) => void }) {
+  const placed = new Set(GROUPS.flatMap((g) => g.events));
+  const other = EVENTS.filter((e) => !placed.has(e.value)).map((e) => e.value);
+  const groups = other.length ? [...GROUPS, { title: "Other", events: other }] : GROUPS;
+  const label = (v: NotifyEvent) => EVENTS.find((e) => e.value === v)?.label ?? v;
+  const toggle = (v: NotifyEvent, on: boolean) => onChange(on ? [...events.filter((x) => x !== v), v] : events.filter((x) => x !== v));
+  return (
+    <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+      {groups.map((g) => {
+        const shown = g.events.filter((v) => EVENTS.some((e) => e.value === v));
+        const all = shown.every((v) => events.includes(v));
+        const some = !all && shown.some((v) => events.includes(v));
+        return (
+          <fieldset key={g.title} className="min-w-0 space-y-1 text-[12px] text-muted">
+            <legend className="mb-1">
+              <label className="inline-flex items-center gap-1.5 font-medium text-fg">
+                <input
+                  type="checkbox"
+                  checked={all}
+                  ref={(el) => {
+                    if (el) el.indeterminate = some;
+                  }}
+                  onChange={(x) => onChange(x.target.checked ? [...events.filter((v) => !shown.includes(v)), ...shown] : events.filter((v) => !shown.includes(v)))}
+                  aria-label={`Every ${g.title.toLowerCase()} event`}
+                />
+                {g.title}
+              </label>
+            </legend>
+            {shown.map((v) => (
+              <label key={v} className="flex items-start gap-1.5 pl-0.5">
+                <input type="checkbox" className="mt-0.5" checked={events.includes(v)} onChange={(x) => toggle(v, x.target.checked)} />
+                <span className="min-w-0">{label(v)}</span>
+              </label>
+            ))}
+          </fieldset>
+        );
+      })}
+    </div>
   );
 }

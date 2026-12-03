@@ -12,7 +12,7 @@ vi.mock("@/lib/apps-api", async (orig) => {
 });
 vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-store")>()), refreshInventory: vi.fn(async () => {}) }));
 
-const view = (ref: string, name: string, toDeploy: string[]): ResourceView => ({ kind: "service", ref, name, sub: "", state: "online", stateLabel: "Running", meta: "", href: "", facts: [], toDeploy });
+const view = (ref: string, name: string, toDeploy: string[]): ResourceView => ({ kind: "service", ref, name, sub: "", state: "online", stateLabel: "Running", meta: "", stats: [], href: "", facts: [], toDeploy });
 
 describe("deploying a project's staged changes", () => {
   it("redeploys each picked environment through its own route and says how each went", async () => {

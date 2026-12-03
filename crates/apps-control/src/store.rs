@@ -522,6 +522,27 @@ CREATE TABLE IF NOT EXISTS copy_logins (
     at INTEGER NOT NULL,
     PRIMARY KEY (kind, ref, kept)
 ) WITHOUT ROWID;
+-- Data copies that follow their source (`data_follow`): made before anything is made on either
+-- side, forgotten once the subscription and the source's slot are both gone. `source` is the
+-- source's URL sealed; `slot`: the source's slot (and the publication, when the copy made it) may
+-- be there; `subscribed`: the target's subscription may be there.
+CREATE TABLE IF NOT EXISTS copy_follows (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    name TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    made_publication INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    slot INTEGER NOT NULL DEFAULT 0,
+    subscribed INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL,
+    following_since INTEGER,
+    warned INTEGER NOT NULL DEFAULT 0,
+    said TEXT
+);
 -- Environments whose schedules don't run (scheduled: false): a cron's and run.schedules.
 CREATE TABLE IF NOT EXISTS env_unscheduled (
     service TEXT NOT NULL,
@@ -924,6 +945,96 @@ impl Sealer {
         let pt = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map_err(|_| bad())?;
         String::from_utf8(pt).map_err(|_| bad())
     }
+}
+
+/// Where a followed copy is (`copy_follows.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowState {
+    /// The first copy runs (or the process that ran it stopped).
+    Copying,
+    /// The subscription streams the source's changes.
+    Following,
+    /// A cutover runs.
+    CuttingOver,
+    /// Its subscription and the source's slot are being dropped (a cancel, a cutover's end, a
+    /// copy that failed, an abandoned follow), tried again each minute until both are gone.
+    Ending,
+}
+
+impl FollowState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowState::Copying => "copying",
+            FollowState::Following => "following",
+            FollowState::CuttingOver => "cutting_over",
+            FollowState::Ending => "ending",
+        }
+    }
+
+    fn parse(s: &str) -> Result<FollowState> {
+        Ok(match s {
+            "copying" => FollowState::Copying,
+            "following" => FollowState::Following,
+            "cutting_over" => FollowState::CuttingOver,
+            "ending" => FollowState::Ending,
+            other => return Err(Error::Internal(format!("a followed copy in state {other}"))),
+        })
+    }
+}
+
+/// A row of `copy_follows` (its sealed source apart: [`Store::copy_follow_source`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyFollow {
+    /// The copy's job.
+    pub id: String,
+    pub service: String,
+    pub env: String,
+    /// The linked Postgres database it copies into.
+    pub target_ref: String,
+    /// The subscription's and the source's slot's name (`roll_copy_…`).
+    pub name: String,
+    pub publication: String,
+    /// The copy made the publication (and so drops it).
+    pub made_publication: bool,
+    pub state: FollowState,
+    pub slot: bool,
+    pub subscribed: bool,
+    pub started: i64,
+    pub following_since: Option<i64>,
+    pub warned: bool,
+    pub said: Option<String>,
+    /// The cutover that holds it: while `CuttingOver`, the one running; while `Ending`, one
+    /// that ended the follow and has the environment's redeploy onto the target left to do.
+    pub cutover: Option<String>,
+    /// What that cutover stopped of the environment's, to put back (bits: 1 maintenance,
+    /// 2 paused, 4 its schedules).
+    pub stopped: u8,
+}
+
+const FOLLOW_COLS: &str = "id, service, env, ref, name, publication, made_publication, state, slot, subscribed, started, following_since, warned, said, cutover, stopped";
+
+fn follow_row(r: &code_sql::Row<'_>) -> code_sql::Result<Result<CopyFollow>> {
+    let state: String = r.get(7)?;
+    let row = CopyFollow {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        env: r.get(2)?,
+        target_ref: r.get(3)?,
+        name: r.get(4)?,
+        publication: r.get(5)?,
+        made_publication: r.get::<_, i64>(6)? != 0,
+        state: FollowState::Copying,
+        slot: r.get::<_, i64>(8)? != 0,
+        subscribed: r.get::<_, i64>(9)? != 0,
+        started: r.get(10)?,
+        following_since: r.get(11)?,
+        warned: r.get::<_, i64>(12)? != 0,
+        said: r.get(13)?,
+        cutover: r.get(14)?,
+        stopped: r.get::<_, i64>(15)? as u8,
+    };
+    Ok(FollowState::parse(&state).map(|state| CopyFollow { state, ..row }))
 }
 
 /// A row of `environments`.
@@ -1644,6 +1755,12 @@ impl Store {
         // or was deleted for good.
         db.add_column("events", "project", "TEXT")?;
         db.add_column("events", "actor", "TEXT")?;
+        // The cutover that runs (or ran) on a followed copy, and what it stopped of the
+        // environment's (bits: 1 maintenance, 2 paused, 4 its schedules), written before each is
+        // stopped: what puts the environment back, or finishes its redeploy, after the process
+        // that ran it stopped.
+        db.add_column("copy_follows", "cutover", "TEXT")?;
+        db.add_column("copy_follows", "stopped", "INTEGER NOT NULL DEFAULT 0")?;
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
@@ -3219,8 +3336,9 @@ impl Store {
                     return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                 }
             }
-            // Its key isn't kept for the one answered: that one's message may differ, and a
-            // landing read again asks this again.
+            // The key is kept for the one answered too: it says only that this landing was
+            // handled, so a landing read again after a crash (the follower's cursor is saved per
+            // page) answers it, never queueing this revision again over a newer one.
             if follows && d.revision.is_some() {
                 let newest = c
                     .query_row(
@@ -3230,6 +3348,9 @@ impl Store {
                     )
                     .optional()?;
                 if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                    if let Some(k) = key {
+                        c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                    }
                     return Ok((have, false));
                 }
             }
@@ -3404,12 +3525,17 @@ impl Store {
         Ok(self.db.query(&sql, args, deploy_row)?)
     }
 
-    /// The newest deployment a push made of `revision` in a service's environment: a leader's
-    /// for a follower's deploy of the same push (`run.release_after`).
-    pub fn push_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
+    /// The newest deployment of `revision` in a service's environment that puts it live: a
+    /// leader's for a follower's deploy of the same push (`run.release_after`), whatever made it
+    /// (a landing that matched a manual or API deploy of that revision makes none of its own).
+    pub fn leader_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
         Ok(self
             .db
-            .query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND cause = 'push' ORDER BY created_at DESC, id DESC LIMIT 1"), [service, env, revision], deploy_row)
+            .query_row(
+                &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                [service, env, revision],
+                deploy_row,
+            )
             .optional()?)
     }
 
@@ -6220,6 +6346,114 @@ impl Store {
         Ok(())
     }
 
+    /// A followed copy's record, made before anything is made for it (`source`: its source's
+    /// URL and how it's dialed, sealed to this row).
+    pub fn add_copy_follow(&self, f: &CopyFollow, source: &str) -> Result<()> {
+        let sealed = self.sealer.seal(&format!("copy-follow:{}", f.id), source);
+        self.db.execute(
+            "INSERT INTO copy_follows (id, service, env, ref, name, publication, made_publication, source, state, slot, subscribed, started) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+            params![f.id, f.service, f.env, f.target_ref, f.name, f.publication, f.made_publication as i64, sealed, f.state.as_str(), self.now()?],
+        )?;
+        Ok(())
+    }
+
+    /// Every followed copy's record, oldest first.
+    pub fn copy_follows(&self) -> Result<Vec<CopyFollow>> {
+        let rows = self.db.query(&format!("SELECT {FOLLOW_COLS} FROM copy_follows ORDER BY started"), params![], follow_row)?;
+        rows.into_iter().collect()
+    }
+
+    pub fn copy_follow(&self, id: &str) -> Result<Option<CopyFollow>> {
+        self.db.query_row(&format!("SELECT {FOLLOW_COLS} FROM copy_follows WHERE id = ?"), [id], follow_row).optional()?.transpose()
+    }
+
+    /// A followed copy's source, opened.
+    pub fn copy_follow_source(&self, id: &str) -> Result<String> {
+        let sealed: String = self.db.query_row("SELECT source FROM copy_follows WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("copy {id}")))?;
+        self.sealer.open(&format!("copy-follow:{id}"), &sealed)
+    }
+
+    /// Its state moved to `to` if it's one of `from` now (one compare-and-swap): whether it moved.
+    pub fn move_copy_follow(&self, id: &str, from: &[FollowState], to: FollowState) -> Result<bool> {
+        let from: Vec<String> = from.iter().map(|s| format!("'{}'", s.as_str())).collect();
+        let n = self.db.execute(&format!("UPDATE copy_follows SET state = ? WHERE id = ? AND state IN ({})", from.join(", ")), params![to.as_str(), id])?;
+        Ok(n > 0)
+    }
+
+    /// What may be there now: the source's slot (and the publication the copy made), the
+    /// target's subscription.
+    pub fn mark_copy_follow(&self, id: &str, slot: Option<bool>, subscribed: Option<bool>) -> Result<()> {
+        if let Some(on) = slot {
+            self.db.execute("UPDATE copy_follows SET slot = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        if let Some(on) = subscribed {
+            self.db.execute("UPDATE copy_follows SET subscribed = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        Ok(())
+    }
+
+    // A cutover's steps, each a compare-and-swap on the cutover that holds the follow
+    // ([`CopyFollow::cutover`]; "" for one from before cutovers were named): one that lost it
+    // (another process took the follow over) changes nothing.
+
+    /// A cutover starts on a copy that follows its source.
+    pub fn copy_follow_cutover(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'cutting_over', cutover = ?, stopped = 0 WHERE id = ? AND state = 'following'", params![cutover, id])? > 0)
+    }
+
+    /// Whether `cutover` still holds the follow, cutting over.
+    pub fn copy_follow_holds(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM copy_follows WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// What the cutover is about to stop, or has stopped, so far ([`CopyFollow::stopped`]).
+    pub fn copy_follow_stopped(&self, id: &str, cutover: &str, stopped: u8) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET stopped = ? WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![stopped as i64, id, cutover])? > 0)
+    }
+
+    /// The cutover stopped before ending the follow, and what it stopped was put back: the copy
+    /// follows its source again.
+    pub fn copy_follow_back(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'following', cutover = NULL, stopped = 0 WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover ends the follow: from here the target is the database, and the environment's
+    /// redeploy onto it is what's left (the record stays for it).
+    pub fn copy_follow_cut_over(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'ending' WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover's redeploy is done (or failed, said where it ran): the record is the end's
+    /// only, forgotten now if nothing is left to drop.
+    pub fn copy_follow_redeployed(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET cutover = NULL, stopped = 0 WHERE id = ?", [id])?;
+        self.db.execute("DELETE FROM copy_follows WHERE id = ? AND state = 'ending' AND slot = 0 AND subscribed = 0", [id])?;
+        Ok(())
+    }
+
+    /// It follows from now on.
+    pub fn copy_follow_following(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET state = 'following', following_since = ? WHERE id = ? AND state = 'copying'", params![self.now()?, id])?;
+        Ok(())
+    }
+
+    /// Its warning before an abandoned follow is ended went out.
+    pub fn copy_follow_warned(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET warned = 1 WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// What's left to do by hand, when ending it couldn't (none: nothing).
+    pub fn copy_follow_said(&self, id: &str, said: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET said = ? WHERE id = ?", params![said, id])?;
+        Ok(())
+    }
+
+    pub fn forget_copy_follow(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM copy_follows WHERE id = ?", [id])?;
+        Ok(())
+    }
+
     /// Whether the environment's schedules run (`scheduled`, default true).
     pub fn scheduled(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_unscheduled WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_none())
@@ -7287,6 +7521,26 @@ mod tests {
         assert!(s.queue_deliveries(&[], &held, &[], 2, 4).unwrap());
         s.defer_held(3, i64::MAX).unwrap();
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
+    }
+
+    /// A landing matched by the deploy already in flight, then a newer landing, then both read
+    /// again (a crash before the follower saved its cursor): nothing is queued again, and the
+    /// newer revision stays the newest.
+    #[test]
+    fn a_landing_read_again_never_queues_an_older_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
+        let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
+        let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).map(|(d, made)| (d.id, made)).unwrap();
+        assert_eq!(queue("landing:5", "x"), (x.id.clone(), false));
+        let (y, made) = queue("landing:6", "y");
+        assert!(made);
+        assert_eq!(queue("landing:5", "x"), (x.id, false), "read again: answered, not queued over y");
+        assert_eq!(queue("landing:6", "y"), (y.clone(), false));
+        let newest: String = s.db.query_row("SELECT id FROM deployments WHERE status = 'queued'", params![], |r| r.get(0)).unwrap();
+        assert_eq!(newest, y);
     }
 
     #[test]

@@ -28,3 +28,14 @@ describe("the request sheet offers what the project's policy allows", () => {
     expect(describeElevation({ role: "admin", environment: "production", until: 1 }, "acme", () => "14:00")).toBe("admin on acme (production) until 14:00");
   });
 });
+
+describe("a refusal offers the elevation it names", () => {
+  it("reads a 403's request and opens the request sheet filled in", async () => {
+    const { offerHref, offerOf } = await import("./elevation-offer");
+    const o = offerOf({ error: "your role can't reveal", request: { project: "prj_abc", role: "developer", action: "reveal", environments: ["production"], url: "https://x" } });
+    expect(o).toEqual({ project: "prj_abc", role: "developer", action: "reveal", environments: ["production"] });
+    expect(offerHref(o!)).toBe("/dashboard/projects/prj_abc/members?elevate=developer&env=production");
+    expect(offerOf({ request: { project: "../x", role: "owner", action: "reveal" } })).toBeNull();
+    expect(offerOf({ error: "no" })).toBeNull();
+  });
+});

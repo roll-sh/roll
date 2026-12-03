@@ -271,6 +271,10 @@ pub const CREATE: &str = "cluster.create";
 /// A `PATCH` that set the IP allowlist: an entry of its own beside `cluster.settings.set`.
 pub const ALLOWLIST_SET: &str = "cluster.allowlist.set";
 
+/// A `PATCH` that set the spend cap: an entry of its own beside `cluster.settings.set`, with the
+/// cap before and after (US dollars) and whether the cluster is at it now.
+pub const SPEND_CAP_SET: &str = "cluster.spend_cap.set";
+
 /// Managing a cluster, and roll's own records about it: not requests to the cluster's API on
 /// the caller's behalf, so its IP allowlist doesn't decide them. Each is a pattern past the
 /// cluster, with everything under it.

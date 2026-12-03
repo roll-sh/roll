@@ -45,6 +45,23 @@ pub enum Token {
     Approve { id: String },
     /// Refuse a person's pending token: it's revoked, and they're mailed.
     Deny { id: String },
+    /// Stop a token now, keeping everything: refused (401 suspended) until it's resumed. An
+    /// admin's, or its owner's or sponsor's.
+    Suspend {
+        id: String,
+        /// Why, for whoever resumes it.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Let a suspended token work again (an admin; its owner or sponsor for a person's suspension,
+    /// its sponsor after a missed review).
+    Resume { id: String },
+    /// Name the person who answers for a token no person owns (an admin's): `usr_…`, someone who
+    /// can sign in. Resumes one suspended because its sponsor was offboarded.
+    Sponsor { id: String, sponsor: String },
+    /// Confirm, as its sponsor, that a token still needs what it has (an access review): the
+    /// clock starts again, and one suspended for a missed review works again.
+    Confirm { id: String },
     /// A new secret for a token, with the same rules; the old one stops working at once.
     Rotate {
         id: String,
@@ -852,6 +869,29 @@ pub enum Mcp {
         #[command(subcommand)]
         cmd: crate::mcp_upstream::Upstream,
     },
+    /// The MCP gateway as a file (docs/mcp.md, "As code"): its upstreams, pins, curation, argument
+    /// constraints, hooks and recording, as JSON on stdout. It holds no secret (no credential, no
+    /// URL's path, no hook's secret) and no recorded call.
+    Export {
+        /// Only this upstream (its id or name; repeat it).
+        #[arg(long = "upstream", value_name = "ID")]
+        upstreams: Vec<String>,
+    },
+    /// What `roll mcp apply FILE` would change, and what it would refuse (a pin whose hash isn't
+    /// what the upstream lists now, findings the file doesn't acknowledge).
+    Plan {
+        /// The gateway file (JSON, or TOML when it ends .toml).
+        file: std::path::PathBuf,
+    },
+    /// Make roll's gateway what the file says, through the same routes, one change at a time,
+    /// stopping at the first refusal. Applying it twice changes nothing. A credential is read only
+    /// from the environment variable or stdin the file names, when an upstream is registered.
+    Apply {
+        file: std::path::PathBuf,
+        /// Remove the upstreams the file marks `"removed": true` (nothing else removes one).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Where the audit log streams to (a SIEM): list them, or add, retry or remove one.
     Sinks {
         #[command(subcommand)]
@@ -1294,6 +1334,8 @@ fn print_grant(g: &Value) {
         "revoked"
     } else if g["pending"] == true {
         "waits for an admin"
+    } else if g["suspended"].is_object() {
+        "suspended"
     } else {
         "active"
     };
@@ -1301,6 +1343,16 @@ fn print_grant(g: &Value) {
     println!("{}{hint}  {}  ({}, {state})", s(&g["id"]), s(&g["name"]), s(&g["kind"]));
     if let Some(c) = g["client"].as_object() {
         println!("  client: {}", s(&c["name"]).as_str());
+    }
+    if let Some(sp) = g["suspended"].as_object() {
+        let note = sp.get("note").and_then(|n| n.as_str()).map(|n| format!(": {n}")).unwrap_or_default();
+        println!("  suspended {} by {} ({}){note}", crate::access::date(sp.get("at").and_then(|a| a.as_i64()).unwrap_or(0)), sp.get("by").map(s).unwrap_or_default(), sp.get("why").map(s).unwrap_or_default());
+    }
+    // A grant no person owns names who answers for it (docs/permissions.md, "Sponsors").
+    match g["sponsor"].as_str() {
+        Some(sp) => println!("  sponsor: {sp}"),
+        None if g["user"].is_null() && g["kind"] != "workload" && g["decoy"] != true => println!("  no sponsor"),
+        None => {}
     }
     for r in g["rules"].as_array().into_iter().flatten() {
         println!("  {}", describe_rule(r));
@@ -1336,6 +1388,16 @@ pub fn date(ms: i64) -> String {
 }
 
 /// An admin's decision on a person's pending token.
+/// A suspend, resume, sponsor or confirm's answer: the grant, or a line saying what happened.
+fn lifecycle(json_out: bool, g: &Value, what: &str) -> anyhow::Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(g)?);
+    } else {
+        println!("{} ({}): {what}", s(&g["id"]), s(&g["name"]));
+    }
+    Ok(())
+}
+
 async fn decide(api: &Api, json_out: bool, id: &str, approve: bool) -> anyhow::Result<()> {
     let verb = if approve { "approve" } else { "deny" };
     let g = api.post(&format!("/v1/access/tokens/{id}/{verb}"), json!({})).await?;
@@ -1411,6 +1473,22 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             eprintln!("Copy it now: it isn't shown again. Use it as ROLL_TOKEN, or as Authorization: Bearer for the API and MCP.");
         }
         Token::Approve { id } => decide(api, json_out, &id, true).await?,
+        Token::Suspend { id, note } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/suspend"), json!({ "note": note })).await?;
+            lifecycle(json_out, &g, "suspended: it's refused until it's resumed (roll token resume)")?;
+        }
+        Token::Resume { id } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/resume"), json!({})).await?;
+            lifecycle(json_out, &g, "resumed: it works again")?;
+        }
+        Token::Sponsor { id, sponsor } => {
+            let g = api.call(reqwest::Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": sponsor }))).await?;
+            lifecycle(json_out, &g, &format!("sponsored by {}", s(&g["sponsor"])))?;
+        }
+        Token::Confirm { id } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/confirm"), json!({})).await?;
+            lifecycle(json_out, &g, "confirmed: its review's clock starts again")?;
+        }
         Token::Deny { id } => decide(api, json_out, &id, false).await?,
         Token::List { product, resource, workloads, pending } => {
             let mut query: Vec<String> = Vec::new();
@@ -1913,6 +1991,9 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("denied: {}", s(&a["summary"])) }
         }
         Mcp::Upstream { cmd } => return crate::mcp_upstream::upstream(api, json_out, cmd).await,
+        Mcp::Export { upstreams } => return crate::mcp_code::export(api, &upstreams).await,
+        Mcp::Plan { file } => return crate::mcp_code::plan(api, json_out, &file).await,
+        Mcp::Apply { file, yes } => return crate::mcp_code::apply(api, json_out, &file, yes).await,
         Mcp::Sinks { what } => {
             let out = match what {
                 Some(SinkCmd::Add { url, from_start }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,

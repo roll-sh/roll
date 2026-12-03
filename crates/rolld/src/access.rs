@@ -242,6 +242,12 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a3.checkup_alerts()).await {
                 tracing::warn!(error = %e, "looking for the checkup's new findings");
             }
+            // Access reviews (the policy's `reviews`): sponsors told of what's due, missed ones
+            // suspended. One write decides, so every node may look.
+            let a4 = a.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a4.review_scan()).await {
+                tracing::warn!(error = %e, "running access reviews");
+            }
             // Tokens about to expire, once a day, where approvals go.
             if let Err(e) = a.expiry_digest().await {
                 tracing::warn!(error = %e, "posting tokens about to expire");

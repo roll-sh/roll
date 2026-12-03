@@ -5719,6 +5719,18 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     let (_, der) = parse_x509_pem(stored.as_bytes()).unwrap();
     let (_, managed) = parse_x509_certificate(&der.contents).unwrap();
     assert_eq!((managed.validity().not_after.timestamp() - managed.validity().not_before.timestamp()) / 86_400, 14);
+    // A managed certificate re-issues only while whoever linked it may still: once their token is
+    // revoked, a rotation (asked, or the schedule's) issues nothing and stays on Health.
+    use roll_secrets::Action::{Admin, Read, Write};
+    let (linker, linker_id) = api.gate.grant("linker", roll_secrets::access::rule(&api.project, None, None, &[Read, Write, Admin]), None);
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/DEV_CERT", Some(json!({ "link": link("certificate", "managed", json!("dev.svc.internal")) })), Some(&linker)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    api.ok(Method::POST, "/environments/development/secrets/DEV_CERT/rotate", None).await;
+    roll_secrets::Workloads::revoke(&*api.gate, &linker_id).unwrap();
+    let (s, e) = api.call(Method::POST, "/environments/development/secrets/DEV_CERT/rotate", None).await;
+    assert!(s == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("may no longer link it"), "{s} {e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "DEV_CERT"), "{health}");
     // A CSR: its key stays with the device; only its key and names are taken, never what else it
     // asks for (here, to be a CA itself and to sign code).
     let device = rcgen::KeyPair::generate().unwrap();
@@ -6051,10 +6063,14 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "ops", "principals": ["deploy", "ubuntu"], "max_hours": 8 }))).await;
     let ca_pub = ca["public_key"].as_str().unwrap();
     assert!(ca_pub.starts_with("ssh-ed25519 AAAA"), "{ca_pub}");
-    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30 } });
-    // A login the CA doesn't sign for is refused when it's linked.
+    // Critical options too (as Vault's roles take them): where it logs in from, and the one command.
+    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30, "source_address": "10.0.0.0/8", "force_command": "/usr/local/bin/deploy" } });
+    // A login the CA doesn't sign for is refused when it's linked, and so is an address that isn't one.
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/ROOT_CERT", Some(json!({ "link": link("certificate", "root") }))).await;
     assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("doesn't sign for root"), "{e}");
+    let mut anywhere = link("certificate", "deploy");
+    anywhere["options"]["source_address"] = json!("everywhere");
+    assert_eq!(api.call(Method::PUT, "/environments/production/secrets/ANY_CERT", Some(json!({ "link": anywhere }))).await.0, StatusCode::BAD_REQUEST);
     api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "set", "key": "SSH_CERT", "link": link("certificate", "deploy") }, { "op": "set", "key": "SSH_KEY", "link": link("private_key", "deploy") }] }))).await;
     let r = api.ok(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "job:release" }))).await;
     let (cert, key) = (r["values"]["SSH_CERT"].as_str().unwrap(), r["values"]["SSH_KEY"].as_str().unwrap());
@@ -6078,8 +6094,16 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let (after, before) = (u64::from_be_bytes(blob[p..p + 8].try_into().unwrap()), u64::from_be_bytes(blob[p + 8..p + 16].try_into().unwrap()));
     assert_eq!(before - after, 36 * 60, "the lease's TTL plus five minutes, and a minute of skew");
     p += 16;
-    for _ in 0..3 {
-        take(&blob, &mut p); // critical options, extensions, reserved
+    let mut critical = vec![];
+    for (name, value) in [("force-command", "/usr/local/bin/deploy"), ("source-address", "10.0.0.0/8")] {
+        for part in [name.as_bytes().to_vec(), [&(value.len() as u32).to_be_bytes()[..], value.as_bytes()].concat()] {
+            critical.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            critical.extend_from_slice(&part);
+        }
+    }
+    assert_eq!(take(&blob, &mut p), critical, "the link's critical options");
+    for _ in 0..2 {
+        take(&blob, &mut p); // extensions, reserved
     }
     let signer = take(&blob, &mut p);
     let signed_to = p;
@@ -6155,6 +6179,22 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     assert_eq!(take(&blob, &mut p), server.verifying_key().to_bytes(), "the person's own key");
     p += 8;
     assert_eq!(u32::from_be_bytes(blob[p..p + 4].try_into().unwrap()), 1, "a user certificate");
+    // A CA for CI insists on its critical options: what doesn't give them gets the CA's, an
+    // address may only narrow them, and another command is refused.
+    let ci = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "ci", "principals": ["deploy"], "source_address": ["10.0.0.0/8"], "force_command": "/usr/local/bin/deploy" }))).await;
+    let ci_at = format!("/ssh-cas/{}/sign-user", ci["id"].as_str().unwrap());
+    let sign = |extra: Value| {
+        let mut body = json!({ "public_key": line, "principals": ["deploy"] });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        api.call(Method::POST, &ci_at, Some(body))
+    };
+    let (s, plain) = sign(json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{plain}");
+    let blob = base64::engine::general_purpose::STANDARD.decode(plain["certificate"].as_str().unwrap().split(' ').nth(1).unwrap()).unwrap();
+    assert!(blob.windows(10).any(|w| w == b"10.0.0.0/8") && blob.windows(21).any(|w| w == b"/usr/local/bin/deploy"), "the CA's own options");
+    assert_eq!(sign(json!({ "source_address": ["10.1.0.0/16"] })).await.0, StatusCode::OK);
+    assert_eq!(sign(json!({ "source_address": ["192.168.0.0/16"] })).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(sign(json!({ "force_command": "/bin/sh" })).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

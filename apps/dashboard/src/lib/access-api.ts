@@ -196,6 +196,66 @@ export interface Grant {
   temporary?: { rule: Rule; until: number; approval?: string }[];
   /** Its requests over the last day (in the list). */
   activity?: { allowed: number; denied: number; asked: number };
+  /** An OAuth connection held because its client changed since its person consented (docs/permissions.md, "When a client changes"). */
+  client_changed?: ClientChange;
+  /** Who answers for a grant no person owns (`usr_…`; docs/permissions.md, "Sponsors"). */
+  sponsor?: string | null;
+  /** Stopped for now, everything kept: refused with 401 `suspended` until someone resumes it. */
+  suspended?: Suspension | null;
+  /** Its sponsor's last confirmation: an access review's clock. */
+  reviewed_at?: number | null;
+}
+
+/** Why and since when a grant is suspended (docs/permissions.md, "Suspending a grant"). */
+export interface Suspension {
+  at: number;
+  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person` and `review_missed`: its owner or sponsor may. */
+  why: "admin" | "person" | "review_missed" | "sponsor_offboarded";
+  /** `operator`, a person (`usr_…`), a token (`tok_…`) or `roll`. */
+  by: string;
+  note?: string;
+}
+
+/** What a suspension's reason reads as. */
+export const SUSPENDED_WHY: Record<Suspension["why"], string> = {
+  admin: "an admin suspended it",
+  person: "its owner or sponsor suspended it",
+  review_missed: "its access review was missed",
+  sponsor_offboarded: "its sponsor was offboarded",
+};
+
+/**
+ * Who answers for a grant (docs/permissions.md, "Sponsors"): its sponsor, "no sponsor" for a grant
+ * no person owns that has none, or null for one that needs none (a person's own, a workload's, a decoy).
+ */
+export function sponsorOf(g: Pick<Grant, "sponsor" | "user" | "kind" | "decoy">): string | null {
+  if (g.sponsor) return `sponsored by ${g.sponsor}`;
+  return g.user || g.kind === "workload" || g.decoy ? null : "no sponsor";
+}
+
+/**
+ * How an OAuth connection's client differs from what its person consented to: each field that
+ * changed, with what it was and is now (absent: not said). Public metadata only; a key set is its hash.
+ */
+export interface ClientChange {
+  fields: string[];
+  was: Record<string, unknown>;
+  now: Record<string, unknown>;
+}
+
+/** A held connection's approval (method `CLIENT`): its client and what changed. Approving keeps the connection, denying revokes it; never remembered. */
+export function clientChange(a: { method?: string; args?: unknown }): (ClientChange & { client: string }) | null {
+  if (a.method !== "CLIENT") return null;
+  const args = (a.args ?? {}) as { client?: unknown; changed?: unknown; was?: unknown; now?: unknown };
+  const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  return { client: String(args.client ?? "its client"), fields: Array.isArray(args.changed) ? args.changed.map(String) : [], was: obj(args.was), now: obj(args.now) };
+}
+
+/** A client field's value as a person reads it: lists one per line, nothing said as "not set". */
+export function clientValue(v: unknown): string {
+  if (v === undefined || v === null) return "not set";
+  if (Array.isArray(v)) return v.map(String).join("\n");
+  return typeof v === "string" ? v : JSON.stringify(v);
 }
 
 export interface NewGrant {
@@ -226,7 +286,7 @@ export type Activity = {
 export type Alert = {
   seq: number;
   at: number;
-  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | string;
+  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | "review_due" | "suspended" | string;
   tool?: string;
   calls?: number;
   failed?: number;
@@ -241,6 +301,10 @@ export type Alert = {
   finding?: string;
   why?: string;
   fix?: string;
+  /** review_due: when it was due and when it's suspended unless confirmed (Unix ms). */
+  due_at?: number;
+  suspends_at?: number;
+  sponsor?: string | null;
   /** agent_feedback: the connection that sent it, what it was doing, what happened, what it expected. */
   connection?: string | null;
   title?: string;
@@ -262,6 +326,10 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
       return { text: `${a.what} was revoked: it was found in ${a.found_at}.`, grant: null };
     case "checkup_finding":
       return { text: `"${a.name}": ${a.why}.`, grant };
+    case "review_due":
+      return { text: `"${a.name}" is due for its access review: confirm it still needs what it has${a.suspends_at ? `, by ${new Date(a.suspends_at).toISOString().slice(0, 10)}` : ""}, or it's suspended.`, grant };
+    case "suspended":
+      return { text: `"${a.name}" was suspended: ${SUSPENDED_WHY[a.why as Suspension["why"]] ?? a.why}.`, grant };
     case "agent_feedback":
       return { text: `Feedback from ${a.connection ? `"${a.connection}"` : "an agent"}${a.tool ? ` on ${a.tool}` : ""}: ${a.title} — ${a.text}${a.description ? ` (expected: ${a.description})` : ""}`, grant };
     default:
@@ -271,17 +339,17 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
 
 /** A token that needs attention (`GET /v1/access/checkup`). */
 export interface Checkup {
-  grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number };
+  grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "pending" | "unapproved" | "everything" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
     why: string;
-    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client";
+    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["pending", "unapproved", "everything", "never_expires", "secret_client", "unused", "roams", "narrower"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -297,6 +365,9 @@ export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   revoke: "Revoke",
   limit_addresses: "Limit addresses",
   rotate_client: "Rotate to a key",
+  resume: "Resume",
+  confirm: "Confirm",
+  sponsor: "Name a sponsor",
 };
 
 /** A token's rules narrowed to what it used (`GET /v1/access/tokens/{id}/tighten`). */
@@ -346,7 +417,7 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
 export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow;
 
 /** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
 export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
@@ -398,7 +469,7 @@ export function gateProgress(a: Pick<Approval, "gates" | "approved_by">): string
 export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "used";
 
 export type ElevationRole = "developer" | "admin";
-export type ElevationState = "pending" | "active" | "ended" | "denied" | "expired";
+export type ElevationState = "unconfirmed" | "pending" | "active" | "ended" | "denied" | "expired";
 
 /** What a member asks for (docs/members-v1-1.md, "What a person asks for"). */
 export interface ElevationAsk {
@@ -420,6 +491,10 @@ export interface Elevation {
   for: ElevationAsk["for"];
   reason: string;
   summary: string;
+  /** The person's token that asked for them, when one did. */
+  via?: string | null;
+  /** An unconfirmed ask (a token's): where its person confirms it, signed in. */
+  confirm_url?: string | null;
   state: ElevationState;
   gates: Gate[];
   approved_by: string[];
@@ -669,6 +744,11 @@ export interface Policy {
   never?: Never[];
   /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
   exempt_admins?: boolean;
+  /**
+   * Access reviews: sponsors confirm their grants every `every_days` (1-365); one missed by a
+   * quarter of that is suspended. Off when left out. `since` is roll's (when they were turned on).
+   */
+  reviews?: { every_days: number; since?: number } | null;
 }
 
 /** One of the policy's guardrails (`never`): a rule's shape with no effect. */
@@ -1146,6 +1226,14 @@ export const accessApi = {
   /** An admin decides a person's pending token: approved it works, denied it's revoked. */
   approveToken: (id: string) => call<Grant>("POST", `${token(id)}/approve`),
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
+  /** Stop it now, everything kept (401 `suspended`): an admin, or its owner or sponsor. */
+  suspend: (id: string, note?: string) => call<Grant>("POST", `${token(id)}/suspend`, note ? { note } : {}),
+  /** Let it work again (an admin's suspension, or its sponsor's offboarding, is an admin's to lift). */
+  resume: (id: string) => call<Grant>("POST", `${token(id)}/resume`),
+  /** An admin names who answers for a grant no person owns (a person who can sign in). */
+  setSponsor: (id: string, sponsor: string) => call<Grant>("PUT", `${token(id)}/sponsor`, { sponsor }),
+  /** Its sponsor's access review: it still needs what it has. */
+  confirmReview: (id: string) => call<Grant>("POST", `${token(id)}/confirm`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
     call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null; code?: "policy_never"; guardrail?: { index: number; text: string; entry: Never } }>(
@@ -1167,6 +1255,8 @@ export const accessApi = {
   elevations: (q: { project?: string; state?: ElevationState; mine?: boolean } = {}) =>
     call<Elevation[]>("GET", `/v1/access/elevations${query({ project: q.project, state: q.state, mine: q.mine ? "1" : undefined })}`),
   /** End an elevation now, or withdraw one still waiting. */
+  /** Confirm an ask your token made, in your own session: approvers see it from now. */
+  confirmElevation: (id: string) => call<Elevation>("POST", `/v1/access/elevations/${encodeURIComponent(id)}/confirm`),
   endElevation: (id: string, why?: string) => call<null>("DELETE", `/v1/access/elevations/${encodeURIComponent(id)}`, why ? { why } : {}),
   audit: (f: AuditFilter = {}) => call<AuditEvent[]>("GET", `/v1/access/audit${query(f)}`),
   /** The log as CSV (a spreadsheet) or JSON lines (a log tool), for a download. */
