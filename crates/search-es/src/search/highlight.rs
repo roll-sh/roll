@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub struct MatchWeights {
     weights: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, LeafWeight)>>,
     converted: parking_lot::Mutex<Vec<(Value, QueryRef)>>,
-    parts: parking_lot::Mutex<std::collections::HashMap<(usize, Vec<u32>), (QueryRef, Option<Part>)>>,
+    parts: parking_lot::Mutex<Parts>,
     whole: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, TermCost)>>,
 }
 
@@ -28,6 +28,9 @@ type LeafWeight = Arc<dyn search_index::Weight>;
 
 /// A query cut down to some fields' clauses, and its terms.
 type Part = (QueryRef, TermCost);
+
+/// [`Part`]s by (whole query, fields), each holding its whole query.
+type Parts = std::collections::HashMap<(usize, Vec<u32>), (QueryRef, Option<Part>)>;
 
 impl MatchWeights {
     fn get(&self, searcher: &search_index::Searcher, q: &QueryRef) -> search_index::Result<LeafWeight> {
