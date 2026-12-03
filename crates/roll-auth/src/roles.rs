@@ -63,6 +63,19 @@ pub mod decisions {
     /// within their standing rules: an approver approves a person doing a job, not every
     /// credential that person handed out. An agent that needs more asks with its own token.
     pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
+
+    // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
+    // each the safest option (decided 2026-12-03).
+
+    /// Approving an `ask` for one of these actions in a protected environment needs a fresh
+    /// passkey (or, without one, TOTP) proof bound to that one approval.
+    pub const FRESH_FACTOR_ACTIONS: &[crate::scope::Action] = &[crate::scope::Action::Delete, crate::scope::Action::Deploy, crate::scope::Action::Reveal, crate::scope::Action::Admin];
+    // Who proves it: the person signed in, roll's admins too (being the operator doesn't skip
+    // it); never the operator's token, which has no person to prove one.
+    /// A proof is good for its one approval, within this long of its challenge.
+    pub const FRESH_FACTOR_TTL_MS: i64 = 5 * 60_000;
+    /// A chat button (Slack, Discord) never decides one: it answers with the dashboard's link.
+    pub const FRESH_FACTOR_FROM_CHAT: bool = false;
 }
 
 /// D11's options: who may give a group a role on a project.

@@ -44,7 +44,16 @@ impl Resolver for DefaultBranch {
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
 /// The last: accounts' own lookups fail (its database didn't answer).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool, std::sync::Mutex<Factors>);
+
+/// People's second factors, as accounts checks them: who has which, the passkey challenges made
+/// (id → the binding it was made for, taken once), and the codes used.
+#[derive(Default)]
+struct Factors {
+    has: std::collections::HashMap<String, &'static str>,
+    challenges: std::collections::HashMap<String, String>,
+    used: std::collections::HashSet<String>,
+}
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
@@ -103,6 +112,34 @@ impl roll_auth::Sessions for People {
     }
     fn admins(&self) -> roll_auth::BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(vec!["usr_root".to_string()]) })
+    }
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> roll_auth::BoxFuture<'a, Result<roll_auth::FreshFactor, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match f.has.get(user).copied() {
+            Some("passkey") => {
+                let id = format!("pkc_{}", f.challenges.len());
+                f.challenges.insert(id.clone(), binding.to_string());
+                roll_auth::FreshFactor::Passkey(json!({ "id": id, "publicKey": { "challenge": binding } }))
+            }
+            Some(_) => roll_auth::FreshFactor::Totp,
+            None => roll_auth::FreshFactor::None,
+        };
+        Box::pin(async move { Ok(out) })
+    }
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a roll_auth::FactorProof) -> roll_auth::BoxFuture<'a, Result<Result<roll_auth::Factor, String>, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match (f.has.get(user).copied(), proof) {
+            (Some("passkey"), roll_auth::FactorProof::Passkey { id, credential }) => match f.challenges.get(id) {
+                Some(b) if b == binding && credential["challenge"] == binding => {
+                    f.challenges.remove(id);
+                    Ok(roll_auth::Factor::Passkey)
+                }
+                _ => Err("that passkey request was made for another approval".to_string()),
+            },
+            (Some("totp"), roll_auth::FactorProof::Totp(code)) if code == "123456" && f.used.insert(format!("{user}:{code}")) => Ok(roll_auth::Factor::Totp),
+            _ => Err("refused".to_string()),
+        };
+        Box::pin(async move { Ok(out) })
     }
 
     fn tell<'a>(&'a self, user: &'a str, subject: &'a str, _text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
@@ -1009,6 +1046,9 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     // Under a two-person rule a chat press counts only as the account the operator linked it to,
     // and never for that person's own token's request.
     let notify = json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1", "U3"], "people": { "U1": "usr_ana", "U3": "usr_ben" } } });
+    // Linked accounts count while they can sign in (a rule naming nobody: the people the operator chose).
+    d.people.add("usr_ana", "ana");
+    d.people.add("usr_ben", "ben");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U2": "usr_x" } } }))).await.0, StatusCode::BAD_REQUEST, "people are approvers");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(notify)).await.0, StatusCode::OK);
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
@@ -1943,7 +1983,7 @@ async fn a_token_asks_for_access_for_a_while() {
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({ "remember": "always" }))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(d.call(&token, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
     // Decided anywhere (chat decides through the same call), it's the rule at once.
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "approved");
     // Now it may, on that one database, for the hour; never another.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
@@ -1955,8 +1995,8 @@ async fn a_token_asks_for_access_for_a_while() {
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2, "approvers": ["operator", "usr_bob"] }] }))).await;
     let ask = json!({ "product": "postgres", "action": "delete", "resource": "pc", "for": "15m", "reason": "and this one" });
     let apr = d.call(&token, Method::POST, "/v1/access/requests", Some(ask)).await.1["id"].as_str().unwrap().to_string();
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "pending");
-    assert_eq!(d.access.decide(&apr, true, "usr_bob", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "pending");
+    assert_eq!(d.access.decide(&apr, true, "usr_bob", None, None).unwrap().state, "approved");
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pc", None).await.0, StatusCode::OK);
     // And the one approved by one person before the gate asks again.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["code"], "approval_pending");
@@ -4581,7 +4621,17 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     let group = g["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_dee"), None).await.0, StatusCode::NO_CONTENT);
     let policy = json!({ "enabled": true, "approvers": ["role:admin", "role:owner", format!("group:{group}")] });
-    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // Only a group the project gives a role, or one its admin is in, approves (another tenant's
+    // never): ada isn't in oncall, so roll's operator names it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // roll's own rule covers it too, naming no approvers: that's roll's admin accounts, never any
+    // signed-in person (58th review, item 2).
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rule = json!({ "approval_rules": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"], "approvals": 1 }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(rule)).await.0, StatusCode::OK);
+    d.access.policy();
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
@@ -4596,7 +4646,22 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     };
     // Never the requester, a stranger, a token or the operator's token; never remembered.
     assert_eq!(approve("usr_bob").await.1["code"], "own_request");
-    assert_eq!(approve("usr_eve").await.0, StatusCode::NOT_FOUND);
+    // Eve, in no project of theirs (another tenant), never learns it exists: 404 to read, approve,
+    // deny or withdraw it, and it's not in her list.
+    let strange = |m: Method, path: String| {
+        let d = &d;
+        async move { d.as_user("usr_eve", m, &path, None).await.0 }
+    };
+    for (m, path) in [(Method::GET, format!("/v1/access/elevations/{apr}")), (Method::POST, format!("/v1/access/approvals/{apr}/approve")), (Method::POST, format!("/v1/access/approvals/{apr}/deny")), (Method::GET, format!("/v1/access/approvals/{apr}")), (Method::DELETE, format!("/v1/access/elevations/{apr}"))] {
+        assert_eq!(strange(m.clone(), path.clone()).await, StatusCode::NOT_FOUND, "{m} {path}");
+    }
+    let listed = |who: &'static str| {
+        let d = &d;
+        async move { d.as_user(who, Method::GET, "/v1/access/elevations", None).await.1.to_string() }
+    };
+    assert!(!listed("usr_eve").await.contains(&apr), "not in a stranger's list");
+    let (_, theirs) = d.as_user("usr_eve", Method::GET, "/v1/access/approvals", None).await;
+    assert!(!theirs.to_string().contains(&apr), "nor among approvals: {theirs}");
     let (bobs, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
     assert_eq!(d.call(&bobs, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.1["code"], "not_approver");
@@ -4608,11 +4673,32 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     assert_eq!(approve("usr_dee").await.0, StatusCode::OK, "a group: approver");
     let s = state().await;
     assert_eq!((s["state"].as_str(), &s["gates"][0]["approved"]), (Some("pending"), &json!(1)), "{s}");
-    // Bob can't see whom it's waiting for beyond his own; ada, an owner, approves: it starts.
+    // Ada, an owner, approves: the project's gate is met, roll's rule waits for an admin account.
     assert_eq!(approve("usr_ada").await.0, StatusCode::OK);
+    assert_eq!(state().await["state"], "pending");
+    // The outbox tells a start only once its hooks succeed (58th review, item 4): the first try
+    // fails, and a claim a stopped node held is retaken after `CLAIM_MS`.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    d.access.on_elevation(move |_, end| if !end && c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { Err("chain down".into()) } else { Ok(()) });
+    assert_eq!(approve("usr_root").await.0, StatusCode::OK);
     let s = state().await;
     assert_eq!(s["state"], "active", "{s}");
-    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada"]));
+    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada", "usr_root"]));
+    let starts = |at: i64| d.access.store.claim_untold_elevations(at).unwrap().into_iter().filter(|(r, end)| r.id == apr && !end).count();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "told once, and it failed");
+    let now = code_sql::now_ms();
+    assert_eq!(starts(now), 1, "still untold: a node claims it, then stops");
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "held by that node's claim");
+    assert_eq!(starts(now + roll_access::store::CLAIM_MS + 1), 1, "retaken once the claim is stale");
+    d.access.store.untell_elevation(&apr, false).unwrap();
+    d.access.tell_elevations();
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "told, then never again");
+    // Live, a stranger still can't see or end it.
+    assert_eq!(strange(Method::DELETE, format!("/v1/access/elevations/{apr}")).await, StatusCode::NOT_FOUND);
+    assert!(!listed("usr_eve").await.contains(&apr));
     // At most 5 pending or active; a pending one expires after 24 hours.
     for env in ["a", "b", "c", "d"] {
         assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": env, "for": "15m", "reason": "x" }))).await.0, StatusCode::ACCEPTED);
@@ -4698,4 +4784,82 @@ async fn a_quota_asks_once_its_count_is_spent() {
     let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
     let (_, c) = check(Some(tomorrow)).await;
     assert_eq!((c["decision"].as_str(), c["rule"]["kind"].as_str()), (Some("allow"), Some("rule")), "{c}");
+}
+
+/// A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"):
+/// deleting a protected cluster is approved only with a passkey proof bound to that approval (one
+/// made for another approval never decides it), or a code once by someone with no passkey; never
+/// with the operator's token, from a chat button (that answers with the dashboard's link), or by
+/// someone with neither. The record and the audit row say which factor, never a code. Deleting an
+/// unprotected cluster, or reading the protected one, takes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_root", "root"), ("usr_ana", "ana"), ("usr_ben", "ben")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.people.5.lock().unwrap().has.extend([("usr_root".to_string(), "passkey"), ("usr_ana".to_string(), "totp")]);
+    let (s, _) = d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U1": "usr_root" } } }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (agent, _) = d.token(json!([{ "product": "search", "resources": "*", "actions": { "delete": "ask", "read": "ask" } }]), json!({})).await;
+    let ask = |method: Method, path: &'static str| {
+        let (d, agent) = (&d, agent.clone());
+        async move {
+            let (s, v) = d.call(&agent, method, path, None).await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+            v["approval"].as_str().unwrap().to_string()
+        }
+    };
+    let approve = |id: &str, proof: Value| {
+        let (d, path) = (&d, format!("/v1/access/approvals/{id}/approve"));
+        async move { d.as_user("usr_root", Method::POST, &path, Some(json!({ "proof": proof }))).await }
+    };
+
+    let risky = ask(Method::DELETE, "/v1/search/clusters/cl_foreign").await;
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{risky}"), None).await;
+    assert_eq!(a["fresh_factor_required"], true, "{a}");
+    // The operator's token, a chat button and a bare approve decide nothing; the chat press is told where.
+    let (s, v) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("fresh_factor_required")), "{v}");
+    let chat = d.access.decide_from_chat(risky.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
+    assert!(chat.contains(&format!("/dashboard/access/approvals?id={risky}")), "{chat}");
+    assert_eq!(d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await.1["code"], "fresh_factor_required");
+    // Ben has no second factor: refused, and told to add one.
+    assert_eq!(d.as_user("usr_ben", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await.1["code"], "no_second_factor");
+
+    // Root's passkey: a proof made for another approval never decides this one.
+    let other = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=1").await;
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start["factor"], "passkey", "{start}");
+    let replayed = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    assert_eq!(approve(&risky, replayed.clone()).await.1["code"], "fresh_factor_refused");
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await;
+    let proof = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    let (s, a) = approve(&risky, proof).await;
+    assert_eq!((s, a["state"].as_str(), a["fresh_factors"].clone()), (StatusCode::OK, Some("approved"), json!({ "usr_root": "passkey" })), "{a}");
+    let approved = |e: &Value| e["route"] == "/v1/access/approvals/{id}/approve" && e["status"] == 200;
+    let log = d.audit_until(&format!("/v1/access/audit?source=access&resource={risky}"), |l| l.as_array().is_some_and(|l| l.iter().any(approved))).await;
+    let row = log.as_array().unwrap().iter().find(|e| approved(e)).unwrap().clone();
+    assert_eq!(row["args"], json!({ "by": "usr_root", "fresh_factor": "passkey" }), "{row}");
+
+    // Ana has no passkey: her app's code approves once.
+    let (_, start) = d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start, json!({ "factor": "totp" }));
+    let third = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=2").await;
+    let by_ana = |id: String| {
+        let d = &d;
+        async move { d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{id}/approve"), Some(json!({ "proof": { "totp": "123456" } }))).await }
+    };
+    let (s, a) = by_ana(other.clone()).await;
+    assert_eq!((s, a["fresh_factors"].clone()), (StatusCode::OK, json!({ "usr_ana": "totp" })), "{a}");
+    assert_eq!(by_ana(third).await.1["code"], "fresh_factor_refused", "a code works once");
+
+    // Unprotected, or a read: no factor, approved as ever (from chat too).
+    for (method, path) in [(Method::DELETE, "/v1/search/clusters/cl_other"), (Method::GET, "/v1/search/clusters/cl_foreign")] {
+        let id = ask(method, path).await;
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
+        assert!(a.get("fresh_factor_required").is_none(), "{a}");
+        d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
+    }
 }

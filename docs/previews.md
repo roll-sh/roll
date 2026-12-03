@@ -90,6 +90,21 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     pull requests carry their title into the change, so the same words work there. So do labels:
     `no-preview` skips and `preview` asks (a GitHub pull request's, or a roll change's through
     `PATCH /v1/code/changes/{id} {labels}`); a skip, from the title or a label, wins.
+  - **A `required` rule holds a change with no preview.** `visual_review`, `notes`,
+    `release_checks`, `browser_checks` and `regressions` set to `required` are the project's
+    rules, never the change's, so taking the preview away doesn't switch them off. Each pass
+    roll previews tells roll code which of them are `required` for every open change of the
+    project (`Code::report_preview_rules`; a change no longer open there is told none). While the
+    change has a preview they read it, as below. Without one (never made: skipped from the start,
+    outside `branches` or `paths`, `manual`; or skipped later, past its TTL, deleted), each rule
+    holds the change unless the preview it last had passed it at the change's current head: what
+    that preview said when it went is kept on the change (`preview_hold`, off the API; its open
+    notes, visual review, rehearsal, browser checks and regressions). The blocker says what to
+    do: take `[skip preview]` out of the title or the `no-preview` label off, put `[preview]` in
+    the title, push again after a deletion, or have an admin land it over the rule (`bypass`,
+    audited as `preview_bypass`; on a queue repo the queue's own bypass). A visual review counts
+    only with `github.screenshot` on, a release check only with a `release`. Turning a rule off
+    frees the changes it held on the next pass.
   - `roll preview create --repo acme/web --branch feat-x` (or `POST /v1/previews`) makes one for a
     branch with no change. It lives until it is deleted or its TTL passes.
 - **One voice per pull request**: a Git URL service can be on two projects' canvases, the
@@ -1980,10 +1995,19 @@ thirty-fourth review found them in the clear.
     every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
     keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
     left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
-    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
-    none. A fork's preview never opens to a token, as it never does to the secret. Services on
+    preview opens only to its own repo's jobs. A name moves when a repo or its owner is renamed,
+    and someone else can then take the old one, so that default is also pinned to GitHub's ids:
+    the token's `repository_id` and `repository_owner_id` must be those of the repository the
+    mirror reaches, which roll code keeps when the repo is connected (and, for a link connected
+    before it kept them, from GitHub's next delivery about it from the link's own installation,
+    such as a push). Only a connected mirror counts: a repo whose mirror is disconnected, or
+    that doesn't mirror GitHub, opens to none, and neither does one whose ids roll doesn't know
+    yet; a token GitHub signed that's refused for one of those says why in the preview's
+    activity, once. A fork's preview never opens to a token, as it never does to the secret. Services on
     roll apps take it at roll apps' gate: each trusted private preview's environment gets the
-    rules with their subjects resolved (`access.bypass_issuers`), and a change to them deploys
+    rules resolved as roll's own gate resolves them (`access.bypass_issuers`: the subject, and
+    under GitHub's default the two ids as exact claims, `/repository_id` and
+    `/repository_owner_id`; a rule that opens nothing isn't sent), and a change to them deploys
     its services' access again.
 
     ```json

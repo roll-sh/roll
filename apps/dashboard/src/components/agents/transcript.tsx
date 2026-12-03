@@ -34,7 +34,7 @@ import type { NodeTree } from "@/lib/agents-store";
 import { delegatedTasks, ended, foldLabel, foldTurn, splitAtSteers, timelineItems, type TimelineItem } from "@/lib/agents-worklog";
 import { Markdown } from "../code/markdown";
 import { Collapse } from "./animated-height";
-import { useHeightGlide } from "./slide-pages";
+import { useHeightGlide } from "./glide";
 import { PlanCard } from "./plan";
 import { RequestCard, toFileDiff } from "./request-card";
 import { SubagentGroup, SubagentRow } from "./subagents";

@@ -14,7 +14,7 @@ import type { Machine, Thread } from "@/lib/agents-api";
 import { downloadPlan, implementationPrompt, implementationThreadTitle, planBody, planFilename, planTitle, planToSave, type ReadyPlan } from "@/lib/agents-plan";
 import { Markdown } from "../code/markdown";
 import { Collapse } from "./animated-height";
-import { useHeightGlide } from "./slide-pages";
+import { useHeightGlide } from "./glide";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "./ui";
 import { useAgents } from "./use-agents";
 

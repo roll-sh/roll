@@ -1376,6 +1376,8 @@ type Approval = {
   created_at: number; decided_at: number | null; decided_by: string | null;
   expires_at: number;    // pending: created_at + the policy's wait (10 minutes by default); decided: 10 minutes after
   flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
+  fresh_factor_required?: true;               // pending: approving takes a fresh passkey or code ("A fresh second factor")
+  fresh_factors?: Record<string, "passkey" | "totp">; // the factor each approver proved, never a code
 };
 ```
 
@@ -1472,8 +1474,10 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   Left-out `actions` or `environments` mean all; a request about no one environment is covered
   (the stricter reading). The names match roll secrets' protected environments, whose change
   requests count approvals the same way.
-- Who counts: with `approvers` left out, signed-in people (`usr_…`: admins, and a person for their
-  own tokens' requests, except as below). With no accounts, a rule must name its approvers
+- Who counts: with `approvers` left out, the people the operator chose: roll's admin accounts, and
+  the accounts the operator linked to chat approvers ("Approvals in chat"), while they can sign in;
+  never any other signed-in person, who may be another tenant's. One function decides it for a
+  token's approval and a person's elevation alike (`Access::rule_counts`). With no accounts, a rule must name its approvers
   (`operator`): the policy refuses one that doesn't. The operator's token (`operator`) and chat approvers
   (`slack:U…`) count only where a rule names them: anyone may hold the token, and a chat id isn't
   tied to an account, so one human could otherwise count twice, or approve their own token's
@@ -1492,6 +1496,55 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   again too. Gates are about what asks: a token's own rules that allow outright don't ask.
 - The approvals page and chat cards say who has approved and how many more are needed, and the
   product hears everyone who approved (`Approved.by`).
+
+### A fresh second factor
+
+Approving what matters most takes a fresh proof from the person approving, bound to that one
+approval, as Teleport's per-session MFA does for its access requests: a stolen session cookie or
+chat account alone can't approve it.
+
+- **Which:** an `ask` (or an access request) for `delete`, `deploy`, `reveal` or `admin` in a
+  protected environment. Protected is what the product says now (roll secrets' environments,
+  search's protected clusters): an environment it can't say about, or a request naming no resource
+  or environment (it reaches every one), counts as protected; a product with no protected
+  environments has none. The approval says so while it's pending (`fresh_factor_required: true`).
+  Elevations are decided by their own policy ("Time-boxed elevation for people").
+- **How:** `POST /v1/access/approvals/{id}/factor` (whoever may decide it) answers
+  `{"factor": "passkey", "passkey": {id, publicKey}}`, a WebAuthn challenge derived from the
+  approval's id and the hash of the request it decides (SHA-256 of both and a random nonce), or
+  `{"factor": "totp"}` for a person with no passkey, or 403 `no_second_factor` for one with neither
+  ("add one on your account's security page"). Then `POST …/approve {"proof": {"passkey": {id,
+  credential}}}` or `{"proof": {"totp": "123456"}}` (with `remember` as ever). Without one it's 403
+  `fresh_factor_required`, naming the approvals page; a proof that doesn't hold is 403
+  `fresh_factor_refused` and decides nothing. Under two-person rules each approver proves their own.
+- The approval keeps which factor each approver proved (`fresh_factors: {"usr_…": "passkey" |
+  "totp"}`), and the audit row of the approve says `fresh_factor: passkey|totp`, never a code.
+- The approvals page asks for the passkey (or the code) when Approve is pressed; the header's list
+  sends such a request to that page.
+
+Decided 2026-12-03, each the safest option (`roll_auth::roles::decisions::FRESH_FACTOR_*`):
+
+- **Exactly those four actions, in protected environments** (`FRESH_FACTOR_ACTIONS`): they
+  destroy, ship, expose a credential or change who may do what, where it counts; asking for the
+  rest would train people to approve without reading.
+- **The operator's token never approves one:** a token has no person to prove a factor. Its 403
+  names the dashboard's page. `roll mcp approve` uses a token (a person's own token never decides
+  a request), so it can't either: it prints that refusal. It doesn't take a code on stdin, since
+  the token it runs with isn't a person's.
+- **Admins too:** roll's admin accounts prove one; being the operator doesn't skip it.
+- **A passkey when they have one, else TOTP:** a passkey can't be phished, a code can, so someone
+  with a passkey uses it. A recovery code never approves (it's for getting back in), and an email
+  code doesn't either (a stolen mailbox is what it would stand against).
+- **Proof lifetime:** a passkey challenge is good for its one approval, used once, for 5 minutes
+  (`FRESH_FACTOR_TTL_MS`); a TOTP code is checked when approving, its step used once (accounts'
+  last step, on every node), counting against accounts' limit of wrong codes.
+- **Bound to its own approval:** a proof for one approval never decides another. A remembered
+  rule (`remember`) applies, set by the approval that had the proof: the requests it lets through
+  later ask nobody, so remembering stays the approver's informed choice.
+- **Not from chat** (`FRESH_FACTOR_FROM_CHAT`): a Slack or Discord button for such an approval
+  decides nothing and answers, to the person who pressed it only, with the approvals page's link
+  ("Approvals in chat"). Other approvals are decided there as before. GitHub carries no access
+  approvals.
 
 ### Access requests
 
@@ -1538,6 +1591,9 @@ not a second system:
   protected, names none, or isn't known), from its approvers as they are now (`role:admin` and
   `role:owner` by their standing role, direct or a group's; `group:grp_…` its members; `usr_…`),
   plus roll's admin accounts (D15); then each `approval_rules` entry covering anything it gives.
+  Such an entry that names no approvers counts the accounts the operator linked to chat approvers
+  too ("Who counts" above), in every project it covers: linking one who isn't roll's admin lets them
+  approve those elevations everywhere, which is the operator's choice to make.
   The requester never counts (403 `own_request`), nor the operator's token (403 `not_approver`),
   nor a token (403). Each approval is counted again when the next one lands: an approver demoted
   meanwhile stops counting. It can't be remembered (400).
@@ -1555,9 +1611,20 @@ not a second system:
 - Its approvers are mailed when it's asked (at most 20, never its requester; a link, never a
   button). What it issues ends by `until`: roll secrets' dynamic leases and one-time shares made
   under an approval with an end (an elevation, a remembered rule) are clamped to it, and a lease's
-  renewal never goes past it. Each start and end leaves an `elevation.start` / `elevation.end` row
-  in the project's roll secrets chain, from a durable outbox (`Access::on_elevation`); an end also
-  re-checks what the person made.
+  renewal never goes past it. That's decided per check: a credential reached through a reference
+  into another environment (`${production.KEY}` read from development) is clamped by the
+  elevation that environment needed, and a `lease.issue` row names it. Each start and end leaves an
+  `elevation.start` / `elevation.end` row in the project's roll secrets chain, from a durable
+  outbox (`Access::on_elevation`): a node claims a row, and marks it told only after its hooks
+  succeed; a claim older than 5 minutes is retaken, and the chain skips a row it already has. An
+  end also re-checks what the person made.
+- Who sees and decides one: its requester, the people who count for one of its gates while it's
+  pending (a roll rule naming no approvers: admin accounts, above), those who approved it, and the
+  project's standing admins. Anyone else, another tenant included, gets 404 on its list, read,
+  approve, deny and end. A live one is ended by its requester, a standing admin or the operator.
+  Approvals are counted and the elevation started in one write over the approvals as they were
+  read: one landing in between has the count taken again. A `group:grp_…` approver is accepted only
+  for a group the project gives a role, or one the admin naming it is in (D11's rule).
 - **It does the work, never decides for others (D16).** Rows marked standing in the catalogue
   (a change request's review, planting decoys, previews' accepts and `approve`, the elevation
   policy) are decided by the person's standing rules alone; roll secrets' bypass, `role:`
@@ -1595,7 +1662,9 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
   `code-control/src/chatops/access.rs`). roll-access decides it only when it came from the install
   approvals go to and from one of the approvers: not whoever else can see the channel (a Slack
   Connect guest, an install open to anyone), and not the install's member list, which the roll
-  code owner manages rather than the operator. Anyone else is told so. `decided_by` is the
+  code owner manages rather than the operator. Anyone else is told so. An approval that takes a
+  fresh second factor ("A fresh second factor") is never approved from chat: the press is answered,
+  to whoever pressed, with the approvals page's link (denying still works). `decided_by` is the
   person (`slack:U123`, `discord:123…`), or the roll account the operator linked them to
   (`"people": {"U123": "usr_…"}`, `--approver U123=usr_…`, `U123=usr_…` on the approvals page):
   a linked approver decides as that person, so they count toward the policy's approval rules

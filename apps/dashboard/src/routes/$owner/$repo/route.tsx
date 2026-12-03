@@ -3,7 +3,6 @@ import { RepoKeys } from "@/components/repo/finder";
 import { RepoLive } from "@/components/repo/live";
 import { PublicShell } from "@/components/repo/public-header";
 import { RepoHeader } from "@/components/repo/repo-header";
-import { lookupRepo } from "@/lib/code-server";
 import { ownerOr404, repoOr404 } from "@/lib/public-pages";
 
 /**
@@ -14,6 +13,7 @@ import { ownerOr404, repoOr404 } from "@/lib/public-pages";
 export const Route = createFileRoute("/$owner/$repo")({
   beforeLoad: async ({ params, location }) => {
     ownerOr404(params.owner);
+    const { lookupRepo } = await import("@/lib/code-server");
     const found = await lookupRepo({ data: { owner: params.owner, repo: params.repo } });
     return { repo: repoOr404(found, location.pathname, location.searchStr) };
   },
