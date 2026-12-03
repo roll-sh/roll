@@ -110,12 +110,11 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
         req.extensions_mut().insert(roll_auth::Operator);
         req.extensions_mut().insert(search_control::audit::InProcess);
     }
-        // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
+    // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
     // request is one roll makes in process, which has nobody's address.
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
         req.extensions_mut().insert(roll_auth::ClientIp(ip));
     }
-
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -982,6 +981,46 @@ async fn what_a_crashed_reset_left_is_swept() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("not all of a crashed reset's leftovers were swept");
+}
+
+/// With no purge sweep at all, a crashed reset of a cluster is cleaned by its owner as the
+/// cluster loads, once its mark is an hour old; a younger one (a reset that may still be running
+/// on a node that lost the lease) is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_cleans_a_crashed_reset_as_it_loads() {
+    use reqwest::Method;
+    let e = env_with(|c| c.purge_interval = None).await;
+    let c = e.post("/v1/search/clusters", json!({"name": "ol"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, pw) = creds(&c);
+    assert!(e.es(&u, &pw, Method::PUT, "/a/_doc/1?refresh=true", Some(json!({"v": 1}))).await.0 < 300);
+    let left = async |age_ms: i64| {
+        e.control.unload("ol").await.unwrap();
+        let started = search_control::meter::now_ms() - age_ms;
+        let copy = format!("reset_{id}_{started}");
+        for made in [copy.as_str(), "ol-undo-zzzzz"] {
+            e.control.data.branch("ol", made, None).await.unwrap();
+        }
+        e.control.store.set_reset_marker(&id, started, "ol-undo-zzzzz").await.unwrap();
+        assert!(e.es(&u, &pw, Method::GET, "/a/_count", None).await.0 < 300);
+        copy
+    };
+    // A minute old: left for later.
+    let copy = left(60_000).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(e.control.store.reset_marker(&id).await.unwrap().is_some() && e.control.data.cluster_exists(&copy).await.unwrap());
+    e.control.data.delete_cluster(&copy).await.unwrap();
+    e.control.data.delete_cluster("ol-undo-zzzzz").await.unwrap();
+    // Two hours old: gone with the next load.
+    let copy = left(7_200_000).await;
+    for _ in 0..100 {
+        let seen = (e.control.store.reset_marker(&id).await.unwrap(), e.control.data.cluster_exists(&copy).await.unwrap(), e.control.data.cluster_exists("ol-undo-zzzzz").await.unwrap());
+        if seen == (None, false, false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the owner didn't clean a crashed reset as it loaded");
 }
 
 /// A reset puts a copy's data in the cluster, so the copy's IP allowlist decides the request too,
@@ -9784,4 +9823,20 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     settle().await;
     assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
     e.control.shutdown().await.unwrap();
+}
+
+/// TEMP PROBE 1642-r2 P2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_1642r2_newest_records_bound_a_raise() {
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "sr"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let day = 86_400i64;
+    let t = search_control::control::now() + 40 * day;
+    e.control.store.fleet_history("gone", 14 * day, 14 * day, t - 30 * day, 0).await.unwrap();
+    e.control.store.fleet_history("n1", day, day, t - 3600, 0).await.unwrap();
+    let n = e.control.store.widen_history("n1", 7 * day, 7 * day, t, 0, 1800).await.unwrap();
+    let row = e.control.store.get(&id).await.unwrap().unwrap();
+    eprintln!("PROBE r2 P2 bounded={n} history_from={:?}", row.history_from);
+    assert_eq!((n >= 1, row.history_from), (true, Some(t - day)));
 }
