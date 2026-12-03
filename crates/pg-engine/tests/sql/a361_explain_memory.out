@@ -1,0 +1,282 @@
+> CREATE TABLE a361m_f (id int NOT NULL, k int, v text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361m_f SELECT i, i % 7000, md5((i * 3)::text) FROM generate_series(1, 21000) i
+-- INSERT 0 21000
+
+> INSERT INTO a361m_f SELECT 500000 + i, 77, 'hot ' || i FROM generate_series(1, 250) i
+-- INSERT 0 250
+
+> CREATE INDEX a361m_f_k ON a361m_f (k)
+-- CREATE INDEX
+
+> CREATE TABLE a361m_o (k int, g int)
+-- CREATE TABLE
+
+> INSERT INTO a361m_o SELECT i, i % 7 FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> INSERT INTO a361m_o VALUES (NULL, 1), (6999, 2), (7000, 3), (900000, 4)
+-- INSERT 0 4
+
+> CREATE TABLE a361m_x (id int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a361m_x SELECT i * 3, i FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE a361m_a (id int PRIMARY KEY, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO a361m_a SELECT i, i % 300, i % 40 FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE TABLE a361m_b (id int PRIMARY KEY, a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO a361m_b SELECT i, i % 2000 + 1, i % 5000 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a361m_b_a ON a361m_b (a)
+-- CREATE INDEX
+
+> CREATE TABLE a361m_d (id int, f int)
+-- CREATE TABLE
+
+> INSERT INTO a361m_d SELECT i, i % 7 FROM generate_series(1, 5000) i
+-- INSERT 0 5000
+
+> VACUUM ANALYZE a361m_f
+-- VACUUM
+
+> VACUUM ANALYZE a361m_a
+-- VACUUM
+
+> VACUUM ANALYZE a361m_b
+-- VACUUM
+
+> ANALYZE a361m_o
+-- ANALYZE
+
+> ANALYZE a361m_x
+-- ANALYZE
+
+> ANALYZE a361m_d
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_material = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*), sum(x.w), sum(f.id) FROM a361m_x x JOIN (a361m_o o JOIN a361m_f f ON f.k = o.k) ON f.k = x.id % 400
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  Output: count(*), sum(x.w), sum(f.id)
+  ->  Hash Join (actual rows=10979.00 loops=1)
+        Output: x.w, f.id
+        Hash Cond: ((x.id % 400) = f.k)
+        ->  Seq Scan on public.a361m_x x (actual rows=3000.00 loops=1)
+              Disabled: true
+              Output: x.id, x.w
+        ->  Hash (actual rows=1453.00 loops=1)
+              Output: o.k, f.id, f.k
+              Buckets: 2048  Batches: 1  Memory Usage: 79kB
+              ->  Nested Loop (actual rows=1453.00 loops=1)
+                    Output: o.k, f.id, f.k
+                    ->  Seq Scan on public.a361m_o o (actual rows=404.00 loops=1)
+                          Disabled: true
+                          Output: o.k, o.g
+                    ->  Index Scan using a361m_f_k on public.a361m_f f (actual rows=3.60 loops=404)
+                          Output: f.id, f.k, f.v
+                          Index Cond: (f.k = o.k)
+                          Index Searches: 403
+-- EXPLAIN
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_material
+-- RESET
+
+> RESET enable_memoize
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361m_d d JOIN a361m_b b ON b.a = d.f
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=42860.00 loops=1)
+        ->  Seq Scan on a361m_d d (actual rows=5000.00 loops=1)
+        ->  Memoize (actual rows=8.57 loops=5000)
+              Cache Key: d.f
+              Cache Mode: logical
+              Hits: 4993  Misses: 7  Evictions: 0  Overflows: 0  Memory Usage: 3kB
+              ->  Index Only Scan using a361m_b_a on a361m_b b (actual rows=8.57 loops=7)
+                    Index Cond: (a = d.f)
+                    Heap Fetches: 0
+                    Index Searches: 7
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM a361m_f f JOIN a361m_b b ON b.a = f.k % 50
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=208300.00 loops=1)
+        ->  Seq Scan on a361m_f f (actual rows=21250.00 loops=1)
+        ->  Memoize (actual rows=9.80 loops=21250)
+              Cache Key: (f.k % 50)
+              Cache Mode: logical
+              Hits: 21200  Misses: 50  Evictions: 0  Overflows: 0  Memory Usage: 21kB
+              ->  Index Only Scan using a361m_b_a on a361m_b b (actual rows=9.80 loops=50)
+                    Index Cond: (a = (f.k % 50))
+                    Heap Fetches: 0
+                    Index Searches: 50
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*), sum(a.c) FROM a361m_b b JOIN a361m_a a ON a.id = b.a WHERE b.id < 3000
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=2999.00 loops=1)
+        ->  Index Scan using a361m_b_pkey on a361m_b b (actual rows=2999.00 loops=1)
+              Index Cond: (id < 3000)
+              Index Searches: 1
+        ->  Memoize (actual rows=1.00 loops=2999)
+              Cache Key: b.a
+              Cache Mode: logical
+              Hits: 999  Misses: 2000  Evictions: 0  Overflows: 0  Memory Usage: 211kB
+              ->  Index Scan using a361m_a_pkey on a361m_a a (actual rows=1.00 loops=2000)
+                    Index Cond: (id = b.a)
+                    Index Searches: 2000
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT k, id FROM a361m_f ORDER BY k, id
+QUERY PLAN:text
+Incremental Sort (actual rows=21250.00 loops=1)
+  Sort Key: k, id
+  Presorted Key: k
+  Full-sort Groups: 638  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  Pre-sorted Groups: 1  Sort Method: quicksort  Average Memory: 30kB  Peak Memory: 30kB
+  ->  Index Scan using a361m_f_k on a361m_f (actual rows=21250.00 loops=1)
+        Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT a, id FROM a361m_b ORDER BY a, id
+QUERY PLAN:text
+Incremental Sort (actual rows=20000.00 loops=1)
+  Sort Key: a, id
+  Presorted Key: a
+  Full-sort Groups: 500  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 25kB
+  ->  Index Scan using a361m_b_a on a361m_b (actual rows=20000.00 loops=1)
+        Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT * FROM a361m_b ORDER BY id, d LIMIT 50
+QUERY PLAN:text
+Limit (actual rows=50.00 loops=1)
+  ->  Incremental Sort (actual rows=50.00 loops=1)
+        Sort Key: id, d
+        Presorted Key: id
+        Full-sort Groups: 2  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+        ->  Index Scan using a361m_b_pkey on a361m_b (actual rows=51.00 loops=1)
+              Index Searches: 1
+-- EXPLAIN
+
+> SET work_mem = '64kB'
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> WITH w AS MATERIALIZED (SELECT * FROM a361m_f) SELECT count(*) FROM w
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  CTE w
+    ->  Seq Scan on a361m_f (actual rows=21250.00 loops=1)
+  ->  CTE Scan on w (actual rows=21250.00 loops=1)
+        Storage: Disk  Maximum Storage: 1048kB
+-- EXPLAIN
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_memoize = off
+-- SET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> SELECT count(*) FROM generate_series(1, 3) g, a361m_d d WHERE d.f < g
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=4287.00 loops=1)
+        Join Filter: (d.f < g.g)
+        Rows Removed by Join Filter: 10713
+        ->  Function Scan on generate_series g (actual rows=3.00 loops=1)
+        ->  Materialize (actual rows=5000.00 loops=3)
+              Storage: Disk  Maximum Storage: 69kB
+              ->  Seq Scan on a361m_d d (actual rows=5000.00 loops=1)
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_memoize
+-- RESET
+
+> RESET work_mem
+-- RESET
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+> WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2000) SELECT count(*) FROM r
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  CTE r
+    ->  Recursive Union (actual rows=2000.00 loops=1)
+          Storage: Memory  Maximum Storage: 33kB
+          ->  Result (actual rows=1.00 loops=1)
+          ->  WorkTable Scan on r r_1 (actual rows=1.00 loops=2000)
+                Filter: (n < 2000)
+                Rows Removed by Filter: 0
+  ->  CTE Scan on r (actual rows=2000.00 loops=1)
+        Storage: Memory  Maximum Storage: 79kB
+-- EXPLAIN
+
