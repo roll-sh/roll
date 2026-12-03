@@ -7,8 +7,9 @@
 # the dashboard's secrets tests. Clippy and the build share the package set (scripts/lib/gate.sh).
 #
 #   --docker  roll-secrets' flows and nodes again on Postgres 18 (ROLL_CODE_TEST_DATABASE, a
-#             container removed afterwards), and the product links with Postgres (its computes run
-#             in Docker; ROLL_SECRETS_DOCKER=1).
+#             container removed afterwards), the product links with Postgres (its computes run
+#             in Docker; ROLL_SECRETS_DOCKER=1), and the deployment key on a PKCS#11 token (SoftHSM
+#             in a Debian container running roll-secrets-wrap's tests; ROLL_TEST_PKCS11_MODULE).
 #
 # Each part runs only when something it covers changed since its last green run; `--force` runs
 # them anyway.
@@ -25,6 +26,8 @@ WEB_PATHS_SECRETS=(apps/dashboard/src/lib apps/dashboard/src/components/secrets 
                    pnpm-lock.yaml scripts/test-secrets.sh)
 # Pinned by digest (tag@multi-arch index digest), as scripts/test-code.sh's.
 POSTGRES_IMAGE=postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
+# Debian 13, as the hosts that run this gate (the test binary runs in it, on its glibc).
+SOFTHSM_IMAGE=debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 
 docker=0
 for a in "$@"; do
@@ -97,6 +100,14 @@ if [[ $docker == 1 ]]; then
     docker image inspect postgres:18-alpine >/dev/null 2>&1 || docker pull -q postgres:18-alpine
     test_args() { [[ $1:$2 == rolld:secrets ]]; }
     ROLL_SECRETS_DOCKER=1 RUST_CLIPPY=0 rust_tests secrets-docker --test secrets
+    # The deployment key on a PKCS#11 token: SoftHSM, a token `roll` with the user PIN 1234.
+    wrap_tests=$(cargo test --no-run --message-format=json "${PKGS[@]}" --lib | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "roll_secrets_wrap") | .executable')
+    out=$(docker run --rm -v "$wrap_tests:/wrap-tests:ro" "$SOFTHSM_IMAGE" sh -c 'apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends softhsm2 >/dev/null 2>&1 &&
+      softhsm2-util --init-token --free --label roll --pin 1234 --so-pin 5678 >/dev/null && ROLL_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so /wrap-tests pkcs11 --nocapture 2>&1') || { echo "$out" >&2; echo "secrets: the PKCS#11 test failed on SoftHSM" >&2; exit 1; }
+    if ! grep -q '^test pkcs11::tests::.* ok$' <<< "$out" || grep -q 'skipped: no ROLL_TEST_PKCS11_MODULE' <<< "$out"; then
+      echo "$out" >&2; echo "secrets: the PKCS#11 test didn't run on SoftHSM" >&2; exit 1
+    fi
+    echo "secrets: PKCS#11 on SoftHSM: green"
     echo "$docker_hash" > "$TARGET/.test-secrets-docker.hash"
   else
     echo "secrets: --docker: nothing it covers changed since its last green run; skipping it (--force to run anyway)"
