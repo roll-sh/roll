@@ -47,6 +47,11 @@ it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt(
   expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
 });
 
+it("a solid red button's label is on the fill that reads (AA)", () => {
+  const found = files.flatMap((f) => f.src.split("\n").flatMap((l, i) => (/\bbg-danger\b(?![/-])/.test(l) && /\btext-white\b/.test(l) ? [`${f.rel}:${i + 1}`] : [])));
+  expect(found, "White text on `bg-danger` is 3.5:1 in dark mode: use `bg-danger-fill` (globals.css).").toEqual([]);
+});
+
 it("hovers and selections use the foreground colour, which shows in light mode too", () => {
   const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
@@ -131,11 +136,8 @@ const ENTRY_ALLOWED = new Set([
   "@/lib/public-pages",
   "@/lib/roll-api",
   "@/lib/search",
-  // Public pages' lookups: server functions, a stub on the client.
   "@/lib/code-api",
   "@/lib/code-meta",
-  "@/lib/code-server",
-  "@/lib/secrets-server",
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
   "@/components/repo/public-header",
@@ -143,18 +145,20 @@ const ENTRY_ALLOWED = new Set([
 ]);
 const OUTSIDE_COMPONENT = new Set(["loader", "beforeLoad", "head", "pendingComponent", "validateSearch", "context", "loaderDeps"]);
 
+const routes = fileURLToPath(new URL("../routes", import.meta.url));
+function* routeTs(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const q = join(dir, e.name);
+    if (e.isDirectory()) yield* routeTs(q);
+    else if (/\.tsx?$/.test(e.name) && !e.name.includes(".test.")) yield q;
+  }
+}
+const routeFiles = [...routeTs(routes)].map((p) => ({ rel: relative(routes, p), src: readFileSync(p, "utf8") }));
+
 it("a route's loader, head and skeleton import nothing a single page needs", () => {
-  const routes = fileURLToPath(new URL("../routes", import.meta.url));
   const found: string[] = [];
-  for (const p of (function* all(dir: string): Generator<string> {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const q = join(dir, e.name);
-      if (e.isDirectory()) yield* all(q);
-      else if (/\.tsx?$/.test(e.name) && !e.name.includes(".test.")) yield q;
-    }
-  })(routes)) {
-    const rel = relative(routes, p);
-    const s = ts.createSourceFile(rel, readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  for (const { rel, src } of routeFiles) {
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const from = new Map<string, string>();
     for (const st of s.statements) {
       if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
@@ -177,5 +181,13 @@ it("a route's loader, head and skeleton import nothing a single page needs", () 
   expect(
     [...new Set(found)],
     "Only a route's component is code-split: import a page's client with `prefetchVia(() => import(…), …)` or `await import()`, and give a skeleton a small module (apps/dashboard/AGENTS.md).",
+  ).toEqual([]);
+});
+
+it("server functions live in src/lib, and loaders import them on demand", () => {
+  const found = routeFiles.filter((f) => /\bcreateServerFn\b/.test(f.src)).map((f) => f.rel);
+  expect(
+    found,
+    "A server function in a route module puts the server-function runtime in every page's first load: define it in `src/lib/*-server.ts` and call it from the loader through `await import()` (apps/dashboard/AGENTS.md).",
   ).toEqual([]);
 });

@@ -1639,7 +1639,7 @@ Checked against Elasticsearch 9.5.5 (captures in
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only
     the operator sets: `--search-memory-mb`, shared with what the loaded clusters hold resident
-    (else half of the host's memory). The node divides what residents leave fairly: a cluster
+    (else half of the host's memory, or of its cgroup's `memory.max` when lower). The node divides what residents leave fairly: a cluster
     holding more than its share (that room over the clusters holding request memory, at least
     two) may grow only while an eighth of it stays free, so one busy tenant never takes the last
     of it from the others. A refusal is Elasticsearch's `[parent]` breaker

@@ -220,14 +220,17 @@ system indices: a client can read and write them directly.
    - Flat documents, not SRW's nested one, so a list is searchable, exportable as CSV, and
      branched, snapshotted and restored like any index. Nothing new stores tenant data outside
      the cluster.
-   - Routes, each about the cluster:
-     - `GET /v1/search/clusters/{id}/judgments`: the lists, with their query and rating counts and
-       how each was built.
+   - Routes, each about the list's index (roll-access's catalogue: a rule can grant some of a
+     cluster's lists, `"index": "roll-judgments-shop-*"`):
+     - `GET /v1/search/clusters/{id}/judgments`: the lists whose index the grant reaches, with
+       their query and rating counts and how each was built.
      - `GET …/judgments/{name}`: its ratings, in evaluate's shape.
      - `PUT …/judgments/{name}`: replaces the list with the ratings given, in evaluate's shape (a
        write).
      - `DELETE …/judgments/{name}`.
-     - `POST …/judgments/{name}/_from_clicks`: below.
+     - `POST …/judgments/{name}/_from_clicks`: below. A write of the list's index that also
+       needs read on its body's `index`, whose clicks it reads (an allow: a rule that asks
+       refuses there, as `evaluate`'s second index does).
    - The writes run as the caller, through the cluster's own index APIs, so the cluster's
      security decides who may write `roll-judgments-*`, and the request is metered like any
      write.

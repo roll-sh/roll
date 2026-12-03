@@ -154,9 +154,7 @@ impl Code {
         let mut out = Self::base_blockers(r, c, settings);
         out.extend(self.review_blockers(r, c));
         out.extend(self.leak_blockers(r, c));
-        if settings.secrets.unstored_credentials == crate::settings::Unstored::Block {
-            out.extend(self.unstored_findings(r, c, settings));
-        }
+        out.extend(self.unstored_findings(r, c, settings, true));
         out
     }
 

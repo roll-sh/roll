@@ -447,11 +447,15 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
-   (#1658) and search's cost that follows use (#1604) once they land; then search's cluster list's
-   id line, cut on a phone like storage's was (#1689), which waits on #1604's edit of that file.
-2. **Light mode for this week's pieces**: the scroll fades, the namespace and subset problem lines,
-   `Teach`'s wrapped commands, the restore and reauth dialogs.
+1. **Search's cost that follows use** (#1604) once it lands, against Vercel's usage pages. Then, in
+   the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
+   and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
+   `scrollable-region-focusable`).
+2. **What else every page carries.** The agents client brings automations', Linear's and
+   integrations' clients (about 12 KiB minified; their decoders may be what the stream needs), and
+   `search-api` brings search's relevance tooling (`search-analytics` → `search-relevance`,
+   `emptyDraft`; 5 KiB) once #1683 and #1604, which edit those files, land. Measure with
+   `review-1203/w` (`tools/srcdiff.cjs`) and load what only a settings page or a tab uses with it.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -529,6 +533,41 @@ Looked at and fixed on 2026-12-02:
   queue client). It loads when it first opens or once the page is idle now
   (`workspace/new-project-open.tsx`), and `conventions.test.ts` fails on a static import of it.
   Home 420, secrets 531, search 461, apps 461, access 409 KiB: under the morning's (#1692).
+- Light mode for this week's pieces (the scroll fades, the restore dialog, the namespace line,
+  `Teach`'s wrapped commands, the token rules on a phone) reads as dark does.
+- axe again, every page plus this week's (secrets' views, previews, members, a search cluster, an
+  apps service and its settings), dark and light. The solid red buttons (Delete, Purge, a confirm's
+  red verb) put white on `#ff3b30`, 3.5:1 in dark mode; they're on `--danger-fill` (light mode's
+  red, 5:1) in both, and `conventions.test.ts` fails on white text on `bg-danger`. In light mode
+  the sidebar's shaded project row (the one you're in, or under the pointer) drew its second lines
+  at 4.4:1; they take the muted grey there.
+- The agents canvas's "Canvas views" tablist held its "Other views" menu and New view button among
+  the tabs (axe `aria-required-children`); the tablist is the tabs alone, the two sit just after it
+  (#1699).
+- The agents canvas's cards were `role="button"` round their own controls (axe
+  `nested-interactive`): a screen reader read one button and might never reach the ones inside. A
+  card that opens is a frame with a real button over it that opens it (`data-card-open`: the
+  canvas's tab stop, arrows, Enter and its ring) and lets the pointer through to what's inside; one
+  that doesn't is a labelled group (#1702).
+- The keyboard on this week's new forms: all submit on Enter. Escape did nothing in secrets'
+  Kubernetes add and edit forms or the access page's add-a-server form, where secrets' other inline
+  forms close on it; now it closes them (#1703).
+- Other threads' open pull requests, read for what they undo, is a check now:
+  `node scripts/pr-reverts.mjs <number>` fails when a branch leaves a file as an older main had it
+  or deletes a file someone just added, and lists the lines it deletes that others landed lately.
+  #1690's broken head trips it on 79 files; every open pull request that day passed. AGENTS.md
+  asks for it before a land (#1708).
+- Secrets' leak alerts (#1658): Rotate on a leaked key, in Health, ran on one click, where a
+  secret's own Rotate asks (the old value stops working); it asks now. Dismissed findings were drawn
+  at 60% opacity, under AA; they keep full text, sorted last and marked by their dismissal (#1712).
+- Every page downloaded the server-function client: the public repo pages defined their server
+  functions in their route files, and a route module outside its component is in the entry. They
+  live in `lib/repo-server.ts` now and loaders import them with `await import()`; a test fails on
+  `createServerFn` in a route. 4 KiB a page (Home 416 KiB); seroval stays, the router's hydration
+  needs it (#1717).
+- The agents client every page needs built the model gateway's relay API from `agents-gateway.ts`,
+  whose other 650 lines (settings presets, checks, usage maths) serve only the gateway's screens:
+  the 19-line factory has a module of its own now (`agents-gateway-api.ts`). Home 418 KiB (#1722).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
