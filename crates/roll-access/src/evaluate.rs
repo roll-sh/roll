@@ -534,6 +534,12 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
+            // Kept whole and refused (docs/permissions.md, "Suspending a grant"), before any rule.
+            // No `invalid_token` challenge: signing in again wouldn't help, a person resumes it.
+            crate::Standing::Suspended => {
+                let s = g.suspended.as_ref();
+                return deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }));
+            }
             // Held for its person (docs/permissions.md, "When a client changes"): answered once a
             // bound token's proof has passed, below.
             crate::Standing::ClientChanged => g,
