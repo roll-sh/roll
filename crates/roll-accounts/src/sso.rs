@@ -87,6 +87,10 @@ pub struct Connection {
     /// Its provider keeps groups over SCIM (`/Groups`; docs/members-v1-1.md). Off until an admin
     /// turns it on (D18).
     pub groups: bool,
+    /// Enterprise-Managed Authorization (`ema.rs`): its sign-ins ask for `offline_access` and keep
+    /// what mints a fresh ID token, so roll's MCP gateway gets its people's tokens at other apps
+    /// (the upstreams an operator pointed at it) through it. Off until an admin turns it on.
+    pub ema: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +112,8 @@ pub struct NewConnection {
     pub enforce: bool,
     #[serde(default)]
     pub provision: bool,
+    #[serde(default)]
+    pub ema: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -131,6 +137,9 @@ pub struct ConnectionChange {
     /// SCIM `Groups` on or off for it. Off stops new group changes; its groups stay as they are.
     #[serde(default)]
     pub groups: Option<bool>,
+    /// Enterprise-Managed Authorization on or off. Off drops what its sessions kept for it at once.
+    #[serde(default)]
+    pub ema: Option<bool>,
 }
 
 /// TXT records, for proving domains (DNS over HTTPS by default; a table in tests).
@@ -161,13 +170,13 @@ impl TxtLookup for Doh {
 #[derive(Clone)]
 pub(crate) struct Endpoints {
     /// As its document states it (exactly: what its ID tokens carry).
-    issuer: String,
+    pub(crate) issuer: String,
     authorize: String,
-    token: String,
+    pub(crate) token: String,
     jwks_uri: String,
     /// The client authentication its token endpoint takes (`client_secret_post` unless it only
     /// says `client_secret_basic`).
-    basic_auth: bool,
+    pub(crate) basic_auth: bool,
     /// Its keys, once read.
     jwks: Option<String>,
 }
@@ -212,7 +221,7 @@ fn is_entra(issuer: &str) -> bool {
     url::Url::parse(issuer).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).is_some_and(|h| h == "login.microsoftonline.com" || h == "sts.windows.net")
 }
 
-const COLUMNS: &str = "id, name, issuer, client_id, domains, verified, enforce, provision, created_at, challenge, (SELECT COUNT(*) FROM scim_tokens t WHERE t.connection_id = sso_connections.id AND t.leaked IS NULL) AS scim, (SELECT leaked FROM scim_tokens t WHERE t.connection_id = sso_connections.id) AS scim_leaked, session_hours, groups";
+const COLUMNS: &str = "id, name, issuer, client_id, domains, verified, enforce, provision, created_at, challenge, (SELECT COUNT(*) FROM scim_tokens t WHERE t.connection_id = sso_connections.id AND t.leaked IS NULL) AS scim, (SELECT leaked FROM scim_tokens t WHERE t.connection_id = sso_connections.id) AS scim_leaked, session_hours, groups, ema";
 
 impl Accounts {
     fn sso_redirect_uri(&self, id: &str) -> String {
@@ -240,6 +249,7 @@ impl Accounts {
             scim_leaked: r.get(11)?,
             session_hours: r.get::<_, Option<i64>>(12)?.and_then(|h| u32::try_from(h).ok()).filter(|h| *h > 0),
             groups: r.get::<_, Option<bool>>(13)?.unwrap_or(roll_auth::roles::decisions::SCIM_GROUPS_BY_DEFAULT),
+            ema: r.get::<_, Option<bool>>(14)?.unwrap_or(false),
         })
     }
 
@@ -263,10 +273,16 @@ impl Accounts {
         self.sso_connection(id).is_ok_and(|c| c.groups)
     }
 
-    fn sso_connection(&self, id: &str) -> Result<Connection> {
+    pub(crate) fn sso_connection(&self, id: &str) -> Result<Connection> {
         self.db
             .read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM sso_connections WHERE id = ?"), [id], |r| self.connection_row(r)).optional())?
             .ok_or_else(|| Error::NotFound(format!("no SSO connection {id}")))
+    }
+
+    /// Connection `id`'s client secret at its provider, opened. Never answered or logged.
+    pub(crate) fn sso_client_secret(&self, id: &str) -> Result<zeroize::Zeroizing<String>> {
+        let sealed = self.db.read(|c| c.query_row("SELECT client_secret FROM sso_connections WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional())?.ok_or_else(|| Error::NotFound(format!("no SSO connection {id}")))?;
+        self.sso_sealer()?.open(id, &sealed).ok_or_else(|| Error::Internal("the SSO client secret doesn't open (ROLL_SECRET_KEY changed?)".into()))
     }
 
     /// The connection that answers for `email`'s domain: one whose verified domains include it.
@@ -335,8 +351,8 @@ impl Accounts {
                 }
                 taken(c, &domains, None)?;
                 c.execute(
-                    "INSERT INTO sso_connections (id, name, issuer, client_id, client_secret, domains, verified, enforce, provision, created_at, challenge) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)",
-                    params![id2, name, ep.issuer, client_id, sealed, encoded, n.enforce, n.provision, now, challenge],
+                    "INSERT INTO sso_connections (id, name, issuer, client_id, client_secret, domains, verified, enforce, provision, created_at, challenge, ema) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)",
+                    params![id2, name, ep.issuer, client_id, sealed, encoded, n.enforce, n.provision, now, challenge, n.ema],
                 )?;
                 Ok(())
             })
@@ -392,6 +408,13 @@ impl Accounts {
             if let Some(g) = ch.groups {
                 c.execute("UPDATE sso_connections SET groups = ? WHERE id = ?", params![g, id])?;
             }
+            if let Some(e) = ch.ema {
+                c.execute("UPDATE sso_connections SET ema = ? WHERE id = ?", params![e, id])?;
+                // Off: what its sessions kept for it goes now, not at their end.
+                if !e {
+                    c.execute("UPDATE sessions SET sso_grant = NULL WHERE sso_connection = ?", [id])?;
+                }
+            }
             if let Some(h) = ch.session_hours {
                 if h > 720 {
                     return Err(Error::BadRequest("a session lasts 1 to 720 hours (0 takes the cap off)".into(), None));
@@ -416,6 +439,9 @@ impl Accounts {
             }
             Ok(())
         })?;
+        if ch.ema == Some(false) {
+            self.sso_ended(crate::ema::SsoEnded::Connection(id.to_string()));
+        }
         self.sso_connection(id)
     }
 
@@ -471,8 +497,11 @@ impl Accounts {
             c.execute("DELETE FROM oauth_states WHERE provider = ?", [provider.as_str()])?;
             c.execute("DELETE FROM scim_tokens WHERE connection_id = ?", [id])?;
             c.execute("DELETE FROM scim_users WHERE connection_id = ?", [id])?;
+            // What its sessions kept for enterprise-managed authorization goes with it.
+            c.execute("UPDATE sessions SET sso_grant = NULL WHERE sso_connection = ?", [id])?;
             Ok(())
         })?;
+        self.sso_ended(crate::ema::SsoEnded::Connection(id.to_string()));
         // Its groups go with it, as if its provider deleted each (their people lose what the
         // groups gave them on their next request). Should this fail or the node stop first, the
         // workspace's sweep drops them (`Workspace::sweep_groups`: their connection is gone).
@@ -486,7 +515,7 @@ impl Accounts {
 
     /// The provider's endpoints (and keys, once read), reused for [`DISCOVERY_TTL`]; one that
     /// failed isn't asked again for [`FAILURE_TTL`].
-    async fn discover(&self, issuer: &str) -> std::result::Result<Endpoints, String> {
+    pub(crate) async fn discover(&self, issuer: &str) -> std::result::Result<Endpoints, String> {
         let cached = self.sso_discovery.lock().unwrap_or_else(|e| e.into_inner()).get(issuer).cloned();
         match cached {
             Some((Ok(e), at)) if at.elapsed() < DISCOVERY_TTL => return Ok(e),
@@ -525,7 +554,7 @@ impl Accounts {
 
     /// A URL the SSO client may fetch: https (http only where private addresses are allowed, in
     /// development), and no private address written out.
-    fn sso_url(&self, raw: &str) -> std::result::Result<url::Url, String> {
+    pub(crate) fn sso_url(&self, raw: &str) -> std::result::Result<url::Url, String> {
         let u = url::Url::parse(raw).map_err(|_| format!("{raw:?} isn't a URL"))?;
         if self.config.sso_allow_private {
             return Ok(u);
@@ -544,7 +573,7 @@ impl Accounts {
 
     /// The provider's keys: cached with its endpoints, read again once when `fresh` (a token
     /// signed by a key roll hasn't seen: the provider rotated).
-    async fn keys(&self, issuer: &str, ep: &Endpoints, fresh: bool) -> std::result::Result<String, String> {
+    pub(crate) async fn keys(&self, issuer: &str, ep: &Endpoints, fresh: bool) -> std::result::Result<String, String> {
         if let (Some(k), false) = (&ep.jwks, fresh) {
             return Ok(k.clone());
         }
@@ -637,7 +666,9 @@ impl Accounts {
             .append_pair("response_type", "code")
             .append_pair("client_id", &conn.client_id)
             .append_pair("redirect_uri", &self.sso_redirect_uri(&conn.id))
-            .append_pair("scope", "openid email profile")
+            // A connection doing enterprise-managed authorization asks for what mints a fresh ID
+            // token later (`ema.rs`); no other does.
+            .append_pair("scope", if conn.ema && intent == "signin" { "openid email profile offline_access" } else { "openid email profile" })
             .append_pair("state", &state)
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &b64url(&Sha256::digest(verifier.as_bytes())))
@@ -717,10 +748,18 @@ impl Accounts {
             };
         }
         let name = jwt.str("name").map(|n| n.chars().filter(|c| !c.is_control()).take(100).collect::<String>());
+        // A connection doing enterprise-managed authorization keeps what mints a fresh ID token
+        // (`ema.rs`), sealed on the session the sign-in gets.
+        let grant = (conn.ema && st.intent == "signin").then(|| crate::ema::SsoGrant {
+            refresh: token.get("refresh_token").and_then(Value::as_str).filter(|t| crate::ema::token_shaped(t)).map(str::to_string),
+            id_token: id_token.clone(),
+            id_exp: jwt.claims.get("exp").and_then(Value::as_i64).unwrap_or(now_s),
+            subject: subject.clone(),
+        });
         let id = id.to_string();
         let finished = blocking(self, move |a| a.sso_finish(&id, st, &email, &subject, name.as_deref())).await?;
         Ok(match finished {
-            Finished::SignIn { user, return_to, new, .. } => Finished::SignIn { user, return_to, new, sid },
+            Finished::SignIn { user, return_to, new, .. } => Finished::SignIn { user, return_to, new, sid, grant },
             other => other,
         })
     }
@@ -784,7 +823,7 @@ impl Accounts {
         match next {
             Next::SignIn(user, new) => {
                 tracing::info!(user = %user, connection = %id, "accounts: SSO sign-in");
-                Ok(Finished::SignIn { user, return_to: st.return_to, new, sid: None })
+                Ok(Finished::SignIn { user, return_to: st.return_to, new, sid: None, grant: None })
             }
             Next::Linked => Ok(Finished::Linked { return_to: st.return_to }),
             Next::Create { provision } => {
@@ -793,7 +832,7 @@ impl Accounts {
                     None if provision => (self.provision_user(email, name, Some((&provider, subject, email)), &provider)?, "provisioned"),
                     None => return Err(Error::BadRequest("no account has this email, and there was no invite".into(), Some("not_invited"))),
                 };
-                Ok(Finished::SignIn { user, return_to: st.return_to, new: Some(new), sid: None })
+                Ok(Finished::SignIn { user, return_to: st.return_to, new: Some(new), sid: None, grant: None })
             }
         }
     }
@@ -860,6 +899,9 @@ impl Accounts {
         .await?;
         if let Some(u) = &user {
             self.record(crate::audit::AccountEvent { actor: provider.clone(), action: "session.end".into(), method: "-".into(), target: Some(u.clone()), ok: true, status: 200, ip: None, user_agent: None, detail: json!({ "via": "backchannel_logout", "ended": ended }) });
+        }
+        if let Some(u) = user {
+            self.sso_ended(crate::ema::SsoEnded::Person(u));
         }
         tracing::info!(connection = %id, ended, "accounts: an SSO provider's back-channel logout");
         Ok(ended)

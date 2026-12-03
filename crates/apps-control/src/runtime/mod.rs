@@ -18,6 +18,7 @@ pub mod fargate;
 pub mod links;
 pub mod netns;
 pub mod scan;
+pub mod subnets;
 
 use crate::logs::LogSink;
 use async_trait::async_trait;

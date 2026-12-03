@@ -178,9 +178,10 @@ pub struct Values {
     /// leaves out only the keys that reach those. Names only, never a value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Linked>,
-    /// Of `linked`, the keys whose link field isn't a credential (a host, a port, a user name, a
-    /// database): a consumer that hides secret values in logs (roll apps) may show these. Every
-    /// other value here is a secret, whatever its name or tags.
+    /// The keys that aren't credentials: plain keys (tagged `plain`, configuration such as `PORT`)
+    /// and, of `linked`, those whose link field isn't one (a host, a port, a user name, a
+    /// database). A consumer that hides secret values in logs (roll apps) may show these. Every
+    /// other value here is a secret, whatever its name or other tags.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plain: Vec<String>,
     /// Keys linked to a resource the ephemeral environment's preview branched: left out of
@@ -1058,6 +1059,8 @@ impl Secrets {
         let reveal = caller.sees(project, &e.env, &e.row.path, &e.row.tags);
         let fp = if reveal { e.row.fp.clone() } else { String::new() };
         let references = e.row.references(dek, project);
+        // Configuration (`names::PLAIN`) is never weak.
+        let plain = names::plain(&e.row.tags);
         Secret {
             id: e.row.id,
             key: e.row.key,
@@ -1074,7 +1077,7 @@ impl Secrets {
             source: e.source,
             overridden: e.overridden,
             expires_at: e.row.expires_at,
-            weak: if reveal { e.row.weak } else { None },
+            weak: if reveal && !plain { e.row.weak } else { None },
             decoy: None,
             hosts: None,
         }
@@ -1458,7 +1461,7 @@ impl Secrets {
         let dynamic = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| l.mode == Mode::Dynamic)).map(|e| e.row.key.clone()).collect();
         let links: Vec<Linked> = entries.iter().filter(ours).filter_map(|e| e.row.link.as_ref().map(|l| Linked::of(&e.row.key, l))).collect();
         let linked = links.iter().map(|l| l.name.clone()).collect();
-        let plain = entries.iter().filter(ours).filter(|e| e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
+        let plain = entries.iter().filter(ours).filter(|e| names::plain(&e.row.tags) || e.row.link.as_ref().is_some_and(|l| self.plain_field(l))).map(|e| e.row.key.clone()).collect();
         Ok(Values { values, problems, leases, dynamic, linked, links, plain, withheld, sensitive, followed, placeholders })
     }
 
@@ -1513,6 +1516,9 @@ impl Secrets {
                 if self.plain_field(l) {
                     plain.push(v.key.clone());
                 }
+            }
+            if names::plain(&crate::from_json::<Vec<String>>(&v.tags)) && !plain.contains(&v.key) {
+                plain.push(v.key.clone());
             }
             match (&v.value, &link) {
                 (Some(ct), _) => {
@@ -2438,10 +2444,16 @@ impl<'a> Resolver<'a> {
                 if !self.issued.contains_key(&group) {
                     let label = format!("roll secrets {} {} for {}", e.env, e.row.key, self.consumer);
                     let lease = names::new_id("lse", 16);
+                    // Issued under an approval that ends (an elevation's `until`): no longer than it,
+                    // down to the shortest a provider issues; roll revokes it at `until` (`finish`).
+                    let ttl = match self.caller.approved_until() {
+                        Some(u) => l.ttl_minutes().min(((u - code_sql::now_ms()).max(0) as u64).div_ceil(60_000)).max(crate::links::TTL_MIN),
+                        None => l.ttl_minutes(),
+                    };
                     let r = self
                         .s
                         .provider_for(&l.kind, &l.r#ref)
-                        .and_then(|p| p.issue_lease(&l.r#ref, &cred, l, &label, l.ttl_minutes(), &lease))
+                        .and_then(|p| p.issue_lease(&l.r#ref, &cred, l, &label, ttl, &lease))
                         .map(|i| (i.parts, i.handle, l.clone(), (e.row.key.clone(), e.row.path.clone()), lease))
                         .map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref));
                     self.issued.insert(group.clone(), r);
@@ -2525,6 +2537,8 @@ impl<'a> Resolver<'a> {
         let now = self.s.db.now_ms()?;
         let consumer = self.consumer.clone();
         let by = self.caller.did().to_string();
+        // Under an approval that ends: the lease ends then too (the sweeper revokes it).
+        let cap = self.caller.approved_until().unwrap_or(i64::MAX);
         let project = self.project.to_string();
         let ids: Vec<String> = issued.iter().map(|i| i.4.clone()).collect();
         crate::metrics::Counters::add(&self.s.counters.dynamic_issued, ids.len() as u64);
@@ -2532,7 +2546,7 @@ impl<'a> Resolver<'a> {
             for (env_id, handle, link, (key, path), id) in &issued {
                 c.execute(
                     "INSERT INTO leases (id, project_id, env_id, key, path, kind, link, handle, consumer, issued_at, expires_at, revoked_at, issued_by) VALUES (?, ?, ?, ?, ?, 'dynamic', ?, ?, ?, ?, ?, NULL, ?)",
-                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, now + link.ttl_minutes() as i64 * 60_000, by],
+                    params![id, project, env_id, key, path, json(link), json(handle), consumer, now, (now + link.ttl_minutes() as i64 * 60_000).min(cap), by],
                 )?;
             }
             Ok::<_, Error>(())

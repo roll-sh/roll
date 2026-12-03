@@ -200,14 +200,15 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     let session = match (&m.config.access, grant.user.clone()) {
         (Some(a), Some(u)) if as_user => {
             let a = a.clone();
-            match tokio::task::spawn_blocking(move || a.session_grant(&u, None).ok()).await.ok().flatten() {
+            let id = grant.id.to_string();
+            match tokio::task::spawn_blocking(move || a.within_grant(&id, &u).ok()).await.ok().flatten() {
                 Some(s) => Some(s),
                 None => return Json(json!({ "tools": [], "prompts": [], "live": false })).into_response(),
             }
         }
         _ => None,
     };
-    let (upstream, items) = offered(&m, true, grant.user.as_deref()).await;
+    let (upstream, items) = offered(&m, true, grant.user.as_deref(), None).await;
     let ctx = Ctx {
         m,
         upstream,
@@ -261,7 +262,8 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     if !caller {
         return unauthorized(&m.config);
     }
-    let (upstream, items) = offered(&m, true, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
+    let person = ext.get::<roll_auth::SignedIn>();
+    let (upstream, items) = offered(&m, true, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
@@ -551,7 +553,8 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     });
     // An upstream that takes each person's own sign-in lists to the person this request acts
     // for (the gate signed them in: their token's person), once they've connected.
-    let (upstream, items) = offered(&m, wants_tools, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
+    let person = ext.get::<roll_auth::SignedIn>();
+    let (upstream, items) = offered(&m, wants_tools, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
@@ -712,10 +715,10 @@ fn progress_stream(work: Work, token: Option<Value>, every: std::time::Duration)
 
 /// The gateway's tools, and its prompts and resources, offered now to `person` (none without a
 /// gateway, or for a request that needs none).
-async fn offered(m: &Mcp, wanted: bool, person: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
+async fn offered(m: &Mcp, wanted: bool, person: Option<&str>, session: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
     match &m.config.gateway {
         Some(g) if wanted => {
-            let offer = g.offered(person).await;
+            let offer = g.offered(person, session).await;
             (Arc::new(offer.tools), Arc::new(offer.items))
         }
         _ => Default::default(),
@@ -1414,7 +1417,10 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         let g = tokio::task::spawn_blocking(move || roll_auth::Grants::grant(&*a, &grant)).await.ok()??;
         // A person's roles as they are now too: a role changed while it listens changes its tools.
         let session = match (&ctx.session, g.user.clone()) {
-            (Some(_), Some(u)) => Some(tokio::task::spawn_blocking(move || a2.session_grant(&u, None).ok()).await.ok()??),
+            (Some(_), Some(u)) => {
+                let id = g.id.to_string();
+                Some(tokio::task::spawn_blocking(move || a2.within_grant(&id, &u).ok()).await.ok()??)
+            }
             _ => None,
         };
         let now = ctx.as_now(g, session);

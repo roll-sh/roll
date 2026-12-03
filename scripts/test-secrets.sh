@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib/gate.sh
 
-RUST_PATHS=(crates/roll-secrets crates/roll-secrets-chain crates/roll-secrets-ref crates/roll-dns-update crates/roll-debug-scan crates/*/src/debug-no-credential.txt
+RUST_PATHS=(crates/roll-secrets crates/roll-secrets-chain crates/roll-secrets-ref crates/roll-secrets-wrap crates/roll-dns-update crates/roll-debug-scan crates/*/src/debug-no-credential.txt
             crates/roll-oidc crates/roll-workspace crates/rolld/src/secrets.rs crates/rolld/src/secrets crates/rolld/src/sealed.rs
             crates/rolld/tests/secrets.rs crates/rolld/tests/auth.rs crates/roll-access/src/catalog.rs crates/roll-access/src/prefix-reviewed.txt
             crates/roll-cli/src/secrets.rs crates/roll-cli/src/secrets crates/roll-cli/src/mask.rs crates/roll-cli/tests/secrets.rs
@@ -39,7 +39,7 @@ TARGETS=(--lib --bin roll --bin rolld --test api --test nodes --test secrets --t
 # Which test binaries are secrets' (same-named targets in other packages are skipped).
 test_args() {
   case "$1:$2:$3" in
-    roll-secrets:* | roll-secrets-ref:* | roll-debug-scan:*) ;;
+    roll-secrets:* | roll-secrets-ref:* | roll-secrets-wrap:* | roll-debug-scan:*) ;;
     rolld:rolld:bin) ARGS=(secrets sealed) ;;
     rolld:secrets:test | rolld:auth:test | roll-cli:secrets:test) ;;
     roll-cli:roll:bin) ARGS=(secrets:: mask::) ;;

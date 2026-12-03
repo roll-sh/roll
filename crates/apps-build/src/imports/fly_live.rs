@@ -361,6 +361,12 @@ pub fn fly_app_to_toml(f: &FlyLive<'_>) -> Result<FlyImport, ProjectError> {
         (Some(r), Some(w)) => {
             let t = out.apps.get_mut(w).and_then(Value::as_table_mut).expect("the web service");
             run_of(t).insert("pre_deploy".into(), Value::String(r.into()));
+            // Once a deploy, before any group moves: the other groups go live after web's release.
+            for s in services.iter().filter(|s| s.name != *w) {
+                if let Some(t) = out.apps.get_mut(&s.name).and_then(Value::as_table_mut) {
+                    run_of(t).insert("release_after".into(), Value::String(w.clone()));
+                }
+            }
         }
         (Some(r), None) => out.notes.push(format!("its release_command ({}) isn't carried over: the app has no web process to run it before; set run.pre_deploy on the service that should", plain(r))),
         (None, _) => out.notes.push("a release_command runs on Fly in a machine of its own, gone afterwards, so it isn't read here: with fly.toml here, its [deploy] release_command is the web service's run.pre_deploy".into()),

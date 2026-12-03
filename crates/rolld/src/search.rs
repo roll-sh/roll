@@ -72,9 +72,10 @@ pub struct SearchArgs {
     #[arg(long = "search-cache-bytes", env = "ROLL_SEARCH_CACHE_BYTES", default_value_t = 10 << 30)]
     pub search_cache_bytes: u64,
     /// Memory loaded clusters and their requests may hold together, in MiB (0: no budget for
-    /// loaded clusters, and half of the host's memory for both). Past it in resident memory the
-    /// least recently used idle clusters unload; a request (aggregations, ES|QL, kept results)
-    /// that would take residents and requests past it fails with `circuit_breaking_exception`.
+    /// loaded clusters, and half of the host's memory for both, or of the cgroup's `memory.max`
+    /// when lower). Past it in resident memory the least recently used idle clusters unload; a
+    /// request (aggregations, ES|QL, kept results) that would take residents and requests past it
+    /// fails with `circuit_breaking_exception`.
     #[arg(long = "search-memory-mb", env = "ROLL_SEARCH_MEMORY_MB", default_value_t = 0)]
     pub search_memory_mb: u64,
     /// The most one cluster's `request` circuit breaker may allow, whatever its

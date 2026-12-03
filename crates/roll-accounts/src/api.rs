@@ -502,13 +502,13 @@ async fn finish_redirect(a: &Arc<Accounts>, headers: &HeaderMap, done: Result<Fi
         Err(e) => fail(&back, e.redirect_code()),
         Ok(Finished::Visit { to }) => redirect(to, Vec::new()),
         Ok(Finished::Linked { return_to }) => redirect(format!("{web}{return_to}"), Vec::new()),
-        Ok(Finished::SignIn { user, return_to, sid, .. }) => {
+        Ok(Finished::SignIn { user, return_to, sid, grant, .. }) => {
             let ua = user_agent(headers);
             let (u2, m2, w2) = (user.clone(), method.to_string(), who.clone());
             // An SSO sign-in's method is `sso:<connection>`: its session length applies.
             let connection = method.strip_prefix("sso:").unwrap_or_default().to_string();
             let how = m2.clone();
-            match blocking(a, move |a| if sso { a.issue_sso(&user, &ua, &connection, sid.as_deref()) } else { a.issue(&user, &ua, &how) }).await {
+            match blocking(a, move |a| if sso { a.issue_sso(&user, &ua, &connection, sid.as_deref(), grant.as_ref()) } else { a.issue(&user, &ua, &how) }).await {
                 Err(e) => {
                     a.record_sign_in(Some(&u2), &m2, Some(&e), false, &w2);
                     fail("/signin", e.redirect_code())

@@ -1,6 +1,7 @@
 import { Bell, Hand } from "lucide-react";
 import { useEffect, useState } from "react";
-import { accessApi, accessRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type Remember } from "@/lib/access-api";
+import { ELEVATION_REACH_APPROVER } from "@/lib/workspace-elevation";
+import { accessApi, accessRequest, elevationRequest, approversText, parseApprovers, approvalWhere, deciderName, forLabel, gateProgress, productName, rememberChoices, RISKY, rememberable, wholeEnvironment, type Approval, type ChatTarget, type Remember } from "@/lib/access-api";
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { call } from "@/lib/roll-api";
 import { useShownOwner } from "../agents/use-connection";
@@ -122,7 +123,13 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
             </p>
           )}
-          {accessRequest(a) ? (
+          {elevationRequest(a) ? (
+            <p className="mt-1 text-[13px]">
+              <span className="text-muted">asks to be {elevationRequest(a)!.role} for {forLabel(elevationRequest(a)!.for)}:</span> {elevationRequest(a)!.reason}
+              <span className="block text-[12px] text-subtle">{ELEVATION_REACH_APPROVER}</span>
+              <span className="font-mono text-[11px] text-subtle">asked {relative(a.created_at)} · expires {relative(a.expires_at)}</span>
+            </p>
+          ) : accessRequest(a) ? (
             <p className="mt-1 text-[13px]">
               <span className="text-muted">asks for {forLabel(accessRequest(a)!.for)}:</span> {accessRequest(a)!.reason}
               <span className="font-mono text-[11px] text-subtle"> · asked {relative(a.created_at)} · expires {relative(a.expires_at)}</span>
@@ -163,7 +170,7 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
           </button>
         </div>
       </div>
-      {a.args !== null && a.args !== undefined && !accessRequest(a) && <Args args={a.args} />}
+      {a.args !== null && a.args !== undefined && !accessRequest(a) && !elevationRequest(a) && <Args args={a.args} />}
       {denying && (
         <input
           autoFocus

@@ -4,6 +4,8 @@
 //! [`literal_private_host`] checks it) or resolved ([`PublicOnly`], a `reqwest` resolver). Build
 //! clients that use it with no redirects and no proxy (a proxy would resolve the name itself).
 
+pub mod subnets;
+
 use std::net::{IpAddr, SocketAddr};
 
 /// Loopback, private, link-local, CGNAT, benchmarking, the 6to4 relay anycast, multicast,

@@ -63,7 +63,7 @@ fn in_session(ext: &Extensions) -> Result<roll_auth::SignedIn, Box<Response>> {
 }
 
 /// What a person's tokens are sealed to: them, the upstream, and the issuer of the tokens.
-fn tokens_bound(upstream: &str, user: &str, issuer: &str) -> String {
+pub(super) fn tokens_bound(upstream: &str, user: &str, issuer: &str) -> String {
     format!("connection\n{upstream}\n{user}\n{issuer}")
 }
 
@@ -84,7 +84,7 @@ fn landing_ok(path: &str) -> bool {
 
 /// A person's connection as their own answers show it.
 pub(super) fn own_view(c: &Connection) -> Value {
-    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at })
+    json!({ "state": c.state, "why": c.why, "issuer": c.issuer, "scopes": c.scopes, "expires_at": c.expires_at, "connected_at": c.connected_at, "refreshed_at": c.refreshed_at, "via": c.via })
 }
 
 /// `POST /v1/mcp/upstreams/{id}/connect {return_to?}` → `{authorize_url, expires_in}`: where the
@@ -270,12 +270,12 @@ async fn drop_one(State(g): G, Path((id, user)): Path<(String, String)>, ext: Ex
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn code_sql_now() -> i64 {
+pub(super) fn code_sql_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// A person's tokens as they're sealed.
-fn tokens_text(access: &Secret, refresh: Option<&Secret>) -> String {
+pub(super) fn tokens_text(access: &Secret, refresh: Option<&Secret>) -> String {
     json!({ "access": access.0, "refresh": refresh.map(|r| r.0.as_str()) }).to_string()
 }
 
@@ -334,7 +334,7 @@ impl Gateway {
     }
 
     /// roll's client at an upstream's authorization server as stored, its secret opened.
-    async fn client_of(&self, up: &Upstream) -> Result<Client, String> {
+    pub(super) async fn client_of(&self, up: &Upstream) -> Result<Client, String> {
         let (a, id) = (self.access.clone(), up.id.clone());
         let stored = blocking(move || a.upstream_client(&id)).await.map_err(|e| e.to_string())?.ok_or("roll has no client there yet")?;
         self.opened(up, stored)
@@ -351,7 +351,7 @@ impl Gateway {
     /// roll's client at the authorization server: the operator's, else the one roll made before,
     /// else a Client ID Metadata Document where the server takes one, else a dynamic registration
     /// (kept, so there's one per upstream).
-    async fn client_at(&self, up: &Upstream, server: &Server) -> Result<Client, Box<Response>> {
+    pub(super) async fn client_at(&self, up: &Upstream, server: &Server) -> Result<Client, Box<Response>> {
         let internal = |e: String| Box::new(refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", e));
         let (a, id) = (self.access.clone(), up.id.clone());
         if let Some(stored) = blocking(move || a.upstream_client(&id)).await.map_err(|e| internal(e.to_string()))? {
@@ -426,9 +426,15 @@ impl Gateway {
     }
 
     /// The person's access token for one request: read, opened as theirs, and refreshed first
-    /// when it's about to lapse or (`renew`) the upstream just refused it.
-    pub(super) async fn person_token(&self, up: &Upstream, user: &str, renew: bool) -> Result<Secret, Failure> {
-        let conn = self.connection(up, user).await?;
+    /// when it's about to lapse or (`renew`) the upstream just refused it. One that came through
+    /// their enterprise sign-in (`ema.rs`) is used only while that sign-in lasts, and is got again
+    /// through it (there's no refresh token) when it's due; a person with none gets one through
+    /// it when they may.
+    pub(super) async fn person_token(&self, up: &Upstream, lane: &Lane, user: &str, renew: bool) -> Result<Secret, Failure> {
+        let conn = self.current_connection(up, lane, user).await?;
+        if conn.as_ref().is_none_or(|c| !c.connected()) && self.ema_eligible(up, user, lane.session.as_deref()).await {
+            return self.ema_token(up, lane, conn.as_ref().map(|c| c.version)).await;
+        }
         if let Some(f) = self.unusable(up, conn.as_ref()) {
             return Err(f);
         }
@@ -444,6 +450,19 @@ impl Gateway {
             return Ok(tokens.access);
         }
         let lapsed_now = renew || conn.expires_at.is_some_and(|at| at <= now);
+        if conn.enterprise() {
+            return match self.ema_token(up, lane, Some(conn.version)).await {
+                Ok(t) => Ok(t),
+                // Still good for a moment: a new one that can't be got now doesn't fail this request.
+                Err(_) if !lapsed_now => Ok(tokens.access),
+                Err(f) => {
+                    let (a, id, u, version) = (self.access.clone(), up.id.clone(), user.to_string(), conn.version);
+                    let _ = blocking(move || a.drop_ema(&id, &u, version)).await;
+                    self.forget_lane(lane);
+                    Err(f)
+                }
+            };
+        }
         let Some(refresh) = tokens.refresh else {
             return if lapsed_now { Err(self.lapsed(up, &conn, if renew { "the upstream refused its token, and there's none to renew it with" } else { "its token lapsed, and there's none to renew it with" }).await) } else { Ok(tokens.access) };
         };

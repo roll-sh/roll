@@ -22,7 +22,10 @@ impl crate::Apps {
     /// deploy failed isn't tried every five minutes. The deployments it started.
     pub async fn watch_git(self: &std::sync::Arc<Self>) -> Vec<String> {
         let mut started = Vec::new();
-        let Ok(services) = self.db(|s| s.services(None)).await else { return started };
+        let Ok(mut services) = self.db(|s| s.services(None)).await else { return started };
+        // Leaders' deploys queued first, so a follower's build finds its leader's for the push
+        // (`run.release_after`).
+        services.sort_by_key(|s| s.run.release_after.is_some());
         for svc in services.into_iter().filter(|s| self.owns(&s.id) && !self.capped(&s.id)) {
             let crate::model::Source::Git { url, .. } = &svc.source else { continue };
             let remote = self.git_remote(&svc.id, url).await;

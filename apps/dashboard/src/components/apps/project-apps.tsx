@@ -4,6 +4,7 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { btn, Panel } from "../ui";
 import { DeletedPanel } from "./deleted";
 import { PreviewDomainPanel } from "./preview-domain";
+import { ProjectAuditPanel } from "./project-audit";
 import { PromotePanel } from "./promote-project";
 import { DrainsPanel } from "./drains";
 import { NotificationsPanel } from "./notifications";
@@ -14,7 +15,7 @@ import { StatusPagePanel } from "./status-page";
 import { TransfersPanel } from "./transfers";
 
 /** A project's roll apps settings, which cover all of its services: promoting them together, where its notifications
- *  go, its log drains, its spending limits, its image signing rule, services offered to it by other owners, and its recently deleted services. The same panels as a service's Settings → The
+ *  go, its log drains, its spending limits, its image signing rule, services offered to it by other owners, its recently deleted services, and its audit log. The same panels as a service's Settings → The
  *  project. */
 export function ProjectApps({ project, projectName }: { project: string; projectName: string }) {
   const runner = useRunner(() => {});
@@ -55,6 +56,7 @@ export function ProjectApps({ project, projectName }: { project: string; project
       <PreviewDomainPanel project={project} projectName={projectName} runner={runner} />
       <TransfersPanel project={project} projectName={projectName} runner={runner} />
       <DeletedPanel project={project} projectName={projectName} runner={runner} />
+      <ProjectAuditPanel project={project} />
       <RunnerError runner={runner} />
     </div>
   );

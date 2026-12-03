@@ -405,6 +405,13 @@ pub enum AppsCmd {
         /// A preview environment's teardown command, run once before it's deleted (`none` clears it).
         #[arg(long)]
         teardown: Option<String>,
+        /// Another service of the project this one goes live after: a push's deploy waits for
+        /// the leader's release of the same push (`none` clears it).
+        #[arg(long)]
+        release_after: Option<String>,
+        /// How long such a deploy waits for its leader, in seconds (60–21600; `0` the default, 1800).
+        #[arg(long)]
+        release_wait: Option<u32>,
         /// The path checked at each deploy and every 10 s while running; `none`: the port
         /// accepting.
         #[arg(long)]
@@ -1338,7 +1345,9 @@ pub enum AppsCmd {
     },
     /// The service's events, newest first (Render's Events, the dashboard's Events tab): deploys,
     /// failures, crash loops, alerts, scaling, domains, and who changed what (`--changes` for
-    /// only that: settings, variables by name, domains, links).
+    /// only that: settings, variables by name, domains, links). With `--project` and no
+    /// `--service`, the project's audit log (Project settings → Audit log): its own changes
+    /// (drains, limits, notifications, signing) and every service's.
     #[command(alias = "activity")]
     Events {
         #[command(flatten)]
@@ -1349,6 +1358,13 @@ pub enum AppsCmd {
         /// Events before this one (its `seq`): the page after the last one shown.
         #[arg(long, value_name = "SEQ")]
         before: Option<i64>,
+        /// The project's audit log: only this person's or token's changes, as entries name them.
+        #[arg(long)]
+        actor: Option<String>,
+        /// The project's audit log: only this kind of change (`settings`, `variables`; `drain`
+        /// takes `drain.added` too).
+        #[arg(long)]
+        action: Option<String>,
     },
     /// The project as roll.toml (Fly's `fly config save`): its services, the settings that differ
     /// from a new one's, and the databases they link; variables by name only. Printed, or
@@ -1533,8 +1549,19 @@ pub enum AppsCmd {
     },
     /// The project's notification targets: list them, `--add <url>` (`--kind slack|discord|teams|googlechat|webhook`,
     /// a webhook's secret printed once), `--chat <install> --channel <id>` (cards with buttons in
-    /// Slack or Discord, answered as the person who presses), or `--remove <id>`.
+    /// Slack or Discord, answered as the person who presses), or `--remove <id>`. `me`: your own
+    /// email from the project (with your own token): `--events`, `--only-env`, `--none` or
+    /// `--everything` set it (given ones replace the rest).
     Notifications {
+        /// `me`: what you asked of the project's email, and which of its email targets reach you.
+        #[arg(value_name = "me", value_parser = ["me"], conflicts_with_all = ["add", "remove", "edit", "test", "deliveries", "email", "chat"])]
+        me: Option<String>,
+        /// With `me`: none of the project's email.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env", "everything"])]
+        none: bool,
+        /// With `me`: everything its email targets send you again.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env"])]
+        everything: bool,
         #[command(flatten)]
         target: Target,
         /// One of roll code's chat installs (`chi_…`, the agents settings' Integrations) to post
@@ -2064,6 +2091,34 @@ async fn find_project(api: &Api, name: &str) -> anyhow::Result<Option<String>> {
 }
 
 /// The service a target names: `--service` (id or name), else this directory's link.
+/// Events as lines, newest first: when, who, what (with its service when `names` says whose, and
+/// its environment), then a setting's before → after, or the rest of what the entry says.
+fn print_events(v: &Value, names: Option<&std::collections::HashMap<String, String>>) {
+    for e in v.as_array().into_iter().flatten() {
+        let t = e["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        // roll's own events have no actor.
+        let who = e["data"]["actor"].as_str().unwrap_or(if s(&e["kind"]).starts_with("audit.") { "someone" } else { "roll" });
+        let what = s(&e["kind"]).trim_start_matches("audit.").to_string();
+        let whose = names.and_then(|n| e["service"].as_str().filter(|x| !x.is_empty()).map(|x| n.get(x).cloned().unwrap_or_else(|| x.to_string()))).map(|x| format!(" {x}")).unwrap_or_default();
+        let env = e["environment"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" ({x})")).unwrap_or_default();
+        let mut detail = e["data"].clone();
+        let changes = detail.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        if let Some(o) = detail.as_object_mut() {
+            for k in ["actor", "project", "changed", "changes"] {
+                o.remove(k);
+            }
+        }
+        let rest = if detail.as_object().is_some_and(|o| o.is_empty()) { String::new() } else { format!("  {detail}") };
+        println!("{t}  {who:<16} {what}{whose}{env}{rest}");
+        for c in &changes {
+            match c.get("before") {
+                Some(b) => println!("{:<36}{}: {b} → {}", "", s(&c["key"]), c["after"]),
+                None => println!("{:<36}{} (changed)", "", s(&c["key"])),
+            }
+        }
+    }
+}
+
 async fn service(api: &Api, t: &Target) -> anyhow::Result<Value> {
     let key = match &t.service {
         Some(k) => k.clone(),
@@ -2958,6 +3013,11 @@ async fn watch(api: &Api, svc: &Value, env: &str, dep: &Value) -> anyhow::Result
             }
             Ok(())
         }
+        // Built, waiting for its leader's release of the same push: it goes live after.
+        Some("ready") if d["release"]["state"] == "waiting" => {
+            println!("\n✓ {} is built, waiting for {}'s release ({}): it goes live once that has", s(&svc["name"]), s(&d["release"]["leader_name"]), s(&d["release"]["leader"]));
+            Ok(())
+        }
         // Built and checked, not live (`--no-traffic`): its own URL, and how it goes live.
         Some("ready") => {
             println!("\n✓ {} is ready, not live: {}", s(&svc["name"]), s(&d["url"]));
@@ -3393,7 +3453,8 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
     // Every app's service id, for links between them (made once all are made).
     let mut ids: std::collections::BTreeMap<String, String> = services.iter().map(|(n, svc)| (n.clone(), s(&svc["id"]))).collect();
     let db_links = |a: &apps_build::project::AppEntry| a.links.iter().filter(|l| f.databases.contains_key(*l)).cloned().collect::<Vec<_>>();
-    for (n, a) in &f.apps {
+    // A leader before what goes live after it (`release_after` names a service made already).
+    for (n, a) in apps_build::project::in_release_order(&f) {
         let fresh = !services.contains_key(n);
         let svc = match services.get(n) {
             Some(svc) => svc.clone(),
@@ -4278,7 +4339,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, release_after, release_wait, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4452,6 +4513,8 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 ("start", text(start)),
                 ("pre_deploy", text(pre_deploy)),
                 ("teardown", text(teardown)),
+                ("release_after", text(release_after)),
+                ("release_wait_s", release_wait.map(|n| if n == 0 { Value::Null } else { Value::from(n) })),
                 ("health_path", text(health)),
                 ("health_timeout_s", health_timeout.map(Value::from)),
                 ("health_every_s", health_every.map(|n| if n == 0 { Value::Null } else { Value::from(n) })),
@@ -5063,6 +5126,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     println!("{}  {status:<10} {:<8} {rev:<8} {age:>8}  {}{by}{vulns}", s(&d["id"]), s(&d["trigger"]), s(&d["message"]));
                     if let Some(f) = d["fix"].as_str() {
                         println!("    fix: {f}");
+                    }
+                    if d["release"]["state"] == "waiting" {
+                        println!("    waiting for {}'s release ({})", s(&d["release"]["leader_name"]), s(&d["release"]["leader"]));
                     }
                 }
                 return Ok(());
@@ -6040,33 +6106,46 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Events { target, changes, before } => {
-            let svc = service(api, &target).await?;
+        AppsCmd::Events { target, changes, before, actor, action } => {
             let mut q = vec![];
-            if !changes {
-                q.push("all=1".to_string());
-            }
-            if let Some(b) = before {
-                q.push(format!("before={b}"));
-            }
-            let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
-            let v = api.get(&format!("/v1/apps/services/{}/activity{qs}", enc(&s(&svc["id"])))).await?;
-            if !json_out {
-                for e in v.as_array().into_iter().flatten() {
-                    let t = e["at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-                    // roll's own events have no actor.
-                    let who = e["data"]["actor"].as_str().unwrap_or(if s(&e["kind"]).starts_with("audit.") { "someone" } else { "roll" });
-                    let what = s(&e["kind"]).trim_start_matches("audit.").to_string();
-                    let env = e["environment"].as_str().filter(|x| !x.is_empty()).map(|x| format!(" ({x})")).unwrap_or_default();
-                    let mut detail = e["data"].clone();
-                    if let Some(o) = detail.as_object_mut() {
-                        o.remove("actor");
+            // The project's audit log: a project named and no service.
+            if let (Some(p), None) = (&target.project, &target.service) {
+                let project = project_id(api, p).await?;
+                let names: std::collections::HashMap<String, String> = all_services(api, &format!("/v1/apps/services?project={}", enc(&project))).await?.as_array().into_iter().flatten().map(|x| (s(&x["id"]), s(&x["name"]))).collect();
+                for (k, v) in [("actor", actor), ("action", action)] {
+                    if let Some(v) = v {
+                        q.push(format!("{k}={}", enc(&v)));
                     }
-                    println!("{t}  {who:<16} {what}{env}  {detail}");
                 }
-                return Ok(());
+                if let Some(b) = before {
+                    q.push(format!("before={b}"));
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let v = api.get(&format!("/v1/apps/projects/{}/activity{qs}", enc(&project))).await?;
+                if !json_out {
+                    print_events(&v, Some(&names));
+                    return Ok(());
+                }
+                v
+            } else {
+                if actor.is_some() || action.is_some() {
+                    bail!("--actor and --action go with --project and no --service (the project's audit log)");
+                }
+                let svc = service(api, &target).await?;
+                if !changes {
+                    q.push("all=1".to_string());
+                }
+                if let Some(b) = before {
+                    q.push(format!("before={b}"));
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let v = api.get(&format!("/v1/apps/services/{}/activity{qs}", enc(&s(&svc["id"])))).await?;
+                if !json_out {
+                    print_events(&v, None);
+                    return Ok(());
+                }
+                v
             }
-            v
         }
         AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, metrics, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
             let given = source.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || !header.is_empty();
@@ -6182,7 +6261,36 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate } => {
+        AppsCmd::Notifications { me: Some(_), none, everything, target, events, only_env, .. } => {
+            let svc = service(api, &target).await?;
+            let path = format!("/v1/apps/projects/{}/notifications/me", enc(&s(&svc["project"])));
+            let events: Option<Vec<String>> = events.map(|e| e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+            let v = if none || everything || events.is_some() || !only_env.is_empty() {
+                let body = if none { json!({ "none": true }) } else { json!({ "events": events.unwrap_or_default(), "environments": only_env }) };
+                api.call(reqwest::Method::PUT, &path, Some(body)).await?
+            } else {
+                api.get(&path).await?
+            };
+            if !json_out {
+                let all = |v: &Value, what: &str| v.as_array().filter(|a| !a.is_empty()).map_or(format!("every {what}"), |a| a.iter().map(s).collect::<Vec<_>>().join(", "));
+                if v["none"] == true {
+                    println!("none of the project's email");
+                } else {
+                    println!("events        {}", all(&v["events"], "one its targets send"));
+                    println!("environments  {}", all(&v["environments"], "environment"));
+                }
+                let targets = v["targets"].as_array().cloned().unwrap_or_default();
+                if targets.is_empty() {
+                    eprintln!("{}", if v["member"] == true { "no email target of the project reaches you" } else { "you have no role on the project: its email doesn't reach you" });
+                }
+                for t in targets {
+                    println!("{}  {}  events {}", s(&t["id"]), s(&t["host"]), t["events"]);
+                }
+                return Ok(());
+            }
+            v
+        }
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate, .. } => {
             if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
                 bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
             }

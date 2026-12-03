@@ -51,6 +51,11 @@ pub struct AppsArgs {
     /// BuildKit asks for, which `docker build` can't limit per build).
     #[arg(id = "apps_builds", long = "apps-builds", env = "ROLL_APPS_BUILDS", default_value_t = 2)]
     pub builds: usize,
+    /// The IPv4 range every Docker network of roll apps takes its subnet from (an environment's a
+    /// /24: 256 environments in a /16). Not Postgres' nor previews' range, nor one the host routes
+    /// (docs/apps/README.md, "Networks' addresses").
+    #[arg(id = "apps_networks", long = "apps-networks", env = "ROLL_APPS_NETWORKS", default_value = "10.252.0.0/16", value_parser = apps_control::runtime::subnets::parse)]
+    pub networks: apps_control::runtime::subnets::NetworkPool,
     /// The longest a build may take on this node, in minutes: a service's own `build.timeout_s`
     /// is held to it.
     #[arg(id = "apps_build_timeout", long = "apps-build-timeout", env = "ROLL_APPS_BUILD_TIMEOUT", default_value_t = 30)]
@@ -472,7 +477,7 @@ impl RollResources {
         use crate::previews::data;
         let api = (**self.branches.as_ref()?).clone();
         Some(match kind {
-            LinkKind::Postgres => Box::new(data::Postgres(api)),
+            LinkKind::Postgres => Box::new(data::Postgres(api, data::Su::Internal(self.postgres.clone()?))),
             LinkKind::Redis => Box::new(data::Redis(api)),
             LinkKind::Nosql => Box::new(data::Nosql(api)),
             LinkKind::Bucket => Box::new(data::Bucket(api)),
@@ -1087,6 +1092,8 @@ pub async fn start(
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too).
+    cfg.api_url = Some(args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port())).trim_end_matches('/').to_string());
     // Traces' address: `ROLL_APPS_OTLP_URL` (a fleet's public apps address), else the apps
     // listener on loopback, which the runtime makes reachable from instances. Never the API:
     // what an instance reaches through a relay is the node's, and the API's loopback is open.
@@ -1159,7 +1166,7 @@ pub async fn start(
         // Links to this host's loopback are served only on ports rolld's own listeners answer
         // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners)).with_networks(a.networks)),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
@@ -1194,6 +1201,9 @@ pub async fn start(
     };
     let apps = Apps::new(cfg, store, deps);
     apps.set_dns_writer(Arc::new(CloudflareDns));
+    // The issuers whose CI tokens open a preview (roll previews' `bypass_issuers`): their keys
+    // through the guarded client roll secrets' identities use, as roll previews' runtime's are.
+    apps.set_oidc_fetch(crate::secrets::oidc_fetch(args, open));
     if let Some(c) = code {
         apps.set_github_app(Arc::new(CodeGitHub(c.clone())));
         apps.set_explainer(Arc::new(CodeExplainer(c.clone())));
@@ -1278,6 +1288,41 @@ impl AppsNode {
     }
 }
 
+/// roll apps for the MCP gateway's stdio servers (docs/mcp.md, "stdio servers"): apps' own routes
+/// in process as the operator (the gate decided who may register the upstream in its project),
+/// but only the ones `narrow` lets through for that upstream's own service (the registry says
+/// which), and its waking proxy, which reaches a closed instance through apps' ingress.
+pub struct ForMcp {
+    apps: Arc<Apps>,
+    api: axum::Router,
+    access: Arc<roll_access::Access>,
+}
+
+impl ForMcp {
+    pub fn new(apps: Arc<Apps>, access: Arc<roll_access::Access>) -> ForMcp {
+        ForMcp { api: apps_control::api::router(apps.clone()), apps, access }
+    }
+}
+
+impl roll_mcp::gateway::stdio::Apps for ForMcp {
+    fn route(&self, upstream: String, req: axum::extract::Request) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        use tower::ServiceExt;
+        let (api, access) = (self.api.clone(), self.access.clone());
+        Box::pin(async move {
+            let mut req = match roll_mcp::gateway::stdio::narrow(access, upstream, req).await {
+                Ok(r) => r,
+                Err(refused) => return *refused,
+            };
+            req.extensions_mut().insert(roll_auth::Operator);
+            api.oneshot(req).await.unwrap_or_else(|e| match e {})
+        })
+    }
+
+    fn serve(&self, service: String, env: String, req: axum::extract::Request) -> roll_mcp::gateway::stdio::BoxFuture<axum::response::Response> {
+        Box::pin(apps_control::public::serve(self.apps.clone(), service, env, None, req))
+    }
+}
+
 /// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.
 pub struct AccountsMail(pub Arc<roll_accounts::Accounts>);
 
@@ -1287,8 +1332,14 @@ impl apps_control::integrations::Mailbox for AccountsMail {
         self.0.mail_available()
     }
 
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
-        self.0.mail_user(user, subject, text).await
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()> {
+        match unsubscribe {
+            Some(url) => {
+                let list = format!("<{url}>");
+                self.0.mail_user_with(user, subject, text, &[("List-Unsubscribe", &list), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")]).await
+            }
+            None => self.0.mail_user(user, subject, text).await,
+        }
     }
 
     async fn github_account(&self, github_id: u64) -> Option<String> {

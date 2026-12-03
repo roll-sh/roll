@@ -65,6 +65,9 @@ export interface MaskSuggestion {
   path: string;
   rule: string;
   why: string;
+  /** Postgres: the columns the rule is carried to (`schema.table.column`), those of the foreign
+   * keys that reference this key, so they keep matching it. */
+  carries?: string[];
 }
 
 export interface MaskSuggestions {
@@ -581,6 +584,8 @@ export interface PreviewSettings {
   /** `check` posts `roll/regressions`, failing while a change has routes slower than main's preview or errors main's doesn't have. */
   regressions?: "off" | "check" | "required";
   browser_checks?: "report" | "check" | "required";
+  /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
+  notes?: "off" | "check" | "required";
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */

@@ -96,7 +96,14 @@ pub struct RuntimeConfig {
     /// may dial a private address and trust this root too (a local TLS echo host for the live
     /// check). Plain egress is never touched by it.
     pub intercept_private: Option<std::path::PathBuf>,
+    /// Where each preview's own network takes its /26 (`ROLL_PREVIEWS_NETWORKS`, [`NETWORKS`]).
+    pub networks: roll_net::subnets::Pool,
 }
+
+/// Previews' range by default: `10.253.0.0/16`, 1,024 previews' networks on a node (Postgres takes
+/// `10.251.0.0/16`, apps `10.252.0.0/16`), clear of Docker's own pools, which every network on
+/// the host shares and which hold about 30.
+pub const NETWORKS: roll_net::subnets::Pool = roll_net::subnets::Pool::of([10, 253, 0, 0], 16);
 
 /// Playwright's image has a headless Chromium shell (its path names its version).
 pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
@@ -167,6 +174,7 @@ impl Default for RuntimeConfig {
             visitor_recheck: Duration::from_secs(300),
             intercept_dir: None,
             intercept_private: None,
+            networks: NETWORKS,
         }
     }
 }
@@ -726,7 +734,7 @@ impl Runtime {
             // what the first downloaded.
             cache: Some(cache_name(&t.repo)),
             // The project limits what its previews' code reaches: the preview's own network.
-            network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview).await?) } else { None },
+            network: if t.egress == crate::settings::EgressRule::Roll && self.iso.name() == "docker" { Some(preview_network(preview, self.cfg.networks).await?) } else { None },
         };
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
@@ -3373,7 +3381,7 @@ impl Runtime {
         // Held to what the preview's services reach: on its own network under Roll only, the
         // listed hosts through its egress proxy (a fork's migrations can't post its data out).
         let mut env = env;
-        let network = if job.egress == crate::settings::EgressRule::Roll && docker { Some(preview_network(&job.preview).await?) } else { None };
+        let network = if job.egress == crate::settings::EgressRule::Roll && docker { Some(preview_network(&job.preview, self.cfg.networks).await?) } else { None };
         if let Some(n) = network.as_ref().filter(|_| !job.egress_hosts.is_empty()) {
             self.egress_proxy(&job.preview, &n.name, &job.egress_hosts).await?;
             let proxy = format!("http://{EGRESS_ALIAS}:3128");
@@ -3591,22 +3599,50 @@ fn network_name(preview: &str) -> String {
     format!("roll-previews-net-{}", preview.trim_start_matches("pv_"))
 }
 
-/// The preview's own network, made `--internal` (no route out) if it isn't there yet, with its
-/// gateway (where its containers reach roll's products).
-async fn preview_network(preview: &str) -> anyhow::Result<code_preview::isolation::Network> {
+/// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
+/// (another preview's, another product's) is "not found" and holds none: docker still prints the
+/// others' and exits 1, and they count.
+async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = code_preview::docker::docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = tokio::process::Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(std::process::Stdio::null()).output().await?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        anyhow::bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The preview's own network, made `--internal` (no route out) on a /26 of `pool` if it isn't
+/// there yet, with its gateway (where its containers reach roll's products).
+async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow::Result<code_preview::isolation::Network> {
+    use code_preview::docker::docker;
     let name = network_name(preview);
-    let gateway = |name: String| async move { code_preview::docker::docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
+    let gateway = |name: String| async move { docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", &name]).await.ok().and_then(|g| g.split_whitespace().next().map(str::to_string)) };
     if let Some(g) = gateway(name.clone()).await {
         return Ok(code_preview::isolation::Network { name, gateway: g });
     }
-    let mut args: Vec<String> = vec!["network".into(), "create".into(), "--internal".into(), "--label".into(), format!("{}=preview", code_preview::docker::LABEL)];
-    if let Some(l) = code_preview::docker::home_label() {
-        args.extend(["--label".into(), l]);
+    // Another network (another node's, another product's) can take the subnet between the look
+    // and the create: the next free one then. Two starts at once may both make this one: the
+    // second's "already exists" is fine.
+    for _ in 0..3 {
+        let used = used_subnets().await?;
+        let subnet = pool.free_for(preview, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {pool} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX))?;
+        let mut args: Vec<String> = vec!["network".into(), "create".into(), "--internal".into(), "--subnet".into(), subnet.clone(), "--label".into(), format!("{}=preview", code_preview::docker::LABEL)];
+        if let Some(l) = code_preview::docker::home_label() {
+            args.extend(["--label".into(), l]);
+        }
+        args.push(name.clone());
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker(&argv).await {
+            Err(e) if e.to_string().contains("overlaps") => tracing::debug!(network = %name, %subnet, "subnet taken meanwhile; another"),
+            Err(e) if !e.to_string().contains("already exists") => return Err(e),
+            _ => break,
+        }
     }
-    args.push(name.clone());
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Two starts at once may both make it: the second's "already exists" is fine.
-    let _ = code_preview::docker::docker(&argv).await;
     let g = gateway(name.clone()).await.ok_or_else(|| anyhow::anyhow!("couldn't make the preview's network {name}"))?;
     Ok(code_preview::isolation::Network { name, gateway: g })
 }
@@ -4030,6 +4066,25 @@ fn with_skew_cookie(mut resp: Response, push: Option<String>, name: &str, secure
 
 #[cfg(test)]
 mod tests {
+    /// A preview's own network takes a /26 of previews' range, never one of Docker's shared pools
+    /// (about 30 networks for the whole host), and it's internal. Needs Docker; skipped without.
+    #[tokio::test]
+    async fn a_previews_network_takes_a_slash_26_of_its_range() {
+        if code_preview::docker::docker(&["version", "-f", "{{.Server.Version}}"]).await.is_err() {
+            eprintln!("no Docker here: skipped");
+            return;
+        }
+        let preview = format!("pv_net{}", &crate::store::new_token()[..10]);
+        let net = super::preview_network(&preview, super::NETWORKS).await.unwrap();
+        let said = code_preview::docker::docker(&["network", "inspect", "-f", "{{.Internal}} {{range .IPAM.Config}}{{.Subnet}}{{end}}", &net.name]).await;
+        let _ = code_preview::docker::docker(&["network", "rm", &net.name]).await;
+        let said = said.unwrap();
+        let (internal, subnet) = said.split_once(' ').unwrap();
+        assert_eq!(internal, "true");
+        assert!(subnet.starts_with("10.253.") && subnet.ends_with("/26"), "{subnet}");
+        assert!(net.gateway.starts_with("10.253."), "{}", net.gateway);
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

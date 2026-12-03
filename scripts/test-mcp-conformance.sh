@@ -55,6 +55,11 @@ cleanup() {
     for n in $(dock ps -a --format '{{.Names}}' 2>/dev/null | grep '^roll-'); do
       dock inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$n" 2>/dev/null | grep -q "$home/" && dock rm -f -v "$n" >/dev/null 2>&1 || true
     done
+    # And its projects' networks (a rolld stopped mid-way leaves them; each holds a subnet).
+    for n in $(dock network ls --filter label=roll.home --format '{{.Name}}' 2>/dev/null); do
+      h=$(dock network inspect -f '{{index .Labels "roll.home"}}' "$n" 2>/dev/null)
+      [[ $h == "$home" || $h == "$home"/* ]] && dock network rm "$n" >/dev/null 2>&1 || true
+    done
   fi
   rm -rf "$home"
 }
