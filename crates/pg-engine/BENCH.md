@@ -2834,6 +2834,51 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (2026-12-03, agent 362)
+
+HANDOFF "Analytic CPU, round 24" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
+359's standing harness copied: `tpch.sh` a copy of the SF1 load, a warm-up pass, then each query in
+its own perf stat window; `pair22.sh` two arms in one hold; `cmp22.py`). G user instructions of the
+server's cgroup, plain dist (`tools/dist.sh`): **b0** origin's `02ea0b529c` (sha256
+`244c3fee...`), **n1c** the candidate's code on it (sha256 `239c72d5...`). TPC-H SF1 loaded by b0
+(`l0=0`, 59 files in the last level). The shipped (PGO) pair follows the hand-in.
+
+| query | b0 | n1c | % | b0 (n1c first) | n1c | % |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 7.395 | 6.238 | -15.65 | 7.395 | 6.238 | -15.65 |
+| q15 | 1.122 | 1.110 | -1.11 | 1.122 | 1.110 | -1.09 |
+| q18 | 14.994 | 14.809 | -1.23 | 14.980 | 14.814 | -1.11 |
+| q13 | 3.859 | 3.862 | +0.08 | 3.858 | 3.850 | -0.22 |
+| q14 | 1.336 | 1.342 | +0.51 | 1.343 | 1.343 | -0.02 |
+| the other 17, each | | | -0.08 to +0.11 | | | |
+| the 22 | 71.879 | 70.541 | -1.86 | 71.874 | 70.536 | -1.86 |
+
+Two pairs, one hold each (2026-12-03 10:17-10:21 UTC), the second with the candidate first; every
+result hash and row count equal. Foreign load on the server CPUs 1.05 / 2.47 and 1.70 / 2.95 cores
+(the harness), 4.8 and 5.9 on the lane's 8 CPUs (`lane.sh`): instruction counts only. q14's and
+q13's counts move by 0.5% and 0.9% between runs of one binary (b0: 1.336 / 1.343, 3.849 / 3.882
+over five passes). Peak anon+shmem of the pass 1,608 / 1,602 MB.
+
+The same on origin's `994a7bb2b5`, the head handed in on (**b1** sha256 `B1SHA...`, **n1d** the
+candidate's commit, sha256 `N1DSHA...`; one pair): REBASED_ROWS
+
+Where q01's instructions go (G a run; `perf record -e instructions:upp -c 4000003`, 6 and 5 runs,
+self time):
+
+| part | b0 7.395 | n1c 6.238 |
+|---|---:|---:|
+| `Pre::decode` (format 4's column decode) | 2.95 | 2.97 |
+| `Block::run_rows_to` | 0.79 | 0.79 |
+| `Lanes::eval` | 0.95 | 0.83 |
+| `Partials::batch_run` and its loops | 2.01 | 0.93 |
+| of it: the keys' packed words | 0.99 | 0.49 (`pack_bytes1`) |
+| of it: the lanes' sums | 0.49 | 0.14 (`lane_sums64`) |
+| of it: groups, slots, counts, the rest | 0.53 | 0.30 |
+| the filter (`VB::eval`), `partial_chunk` | 0.34 | 0.34 |
+
+The candidate's earlier forms, one pair each against b0 (2026-12-02, 6.5-7 foreign cores on the
+lane): n1 q01 6.720 (-9.1%), the 22 -1.02%; n1b q01 6.566 (-11.2%), q18 -1.05%, the 22 -1.37%.
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on
