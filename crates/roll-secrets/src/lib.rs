@@ -375,6 +375,10 @@ impl From<crypto::CryptoError> for Error {
     }
 }
 
+/// Whether this is a FIPS build (docs/secrets.md, "A FIPS build"): the deployment key's, data keys'
+/// and values' cryptography on aws-lc's FIPS module, and rolld started only once it was in FIPS mode.
+pub const FIPS: bool = cfg!(feature = "fips");
+
 /// Where the deployment key came from (`/v1/secrets/health`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1038,7 +1042,7 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "key": self.key_source, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

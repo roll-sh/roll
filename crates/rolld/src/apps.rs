@@ -638,7 +638,7 @@ impl RollResources {
         c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Its own batch goes first on the session: a statement is reported (pg_stat_activity) and
         // logged whole before any SET beside it runs.
-        c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &make).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        c.query_internal_after(&endpoint, pg_control::subscriptions::FIRST, &make).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
         // Disabled until the tables it took are the app's own; whatever goes wrong from here, it goes.
         let checked = async {
             let refused = pg_control::subscriptions::refused_sql(name).map_err(|e| anyhow::anyhow!(e))?;
@@ -969,7 +969,7 @@ impl Resources for RollResources {
         let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
         let sql = pg_control::subscriptions::redial_sql(name, &follow_conninfo(source, &relay)?).map_err(|e| anyhow::anyhow!(e))?;
         let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
-        let results = c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &sql).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        let results = c.query_internal_after(&endpoint, pg_control::subscriptions::FIRST, &sql).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
         Ok(results.into_iter().flat_map(|r| r.rows).any(|r| r.len() == 1 && r[0].as_deref() == Some("true")))
     }
 

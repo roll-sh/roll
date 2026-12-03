@@ -13,8 +13,13 @@ path = "src/main.rs"
 [features]
 # `tests/cqlsh_roll.rs`: the golden corpus against an in-process roll server.
 roll-server-tests = ["dep:nosql-engine", "dep:nosql-server", "dep:nosql-storage"]
+# A FIPS build (docs/secrets.md, "A FIPS build"): TLS on aws-lc's FIPS 140-3 module, checked when
+# roll starts. Building it needs CMake and Go.
+fips = ["roll-tls/fips"]
 
 [dependencies]
+# The TLS provider: the process's default, the FIPS one in a FIPS build.
+roll-tls.workspace = true
 aes-gcm.workspace = true
 curve25519-dalek.workspace = true
 hkdf.workspace = true
