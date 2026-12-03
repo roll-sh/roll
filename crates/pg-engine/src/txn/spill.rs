@@ -74,8 +74,6 @@ pub(crate) struct FreshRun {
     /// first key (its last is the one in `key`).
     segs: Vec<(Vec<u8>, Vec<u8>)>,
     first: Option<Vec<u8>>,
-    /// The writes came through `push_index`: the last key is the writer's, `key` is unused.
-    by_writer: bool,
 }
 
 impl FreshRun {
@@ -99,36 +97,6 @@ impl FreshRun {
         self.key.extend_from_slice(k);
         self.key.extend_from_slice(&self.version);
         self.w.as_mut().expect("not added yet").add(&self.key, Some(&self.val))
-    }
-}
-
-impl FreshRun {
-    /// `push` of a secondary index's entry whose value is `table` (the table's 8-byte prefix)
-    /// and the key's last `tail` bytes (`SstWriter::add_index_entry`: neither the key with
-    /// its version nor the value is made). For a run given all its writes this way: the last
-    /// key is the writer's (`last_user_key`), not `key`.
-    pub fn push_index(&mut self, k: &[u8], table: &[u8], tail: usize) -> Result<()> {
-        debug_assert!(self.key.is_empty(), "a run's writes go in one way");
-        self.by_writer = true;
-        match &self.first {
-            Some(f) if f.get(..8) == k.get(..8) => {}
-            Some(_) => {
-                let last = self.last_user_key();
-                let first = self.first.replace(k.to_vec()).expect("a range");
-                self.segs.push((first, last));
-            }
-            None => self.first = Some(k.to_vec()),
-        }
-        self.w.as_mut().expect("not added yet").add_index_entry(k, &self.version, table, tail)
-    }
-
-    /// The last key pushed, without its version.
-    fn last_user_key(&self) -> Vec<u8> {
-        let k = match self.by_writer {
-            true => self.w.as_ref().expect("not added yet").last_key(),
-            false => &self.key[..],
-        };
-        k[..k.len() - 8].to_vec()
     }
 }
 
@@ -225,15 +193,15 @@ impl Runs {
         if index {
             w.index_run();
         }
-        Ok(FreshRun { w: Some(w), cid, val: Vec::new(), key: Vec::new(), version: (!ts).to_be_bytes(), segs: Vec::new(), first: None, by_writer: false })
+        Ok(FreshRun { w: Some(w), cid, val: Vec::new(), key: Vec::new(), version: (!ts).to_be_bytes(), segs: Vec::new(), first: None })
     }
 
     pub fn add_fresh_run(&mut self, mut run: FreshRun) -> Result<()> {
+        let w = run.w.take().expect("a run is added once");
         let mut segs = std::mem::take(&mut run.segs);
         if let Some(first) = run.first.take() {
-            segs.push((first, run.last_user_key()));
+            segs.push((first, run.key[..run.key.len() - 8].to_vec()));
         }
-        let w = run.w.take().expect("a run is added once");
         if w.entries() == 0 {
             w.abandon();
             return Ok(());

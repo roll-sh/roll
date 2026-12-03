@@ -36,15 +36,6 @@ pub fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-/// `encode_value` of an integer `v` ascending (an int2, int4, int8 or date value's key),
-/// without a `Value`: an index build's keys read from the stored rows.
-#[inline]
-pub fn put_int_key(out: &mut Vec<u8>, v: i64) {
-    let mut k = [INT; 9];
-    k[1..].copy_from_slice(&((v as u64) ^ (1 << 63)).to_be_bytes());
-    out.extend_from_slice(&k);
-}
-
 fn put_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&((v as u64) ^ (1 << 63)).to_be_bytes());
 }
