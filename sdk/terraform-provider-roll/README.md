@@ -413,6 +413,12 @@ resource "roll_mcp_upstream_recording" "docs" {
   retention_days = 30
 }
 
+# Cards and IBANs in its answers masked before the hook, the recording or a model reads them.
+resource "roll_mcp_upstream_mask" "docs" {
+  upstream = roll_mcp_upstream.docs.id
+  kinds    = ["card", "iban"]
+}
+
 # A stdio server roll runs on roll apps in a project.
 resource "roll_mcp_upstream" "files" {
   name                  = "files"
@@ -571,6 +577,10 @@ provider "elasticstack" {
   warning, and never in the plan or the state. roll answers the hook's origin alone, so a new
   path at the same origin is no change, and another origin sets it again with a new secret.
   Import either by the upstream's id.
+- `roll_mcp_upstream_mask` masks kinds of sensitive data (`card`, `iban`, `email`, `ssn`,
+  `national_id`) in an upstream's answers; the same tokens set it. Every kind is found and marks
+  the token private whether it's masked or not; destroying it masks nothing. Import it by the
+  upstream's id.
 
 - A search cluster's `name` replaces it; everything else changes in place (`PATCH`), `flavor`
   too: roll switches the cluster between Elasticsearch and OpenSearch keeping its id and its data

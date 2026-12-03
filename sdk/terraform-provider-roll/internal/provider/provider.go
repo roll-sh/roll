@@ -73,7 +73,7 @@ func (p *rollProvider) Resources(context.Context) []func() resource.Resource {
 		newAppServiceResource, newAppVariableResource, newAppDomainResource, newAppEnvironmentResource, newAppLinkResource, newAppNotificationResource, newAppLogDrainResource,
 		newAppStatusPageResource, newAppRegistryLoginResource, newAppDeployHookResource,
 		newPreviewSettingsResource, newPreviewBypassResource, newPreviewHookResource,
-		newMachineClientResource, newAccessTokenResource, newAccessPolicyResource, newMcpUpstreamResource, newMcpPinsResource, newMcpCurationResource, newMcpHookResource, newMcpRecordingResource,
+		newMachineClientResource, newAccessTokenResource, newAccessPolicyResource, newMcpUpstreamResource, newMcpPinsResource, newMcpCurationResource, newMcpHookResource, newMcpRecordingResource, newMcpMaskResource,
 		newSearchClusterResource, newSearchKeyResource, newSearchRepoResource, newSearchSynonymsResource, newSearchRulesetResource}
 }
 

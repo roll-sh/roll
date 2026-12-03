@@ -40,6 +40,7 @@ pub mod lockdown;
 pub mod mcp;
 pub mod roles;
 pub mod scope;
+pub mod sensitive;
 pub mod totp;
 
 pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EventOutcome, McpConnection, ProductEvent};
