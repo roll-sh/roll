@@ -1293,6 +1293,20 @@ thirty-fourth review found them in the clear.
     copied). A rule that fails says the table and Postgres's SQLSTATE, never its message, which
     can carry a row's values (`invalid input syntax for type integer: "…"`) to whoever sees the
     preview.
+  - **Limits on the parent.** The parent is the project's main branch, and the reading role's
+    open snapshot holds back its vacuum, so a subset's time there is bounded. Each statement the
+    role runs stops after 60 s (`statement_timeout`, set on the role): a `where`, and each batch
+    of 20,000 rows a foreign key is followed with (a key whose columns have no index scans its
+    table once a batch). One that stops fails the subset with SQLSTATE 57014, saying the limit.
+    Choosing and copying the rows take 15 minutes at most in all; past that the subset fails,
+    naming the deadline (roll's own `COPY`s of the chosen rows run none of the project's code,
+    so only the deadline bounds them). However a subset ends, its role's sessions on the parent
+    are ended (`pg_terminate_backend`, as roll's own superuser SQL, waiting up to 5 s each) before
+    the role is dropped, so a statement rolld gave up on doesn't run on. If rolld itself goes, the
+    session notices within 10 s (`client_connection_check_interval`, set on the role) and ends,
+    and an idle one ends after 5 minutes (`idle_in_transaction_session_timeout`). A database that
+    needs more: give its tables smaller shares or cheaper rules, index the foreign keys a subset
+    follows, or branch it.
   - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
     nothing else of the parent is read or copied. The branch is written by a second login role
     made for this subset alone, on the branch: `pg_write_all_data` (and `pg_read_all_data`, for
@@ -1504,6 +1518,18 @@ thirty-fourth review found them in the clear.
         with different rules fails the mask, naming it. `CASCADE`, `SET NULL` and `SET DEFAULT`
         are Postgres's own to carry (above), and a rule for a path inside a key's JSON isn't
         carried.
+        - **Only keys whose equality is byte equality.** The rules hash a value's text, so two
+          values the key calls equal must be the same bytes, or they mask to two values and the
+          foreign key fails: under `citext` `PERSON1` references `Person1`, and `numeric` has
+          `1.0` and `1.00`. The catalog says which keys qualify: the B-tree operator class of the
+          key's index (`equalimage`, support function 4, what deduplication asks), where only
+          pg_catalog's `btequalimage` and `btvarstrequalimage` under a deterministic collation
+          count (neither is called; anything else, an extension's included, is a no). A rule
+          that would be carried along any other key is refused, naming the column, the key's
+          column and the foreign key, and suggestions offer no rule for such a key (`takes`
+          `nothing`). Normalising instead (`lower()` for `citext`) isn't done: `citext`'s
+          equality follows the database's collation, and nothing says `lower()` matches it
+          everywhere.
         - **Write order.** A key and the columns that reference it are written by separate
           statements, so in between one side holds values the other doesn't. Each foreign key a
           rule is carried along is made `DEFERRABLE INITIALLY DEFERRED` for the masking's

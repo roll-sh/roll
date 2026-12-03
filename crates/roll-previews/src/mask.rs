@@ -132,6 +132,10 @@ pub struct ForeignKey {
     pub references: Vec<(String, String)>,
     /// The key's columns, pair by pair with `columns`.
     pub referenced: Vec<String>,
+    /// Pair by pair: whether values the key's equality calls equal are always the same bytes.
+    /// Not for `citext` (`PERSON1` references `Person1`), `numeric` (`1.0` and `1.00`) or a
+    /// nondeterministic collation, where two spellings of one key would mask to two values.
+    pub byte_equal: Vec<bool>,
     pub on_update: OnUpdate,
     /// PostgreSQL 18's `NOT ENFORCED`: nothing checks it, but its pairs are carried all the same.
     pub enforced: bool,
@@ -145,17 +149,20 @@ pub struct ForeignKey {
 /// sides of every pair then get the same output, so the keys hold and joins match. A cascade
 /// (`CASCADE`, `SET NULL`, `SET DEFAULT`) is Postgres's own to carry, and a rule for a path
 /// inside a key's JSON isn't carried. The foreign keys it carried rules along, by index into
-/// `keys`; or why it can't (a column that references two keys with different rules).
+/// `keys`; or why it can't: a column that references two keys with different rules, or a key
+/// whose equality isn't byte equality ([`ForeignKey::byte_equal`]), where a referencing value
+/// equal to the key but spelled otherwise would mask to another value and break the key.
 fn carry(tables: &mut Tables, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, String> {
     type Col = ((String, String), String);
     // Each referencing column's pairs: the foreign key, the tables its key is on (upward) and the
     // key's column.
-    type Refs<'a> = BTreeMap<Col, Vec<(usize, &'a [(String, String)], &'a str)>>;
+    type Refs<'a> = BTreeMap<Col, Vec<(usize, &'a [(String, String)], &'a str, bool, &'a str)>>;
     let mut refs: Refs = BTreeMap::new();
     for (i, fk) in keys.iter().enumerate() {
         if matches!(fk.on_update, OnUpdate::NoAction | OnUpdate::Restrict) {
-            for (column, key) in fk.columns.iter().zip(&fk.referenced) {
-                refs.entry((fk.table.clone(), column.clone())).or_default().push((i, &fk.references, key));
+            for (pair, (column, key)) in fk.columns.iter().zip(&fk.referenced).enumerate() {
+                let byte_equal = fk.byte_equal.get(pair).copied().unwrap_or(false);
+                refs.entry((fk.table.clone(), column.clone())).or_default().push((i, &fk.references, key, byte_equal, &fk.name));
             }
         }
     }
@@ -173,7 +180,7 @@ fn carry(tables: &mut Tables, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, St
             return Ok(own());
         }
         let mut carried: Resolved = None;
-        for &(i, references, key) in refs.get(col).into_iter().flatten() {
+        for &(i, references, key, byte_equal, name) in refs.get(col).into_iter().flatten() {
             let mut found = None;
             for t in references {
                 let at = (t.clone(), key.to_string());
@@ -183,6 +190,13 @@ fn carry(tables: &mut Tables, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, St
                 }
             }
             let Some((rule, at)) = found else { continue };
+            if !byte_equal {
+                let ((schema, table), column) = col;
+                let ((ks, kt), kc) = &at;
+                return Err(format!(
+                    "{schema}.{table}.{column} references {ks}.{kt}.{kc} (foreign key {name}), whose equality isn't byte equality (citext, numeric, a nondeterministic collation): a value equal to the key but spelled otherwise would mask to another value, so the mask can't keep that foreign key. Leave {ks}.{kt}.{kc} unmasked, or mask what the key identifies instead"
+                ));
+            }
             match &mut carried {
                 Some((was, _)) if *was != rule => {
                     let ((schema, table), column) = col;
@@ -1163,6 +1177,7 @@ mod tests {
             columns: vec!["contact".into()],
             references: vec![("s".into(), key.into())],
             referenced: vec!["email".into()],
+            byte_equal: vec![true],
             on_update: super::OnUpdate::NoAction,
             enforced: true,
         };

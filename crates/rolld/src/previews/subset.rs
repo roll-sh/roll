@@ -11,6 +11,13 @@
 //! its own equality operators (`conpfeqop`, named with their schema), so a key of an extension's
 //! type (`citext`) matches as the key does. Nothing is made on the parent but that role.
 //!
+//! The reading role's statements run for at most [`LIMITS`]`.statement` each, and choosing and
+//! copying the rows for at most [`LIMITS`]`.deadline` in all: its snapshot holds back the parent's
+//! vacuum while it's open, and the parent is the project's main branch. Past the deadline the
+//! subset fails, saying so, and its role's sessions are ended through [`Su`] before the role is
+//! dropped (whatever ended the subset), so nothing of it runs on. A session whose rolld is gone
+//! notices within [`CONNECTION_CHECK`] (`client_connection_check_interval`) and ends itself.
+//!
 //! Each table's own rows are its rule's (`all`, a share sampled with `TABLESAMPLE BERNOULLI`, a
 //! `WHERE`), and a table without one gets the default share (none, for one in `children`).
 //! Then, until nothing new comes in: every row a kept row references is kept (up its foreign
@@ -170,6 +177,46 @@ impl ForeignKey {
 /// How many row ids one query carries.
 const BATCH: usize = 20_000;
 
+/// How long a subset may keep the parent busy.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// Each statement of the reading role (`statement_timeout`): a rule's `WHERE`, and each batch
+    /// a foreign key is followed with (a key without an index scans its whole table per batch).
+    pub statement: std::time::Duration,
+    /// Choosing and copying the rows, in all: the reading role's snapshot is open all along.
+    pub deadline: std::time::Duration,
+}
+
+/// A subset's limits on the parent.
+const LIMITS: Limits = Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(15 * 60) };
+
+/// How often a subset's session on Postgres checks that rolld is still there while a statement
+/// runs (`client_connection_check_interval`, Postgres 14 and later: pg-control runs 16 to 18).
+const CONNECTION_CHECK: &str = "10s";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Other limits for the subsets a test runs in this scope.
+    pub(super) static TEST_LIMITS: Limits;
+}
+
+fn limits() -> Limits {
+    #[cfg(test)]
+    if let Ok(l) = TEST_LIMITS.try_with(|l| *l) {
+        return l;
+    }
+    LIMITS
+}
+
+/// `d` as a person reads it: `15 min`, `60 s`, `200 ms`.
+fn human(d: std::time::Duration) -> String {
+    match (d.subsec_millis(), d.as_secs()) {
+        (0, s) if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        (0, s) => format!("{s} s"),
+        _ => format!("{} ms", d.as_millis()),
+    }
+}
+
 /// The user's tables: every plain or partitioned table outside the system's schemas (temporary
 /// ones aside), with its top table, and the partitions that hold rows.
 const RELS_SQL: &str = r"
@@ -275,29 +322,34 @@ impl Login {
     /// Makes it on a compute, as the superuser, after dropping the stale ones there
     /// ([`drop_roles`]): a login for an hour at most, past row security, a member of `rights`,
     /// that may set `params` and, from Postgres 17, `event_triggers`, which [`catalog_only`] sets
-    /// at connect.
-    fn make(&self, rights: &str, params: &[&str], pg_version: u32) -> String {
+    /// at connect. Its sessions end themselves once rolld is gone ([`CONNECTION_CHECK`]), and
+    /// each statement stops after `statement` (none for `None`).
+    fn make(&self, rights: &str, params: &[&str], pg_version: u32, statement: Option<std::time::Duration>) -> String {
         let Login { role, password } = self;
         let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let verifier = pg_control::roles::scram_verifier(password);
         let params = params.iter().copied().chain((pg_version >= 17).then_some("event_triggers"));
         let grants: String = params.map(|p| format!("GRANT SET ON PARAMETER {p} TO {role}; ")).collect();
+        let statement = statement.map(|d| format!("ALTER ROLE {role} SET statement_timeout = '{}ms'; ", d.as_millis().max(1))).unwrap_or_default();
         format!(
             "{}CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS CONNECTION LIMIT 1 PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE {rights}; \
-             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; {grants}",
+             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; ALTER ROLE {role} SET client_connection_check_interval = '{CONNECTION_CHECK}'; {statement}{grants}",
             drop_roles(role)
         )
     }
 }
 
 /// On a compute, as the superuser: drops `this` and every subset's role whose hour is over, each
-/// on its own, with what anyone granted it first (`DROP OWNED BY`; the database's owner can grant
-/// one a table). One that still can't go is left for the next subset, and said in a warning.
+/// on its own, after ending its sessions (waiting up to 5 s for each: a statement rolld gave up
+/// on runs no further) and with what anyone granted it first (`DROP OWNED BY`; the database's
+/// owner can grant one a table). One that still can't go is left for the next subset, and said
+/// in a warning.
 fn drop_roles(this: &str) -> String {
     format!(
         r"{NO_TRIGGERS}DO $roll$ DECLARE r record; BEGIN
   FOR r IN SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = '{this}' OR (rolname LIKE 'roll\_subset\_%' AND rolvaliduntil < pg_catalog.now()) LOOP
     BEGIN
+      PERFORM pg_catalog.pg_terminate_backend(a.pid, 5000) FROM pg_catalog.pg_stat_activity a WHERE a.usename = r.rolname;
       EXECUTE pg_catalog.format('DROP OWNED BY %I', r.rolname);
       EXECUTE pg_catalog.format('DROP ROLE %I', r.rolname);
     EXCEPTION WHEN OTHERS THEN
@@ -327,17 +379,18 @@ impl Branch<'_> {
 pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule) -> anyhow::Result<Copied> {
     let ((from_ep, from_uri), (to_ep, to_uri)) = (from, to);
     let (reader, writer) = (Login::new(), Login::new());
-    su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version)).await.context("making the subset's reading role on the parent")?;
+    su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version, Some(limits().statement))).await.context("making the subset's reading role on the parent")?;
     let branch = Branch { api, su, ep: to_ep };
     let out = async {
-        su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version)).await.context("making the subset's writing role on the branch")?;
+        su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version, None)).await.context("making the subset's writing role on the branch")?;
         let r = connect(&as_role(from_uri, &reader)?, pg_version).await.context("reading the parent")?;
         let w = connect(&as_role(to_uri, &writer)?, pg_version).await.context("writing the branch")?;
         copy_between(&r, &w, &branch, rules).await
     }
     .await;
-    // Their sessions are over (the clients are dropped): the roles go, best effort (one left
-    // behind can't log in after its hour, and the next subset drops it).
+    // The clients are dropped; the roles' sessions are ended (one past the deadline may still be
+    // running a statement) and the roles go, best effort (one left behind can't log in after its
+    // hour, and the next subset drops it).
     let _ = su.run(api, to_ep, &drop_roles(&writer.role)).await;
     let _ = su.run(api, from_ep, &drop_roles(&reader.role)).await;
     out
@@ -345,8 +398,56 @@ pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (
 
 /// [`copy`] between a session on the parent that can only read (`reader`) and one on the branch
 /// that can only write rows (`writer`), with `branch` for what only the superuser may do there.
+/// Choosing and copying the rows take [`Limits::deadline`] at most, and the triggers go back
+/// whatever happened.
 async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rules: &SubsetRule) -> anyhow::Result<Copied> {
     let started = std::time::Instant::now();
+    let limits = limits();
+    let deadline = tokio::time::Instant::now() + limits.deadline;
+    let past = || {
+        anyhow::anyhow!(
+            "a subset may hold its snapshot of the parent for at most {} (it holds back the parent's vacuum), and this one ran past that: give its tables smaller shares or cheaper rules, index the foreign keys it follows, or branch this database instead",
+            human(limits.deadline)
+        )
+    };
+    let (mut chosen, sequences) = tokio::time::timeout_at(deadline, choose(reader, rules)).await.map_err(|_| past())??;
+
+    let chose = std::time::Instant::now();
+    let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
+    let written: Vec<String> = chosen.leaves.values().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()).map(|l| l.sql.clone()).collect();
+    if let Some(r) = writer.query_opt(OWNER_CODE_SQL, &[&written]).await.map_err(pg)? {
+        let (what, f, owner): (String, String, String) = (r.get(0), r.get(1), r.get(2));
+        anyhow::bail!(
+            "writing a subset's rows would run the database's own code: {what} calls {f}, which {owner} owns, and no superuser does. Make the function a superuser's, or branch this database instead"
+        );
+    }
+    // Off for the copy and back as they were, whatever happened (the writer's transaction ended
+    // first, so its locks don't hold the superuser's statement up).
+    let live: Vec<(String, String, String)> = writer.query(LIVE_TRIGGERS_SQL, &[&written]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let alter = |how: &dyn Fn(&str) -> &'static str| live.iter().map(|(table, trigger, was)| format!("ALTER TABLE ONLY {table} {} TRIGGER {trigger}; ", how(was))).collect::<String>();
+    if !live.is_empty() {
+        branch.run(&alter(&|_| "DISABLE")).await.context("switching off the branch's triggers that fire even as a replica's")?;
+    }
+    let out = match tokio::time::timeout_at(deadline, write(reader, writer, &mut chosen, sequences, &mut copied)).await {
+        Ok(out) => out,
+        Err(_) => Err(past()),
+    };
+    if out.is_err() {
+        let _ = writer.batch_execute("ROLLBACK").await;
+    }
+    let back = match live.is_empty() {
+        true => Ok(()),
+        false => branch.run(&alter(&|was| if was == "A" { "ENABLE ALWAYS" } else { "ENABLE REPLICA" })).await.context("putting the branch's triggers back"),
+    };
+    out?;
+    back?;
+    copied.copied_ms = chose.elapsed().as_millis();
+    Ok(copied)
+}
+
+/// The rows `rules` choose on the parent, in the reader's one snapshot (left open for
+/// [`write`]), and the parent's sequences' values as of it.
+async fn choose(reader: &Client, rules: &SubsetRule) -> anyhow::Result<(Chosen, Vec<(String, i64)>)> {
     reader.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await.map_err(pg)?;
     let large: i64 = reader.query_one("SELECT count(*) FROM pg_catalog.pg_largeobject_metadata", &[]).await.map_err(pg)?.get(0);
     anyhow::ensure!(large == 0, "the parent holds {large} large object(s), and nothing says which rows point at one: a subset can't keep them whole, so branch this database instead");
@@ -485,40 +586,15 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
 
     // The sequences' values, as of the same snapshot.
     let sequences: Vec<(String, i64)> = reader.query(SEQUENCES_SQL, &[]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-
-    let chose = std::time::Instant::now();
-    let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
-    let written: Vec<String> = chosen.leaves.values().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()).map(|l| l.sql.clone()).collect();
-    if let Some(r) = writer.query_opt(OWNER_CODE_SQL, &[&written]).await.map_err(pg)? {
-        let (what, f, owner): (String, String, String) = (r.get(0), r.get(1), r.get(2));
-        anyhow::bail!(
-            "writing a subset's rows would run the database's own code: {what} calls {f}, which {owner} owns, and no superuser does. Make the function a superuser's, or branch this database instead"
-        );
-    }
-    // Off for the copy and back as they were, whatever happened (the writer's transaction ended
-    // first, so its locks don't hold the superuser's statement up).
-    let live: Vec<(String, String, String)> = writer.query(LIVE_TRIGGERS_SQL, &[&written]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
-    let alter = |how: &dyn Fn(&str) -> &'static str| live.iter().map(|(table, trigger, was)| format!("ALTER TABLE ONLY {table} {} TRIGGER {trigger}; ", how(was))).collect::<String>();
-    if !live.is_empty() {
-        branch.run(&alter(&|_| "DISABLE")).await.context("switching off the branch's triggers that fire even as a replica's")?;
-    }
-    let out = write(reader, writer, &mut chosen, sequences, &mut copied).await;
-    if out.is_err() {
-        let _ = writer.batch_execute("ROLLBACK").await;
-    }
-    let back = match live.is_empty() {
-        true => Ok(()),
-        false => branch.run(&alter(&|was| if was == "A" { "ENABLE ALWAYS" } else { "ENABLE REPLICA" })).await.context("putting the branch's triggers back"),
-    };
-    out?;
-    back?;
-    copied.copied_ms = chose.elapsed().as_millis();
-    Ok(copied)
+    Ok((chosen, sequences))
 }
 
 /// The chosen rows into the branch, in one transaction as a replica, then its sequences past
 /// the parent's values and the copied rows'.
 async fn write(reader: &Client, writer: &Client, chosen: &mut Chosen, sequences: Vec<(String, i64)>, copied: &mut Copied) -> anyhow::Result<()> {
+    // Roll's own `COPY`s of the chosen rows run none of the project's code, and a table kept
+    // whole can take longer than one statement may: only the deadline bounds them.
+    reader.batch_execute("SET LOCAL statement_timeout = 0").await.map_err(pg)?;
     writer.batch_execute("BEGIN; SET LOCAL session_replication_role = replica").await.map_err(pg)?;
     for l in chosen.leaves.values_mut().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()) {
         let cols = l.columns.join(", ");
@@ -569,11 +645,11 @@ async fn write(reader: &Client, writer: &Client, chosen: &mut Chosen, sequences:
 async fn keep_found(reader: &Client, sql: &str, ids: Option<&[Tid]>, chosen: &mut Chosen, subject: bool) -> anyhow::Result<bool> {
     let list: Option<Vec<String>> = ids.map(|ids| ids.iter().map(|(b, o)| format!("({b},{o})")).collect());
     let params: Vec<&(dyn ToSql + Sync)> = list.iter().map(|l| l as &(dyn ToSql + Sync)).collect();
-    let rows = reader.query_raw(sql, params).await.map_err(|e| rows_error(&e))?;
+    let rows = reader.query_raw(sql, params).await.map_err(|e| read_error(&e))?;
     futures::pin_mut!(rows);
     let mut moved = false;
     while let Some(r) = rows.next().await {
-        let r = r.map_err(|e| rows_error(&e))?;
+        let r = r.map_err(|e| read_error(&e))?;
         moved |= chosen.keep(r.get::<_, i64>(0) as u32, tid(r.get(1))?, subject)?;
     }
     Ok(moved)
@@ -634,6 +710,19 @@ fn rows_error(e: &tokio_postgres::Error) -> anyhow::Error {
     match e.code() {
         Some(code) => anyhow::anyhow!("SQLSTATE {}", code.code()),
         None => anyhow::anyhow!("{e}"),
+    }
+}
+
+/// [`rows_error`] for the reading role's statements, where a statement canceled
+/// (`query_canceled`) most likely ran past [`Limits::statement`].
+fn read_error(e: &tokio_postgres::Error) -> anyhow::Error {
+    match e.code() {
+        Some(c) if *c == tokio_postgres::error::SqlState::QUERY_CANCELED => anyhow::anyhow!(
+            "SQLSTATE {}: canceled, as a statement reading the parent runs for at most {}: give the rule a cheaper condition, index the foreign key it follows, or branch this database instead",
+            c.code(),
+            human(limits().statement)
+        ),
+        _ => rows_error(e),
     }
 }
 
