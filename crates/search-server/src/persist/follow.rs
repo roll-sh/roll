@@ -419,7 +419,6 @@ impl ClusterData {
         notified.map_or(polled, |n| n.min(polled))
     }
 
-
     /// Settles follower indices `uuids`, [`FollowConfig::concurrency`] at once.
     async fn settle_many(&self, cluster: &Cluster, uuids: Vec<String>) -> EsResult<()> {
         use futures::StreamExt;

@@ -1,0 +1,180 @@
+{
+ "description": "Elasticsearch 9.5.5 (trial license, security off; one node following itself through remote `self`, here `leader`): a follower is paused, its leader changes settings both must share (static ones with the leader closed, then a dynamic one), and the resume is refused with 400 until they match again. Captured by the round-2 review of #1607 (1607-r2-es955.sh); replayed against roll by search-server's tests/follow.rs.",
+ "steps": [
+  {
+   "req": "PUT /logs",
+   "body": {
+    "settings": {
+     "number_of_shards": 1,
+     "number_of_replicas": 0
+    },
+    "mappings": {
+     "properties": {
+      "k": {
+       "type": "keyword"
+      },
+      "n": {
+       "type": "long"
+      }
+     }
+    }
+   },
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_doc/0?refresh=true",
+   "body": {
+    "n": 0
+   },
+   "status": 201
+  },
+  {
+   "req": "PUT /copy/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "logs"
+   },
+   "status": 200
+  },
+  {
+   "req": "POST /copy/_ccr/pause_follow",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_doc/before?refresh=true",
+   "body": {
+    "k": "abcdefghij",
+    "n": 1
+   },
+   "status": 201
+  },
+  {
+   "req": "POST /logs/_close",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_settings",
+   "body": {
+    "index.mapping.ignore_malformed": true,
+    "index.mapping.ignore_above": 5
+   },
+   "status": 200
+  },
+  {
+   "req": "POST /logs/_open",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs/_doc/malformed?refresh=true",
+   "body": {
+    "n": "abc"
+   },
+   "status": 201
+  },
+  {
+   "req": "PUT /logs/_doc/after?refresh=true",
+   "body": {
+    "k": "klmnopqrst",
+    "n": 2
+   },
+   "status": 201
+  },
+  {
+   "req": "POST /copy/_ccr/resume_follow",
+   "body": null,
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "illegal_argument_exception",
+       "reason": "the leader index settings [{\"index.mapping.ignore_above\":\"5\",\"index.mapping.ignore_malformed\":\"true\",\"index.number_of_shards\":\"1\"}] and follower index settings [{\"index.number_of_shards\":\"1\"}] must be identical"
+      }
+     ],
+     "type": "illegal_argument_exception",
+     "reason": "the leader index settings [{\"index.mapping.ignore_above\":\"5\",\"index.mapping.ignore_malformed\":\"true\",\"index.number_of_shards\":\"1\"}] and follower index settings [{\"index.number_of_shards\":\"1\"}] must be identical"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /logs2",
+   "body": {
+    "settings": {
+     "number_of_shards": 1,
+     "number_of_replicas": 0,
+     "index.mapping.total_fields.limit": 4,
+     "index.mapping.total_fields.ignore_dynamic_beyond_limit": true
+    }
+   },
+   "status": 200
+  },
+  {
+   "req": "PUT /logs2/_doc/0?refresh=true",
+   "body": {
+    "n": 0
+   },
+   "status": 201
+  },
+  {
+   "req": "PUT /copy2/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "logs2"
+   },
+   "status": 200
+  },
+  {
+   "req": "POST /copy2/_ccr/pause_follow",
+   "body": null,
+   "status": 200
+  },
+  {
+   "req": "PUT /logs2/_doc/wide?refresh=true",
+   "body": {
+    "n": 1,
+    "a": 1,
+    "b": 2,
+    "c": 3,
+    "d": 4,
+    "e": 5
+   },
+   "status": 201
+  },
+  {
+   "req": "PUT /logs2/_settings",
+   "body": {
+    "index.mapping.total_fields.ignore_dynamic_beyond_limit": false
+   },
+   "status": 200
+  },
+  {
+   "req": "PUT /logs2/_doc/later?refresh=true",
+   "body": {
+    "n": 2
+   },
+   "status": 201
+  },
+  {
+   "req": "POST /copy2/_ccr/resume_follow",
+   "body": null,
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "illegal_argument_exception",
+       "reason": "the leader index settings [{\"index.mapping.total_fields.ignore_dynamic_beyond_limit\":\"false\",\"index.mapping.total_fields.limit\":\"4\",\"index.number_of_shards\":\"1\"}] and follower index settings [{\"index.mapping.total_fields.ignore_dynamic_beyond_limit\":\"true\",\"index.mapping.total_fields.limit\":\"4\",\"index.number_of_shards\":\"1\"}] must be identical"
+      }
+     ],
+     "type": "illegal_argument_exception",
+     "reason": "the leader index settings [{\"index.mapping.total_fields.ignore_dynamic_beyond_limit\":\"false\",\"index.mapping.total_fields.limit\":\"4\",\"index.number_of_shards\":\"1\"}] and follower index settings [{\"index.mapping.total_fields.ignore_dynamic_beyond_limit\":\"true\",\"index.mapping.total_fields.limit\":\"4\",\"index.number_of_shards\":\"1\"}] must be identical"
+    },
+    "status": 400
+   }
+  }
+ ]
+}

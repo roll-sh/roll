@@ -439,13 +439,15 @@ async fn resumes_and_reports(n: &Arc<Node>) -> BTreeMap<String, (i64, i64, Strin
     assert_eq!(ok(n, "foll", "GET", "/_ccr/stats", Value::Null).await["follow_stats"]["indices"], json!([]));
     let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "remote_cluster": "leader" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (400, Some("x_content_parse_exception")), "{v}");
-    ok(n, "lead", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "l-alias", "is_write_index": true } }] })).await;
-    ok(n, "lead", "PUT", "/logs/_settings", json!({ "index.mapping.total_fields.limit": 2000, "index.max_result_window": 20000 })).await;
     assert_eq!(ok(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "max_read_request_operation_count": 2048 })).await, json!({ "acknowledged": true }));
     let info = ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
     assert_eq!((info["follower_indices"][0]["status"].as_str(), info["follower_indices"][0]["parameters"]["max_read_request_operation_count"].as_i64()), (Some("active"), Some(2048)));
     let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", Value::Null).await;
     assert_eq!((status, v["error"]["type"].as_str(), v["error"]["suppressed"].as_array().map(Vec::len)), (400, Some("resource_already_exists_exception"), Some(1)), "{v}");
+    // While it follows, the leader's aliases and parse-time settings reach it (while it's paused
+    // they don't, and a resume after such a setting changed is refused: the test below).
+    ok(n, "lead", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "l-alias", "is_write_index": true } }] })).await;
+    ok(n, "lead", "PUT", "/logs/_settings", json!({ "index.mapping.total_fields.limit": 2000, "index.max_result_window": 20000 })).await;
     index(n, "d10", json!({ "n": 10 })).await;
     settle(n).await;
     let leader = docs(n, "lead", "logs").await;
@@ -892,6 +894,33 @@ async fn the_leaders_settings_reach_its_follower_as_on_elasticsearch() {
     let settings = ok(&n, "foll", "GET", "/logs-copy/_settings?flat_settings=true", Value::Null).await;
     let got: serde_json::Map<String, Value> = settings["logs-copy"]["settings"].as_object().unwrap().iter().filter(|(k, _)| changed.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(Value::Object(got), fixture["follower_settings"]);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A paused follower whose leader changed a setting both must share is refused its resume, as
+/// on Elasticsearch 9.5.5: replayed from a capture of it (`fixtures/ccr-resume-settings-9.5.5.json`:
+/// static settings changed with the leader closed, then a dynamic one), answer for answer, and
+/// the follower stays paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_after_the_leaders_shared_settings_changed_is_refused_as_on_elasticsearch() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/ccr-resume-settings-9.5.5.json")).unwrap();
+    let objects = search_store::test_objects("server-follow-resume-settings");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    link(&world, &n, &n).await;
+    for step in fixture["steps"].as_array().unwrap() {
+        let (method, uri) = step["req"].as_str().unwrap().split_once(' ').unwrap();
+        let cluster = if uri.starts_with("/copy") { "foll" } else { "lead" };
+        let (status, v) = call(&n, cluster, method, uri, step["body"].clone()).await;
+        assert_eq!(status, step["status"].as_u64().unwrap() as u16, "{method} {uri}: {v}");
+        if let Some(want) = step.get("response") {
+            assert_eq!((&v["error"]["type"], &v["error"]["reason"]), (&want["error"]["type"], &want["error"]["reason"]), "{method} {uri}");
+            let follower = uri.split('/').nth(1).unwrap();
+            let info = ok(&n, "foll", "GET", &format!("/{follower}/_ccr/info"), Value::Null).await;
+            assert_eq!(info["follower_indices"][0]["status"], "paused");
+        }
+    }
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 
