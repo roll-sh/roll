@@ -273,7 +273,7 @@ describe("the MCP servers panel", () => {
   });
 
   it("sets a server's hook and shows its secret once, and takes it off", async () => {
-    const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], unpinned: [], hook: null };
+    const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], prompts: [], resources: [], unpinned: [], hook: null };
     fake.upstream.mockResolvedValue(detail);
     const hook = { origin: "https://hooks.example", set_at: Date.now(), set_by: "operator" };
     fake.setHook.mockResolvedValue({ upstream: "mcpu_github", name: "github", hook, secret: "whsec_c2VjcmV0LXNpZ25pbmcta2V5LTAxMjM0NTY3" });
