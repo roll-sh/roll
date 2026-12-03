@@ -244,6 +244,21 @@ struct Stopped {
     schedules: bool,
 }
 
+impl Stopped {
+    /// As the follow's record keeps it ([`CopyFollow::stopped`]).
+    fn bits(self) -> u8 {
+        u8::from(self.maintenance) | (u8::from(self.paused) << 1) | (u8::from(self.schedules) << 2)
+    }
+
+    fn of(bits: u8) -> Stopped {
+        Stopped { maintenance: bits & 1 != 0, paused: bits & 2 != 0, schedules: bits & 4 != 0 }
+    }
+
+    fn named(self) -> Vec<&'static str> {
+        [(self.maintenance, "maintenance"), (self.paused, "paused"), (self.schedules, "schedules")].into_iter().filter(|(on, _)| *on).map(|(_, n)| n).collect()
+    }
+}
+
 /// A `pg_lsn` (`16/B374D848`) as a number.
 fn lsn(v: &str) -> Option<u64> {
     let (hi, lo) = v.trim().split_once('/')?;
@@ -410,7 +425,10 @@ impl Apps {
             }
         }
         if ended.ok() {
-            let _ = self.db(move |s| s.forget_copy_follow(&i)).await;
+            // A cutover's record stays until its redeploy is done ([`Self::finish_cutover`]).
+            if f.cutover.is_none() {
+                let _ = self.db(move |s| s.forget_copy_follow(&i)).await;
+            }
             self.follow_retry_at.lock().retain(|k, _| !k.ends_with(&f.id));
         } else {
             let mut said = Vec::new();
@@ -485,11 +503,14 @@ impl Apps {
         if f.state != FollowState::Following {
             return Err(Error::Conflict(format!("copy {id} is {}: only a copy that follows its source is cut over", f.state.as_str().replace('_', " "))));
         }
-        let i = id.to_string();
-        if !self.db(move |s| s.move_copy_follow(&i, &[FollowState::Following], FollowState::CuttingOver)).await? || !self.follows_busy.lock().insert(id.to_string()) {
+        // Named, so each of its steps is a compare-and-swap on it: one that loses the follow
+        // (another process took it over) changes nothing that's now another's.
+        let cutover = crate::model::new_id("cut");
+        let (i, c) = (id.to_string(), cutover.clone());
+        if !self.db(move |s| s.copy_follow_cutover(&i, &c)).await? || !self.follows_busy.lock().insert(id.to_string()) {
             return Err(Error::Conflict(format!("copy {id} is being cut over or canceled")));
         }
-        let steps = self.cut_over_steps(&f, wait, actor).await;
+        let steps = self.cut_over_steps(&f, &cutover, wait, actor).await;
         self.follows_busy.lock().remove(id);
         let ok = steps.iter().all(|s| s["ok"] == true);
         let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
@@ -497,7 +518,7 @@ impl Apps {
         Ok(json!({ "id": id, "ok": ok, "steps": steps }))
     }
 
-    async fn cut_over_steps(self: &Arc<Self>, f: &CopyFollow, wait: u64, actor: Option<String>) -> Vec<Value> {
+    async fn cut_over_steps(self: &Arc<Self>, f: &CopyFollow, cutover: &str, wait: u64, actor: Option<String>) -> Vec<Value> {
         let (service, env) = (f.service.as_str(), f.env.as_str());
         let mut steps: Vec<Value> = Vec::new();
         let said = |steps: &mut Vec<Value>, step: &str, ok: bool, said: String| steps.push(json!({ "step": step, "ok": ok, "said": said }));
@@ -506,7 +527,7 @@ impl Apps {
             Ok(r) => r,
             Err(e) => {
                 said(&mut steps, "maintenance", false, format!("{e}"));
-                self.back_to_following(&f.id).await;
+                self.put_back(f, cutover, Stopped::default()).await;
                 return steps;
             }
         };
@@ -518,12 +539,25 @@ impl Apps {
         let scheduled = self.db(move |s| s.scheduled(&sid, &e)).await;
         let mut stopped = Stopped::default();
         let mut did = Vec::new();
+        // What it's about to stop goes in the follow's record first: a process that stops
+        // midway leaves what puts it back ([`Self::follow_pass`]).
+        let keep = async |next: Stopped| -> std::result::Result<(), String> {
+            let (i, c, b) = (f.id.clone(), cutover.to_string(), next.bits());
+            match self.db(move |s| s.copy_follow_stopped(&i, &c, b)).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("the copy left this cutover (another process took it over)".into()),
+                Err(e) => Err(format!("what it stops couldn't be recorded: {e}")),
+            }
+        };
         let failed: Option<String> = 'stop: {
             let scheduled = match scheduled {
                 Ok(on) => on,
                 Err(e) => break 'stop Some(format!("whether its schedules run couldn't be read: {e}")),
             };
             if web && row.maintenance.is_none() {
+                if let Err(why) = keep(Stopped { maintenance: true, ..stopped }).await {
+                    break 'stop Some(why);
+                }
                 let (sid, e) = (service.to_string(), env.to_string());
                 if let Err(e) = self.db(move |s| s.set_maintenance(&sid, &e, Some(MAINTENANCE))).await {
                     break 'stop Some(format!("maintenance couldn't be turned on: {e}"));
@@ -536,6 +570,9 @@ impl Apps {
                 did.push("maintenance on already: it's left on until you lift it".to_string());
             }
             if scheduled {
+                if let Err(why) = keep(Stopped { schedules: true, ..stopped }).await {
+                    break 'stop Some(why);
+                }
                 let (sid, e) = (service.to_string(), env.to_string());
                 if let Err(e) = self.db(move |s| s.set_scheduled(&sid, &e, false)).await {
                     break 'stop Some(format!("its schedules couldn't be paused: {e}"));
@@ -546,6 +583,9 @@ impl Apps {
             if row.paused {
                 did.push("paused already: it's left paused until you resume it".to_string());
             } else {
+                if let Err(why) = keep(Stopped { paused: true, ..stopped }).await {
+                    break 'stop Some(why);
+                }
                 if let Err(e) = self.set_env_paused(service, env, true).await {
                     break 'stop Some(format!("it couldn't be paused: {e}"));
                 }
@@ -556,18 +596,15 @@ impl Apps {
         };
         if let Some(why) = failed {
             said(&mut steps, "maintenance", false, why);
-            self.start_again(service, env, stopped).await;
-            self.back_to_following(&f.id).await;
+            self.put_back(f, cutover, stopped).await;
             return steps;
         }
         said(&mut steps, "maintenance", true, did.join("; "));
-        // Put back as it was, while the follow is still on.
+        // Put back as it was, while the follow is still on (and still this cutover's).
         let put_back = async |steps: &mut Vec<Value>| {
-            self.start_again(service, env, stopped).await;
-            if stopped != Stopped::default() {
+            if self.put_back(f, cutover, stopped).await && stopped != Stopped::default() {
                 said(steps, "put_back", true, "put back as it was: the environment serves from the source again, which it still follows".into());
             }
-            self.back_to_following(&f.id).await;
         };
         // 2. The target has everything the source had when it stopped.
         let began = std::time::Instant::now();
@@ -643,17 +680,19 @@ impl Apps {
         }
         // 5. The follow ends: from here the target is the database. Only while it's still this
         //    cutover's: one that lost it (another process took the follow over) ends nothing.
-        let i = f.id.clone();
-        match self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Ending)).await {
+        let (i, c) = (f.id.clone(), cutover.to_string());
+        match self.db(move |s| s.copy_follow_cut_over(&i, &c)).await {
             Ok(true) => {}
-            lost => {
-                said(&mut steps, "ended", false, match lost {
-                    Err(e) => format!("the follow couldn't be marked as ending ({e}): nothing was dropped"),
-                    _ => "the copy left this cutover meanwhile (another process took it over): nothing was dropped".to_string(),
-                });
-                // Not back to following: the follow isn't this cutover's to move any more.
-                self.start_again(service, env, stopped).await;
-                said(&mut steps, "put_back", true, "put back as it was".into());
+            Ok(false) => {
+                // Not put back from here either: what this cutover stopped is in the record,
+                // the process that took the follow over puts it back, and another cutover may
+                // hold the environment now.
+                said(&mut steps, "ended", false, "the copy left this cutover meanwhile (another process took it over): nothing was dropped, and what it stopped is put back by that process".into());
+                return steps;
+            }
+            Err(e) => {
+                said(&mut steps, "ended", false, format!("the follow couldn't be marked as ending ({e}): nothing was dropped"));
+                put_back(&mut steps).await;
                 return steps;
             }
         }
@@ -663,13 +702,34 @@ impl Apps {
             (Ok(()), Err(why)) => said(&mut steps, "ended", true, format!("the subscription dropped; the source's slot wasn't ({why}): roll tries again every 10 minutes")),
             (Err(why), _) => {
                 // Still subscribed, the target would take what the source gets next.
-                said(&mut steps, "ended", false, format!("{why}: roll tries again every 10 minutes; the environment stays stopped (maintenance, paused, its schedules off, as this step's first line says) until it's gone and you redeploy"));
+                said(&mut steps, "ended", false, format!("{why}: roll tries again every 10 minutes; the environment stays stopped (maintenance, paused, its schedules off, as this step's first line says) until it's gone, then roll redeploys it on postgres {} itself", f.target_ref));
                 return steps;
             }
         }
+        let left = row.maintenance.is_some() || row.paused;
+        steps.extend(self.finish_cutover(f, &svc, stopped, left, actor).await);
+        steps
+    }
+
+    /// A cutover's last steps, once its follow ended: the environment redeployed on the target,
+    /// then what the cutover stopped started again. The record's cutover is done after, however
+    /// it went (`left`: maintenance or the pause was on before the cutover, and stays).
+    async fn finish_cutover(self: &Arc<Self>, f: &CopyFollow, svc: &crate::store::ServiceRow, stopped: Stopped, left: bool, actor: Option<String>) -> Vec<Value> {
+        let steps = self.redeploy_and_serve(f, svc, stopped, left, actor).await;
+        let i = f.id.clone();
+        if let Err(e) = self.db(move |s| s.copy_follow_redeployed(&i)).await {
+            tracing::warn!(copy = %f.id, error = %e, "a cutover's record after its redeploy");
+        }
+        steps
+    }
+
+    async fn redeploy_and_serve(self: &Arc<Self>, f: &CopyFollow, svc: &crate::store::ServiceRow, stopped: Stopped, left: bool, actor: Option<String>) -> Vec<Value> {
+        let (service, env) = (f.service.as_str(), f.env.as_str());
+        let mut steps: Vec<Value> = Vec::new();
+        let said = |steps: &mut Vec<Value>, step: &str, ok: bool, said: String| steps.push(json!({ "step": step, "ok": ok, "said": said }));
         // 6. Redeployed on the linked database's URL: the environment's own variable of that
         //    name (the old database's) goes, so the link's is the one it gets.
-        let (redeployed, removed) = self.redeploy_on_target(f, &svc, stopped.paused, actor).await;
+        let (redeployed, removed) = self.redeploy_on_target(f, svc, stopped.paused, actor).await;
         match redeployed {
             Ok(d) => said(&mut steps, "redeployed", true, format!("{d} is live with postgres {}'s DATABASE_URL{}", f.target_ref, removed.map_or(String::new(), |n| format!(" (the environment's own {n}, the old database's, removed)")))),
             Err(why) => {
@@ -715,7 +775,7 @@ impl Apps {
         if stopped.paused {
             again.push("resumed".to_string());
         }
-        let left = if row.maintenance.is_some() || row.paused { " (left in maintenance or paused, as it was before the cutover)" } else { "" };
+        let left = if left { " (left in maintenance or paused, as it was before the cutover)" } else { "" };
         said(&mut steps, "serving", true, format!("{}{left}", if again.is_empty() { "nothing to start again".to_string() } else { again.join("; ") }));
         steps
     }
@@ -738,9 +798,33 @@ impl Apps {
         }
     }
 
-    async fn back_to_following(self: &Arc<Self>, id: &str) {
-        let i = id.to_string();
-        let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Following)).await;
+    /// A cutover stopped before it ended the follow: what it stopped started again and the copy
+    /// following again, while `cutover` still holds the follow (one that lost it puts back
+    /// nothing: that's the new holder's). Whether it did.
+    async fn put_back(self: &Arc<Self>, f: &CopyFollow, cutover: &str, stopped: Stopped) -> bool {
+        let (i, c) = (f.id.clone(), cutover.to_string());
+        if !matches!(self.db(move |s| s.copy_follow_holds(&i, &c)).await, Ok(true)) {
+            return false;
+        }
+        self.start_again(&f.service, &f.env, stopped).await;
+        let (i, c) = (f.id.clone(), cutover.to_string());
+        matches!(self.db(move |s| s.copy_follow_back(&i, &c)).await, Ok(true))
+    }
+
+    /// A cutover whose process stopped after it ended the follow: the environment redeployed on
+    /// the target and served again, as the cutover would have, said in its log and timeline.
+    async fn finish_after_crash(self: &Arc<Self>, f: &CopyFollow) {
+        let sid = f.service.clone();
+        let Ok(svc) = self.db(move |s| s.service(&sid)).await else { return };
+        let stopped = Stopped::of(f.stopped);
+        let left = !stopped.paused || (svc.run.kind == RunType::Web && !stopped.maintenance);
+        let steps = self.finish_cutover(f, &svc, stopped, left, None).await;
+        let ok = steps.iter().all(|s| s["ok"] == true);
+        let last = steps.last().and_then(|s| s["said"].as_str()).unwrap_or_default().to_string();
+        self.logs.sink(format!("env:{}/{}", f.service, f.env), Stream::System).line(format!("data copy {}: its cutover stopped with the process that ran it after the follow ended; {}: {last}", f.id, if ok { "roll redeployed it on the target" } else { "roll's redeploy on the target didn't finish" }));
+        let (i, s, e, r) = (f.id.clone(), f.service.clone(), f.env.clone(), f.target_ref.clone());
+        let data = json!({ "copy": i, "database": r, "outcome": if ok { "redeployed" } else { "failed" }, "said": last });
+        let _ = self.db(move |st| st.add_event("data.copy_cutover_recovered", &s, &e, None, &data)).await;
     }
 
     /// The environment redeployed with the linked database's URL, followed until it's live:
@@ -871,10 +955,33 @@ impl Apps {
             };
             match f.state {
                 FollowState::Copying => end("its copy stopped with the process that ran it: what it made on the source and the target is dropped").await,
+                // A cutover that ended the follow and stopped before its redeploy: what's left to
+                // drop first, then the redeploy (on a task of its own: it follows a deploy).
+                FollowState::Ending if f.cutover.is_some() => {
+                    end("").await;
+                    let i = f.id.clone();
+                    let Ok(Some(now)) = self.db(move |s| s.copy_follow(&i)).await else { continue };
+                    if now.subscribed || now.cutover.is_none() || !self.follows_busy.lock().insert(now.id.clone()) {
+                        continue;
+                    }
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        this.finish_after_crash(&now).await;
+                        this.follows_busy.lock().remove(&now.id);
+                    });
+                }
                 FollowState::Ending => end("").await,
+                // A cutover whose process stopped before it ended the follow: what it stopped (its
+                // record says) is put back, and the copy follows its source again.
                 FollowState::CuttingOver => {
-                    self.back_to_following(&f.id).await;
-                    log.line(format!("data copy {}: its cutover stopped with the process that ran it; it follows its source again (maintenance, the pause and its schedules are as that cutover left it)", f.id));
+                    let stopped = Stopped::of(f.stopped);
+                    if self.put_back(&f, f.cutover.as_deref().unwrap_or(""), stopped).await {
+                        let named = stopped.named();
+                        log.line(format!("data copy {}: its cutover stopped with the process that ran it; it follows its source again{}", f.id, if named.is_empty() { String::new() } else { format!(", and what that cutover stopped is back as it was ({})", named.join(", ")) }));
+                        let (i, s, e, r) = (f.id.clone(), f.service.clone(), f.env.clone(), f.target_ref.clone());
+                        let data = json!({ "copy": i, "database": r, "outcome": "put_back", "put_back": named });
+                        let _ = self.db(move |st| st.add_event("data.copy_cutover_recovered", &s, &e, None, &data)).await;
+                    }
                 }
                 FollowState::Following => match due(f.following_since.unwrap_or(f.started), now, self.cfg.copy_follow_max, f.warned) {
                     Due::End => end(&format!("abandoned: it followed its source for {} days without a cutover, so it's ended (its subscription and the source's slot dropped)", self.cfg.copy_follow_max.as_secs() / 86_400)).await,
@@ -975,6 +1082,8 @@ impl Apps {
             following_since: None,
             warned: false,
             said: None,
+            cutover: None,
+            stopped: 0,
         };
         let kept = plan.kept.clone();
         self.db(move |s| s.add_copy_follow(&f, &kept)).await

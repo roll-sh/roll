@@ -3965,7 +3965,15 @@ copy as above, then the target keeps taking the source's changes until a cutover
   7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
 
   A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
-  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`). The
+  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`).
+  Each cutover is named in the follow's record, with what it's about to stop written there before
+  it stops it, and every step is a compare-and-swap on that name: a cutover that lost the follow
+  (another process took it over) puts back nothing that's now another cutover's. When the process
+  running a cutover stops, the minute's pass on the service's owner finishes it from the record:
+  before `ended`, what it stopped is put back and the copy follows again; after, it drops what's
+  left, then redeploys and serves the environment as steps 6 and 7 would. Either is a
+  `data.copy_cutover_recovered` event in the timeline
+  (`api.rs::a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot`). The
   cutover only stops what this environment writes: another app writing to the source (the old
   platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
   `source_quiet` refuses. It's

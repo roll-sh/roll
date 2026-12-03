@@ -1004,9 +1004,15 @@ pub struct CopyFollow {
     pub following_since: Option<i64>,
     pub warned: bool,
     pub said: Option<String>,
+    /// The cutover that holds it: while `CuttingOver`, the one running; while `Ending`, one
+    /// that ended the follow and has the environment's redeploy onto the target left to do.
+    pub cutover: Option<String>,
+    /// What that cutover stopped of the environment's, to put back (bits: 1 maintenance,
+    /// 2 paused, 4 its schedules).
+    pub stopped: u8,
 }
 
-const FOLLOW_COLS: &str = "id, service, env, ref, name, publication, made_publication, state, slot, subscribed, started, following_since, warned, said";
+const FOLLOW_COLS: &str = "id, service, env, ref, name, publication, made_publication, state, slot, subscribed, started, following_since, warned, said, cutover, stopped";
 
 fn follow_row(r: &code_sql::Row<'_>) -> code_sql::Result<Result<CopyFollow>> {
     let state: String = r.get(7)?;
@@ -1025,6 +1031,8 @@ fn follow_row(r: &code_sql::Row<'_>) -> code_sql::Result<Result<CopyFollow>> {
         following_since: r.get(11)?,
         warned: r.get::<_, i64>(12)? != 0,
         said: r.get(13)?,
+        cutover: r.get(14)?,
+        stopped: r.get::<_, i64>(15)? as u8,
     };
     Ok(FollowState::parse(&state).map(|state| CopyFollow { state, ..row }))
 }
@@ -1747,6 +1755,12 @@ impl Store {
         // or was deleted for good.
         db.add_column("events", "project", "TEXT")?;
         db.add_column("events", "actor", "TEXT")?;
+        // The cutover that runs (or ran) on a followed copy, and what it stopped of the
+        // environment's (bits: 1 maintenance, 2 paused, 4 its schedules), written before each is
+        // stopped: what puts the environment back, or finishes its redeploy, after the process
+        // that ran it stopped.
+        db.add_column("copy_follows", "cutover", "TEXT")?;
+        db.add_column("copy_follows", "stopped", "INTEGER NOT NULL DEFAULT 0")?;
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
@@ -6370,6 +6384,45 @@ impl Store {
         if let Some(on) = subscribed {
             self.db.execute("UPDATE copy_follows SET subscribed = ? WHERE id = ?", params![on as i64, id])?;
         }
+        Ok(())
+    }
+
+    // A cutover's steps, each a compare-and-swap on the cutover that holds the follow
+    // ([`CopyFollow::cutover`]; "" for one from before cutovers were named): one that lost it
+    // (another process took the follow over) changes nothing.
+
+    /// A cutover starts on a copy that follows its source.
+    pub fn copy_follow_cutover(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'cutting_over', cutover = ?, stopped = 0 WHERE id = ? AND state = 'following'", params![cutover, id])? > 0)
+    }
+
+    /// Whether `cutover` still holds the follow, cutting over.
+    pub fn copy_follow_holds(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM copy_follows WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// What the cutover is about to stop, or has stopped, so far ([`CopyFollow::stopped`]).
+    pub fn copy_follow_stopped(&self, id: &str, cutover: &str, stopped: u8) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET stopped = ? WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![stopped as i64, id, cutover])? > 0)
+    }
+
+    /// The cutover stopped before ending the follow, and what it stopped was put back: the copy
+    /// follows its source again.
+    pub fn copy_follow_back(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'following', cutover = NULL, stopped = 0 WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover ends the follow: from here the target is the database, and the environment's
+    /// redeploy onto it is what's left (the record stays for it).
+    pub fn copy_follow_cut_over(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'ending' WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover's redeploy is done (or failed, said where it ran): the record is the end's
+    /// only, forgotten now if nothing is left to drop.
+    pub fn copy_follow_redeployed(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET cutover = NULL, stopped = 0 WHERE id = ?", [id])?;
+        self.db.execute("DELETE FROM copy_follows WHERE id = ? AND state = 'ending' AND slot = 0 AND subscribed = 0", [id])?;
         Ok(())
     }
 

@@ -5151,7 +5151,8 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
 /// paused) and is put back if a transaction started on the source after it caught up (its WAL
 /// moving with the server's own records alone is quiet); then a cutover runs its steps
 /// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
-/// redeployed on the link's URL with the environment's own old one removed, served again); the
+/// redeployed on the link's URL with the environment's own old one removed, served again); a
+/// cutover whose process stopped is finished by the minute's pass from its record; the
 /// service isn't deleted while a copy follows into it; a cancel drops the subscription and the
 /// source's slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5264,6 +5265,53 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {slot}"));
     assert_eq!(w.fake.copies.lock().last().unwrap().vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str()), Some("drop"));
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // A cutover whose process stopped (rolld killed): the minute's pass finishes it from what the
+    // follow's record says it stopped. Before the follow ended, that's put back and the copy
+    // follows again; after, what's left is dropped and the environment redeployed and served.
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    let stopped = || {
+        w.apps.store.set_maintenance(&id, "production", Some("moving")).unwrap();
+        w.apps.store.set_paused(&id, "production", true).unwrap();
+        w.apps.store.set_scheduled(&id, "production", false).unwrap();
+    };
+    let served = || {
+        let row = w.apps.store.environment(&id, "production").unwrap();
+        row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap()
+    };
+    let recovered = |outcome: &'static str| {
+        let api = w.api.clone();
+        async move {
+            let (_, ev) = call(&api, "GET", "/v1/apps/events?after=0", None).await;
+            ev["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "data.copy_cutover_recovered" && e["data"]["outcome"] == outcome).count()
+        }
+    };
+    assert!(w.apps.store.copy_follow_cutover(&job_id, "cut_dead").unwrap() && w.apps.store.copy_follow_stopped(&job_id, "cut_dead", 7).unwrap());
+    stopped();
+    let mut now = code_sql::now_ms() + 3_600_000;
+    w.apps.cron_pass(now).await;
+    assert!(served(), "what the stopped cutover had stopped is back");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.1["state"], "following");
+    assert_eq!(recovered("put_back").await, 1);
+    // Another, stopped after it ended the follow: still subscribed, then redeployed on the target.
+    assert!(w.apps.store.copy_follow_cutover(&job_id, "cut_dead2").unwrap() && w.apps.store.copy_follow_stopped(&job_id, "cut_dead2", 7).unwrap());
+    stopped();
+    assert!(w.apps.store.copy_follow_cut_over(&job_id, "cut_dead2").unwrap());
+    assert!(!w.apps.store.copy_follow_back(&job_id, "cut_dead").unwrap(), "a cutover that lost the follow moves nothing");
+    now += 120_000;
+    w.apps.cron_pass(now).await;
+    for _ in 0..500 {
+        if recovered("redeployed").await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(recovered("redeployed").await, 1);
+    assert!(served(), "redeployed and served again");
+    assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {}", w.fake.copies.lock().iter().rev().find_map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_SLOT").map(|(_, v)| v.clone())).unwrap()));
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND, "nothing left of the follow");
 
     // A third, canceled once its source is gone for good: only the slot is left, the service
     // isn't deleted while it is, and forgetting it (nothing else) lets the delete through.
