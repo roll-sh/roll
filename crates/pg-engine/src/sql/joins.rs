@@ -412,8 +412,25 @@ pub fn hash_table_size(ntuples: f64, width: u32, g: &JoinGucs) -> (u32, u32) {
 /// ExecChooseHashTableSize: (buckets, batches, space_allowed: the bytes the table may use,
 /// doubled with each halving of the batches).
 pub fn hash_table_space(ntuples: f64, width: u32, g: &JoinGucs) -> (u32, u32, f64) {
-    let (nb, nbatch, space, _) = choose_hash_table_size(ntuples, width, (g.work_mem * g.hash_mem_multiplier * 1024.0).floor(), true);
-    (nb, nbatch, space)
+    // (A join search asks for the same inner side's table with every outer path, three times
+    // a path: the last few answers are kept.)
+    thread_local! {
+        static LAST: std::cell::RefCell<[((u64, u32, u64), (u32, u32, f64)); 8]> =
+            const { std::cell::RefCell::new([((0, 0, 0), (0, 0, 0.0)); 8]) };
+    }
+    let hash_bytes = (g.work_mem * g.hash_mem_multiplier * 1024.0).floor();
+    let key = (ntuples.to_bits(), width, hash_bytes.to_bits());
+    let slot = ((key.0 ^ (key.0 >> 29) ^ key.1 as u64 ^ key.2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize;
+    LAST.with(|m| {
+        let mut m = m.borrow_mut();
+        // (A table has buckets: 0 is an empty slot.)
+        if m[slot].0 == key && m[slot].1.0 != 0 {
+            return m[slot].1;
+        }
+        let (nb, nbatch, space, _) = choose_hash_table_size(ntuples, width, hash_bytes, true);
+        m[slot] = (key, (nb, nbatch, space));
+        (nb, nbatch, space)
+    })
 }
 
 /// ExecChooseHashTableSize with hash_mem `hash_bytes` and whether the skew optimization may

@@ -842,6 +842,13 @@ struct SearchMemo {
     crossing: std::cell::RefCell<hashbrown::HashMap<(u32, u32), Rc<Vec<usize>>>>,
     /// Per clause (NaN: not asked yet).
     sel: std::cell::RefCell<Vec<f64>>,
+    /// The columns each clause and PlaceHolderVar reads (`width_of`).
+    reads: std::cell::RefCell<Option<Rc<Reads>>>,
+    /// `clause_ec` per clause (None: not asked yet).
+    ecs: std::cell::RefCell<Vec<Option<Option<usize>>>>,
+    /// A hash clause's inner side's bucket statistics for a table of so many buckets, as
+    /// estimate_hash_bucket_stats works them out: by (clause, outer side, buckets).
+    buckets: std::cell::RefCell<hashbrown::HashMap<(usize, bool, u64), (f64, f64)>>,
 }
 
 impl SearchMemo {
@@ -850,6 +857,9 @@ impl SearchMemo {
         *self.members.borrow_mut() = None;
         self.crossing.borrow_mut().clear();
         self.sel.borrow_mut().clear();
+        self.ecs.borrow_mut().clear();
+        self.buckets.borrow_mut().clear();
+        *self.reads.borrow_mut() = None;
     }
 }
 
@@ -1259,13 +1269,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// clause_selectivity of a join clause (JOIN_INNER semantics, or the semi one).
     fn clause_sel(&self, c: &Clause, semi_inner: Option<(u32, f64)>) -> f64 {
         // (While the search runs, a clause of the group's as an inner join's: asked once.)
-        let at = (semi_inner.is_none() && self.memo.on.get())
-            .then(|| {
-                let (base, p) = (self.clauses.as_ptr() as usize, c as *const Clause as usize);
-                let i = p.wrapping_sub(base) / std::mem::size_of::<Clause>();
-                (p >= base && i < self.clauses.len()).then_some(i)
-            })
-            .flatten();
+        let at = (semi_inner.is_none() && self.memo.on.get()).then(|| self.clause_at(c)).flatten();
         if let Some(i) = at {
             let mut sel = self.memo.sel.borrow_mut();
             if sel.len() != self.clauses.len() {
@@ -1518,6 +1522,34 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     /// The equivalence class of a mergeable equality clause between two of its members
     /// (None: not such a clause).
     fn clause_ec(&self, c: &Clause) -> Option<usize> {
+        // (While the search runs, a clause of the group's: asked once.)
+        let Some(i) = self.clause_at(c).filter(|_| self.memo.on.get()) else {
+            return self.clause_ec_now(c);
+        };
+        {
+            let mut ecs = self.memo.ecs.borrow_mut();
+            if ecs.len() != self.clauses.len() {
+                ecs.clear();
+                ecs.resize(self.clauses.len(), None);
+            }
+            if let Some(e) = ecs[i] {
+                return e;
+            }
+        }
+        let e = self.clause_ec_now(c);
+        self.memo.ecs.borrow_mut()[i] = Some(e);
+        e
+    }
+
+    /// The place of `c` among the group's clauses, when it is one of them.
+    #[inline]
+    fn clause_at(&self, c: &Clause) -> Option<usize> {
+        let (base, p) = (self.clauses.as_ptr() as usize, c as *const Clause as usize);
+        let i = p.wrapping_sub(base) / std::mem::size_of::<Clause>();
+        (p >= base && i < self.clauses.len()).then_some(i)
+    }
+
+    fn clause_ec_now(&self, c: &Clause) -> Option<usize> {
         // (A semi join's own clause equates its sides as an inner join's does.)
         if !c.ecable
             || (c.on && !(self.kind == JoinKind::Semi && !self.general) && !(self.semi_classes() && self.semi_clause(c)))
@@ -2090,10 +2122,19 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
     fn width_of(&self, set: u32) -> u32 {
         // (The columns each clause and PlaceHolderVar reads, once: every column of the set
         // asks about all of them.)
-        let reads = Reads {
-            clauses: self.clauses.iter().map(|c| c.expr.columns()).collect(),
-            phvs: self.phvs.iter().map(|p| p.expr.columns()).collect(),
+        let fresh = || {
+            Rc::new(Reads {
+                clauses: self.clauses.iter().map(|c| c.expr.columns()).collect(),
+                phvs: self.phvs.iter().map(|p| p.expr.columns()).collect(),
+            })
         };
+        // (While the search runs they stay as they are: made once.)
+        let reads = if self.memo.on.get() {
+            self.memo.reads.borrow_mut().get_or_insert_with(fresh).clone()
+        } else {
+            fresh()
+        };
+        let reads = &*reads;
         let mut w = 0;
         for (l, leaf) in self.leaves.iter().enumerate() {
             if set & (1 << l) == 0 {
@@ -2101,7 +2142,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
             }
             for k in 0..leaf.ncols {
                 let g = leaf.off + k;
-                if self.needed_above_in(g, set, Some(&reads)) {
+                if self.needed_above_in(g, set, Some(reads)) {
                     w += leaf.cols[k].0;
                 }
             }
@@ -2109,7 +2150,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         }
         // (The PlaceHolderVars it computes that are needed above it: build_joinrel_tlist.)
         for p in &self.phvs {
-            if p.eval_at & !set == 0 && self.needed_above_in(p.col, set, Some(&reads)) {
+            if p.eval_at & !set == 0 && self.needed_above_in(p.col, set, Some(reads)) {
                 w += costs::type_width(&p.expr.ty());
             }
         }
@@ -5246,7 +5287,7 @@ impl Search<'_, '_, '_> {
     /// build_join_pathkeys: the outer path's order, as far as it is still useful (to the
     /// rest of the search or the query).
     fn join_pathkeys(&self, jt: Jt, set: u32, outer_set: u32, outer_keys: &[GKey]) -> Vec<GKey> {
-        if matches!(jt, Jt::Full | Jt::Right) {
+        if matches!(jt, Jt::Full | Jt::Right) || outer_keys.is_empty() {
             return Vec::new();
         }
         // (An outer side sorted by an expression has the class of the column a clause
@@ -6224,20 +6265,23 @@ impl Search<'_, '_, '_> {
             others.clear();
         }
         for &(c, outer_is_a) in &others {
-            let jv = inner_var(c, outer_is_a);
-            let fresh = if let (Some(_), Some(d)) = (&jv.var, jv.distinct.filter(|d| *d >= 1.0)) {
-                // (A unique column (a single grouping key): as many values as rows.)
-                (0.0, if d > vb { 1.0 / vb } else { 1.0 / d })
-            } else if jv.var.is_none() {
-                // (A known distinct count, as of a unique ctid: estimate_hash_bucket_stats
-                // without statistics.)
-                match jv.distinct {
-                    Some(d) if d >= 1.0 => (0.0, if d > vb { 1.0 / vb } else { 1.0 / d }),
-                    _ => (0.0, 0.1_f64.max(1.0 / vb)),
+            let bkey = (c, outer_is_a, vb.to_bits());
+            let known = self.memo.buckets.borrow().get(&bkey).copied().filter(|_| self.memo.on.get());
+            let fresh = known.unwrap_or_else(|| {
+                let jv = inner_var(c, outer_is_a);
+                match (&jv.var, jv.distinct.filter(|d| *d >= 1.0)) {
+                    // (A unique column (a single grouping key): as many values as rows.)
+                    (Some(_), Some(d)) => (0.0, if d > vb { 1.0 / vb } else { 1.0 / d }),
+                    // (A known distinct count, as of a unique ctid: estimate_hash_bucket_stats
+                    // without statistics.)
+                    (None, Some(d)) => (0.0, if d > vb { 1.0 / vb } else { 1.0 / d }),
+                    (None, None) => (0.0, 0.1_f64.max(1.0 / vb)),
+                    (Some(_), None) => joins::bucket_stats(&self.pl.cat, jv.var.as_ref(), jv.rel_rows, vb),
                 }
-            } else {
-                joins::bucket_stats(&self.pl.cat, jv.var.as_ref(), jv.rel_rows, vb)
-            };
+            });
+            if known.is_none() && self.memo.on.get() {
+                self.memo.buckets.borrow_mut().insert(bkey, fresh);
+            }
             let kept = self.buckets.borrow().get(&(c, outer_is_a)).copied();
             let (mcv, bs) = kept.unwrap_or_else(|| {
                 if fills {
@@ -6676,8 +6720,8 @@ impl Search<'_, '_, '_> {
         } else {
             // have_relevant_joinclause: a clause over both, even one that needs more
             // items before it can be checked (a parameterized path's).
-            self.crosses(a, b)
-                || self.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
+            self.clauses.iter().any(|c| c.leaves & a != 0 && c.leaves & b != 0)
+                || self.crosses(a, b)
                 || self.const_ec_relevant(a, b)
         }
     }
