@@ -437,7 +437,9 @@ mod tests {
 
     #[test]
     fn tenant_shaped_names() {
-        let base = |n: &str| tenant_shaped(".kibana", n);
+        fn base(n: &str) -> Option<&str> {
+            tenant_shaped(".kibana", n)
+        }
         assert_eq!(base(".kibana_96737_ann"), Some(".kibana_96737_ann"));
         assert_eq!(base(".kibana_96737_ann_1"), Some(".kibana_96737_ann"));
         assert_eq!(base(".kibana_-1048842402_newbie_12::data"), Some(".kibana_-1048842402_newbie"));
