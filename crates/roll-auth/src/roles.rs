@@ -58,6 +58,11 @@ pub mod decisions {
     /// D17: an elevation's default and longest length, in milliseconds.
     pub const ELEVATION_DEFAULT_MAX_MS: i64 = 8 * 3_600_000;
     pub const ELEVATION_MAX_MS: i64 = 24 * 3_600_000;
+    /// D19: a live elevation reaches the person's sessions and `roll login`'s OAuth connection
+    /// (roll's own CLI) only. Their other tokens (`rlt_…`, other `rlo_…` clients, an agent's) act
+    /// within their standing rules: an approver approves a person doing a job, not every
+    /// credential that person handed out. An agent that needs more asks with its own token.
+    pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
 }
 
 /// D11's options: who may give a group a role on a project.

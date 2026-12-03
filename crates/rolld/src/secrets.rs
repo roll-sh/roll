@@ -565,6 +565,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     let canaries = roll_secrets::validity::Canaries::parse(&std::env::var("ROLL_SECRETS_VALIDITY_CANARIES").unwrap_or_default()).map_err(|e| anyhow::anyhow!("ROLL_SECRETS_VALIDITY_CANARIES: {e}"))?;
     secrets.set_validity_settings(roll_secrets::validity::Settings { aws_live, canaries });
     tell_decoys(&access, secrets.clone());
+    tell_elevations(&access, secrets.clone());
     cap_token_lifetimes(&access, secrets.clone());
     // ACME's http-01 and dns-01 checks: public addresses only, as webhooks.
     secrets.set_acme_checks(Arc::new(acme::Checks::new(allow_private)));
@@ -663,6 +664,27 @@ fn cap_token_lifetimes(access: &roll_access::Access, secrets: Arc<Secrets>) {
 /// `*` rule.
 fn reaches_secrets(rules: &roll_auth::scope::Scope) -> bool {
     rules.0.iter().any(|r| r.product == "secrets" || r.product == "*")
+}
+
+/// A time-boxed elevation started or ended (roll-access's outbox, docs/members-v1-1.md "Audit"):
+/// roll secrets writes it in the project's chain, and an end re-checks what the person made. An
+/// error has roll-access tell it again on its next round.
+fn tell_elevations(access: &roll_access::Access, secrets: Arc<Secrets>) {
+    access.on_elevation(move |row, end| {
+        let ended = row.ended_at.map(|_| roll_secrets::Ended { by: row.ended_by.as_deref(), why: row.ended_why.as_deref() }).or_else(|| end.then_some(roll_secrets::Ended { by: None, why: None }));
+        let e = roll_secrets::ElevationChange {
+            id: &row.id,
+            user: &row.user_id,
+            project: &row.project_id,
+            role: &row.role,
+            environment: row.environment.as_deref(),
+            reason: &row.reason,
+            approved_by: &row.approved_by,
+            until: row.until,
+            ended: if end { ended } else { None },
+        };
+        secrets.elevation_changed(&e).map_err(|e| e.to_string())
+    });
 }
 
 /// A decoy key's token was used: roll-access tells roll secrets, which raises `decoy_used` on its

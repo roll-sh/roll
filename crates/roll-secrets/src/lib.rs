@@ -15,6 +15,8 @@ pub mod access;
 pub mod acme;
 mod alerts;
 pub mod decoys;
+pub mod elevations;
+pub use elevations::{ElevationChange, Ended};
 pub mod deleted;
 pub mod api;
 pub mod health;

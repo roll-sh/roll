@@ -23,6 +23,79 @@ pub enum Projects {
     Invites(ProjectInvites),
     /// The built-in roles and what each may do.
     Roles,
+    /// A project's time-boxed elevation policy: shown, or changed with any flag (an admin's).
+    ///   roll projects elevation-policy -p shop --enable --approvals 1 --approver role:admin --max 8h
+    ElevationPolicy(Box<ElevationPolicy>),
+}
+
+#[derive(clap::Args)]
+pub struct ElevationPolicy {
+    #[arg(long, short)]
+    project: Option<String>,
+    /// Let members ask (off until an admin turns it on).
+    #[arg(long, conflicts_with = "disable")]
+    enable: bool,
+    #[arg(long)]
+    disable: bool,
+    /// Approvals an elevation needs (1–10).
+    #[arg(long)]
+    approvals: Option<u8>,
+    /// Approvals when it reaches a protected environment, or names none (1–10).
+    #[arg(long)]
+    protected_approvals: Option<u8>,
+    /// Who approves, replacing the list: role:admin, role:owner, group:grp_…, usr_… (repeat it).
+    #[arg(long = "approver")]
+    approvers: Vec<String>,
+    /// The longest elevation: 15m, 1h, 4h, 8h or 1d.
+    #[arg(long)]
+    max: Option<String>,
+    /// What may be asked for: developer, admin.
+    #[arg(long, value_delimiter = ',')]
+    roles: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Access {
+    /// Ask for a role on a project for a while, with a reason. Asking takes your session: this
+    /// opens the dashboard's request sheet filled in. With --wait, it then waits (with your login)
+    /// until it starts or is denied.
+    ///   roll access request -p shop --role admin --env production --for 1h --reason "rotate the leaked key" --wait
+    Request {
+        #[arg(long, short)]
+        project: Option<String>,
+        /// developer or admin.
+        #[arg(long, default_value = "admin")]
+        role: String,
+        /// One environment (none: every environment).
+        #[arg(long)]
+        env: Option<String>,
+        /// 15m, 1h, 4h, 8h or 1d (within the project's policy).
+        #[arg(long = "for", default_value = "1h")]
+        length: String,
+        /// Why: the approvers read it.
+        #[arg(long)]
+        reason: String,
+        /// Wait until it starts or is denied (at most a day).
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Your elevations, and those you may decide (state: pending, active, ended, denied, expired).
+    #[command(alias = "list", alias = "ls")]
+    Elevations {
+        #[arg(long, short)]
+        project: Option<String>,
+        /// Only your own.
+        #[arg(long)]
+        mine: bool,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// End an elevation now (or withdraw one still waiting).
+    End {
+        id: String,
+        #[arg(long)]
+        why: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -210,6 +283,42 @@ pub async fn projects(api: &Api, as_json: bool, cmd: Projects) -> anyhow::Result
             }
             json!({ "revoked": id })
         }
+        Projects::ElevationPolicy(e) => {
+            let p = project_id(api, e.project.as_deref()).await?;
+            let path = format!("/v1/workspace/projects/{p}/elevation-policy");
+            let mut v = api.get(&path).await?;
+            let changes = e.enable || e.disable || e.approvals.is_some() || e.protected_approvals.is_some() || !e.approvers.is_empty() || e.max.is_some() || !e.roles.is_empty();
+            if changes {
+                if e.enable || e.disable {
+                    v["enabled"] = json!(e.enable);
+                }
+                if let Some(n) = e.approvals {
+                    v["approvals"] = json!(n);
+                }
+                if let Some(n) = e.protected_approvals {
+                    v["protected_approvals"] = json!(n);
+                }
+                if !e.approvers.is_empty() {
+                    v["approvers"] = json!(e.approvers);
+                }
+                if let Some(m) = e.max {
+                    v["max_for"] = json!(m);
+                }
+                if !e.roles.is_empty() {
+                    v["roles"] = json!(e.roles);
+                }
+                v = api.call(reqwest::Method::PUT, &path, Some(v)).await?;
+            }
+            if !as_json {
+                println!("elevation: {}", if v["enabled"] == true { "on" } else { "off" });
+                println!("approvals: {} ({} where protected)", v["approvals"], v["protected_approvals"]);
+                println!("approvers: {}", v["approvers"].as_array().into_iter().flatten().map(s).collect::<Vec<_>>().join(", "));
+                println!("longest:   {}", s(&v["max_for"]));
+                println!("roles:     {}", v["roles"].as_array().into_iter().flatten().map(s).collect::<Vec<_>>().join(", "));
+                return Ok(());
+            }
+            v
+        }
         Projects::Roles => {
             let v = api.get("/v1/workspace/roles").await?;
             if !as_json {
@@ -236,6 +345,104 @@ pub async fn projects(api: &Api, as_json: bool, cmd: Projects) -> anyhow::Result
         }
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn web(api: &Api) -> String {
+    std::env::var("ROLL_WEB_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| api.base.clone()).trim_end_matches('/').to_string()
+}
+
+fn print_elevation(e: &Value) {
+    let at = e["environment"].as_str().map(|v| format!(" ({v})")).unwrap_or_default();
+    let when = match e["state"].as_str() {
+        Some("active") => format!("until {}", until(e["until"].as_i64().unwrap_or(0))),
+        Some("pending") => {
+            let gates: Vec<String> = e["gates"].as_array().into_iter().flatten().map(|g| format!("{}/{}", g["approved"], g["approvals"])).collect();
+            format!("approvals {}", gates.join(", "))
+        }
+        _ => String::new(),
+    };
+    println!("{:<22} {:<8} {:<10} {:<9} {}{at} for {}  {when}", s(&e["id"]), s(&e["state"]), s(&e["handle"]), s(&e["role"]), s(&e["project"]), s(&e["for"]));
+}
+
+fn until(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(|| ms.to_string(), |t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
+pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()> {
+    match cmd {
+        Access::Request { project, role, env, length, reason, wait } => {
+            let p = project_id(api, project.as_deref()).await?;
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("elevate", &role).append_pair("for", &length).append_pair("reason", &reason);
+            if let Some(e) = &env {
+                q.append_pair("env", e);
+            }
+            let url = format!("{}/dashboard/projects/{p}?{}", web(api), q.finish());
+            let started = chrono::Utc::now().timestamp_millis() - 5_000;
+            if as_json && !wait {
+                println!("{}", json!({ "url": url }));
+                return Ok(());
+            }
+            println!("Asking takes your session: open the request, check it and send it:\n{url}\n(your sessions and roll login use an elevation; your other tokens don't)");
+            if !wait {
+                return Ok(());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25 * 3600);
+            let mut id: Option<String> = None;
+            loop {
+                let list = api.get(&format!("/v1/access/elevations?mine=1&project={p}")).await?;
+                let mine = list.as_array().into_iter().flatten().find(|e| match &id {
+                    Some(id) => e["id"] == id.as_str(),
+                    None => e["created_at"].as_i64().unwrap_or(0) >= started && e["role"] == role.as_str() && e["environment"].as_str() == env.as_deref(),
+                });
+                if let Some(e) = mine {
+                    id = Some(s(&e["id"]));
+                    if e["state"] != "pending" {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(e)?);
+                        } else {
+                            print_elevation(e);
+                        }
+                        if e["state"] != "active" {
+                            bail!("{} is {}{}", s(&e["id"]), s(&e["state"]), e["denied_why"].as_str().map(|w| format!(": {w}")).unwrap_or_default());
+                        }
+                        return Ok(());
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!("still waiting after a day");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+        Access::Elevations { project, mine, state } => {
+            let mut path = "/v1/access/elevations?limit=100".to_string();
+            if let Some(p) = project {
+                path.push_str(&format!("&project={}", project_id(api, Some(&p)).await?));
+            }
+            if mine {
+                path.push_str("&mine=1");
+            }
+            if let Some(st) = state {
+                path.push_str(&format!("&state={st}"));
+            }
+            let v = api.get(&path).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                v.as_array().into_iter().flatten().for_each(print_elevation);
+            }
+        }
+        Access::End { id, why } => {
+            api.call(reqwest::Method::DELETE, &format!("/v1/access/elevations/{id}"), Some(json!({ "why": why }))).await?;
+            if as_json {
+                println!("{}", json!({ "ended": id }));
+            } else {
+                println!("ended {id}");
+            }
+        }
+    }
     Ok(())
 }
 
