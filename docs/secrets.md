@@ -876,7 +876,10 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   Rotation works the same with `ROLL_SECRET_KEY_VAULT_TRANSIT_PREVIOUS` (rotating the Transit key
   itself needs nothing from roll: older versions still decrypt). If Vault can't decrypt it, every
   route answers 503 with Vault's status and error (`403 permission denied`, never key material),
-  and health reports `"key": "vault-transit"`.
+  and health reports `"key": "vault-transit"`. `pnpm test:secrets --docker` runs it against a real
+  OpenBao (2.7.3, dev mode): wrapping with every field roll sends, unwrapping, `associated_data`
+  refusing another context, a rotated key still opening the old version's ciphertext, and
+  `roll secrets key wrap --vault`.
 - **The deployment key from a PKCS#11 HSM.** The same with a key that never leaves a hardware
   security module: AWS CloudHSM, Thales Luna, YubiHSM 2, or SoftHSM for trying it.
   `ROLL_SECRET_KEY_PKCS11` holds the key's RFC 7512 URI and the wrapped key,
