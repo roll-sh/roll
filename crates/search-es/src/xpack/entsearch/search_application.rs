@@ -173,13 +173,44 @@ fn pattern(p: &str) -> Result<regex::Regex, String> {
     if let Some(r) = CACHE.lock().get(p) {
         return r.clone();
     }
-    let r = regex::Regex::new(&java_classes(p)).map_err(|e| e.to_string());
+    let r = if possessive(p) {
+        Err("possessive quantifiers aren't supported".to_string())
+    } else {
+        regex::Regex::new(&java_classes(p)).map_err(|e| e.to_string())
+    };
     let mut c = CACHE.lock();
     if c.len() >= 512 {
         c.clear();
     }
     c.insert(p.to_string(), r.clone());
     r
+}
+
+/// Whether `p` has a possessive quantifier (`a++`, `a*+`, `a?+`, `a{2}+`): Rust's `regex` reads
+/// `a++` as `(a+)+`, which matches differently.
+fn possessive(p: &str) -> bool {
+    let (mut in_class, mut prev_quantifier, mut chars) = (false, false, p.chars());
+    while let Some(c) = chars.next() {
+        let quantifier = match c {
+            '\\' => {
+                chars.next();
+                false
+            }
+            '[' if !in_class => {
+                in_class = true;
+                false
+            }
+            ']' if in_class => {
+                in_class = false;
+                false
+            }
+            '+' if !in_class && prev_quantifier => return true,
+            '+' | '*' | '?' | '}' if !in_class => true,
+            _ => false,
+        };
+        prev_quantifier = quantifier;
+    }
+    false
 }
 
 /// `\d`, `\w` and `\s` (and their negations) as Java reads them: ASCII only.
