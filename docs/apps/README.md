@@ -3645,6 +3645,56 @@ uploaded; names that read as secrets, and URLs with a password in them, sealed; 
 roll sets, like `DATABASE_URL` and `PORT`, left out and said), and each name `.env.example` lists that's still
 missing. Without a terminal (CI, a script) it asks nothing and does what it always did.
 
+## The data rolled back with the code
+
+Heroku Postgres' rollback, Render's and Railway's point-in-time restores, with the code:
+`roll apps rollback --data` (`POST …/rollback {data: true}`; the rollback confirm's "Also rewind
+the data") rewinds the environment's linked roll Postgres and Redis too.
+
+- **Restore points.** Before a deployment's pre-deploy command runs (`deploy.rs`, the step before
+  `pre_deploy`), each roll Postgres and Redis the environment links is asked where it is, all at
+  once: a Postgres branch's WAL position (`pg_current_wal_lsn()` from a running compute as the
+  project's superuser through `SqlAs::Internal`, else where its WAL in object storage ends) and
+  timeline; a Redis' time now (roll Redis restores to a second). An environment with data of its
+  own records its own branches. Nothing is copied, at most a round trip each. A point that can't
+  be read is kept with why, the deploy goes on, and a rollback to before it says that database
+  can't be rewound to that deployment. They're kept with the deployment (`restore_points` on its
+  GET, its log says each) and go when the service does.
+- **Which points.** A rollback to deployment A goes back to the restore points of the first
+  deployment after A that recorded them: the data before anything after A could change it (a
+  failed deploy's migration included).
+- **Checked first.** Before anything changes, every database must be rewindable (recorded, still
+  linked, inside its product's history window) and the caller must be allowed each product's
+  restore route: roll-access decides it as it would the caller's own request
+  (`Access::acting_may`: the catalogue's row for the route, the caller's grant or session now).
+  The restore routes are `delete` on the database (a rewind drops what came since), so a rule
+  that only writes doesn't reach them. Otherwise it's refused (403 naming what the caller lacks,
+  409 naming what can't be rewound), and `dry_run: true` lists the same without asking: each
+  database, the time it goes back to, whether the caller may. A preview's data is roll previews'
+  (400), and one never live has no data of its time (400).
+- **The steps**, each kept before the next (`data_rollbacks`) and each in the audit log
+  (`audit.data_rollback.started`, `.maintenance`, `.rewound` per database with what keeps its
+  state, `.deploying`, then `.done` or `.failed`):
+  1. The environment goes into maintenance ("Maintenance and draining"); one in maintenance
+     already keeps its note, and what it had is put back at the end.
+  2. Each database is rewound through its own product's restore route, as the caller: through
+     rolld's gate with `ActAsPerson` or `ActAs` (`secrets::Api::post_as`), never roll apps'
+     rights, so the product audits it as them. roll Postgres keeps what the branch held as a
+     branch (`<name>_old_<time>`), roll Redis as an archive to branch from.
+  3. The image is rolled back as any rollback is: a new deployment that goes live through
+     `Store::switch_active`, with the variables as they were (or `keep_variables`).
+  4. Once it's live, the environment leaves maintenance.
+- **A crash midway** resumes on the service's owner from the last kept step: when a node takes
+  the service (`resume_service`), and from the keeper, which gives a service with an unfinished
+  one an owner and drives it there. A rewind that may have run before the crash is asked again:
+  the same point twice leaves the same data (and one more kept copy). A rollback deployment a
+  crash left made is found again, never made twice. One at a time per environment (409 `stale`).
+- **A failure** ends it as `failed`, in the log and the audit log. Before any database was
+  rewound, the environment's maintenance is put back as it was; after, it stays in maintenance,
+  since the live code would meet data from before it: a person ends it (`roll apps env --serve`)
+  or rolls back again. `GET …/data-rollback` (`apps_data_rollback`) shows where it is.
+- `api.rs::a_rollback_with_its_data_rewinds_each_database_as_the_caller` (fake link providers).
+
 ## Moving a database's data in
 
 Heroku's `pg:copy`, Fly's `fly pg import` and Render's restore from a dump, for moving in:
