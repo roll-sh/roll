@@ -2859,8 +2859,24 @@ result hash and row count equal. Foreign load on the server CPUs 1.05 / 2.47 and
 q13's counts move by 0.5% and 0.9% between runs of one binary (b0: 1.336 / 1.343, 3.849 / 3.882
 over five passes). Peak anon+shmem of the pass 1,608 / 1,602 MB.
 
-The same on origin's `994a7bb2b5`, the head handed in on (**b1** sha256 `B1SHA...`, **n1d** the
-candidate's commit, sha256 `N1DSHA...`; one pair): REBASED_ROWS
+The same on origin's `994a7bb2b5`, the head handed in on (**b1** sha256 `76958fde...`, **n1d** the
+candidate's commit, sha256 `7598c1b7...`, its numeric lane without the arm the one-pass read left
+unreachable; one pair, 2026-12-03 11:46 UTC, 2.8 / 2.1 foreign cores on the server CPUs):
+
+| query | b1 | n1d | % |
+|---|---:|---:|---:|
+| q01 | 7.395 | 6.259 | -15.37 |
+| q15 | 1.122 | 1.110 | -1.04 |
+| q18 | 14.980 | 14.806 | -1.16 |
+| q11 | 0.637 | 0.639 | +0.27 |
+| q14 | 1.336 | 1.342 | +0.46 |
+| the other 17, each | | | -0.19 to +0.07 |
+| the 22 | 72.074 | 70.757 | -1.83 |
+
+Hashes and row counts equal. Reads (b1 / n1d, one pair each; the code is not on their paths):
+select-only, 8 clients 36,139 / 35,719 user instructions a read at 69.9k / 70.1k tps (lane A, 1.0 /
+1.2 foreign cores on the server CPUs); the 100-row range 302,264 / 297,161 at 28.0k / 23.9k tps
+(lane B, 0.1 / 0.7): level within what a read's count moves with the load.
 
 Where q01's instructions go (G a run; `perf record -e instructions:upp -c 4000003`, 6 and 5 runs,
 self time):

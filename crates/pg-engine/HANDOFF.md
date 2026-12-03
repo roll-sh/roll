@@ -25366,15 +25366,17 @@ q01 7.395 -> 6.238 G (-15.6%, both pairs to the digit), q18 -1.1 / -1.2% (its `s
 `l_orderkey` through `lane_sums64` and the one-pass lane), q15 -1.1%, every other query within
 0.11% (q14 +0.5% / -0.0%: its count moves 0.5% between runs of one binary), the 22 -1.86%; result
 hashes equal. `batch_run` and its loops 2.01 -> 0.93 G a run (157 instructions a row), `Lanes::
-eval` 0.95 -> 0.83. Rebased on `994a7bb2b5`: see BENCH. pgrust's q01 in the standing is 6.76 G (its
+eval` 0.95 -> 0.83. On `994a7bb2b5`, the commit handed in: q01 7.395 -> 6.259 G (-15.4%), the 22
+-1.83%, point select and the 100-row range level. pgrust's q01 in the standing is 6.76 G (its
 shipped build) and roll's shipped build read q01 at the plain build's count (7.36 against 7.39), so
 the row should turn; the pair on the shipped build follows the hand-in.
 
 **How it went.** Three builds: (n1) the one-byte fast path and the per-aggregate slices inside
 `batch_run`, the miss path out of line: q01 -9.1%; the profile showed the loops still reloading
 from the stack; (n1b) the loops out of line and the one-pass lane: -11.2%, `pack_bytes` then 0.71
-G (a branch on the string's length and the trim flag a row); (n1c, handed in) `pack_bytes1` and the
-lanes side by side: -15.6%.
+G (a branch on the string's length and the trim flag a row); (n1c) `pack_bytes1` and the lanes side
+by side: -15.6%; (n1d, handed in) n1c without `node_lane`'s old no-NULL arm, which the one-pass
+read had left unreachable: -15.4% on the new head.
 
 **q08 and q19 by plan part** (the same profiles with LBR call graphs, plain dist `02ea0b529c`, G a
 run, inclusive; for their owners: nothing of either is in sorting, aggregation or the index
