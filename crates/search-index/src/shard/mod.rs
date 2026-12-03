@@ -318,6 +318,10 @@ pub struct ShardStats {
     /// Memory the running merges reserved ([`crate::merge::budget::merge_bytes`]; with a node
     /// budget only): count it with the shard's resident memory.
     pub merges_memory_bytes: u64,
+    /// Background merges that failed (not counting those an unload stopped), and the last
+    /// failure. A failed merge's segments wait before the next try: 1 s, doubling to 17 min.
+    pub merges_failed: u64,
+    pub merges_last_failure: Option<String>,
     /// Docs (`max_doc` sum) and bytes of the segments being merged now.
     pub merges_current_docs: u64,
     pub merges_current_bytes: u64,
@@ -725,15 +729,38 @@ struct MergeState {
     reserved: usize,
     /// Merges running on their caller's thread (forced ones, and all with `merge_threads == 0`).
     inline: usize,
-    queue: std::collections::VecDeque<Vec<Arc<SegEntry>>>,
+    /// Claimed merges waiting for a worker, in arrival order.
+    queue: Vec<Job>,
     total: u64,
     current_docs: u64,
     current_bytes: u64,
     total_docs: u64,
     total_bytes: u64,
     total_time: Duration,
-    error: Option<String>,
+    failed: u64,
+    last_failure: Option<String>,
 }
+
+/// A claimed merge and what it needs ([`Shard::plan`]).
+struct Job {
+    group: Vec<Arc<SegEntry>>,
+    /// Its memory reservation ([`crate::merge::budget::merge_bytes`]).
+    bytes: usize,
+    /// Its inputs' size: pool threads take the smallest first.
+    size: u64,
+    /// BP's RAM budget when it reorders ([`crate::merge::budget::bp_budget`]).
+    bp_ram: Option<usize>,
+}
+
+/// Groups of segments whose merge failed, by their uids (sorted): their segments sit out of
+/// natural merges until `until` ([`Shard::note_failure`]).
+#[derive(Default)]
+struct Failures {
+    by_group: HashMap<Vec<u64>, (u32, Instant)>,
+}
+
+/// The longest a failed merge's segments wait before the next try (1 s doubling: 17 min).
+const MAX_BACKOFF_STEP: u32 = 10;
 
 /// [`Inner::locations_from`] before a realtime get asked for translog locations.
 const NOT_TRACKED: i64 = i64::MAX;
@@ -760,8 +787,10 @@ struct Inner {
     /// for ([`Shard::note_realtime_get`]); [`NOT_TRACKED`] until a realtime get asks.
     locations_from: AtomicI64,
     closed: AtomicBool,
-    /// Set by [`Shard::stop_merges`]: no merge starts, and running ones abort at their next write.
+    /// Set by [`Shard::stop_merges`] (under the merges lock): no merge starts, and running ones
+    /// abort at their next write or BP check.
     merges_stopped: Arc<AtomicBool>,
+    failures: Mutex<Failures>,
     refreshes: AtomicU64,
     refresh_calls: AtomicU64,
     refresh_nanos: AtomicU64,
@@ -824,13 +853,23 @@ struct CommitView {
 /// One shard: the writer and its reader manager. Cheap to clone (`Arc` inside).
 #[derive(Clone)]
 pub struct Shard {
-    inner: Arc<Inner>,
     /// Shared by the handles [`Shard::open`] gave out (not by the shard's own merge and flush
     /// threads): when the last of them drops, the shard's merges stop ([`Shard::stop_merges`]).
+    /// Declared first, so it drops while `inner` is still alive.
     _handle: Option<Arc<Handle>>,
+    inner: Arc<Inner>,
 }
 
 struct Handle(Weak<Inner>);
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // However the shard went, it no longer waits for the node budget.
+        if let Some(s) = &self.cfg.merge_share {
+            s.forget();
+        }
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -944,6 +983,7 @@ impl Shard {
             merge_done: Condvar::new(),
             closed: AtomicBool::new(false),
             merges_stopped: Arc::new(AtomicBool::new(false)),
+            failures: Mutex::new(Failures::default()),
             locations_from: AtomicI64::new(NOT_TRACKED),
             refreshes: AtomicU64::new(0),
             refresh_calls: AtomicU64::new(0),
@@ -2066,7 +2106,43 @@ impl Shard {
         for i in infos.iter_mut().filter(|i| i.del_count > 0) {
             i.del_count -= st.segments[i.id].retained_deletes(from).min(i.del_count);
         }
+        // Segments of a merge that failed sit out until its backoff ends; records of groups
+        // whose segments are gone (merged another way, or deleted) go.
+        let mut f = self.inner.failures.lock();
+        if !f.by_group.is_empty() {
+            let now = Instant::now();
+            let at: HashMap<u64, usize> = st.segments.iter().enumerate().map(|(i, e)| (e.uid, i)).collect();
+            f.by_group.retain(|uids, _| uids.iter().all(|u| at.contains_key(u)));
+            for (uids, (_, until)) in &f.by_group {
+                if *until > now {
+                    for u in uids {
+                        infos[at[u]].merging = true;
+                    }
+                }
+            }
+        }
         infos
+    }
+
+    /// A natural merge of `group` failed with `e`: its segments sit out for 1 s, doubling at each
+    /// failure of the same group up to 17 min, and the failure shows in the shard's stats. One
+    /// log line per failure, so per backoff step.
+    fn note_failure(&self, group: &[Arc<SegEntry>], e: &Error) {
+        let mut uids: Vec<u64> = group.iter().map(|g| g.uid).collect();
+        uids.sort_unstable();
+        let step = {
+            let mut f = self.inner.failures.lock();
+            let entry = f.by_group.entry(uids).or_insert((0, Instant::now()));
+            let step = entry.0.min(MAX_BACKOFF_STEP);
+            entry.0 += 1;
+            entry.1 = Instant::now() + Duration::from_secs(1 << step);
+            step
+        };
+        let mut m = self.inner.merges.lock();
+        m.failed += 1;
+        m.last_failure = Some(e.to_string());
+        drop(m);
+        tracing::warn!(segments = group.len(), retry_in_s = 1u64 << step, error = %e, "a merge failed; its segments wait before the next try");
     }
 
     /// Asks the merge policy for work and starts it (background threads, or inline with
@@ -2097,10 +2173,45 @@ impl Shard {
             self.run_counted(groups, false)?;
             return Ok(n);
         }
+        let jobs: Vec<Job> = groups.into_iter().map(|g| self.plan(g, false)).collect();
         let mut m = self.inner.merges.lock();
-        m.queue.extend(groups);
+        m.queue.extend(jobs);
         self.start_workers(&mut m)?;
         Ok(n)
+    }
+
+    /// What a merge of `group` needs: its memory reservation, its size, and BP's budget when it
+    /// reorders (enough for every posting of its inputs, so BP is only ever stopped by its cap,
+    /// and holds no more than reserved). Reads the inputs' readers: never under the merges lock.
+    fn plan(&self, group: Vec<Arc<SegEntry>>, forced: bool) -> Job {
+        let docs = docs_of(&group);
+        let size: u64 = group.iter().map(|e| e.size).sum();
+        let bp_ram = self.reorders(docs, forced).then(|| {
+            let postings: u64 = group
+                .iter()
+                .map(|e| {
+                    let r = e.reader();
+                    r.info().fields.iter().filter_map(|f| r.terms(f.number)).map(|t| t.stats().sum_doc_freq).sum::<u64>()
+                })
+                .sum();
+            crate::merge::budget::bp_budget(postings)
+        });
+        let bytes = match &self.inner.cfg.merge_share {
+            None => 0,
+            Some(_) => {
+                let mut hnsw = 0usize;
+                for e in &group {
+                    let r = e.reader();
+                    for f in &r.info().fields {
+                        if let Some(h) = f.vectors.as_ref().and_then(|v| v.hnsw) {
+                            hnsw = hnsw.saturating_add(crate::merge::budget::hnsw_bytes(u64::from(r.max_doc()), h.m));
+                        }
+                    }
+                }
+                crate::merge::budget::merge_bytes(docs, size, bp_ram, SpillOptions::default().memory_bytes, hnsw)
+            }
+        };
+        Job { group, bytes, size, bp_ram }
     }
 
     /// Runs claimed groups on this thread (inline and forced merges), each reserving its memory;
@@ -2108,10 +2219,10 @@ impl Shard {
     fn run_counted(&self, groups: Vec<Vec<Arc<SegEntry>>>, forced: bool) -> Result<()> {
         let mut groups = groups.into_iter();
         while let Some(g) = groups.next() {
-            let bytes = self.merge_reservation(&g, forced);
-            self.count_inline(bytes, true);
-            let r = self.run_merge(g, forced, false);
-            self.count_inline(bytes, false);
+            let job = self.plan(g, forced);
+            self.count_inline(job.bytes, true);
+            let r = self.run_merge(job.group, forced, false, job.bp_ram);
+            self.count_inline(job.bytes, false);
             if let Err(e) = r {
                 groups.for_each(|g| unclaim(&g));
                 return Err(e);
@@ -2128,7 +2239,10 @@ impl Shard {
             return Ok(());
         }
         while m.running < self.inner.cfg.merge_threads && m.queue.len() > m.running - m.active {
-            if m.running > 0 && self.inner.cfg.merge_share.as_ref().is_some_and(|s| !s.would_lend(0)) {
+            // A worker beside the running one would take the smallest job on a pool thread:
+            // don't start one the budget would refuse.
+            let smallest = m.queue.iter().map(|j| j.bytes).min().unwrap_or(0);
+            if m.running > 0 && self.inner.cfg.merge_share.as_ref().is_some_and(|s| !s.would_lend(smallest)) {
                 break;
             }
             m.running += 1;
@@ -2137,7 +2251,7 @@ impl Shard {
                 m.running -= 1;
                 if m.running == 0 {
                     // No worker to run what's queued: give it up (a later pick claims it again).
-                    m.queue.drain(..).for_each(|g| unclaim(&g));
+                    m.queue.drain(..).for_each(|j| unclaim(&j.group));
                     self.inner.merge_done.notify_all();
                     return Err(Error::Io(e));
                 }
@@ -2145,20 +2259,6 @@ impl Shard {
             }
         }
         Ok(())
-    }
-
-    /// Bytes a merge of `group` may hold, reserved from the node budget before it runs (0
-    /// without one).
-    fn merge_reservation(&self, group: &[Arc<SegEntry>], forced: bool) -> usize {
-        if self.inner.cfg.merge_share.is_none() {
-            return 0;
-        }
-        let docs = docs_of(group);
-        let bytes: u64 = group.iter().map(|e| e.size).sum();
-        // Called under the merges lock, so it doesn't read the schema (the state lock comes
-        // first elsewhere): an index-sorted shard, which never reorders, reserves for BP too.
-        let bp = self.inner.cfg.bp_reorder && docs >= u64::from(if forced { BP_MIN_MERGE_DOCS } else { BP_MIN_NATURAL_MERGE_DOCS });
-        crate::merge::budget::merge_bytes(docs, bytes, bp.then_some(BpOptions::default().ram_budget_bytes), SpillOptions::default().memory_bytes)
     }
 
     /// Whether a merge of `docs` docs is BP-reordered.
@@ -2182,6 +2282,10 @@ impl Shard {
             m.reserved -= bytes;
             m.inline -= 1;
         }
+        drop(m);
+        if !start && let Some(s) = &self.inner.cfg.merge_share {
+            s.budget().wake_waiters();
+        }
     }
 
     fn merges_stopped(&self) -> bool {
@@ -2195,9 +2299,11 @@ impl Shard {
     /// staging directory isn't written again. The shard stays usable otherwise (a commit after
     /// this one still works).
     pub fn stop_merges(&self) {
-        self.inner.merges_stopped.store(true, Ordering::Release);
         let mut m = self.inner.merges.lock();
-        m.queue.drain(..).for_each(|g| unclaim(&g));
+        // Under the merges lock: a merge creates its file under it after checking the flag, so
+        // none writes into the shard's directory once this returns.
+        self.inner.merges_stopped.store(true, Ordering::Release);
+        m.queue.drain(..).for_each(|j| unclaim(&j.group));
         m.waiting = false;
         if let Some(s) = &self.inner.cfg.merge_share {
             s.forget();
@@ -2237,9 +2343,14 @@ impl Shard {
         if self.merges_stopped() {
             return Err(Error::Closed);
         }
-        // At most the node's `forced` at once (Elasticsearch's `force_merge` pool).
-        let _permit = self.inner.cfg.merge_share.as_ref().map(|s| s.forced_permit());
         self.convert(true, false)?;
+        // Nothing to merge: answered at once, without a forced-merge slot.
+        if !self.forced_work(max_num_segments, only_expunge_deletes) {
+            return Ok(());
+        }
+        // At most the node's `forced` at once (Elasticsearch's `force_merge` pool), fairly by
+        // payer. Taken before claiming anything: a merge waiting for a slot holds no segment.
+        let _permit = self.inner.cfg.merge_share.as_ref().map(|s| s.forced_permit());
         let mut merged = false;
         let r = self.force_merge_loop(max_num_segments, only_expunge_deletes, &mut merged);
         // Elasticsearch's force merge flushes and refreshes: searchers see the result.
@@ -2247,6 +2358,21 @@ impl Shard {
             self.convert(true, true)?;
         }
         r
+    }
+
+    /// Whether a `_forcemerge` with these arguments has anything to merge or wait for now.
+    fn forced_work(&self, max_num_segments: Option<usize>, only_expunge_deletes: bool) -> bool {
+        let st = self.inner.state.read();
+        let infos = Self::seg_infos(&st);
+        let policy = &self.inner.cfg.merge_policy;
+        if infos.iter().any(|i| i.merging) {
+            return true;
+        }
+        match max_num_segments {
+            Some(n) if !only_expunge_deletes => !policy.find_forced_merges(&infos, n.max(1)).is_empty(),
+            _ if only_expunge_deletes => !policy.find_forced_deletes_merges(&infos).is_empty(),
+            _ => !policy.find_merges(&infos).is_empty(),
+        }
     }
 
     fn force_merge_loop(&self, max_num_segments: Option<usize>, only_expunge_deletes: bool, merged: &mut bool) -> Result<()> {
@@ -2338,7 +2464,8 @@ impl Shard {
     /// `forced`: a forced merge (to a segment count, or expunging deletes), which BP-reorders
     /// smaller results than natural merges do.
     /// `extra`: a background merge on a pool thread, which fans out to no more threads.
-    fn run_merge(&self, group: Vec<Arc<SegEntry>>, forced: bool, extra: bool) -> Result<()> {
+    /// `bp_ram`: BP's budget when it reorders ([`Shard::plan`]).
+    fn run_merge(&self, group: Vec<Arc<SegEntry>>, forced: bool, extra: bool, bp_ram: Option<usize>) -> Result<()> {
         let docs: u64 = group.iter().map(|e| e.max_doc as u64).sum();
         let bytes: u64 = group.iter().map(|e| e.size).sum();
         {
@@ -2349,7 +2476,7 @@ impl Shard {
         let t = Instant::now();
         // A panic fails this merge only: its segments, counts and budget come back as for an
         // error, and the shard keeps merging.
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_merge(&group, forced, extra))).unwrap_or_else(|p| {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_merge(&group, forced, extra, bp_ram))).unwrap_or_else(|p| {
             let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             Err(Error::Io(std::io::Error::other(format!("merge panicked: {why}"))))
         });
@@ -2366,21 +2493,19 @@ impl Shard {
             m.total_bytes += bytes;
         }
         m.total += 1;
+        drop(m);
+        // A forced merge's failure is its caller's answer; a background one's backs off.
         if let Err(e) = &r
+            && !forced
             && !self.merges_stopped()
         {
-            m.error = Some(e.to_string());
+            self.note_failure(&group, e);
         }
-        drop(m);
         r
     }
 
-    fn do_merge(&self, group: &[Arc<SegEntry>], forced: bool, extra: bool) -> Result<()> {
+    fn do_merge(&self, group: &[Arc<SegEntry>], forced: bool, extra: bool, bp_ram: Option<usize>) -> Result<()> {
         let inner = &self.inner;
-        #[cfg(test)]
-        if tests::PANIC_IN_MERGE.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize {
-            panic!("test merge panic");
-        }
         if self.merges_stopped() {
             return Err(Error::Closed);
         }
@@ -2416,11 +2541,16 @@ impl Shard {
         };
         let write_threads = if vectors { fan(opts.vector_threads) } else { fan(1) };
         opts.vector_threads = write_threads.threads();
-        if self.merges_stopped() {
-            return Err(Error::Closed);
-        }
         let (path, data, map) = {
-            let mut sink = SegmentSink::new(inner.cfg.dir.as_deref(), &id)?;
+            // Created under the merges lock after checking the stop flag, which `stop_merges`
+            // sets under it: no merge recreates a directory an unload removed.
+            let mut sink = {
+                let _m = inner.merges.lock();
+                if self.merges_stopped() {
+                    return Err(Error::Closed);
+                }
+                SegmentSink::new(inner.cfg.dir.as_deref(), &id)?
+            };
             sink.abort = Some(inner.merges_stopped.clone());
             let map = if let Some(sort) = &schema.index_sort {
                 if nested {
@@ -2439,7 +2569,13 @@ impl Shard {
             } else if self.reorders(docs, forced) {
                 let reordered = {
                     let threads = fan(BpOptions::default().threads);
-                    let bp = BpOptions { parents: parents.as_ref().map(|p| p.words().to_vec()), threads: threads.threads(), ..Default::default() };
+                    let bp = BpOptions {
+                        parents: parents.as_ref().map(|p| p.words().to_vec()),
+                        threads: threads.threads(),
+                        ram_budget_bytes: bp_ram.unwrap_or(BpOptions::default().ram_budget_bytes),
+                        abort: Some(inner.merges_stopped.clone()),
+                        ..Default::default()
+                    };
                     bp_reorder(&ms, &bp)?
                 };
                 if self.merges_stopped() {
@@ -2461,6 +2597,14 @@ impl Shard {
                 write_segment_with(&ms, &mut sink, &opts)?;
                 None
             };
+            #[cfg(test)]
+            if tests::PANIC_IN_MERGE.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize {
+                panic!("test merge panic");
+            }
+            #[cfg(test)]
+            if tests::FAIL_IN_MERGE.load(Ordering::Relaxed) == Arc::as_ptr(&self.inner) as usize {
+                return Err(Error::Io(std::io::Error::other("test merge failure")));
+            }
             let (path, data) = sink.finish()?;
             (path, data, map)
         };
@@ -2576,6 +2720,8 @@ impl Shard {
         s.merges_running = m.active + m.inline;
         s.merges_extra_threads = m.extras;
         s.merges_memory_bytes = m.reserved as u64;
+        s.merges_failed = m.failed;
+        s.merges_last_failure = m.last_failure.clone();
         s.merges_current_docs = m.current_docs;
         s.merges_current_bytes = m.current_bytes;
         s.merges_total = m.total;
@@ -2819,38 +2965,35 @@ fn merge_worker(weak: Weak<Inner>) {
             if m.queue.is_empty() || shard.merges_stopped() {
                 return stop(&mut m);
             }
-            let front = m.queue.front().expect("checked above");
-            let bytes = shard.merge_reservation(front, false);
-            // Own while no other merge of the shard runs (`extras` is always `active - 1` then).
-            let extra = m.active > m.extras;
+            // Own while no other merge of the shard runs (`extras` is always `active - 1` then):
+            // the oldest job. On a pool thread: the smallest, so the pool turns over quickly.
+            let extra = share.is_some() && m.active > m.extras;
+            let at = if extra { (0..m.queue.len()).min_by_key(|&i| (m.queue[i].size, i)).expect("not empty") } else { 0 };
+            let bytes = m.queue[at].bytes;
             if let Some(s) = share {
                 if extra {
                     if !s.try_take(bytes) {
                         return stop(&mut m);
                     }
-                } else if m.active == 0 {
+                } else {
                     let w = weak.clone();
-                    if !s.try_enter(move || wake_merges(w)) {
+                    if !s.try_enter(bytes, move || wake_merges(w)) {
                         m.waiting = true;
                         return stop(&mut m);
                     }
-                    s.reserve(bytes);
-                } else {
-                    s.reserve(bytes);
                 }
             }
-            let job = m.queue.pop_front().expect("checked above");
+            let job = m.queue.remove(at);
             m.active += 1;
-            m.extras += usize::from(extra && share.is_some());
+            m.extras += usize::from(extra);
             m.reserved += bytes;
-            RunningMerge { shard: shard.clone(), bytes, group: Some(job), extra: extra && share.is_some() }
+            RunningMerge { shard: shard.clone(), bytes, bp_ram: job.bp_ram, group: Some(job.group), extra }
         };
         // `run_merge` turns a merge's panic into its error; this covers the bookkeeping around it,
         // so the worker lives on (the guard gives everything back during the unwind).
         let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).unwrap_or(false);
         // More work may have appeared (the merged segment can join a new tier). Not after a
-        // failure: the policy would pick the same segments at once, and a merge that always fails
-        // would spin; the next refresh's pick tries again.
+        // failure: its segments back off, and the next refresh's pick goes on without them.
         if merged {
             let _ = shard.queue_more_merges();
         }
@@ -2858,14 +3001,15 @@ fn merge_worker(weak: Weak<Inner>) {
     }
 }
 
-/// A shard the node budget refused an own thread: one freed up.
-fn wake_merges(weak: Weak<Inner>) {
-    if let Some(inner) = weak.upgrade() {
-        let shard = Shard { inner, _handle: None };
-        let mut m = shard.inner.merges.lock();
-        m.waiting = false;
-        let _ = shard.start_workers(&mut m);
-    }
+/// A shard the node budget refused an own thread or memory: some freed up. False when the shard
+/// is gone.
+fn wake_merges(weak: Weak<Inner>) -> bool {
+    let Some(inner) = weak.upgrade() else { return false };
+    let shard = Shard { inner, _handle: None };
+    let mut m = shard.inner.merges.lock();
+    m.waiting = false;
+    let _ = shard.start_workers(&mut m);
+    true
 }
 
 /// A background merge being run: whatever way it ends (a panic too), its count, memory and
@@ -2874,6 +3018,7 @@ fn wake_merges(weak: Weak<Inner>) {
 struct RunningMerge {
     shard: Shard,
     bytes: usize,
+    bp_ram: Option<usize>,
     group: Option<Vec<Arc<SegEntry>>>,
     extra: bool,
 }
@@ -2882,7 +3027,7 @@ impl RunningMerge {
     /// Whether the merge succeeded.
     fn run(mut self) -> bool {
         let group = self.group.take().expect("a job");
-        self.shard.run_merge(group, false, self.extra).is_ok()
+        self.shard.run_merge(group, false, self.extra, self.bp_ram).is_ok()
     }
 }
 
@@ -2892,13 +3037,11 @@ impl Drop for RunningMerge {
             unclaim(&g);
         }
         let inner = &self.shard.inner;
-        let wake = {
+        {
             let mut m = inner.merges.lock();
             m.active -= 1;
             m.reserved -= self.bytes;
-            let share = inner.cfg.merge_share.as_ref();
-            let mut wake = None;
-            if let Some(s) = share {
+            if let Some(s) = inner.cfg.merge_share.as_ref() {
                 s.release(self.bytes);
                 // One of the merges left runs on the own thread: hold one pool thread fewer.
                 if m.extras > m.active.saturating_sub(1) {
@@ -2906,13 +3049,13 @@ impl Drop for RunningMerge {
                     s.give(1);
                 }
                 if m.active == 0 {
-                    wake = s.leave();
+                    s.leave();
                 }
             }
-            wake
-        };
-        if let Some(w) = wake {
-            w();
+        }
+        // An own thread or memory freed: wake a waiting shard (with no lock held).
+        if let Some(s) = inner.cfg.merge_share.as_ref() {
+            s.budget().wake_waiters();
         }
         inner.merge_done.notify_all();
     }
@@ -2968,8 +3111,9 @@ impl Shard {
             }
             groups
         };
+        let jobs: Vec<Job> = groups.into_iter().map(|g| self.plan(g, false)).collect();
         let mut m = self.inner.merges.lock();
-        m.queue.extend(groups);
+        m.queue.extend(jobs);
         self.start_workers(&mut m)
     }
 }
@@ -3026,13 +3170,20 @@ impl SegmentSink {
         }
     }
 
-    fn finish(self) -> Result<(Option<PathBuf>, Slice)> {
-        match self.file {
+    fn finish(mut self) -> Result<(Option<PathBuf>, Slice)> {
+        match self.file.take() {
             Some((w, tmp, fin)) => {
-                let f = w.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-                f.sync_all()?;
-                drop(f);
-                std::fs::rename(&tmp, &fin)?;
+                let done = (|| -> Result<()> {
+                    let f = w.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+                    f.sync_all()?;
+                    drop(f);
+                    std::fs::rename(&tmp, &fin)?;
+                    Ok(())
+                })();
+                if let Err(e) = done {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
                 if let Some(p) = fin.parent()
                     && let Ok(d) = std::fs::File::open(p)
                 {
@@ -3041,7 +3192,17 @@ impl SegmentSink {
                 let data = Slice::map_file(&fin)?;
                 Ok((Some(fin), data))
             }
-            None => Ok((None, Slice::from(self.mem))),
+            None => Ok((None, Slice::from(std::mem::take(&mut self.mem)))),
+        }
+    }
+}
+
+impl Drop for SegmentSink {
+    /// A sink dropped before [`SegmentSink::finish`] (a failed or stopped write) removes its
+    /// temporary file.
+    fn drop(&mut self) {
+        if let Some((_, tmp, _)) = self.file.take() {
+            let _ = std::fs::remove_file(tmp);
         }
     }
 }
@@ -3120,8 +3281,117 @@ pub fn get_from_searcher_with_vectors(s: &Searcher, id: &[u8], vectors: &[u32]) 
 mod tests {
     use super::*;
 
-    /// The shard (its `Inner`'s address) whose merges panic.
+    /// The shard (its `Inner`'s address) whose merges panic, or fail, once their output is
+    /// written.
     pub(super) static PANIC_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static FAIL_IN_MERGE: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("roll-shard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn tmp_files(d: &std::path::Path) -> usize {
+        std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".seg.tmp")).count()
+    }
+
+    fn body_schema() -> Schema {
+        Schema::new().with_field(crate::FieldSchema::new(10, "body").indexed(search_codec::IndexOptions::DocsAndFreqs, false)).unwrap()
+    }
+
+    /// A merge that fails once its output is written leaves no `.seg.tmp`, shows in the stats,
+    /// and its segments wait 1 s, then 2 s, before the next tries, refreshes or not; once it
+    /// works again they merge.
+    #[test]
+    fn a_failing_merge_backs_off_and_cleans_up() {
+        use crate::merge::budget::{MergeBudget, MergeLimits};
+        let budget = MergeBudget::new(MergeLimits { pool: 2, own: 2, per_shard: 3, memory: usize::MAX, forced: 1 });
+        let dir = temp_dir("backoff");
+        let cfg = ShardConfig { dir: Some(dir.clone()), merge_threads: 3, merge_share: Some(budget.share(["p", "t", "c", "0"])), ..Default::default() };
+        let s = Shard::open(cfg, body_schema(), Vec::new()).unwrap();
+        FAIL_IN_MERGE.store(Arc::as_ptr(&s.inner) as usize, Ordering::Relaxed);
+        for i in 0..100 {
+            s.index(crate::IndexOp::new(doc(i))).unwrap();
+            if i % 10 == 9 {
+                s.refresh().unwrap();
+            }
+        }
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)), "merges never settled");
+        let first = s.stats();
+        assert!(first.merges_failed >= 1, "the merge ran and failed");
+        assert_eq!(first.merges_last_failure.as_deref(), Some("test merge failure"));
+        assert_eq!(tmp_files(&dir), 0, "a failed merge left its temporary file");
+        // Within its backoff, refreshes don't run it again.
+        for _ in 0..20 {
+            s.refresh().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+        assert_eq!(s.stats().merges_failed, first.merges_failed, "retried within its backoff");
+        // Past it, the next refresh tries again, and fails again: the wait doubles.
+        std::thread::sleep(Duration::from_millis(700));
+        s.refresh().unwrap();
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+        let second = s.stats().merges_failed;
+        assert!(second > first.merges_failed, "tried again after the backoff");
+        std::thread::sleep(Duration::from_millis(1100));
+        s.refresh().unwrap();
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+        assert_eq!(s.stats().merges_failed, second, "the second wait is 2 s");
+        // Fixed: the next try merges.
+        FAIL_IN_MERGE.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1500));
+        s.refresh().unwrap();
+        assert!(s.wait_for_merges_for(Duration::from_secs(20)));
+        let segs = s.stats().segments;
+        assert!(segs < 10, "{segs} segments: never merged after the failures ended");
+        assert_eq!(tmp_files(&dir), 0);
+        assert_eq!((budget.lent(), budget.merging(), budget.reserved()), (0, 0, 0));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shard waiting for an own thread that is closed (its last handle drops, no worker alive)
+    /// leaves no waiter behind, and the shard opened again at its path (`_close` then `_open`)
+    /// merges once a thread frees.
+    #[test]
+    fn a_reopened_shard_merges_after_its_waiting_predecessor_dropped() {
+        use crate::merge::budget::{MergeBudget, MergeLimits};
+        let budget = MergeBudget::new(MergeLimits { pool: 0, own: 1, per_shard: 1, memory: usize::MAX, forced: 1 });
+        let holder = budget.share(["x", "x", "c", "0"]);
+        assert!(holder.try_enter(0, || true));
+        let open = || Shard::open(ShardConfig { merge_threads: 1, merge_share: Some(budget.share(["p", "t", "c", "1"])), ..Default::default() }, body_schema(), Vec::new()).unwrap();
+        let fill = |s: &Shard| {
+            for i in 0..200 {
+                s.index(crate::IndexOp::new(doc(i))).unwrap();
+                if i % 10 == 9 {
+                    s.refresh().unwrap();
+                }
+            }
+        };
+        let until = |what: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !what() {
+                assert!(t.elapsed() < Duration::from_secs(10), "timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let a = open();
+        fill(&a);
+        until(&|| budget.waiting() == 1);
+        until(&|| a.inner.merges.lock().running == 0);
+        drop(a);
+        assert_eq!(budget.waiting(), 0, "a closed shard still waits");
+        let b = open();
+        fill(&b);
+        until(&|| budget.waiting() == 1);
+        holder.leave();
+        budget.wake_waiters();
+        until(&|| b.inner.merges.lock().active > 0 || b.stats().merges_total > 0);
+        assert!(b.wait_for_merges_for(Duration::from_secs(20)), "the reopened shard's merges never settled");
+        assert!(b.stats().merges_total > 0, "the reopened shard never merged");
+    }
 
     fn doc(i: usize) -> crate::IndexableDoc {
         let mut d = crate::IndexableDoc::new(format!("d{i}").into_bytes());

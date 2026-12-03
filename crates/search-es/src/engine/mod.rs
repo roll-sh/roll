@@ -628,6 +628,10 @@ impl ShardEngine {
         add("merges", "total_docs", st.merges_total_docs as i64);
         add("merges", "total_size_in_bytes", st.merges_total_bytes as i64);
         add("merges", "total_time_in_millis", st.merges_total_time.as_millis() as i64);
+        // roll's own, only once a background merge failed (its segments then back off).
+        if st.merges_failed > 0 {
+            add("merges", "failed", st.merges_failed as i64);
+        }
         let ops = ld(&c.translog_ops);
         let bytes = TRANSLOG_HEADER_BYTES as i64 + ld(&c.translog_bytes);
         add("translog", "operations", ops);
@@ -645,6 +649,9 @@ impl ShardEngine {
             // The oldest of the shards' translogs.
             let cur = m.get("earliest_last_modified_age").and_then(Value::as_i64).unwrap_or(0);
             m.insert("earliest_last_modified_age".into(), Value::from(cur.max(age.max(0))));
+        }
+        if let (Some(e), Some(Value::Obj(m))) = (&st.merges_last_failure, block.get_mut("merges")) {
+            m.insert("last_failure".into(), Value::from(e.clone()));
         }
     }
 

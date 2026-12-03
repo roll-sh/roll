@@ -11,8 +11,9 @@
 //! 1. Build a forward index (unit → ids of its terms) over the inverted fields, keeping terms
 //!    whose doc freq is in `[min_doc_freq, max_doc_freq_ratio * max_doc]` (rare terms do not
 //!    help and frequent ones cost the most). It is built term-major from the postings and then
-//!    transposed, so peak memory is two `u32`s per kept posting; when that exceeds
-//!    `ram_budget_bytes` the segment is left as is.
+//!    transposed, so peak memory is three `u32`s per kept posting (the term-major list, whose
+//!    capacity can reach twice its length, and the transposed one); when that would exceed
+//!    `ram_budget_bytes` the segment is left as is, so the budget bounds the forward index.
 //! 2. Split the units in two halves. Each iteration computes every unit's bias
 //!    `Σ log2(df_right(t)) - log2(df_left(t))` over its terms (negative: drawn to the left), and
 //!    if the most right-leaning unit on the left and the most left-leaning unit on the right
@@ -27,6 +28,9 @@
 //! their parent. Blocks move as a whole, so block joins keep working after reordering.
 //!
 //! The result is a [`DocMap`] to apply with [`RemappedSource`](crate::RemappedSource).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::NO_MORE_DOCS;
 use crate::error::{Result, invalid};
@@ -47,8 +51,12 @@ pub struct BpOptions {
     pub fields: Option<Vec<u32>>,
     /// Threads for the top levels of the recursion.
     pub threads: usize,
-    /// Memory the forward index may use; larger segments are not reordered.
+    /// Memory the forward index may use (a bound: 12 bytes a kept posting); larger segments are
+    /// not reordered.
     pub ram_budget_bytes: usize,
+    /// Set, the reordering stops at its next check (building the forward index, each bisection
+    /// and each swap iteration) and returns `None`: Lucene's `OneMerge.checkAborted`.
+    pub abort: Option<Arc<AtomicBool>>,
     /// Nested documents: a bitset (`max_doc` bits, little-endian words) of parent docs. Each
     /// parent and the non-parent docs right before it form a block that is never split. Docs
     /// after the last parent form a final block.
@@ -64,8 +72,9 @@ impl Default for BpOptions {
             max_iters: 20,
             fields: None,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
-            ram_budget_bytes: 512 << 20,
+            ram_budget_bytes: 768 << 20,
             parents: None,
+            abort: None,
         }
     }
 }
@@ -127,7 +136,7 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
     // Term-major lists of units.
     let mut flat: Vec<u32> = Vec::new();
     let mut term_ends: Vec<u64> = Vec::new();
-    let budget_postings = opts.ram_budget_bytes / 8;
+    let budget_postings = opts.ram_budget_bytes / 12;
     for f in src.field_infos() {
         if !f.index.is_indexed() || opts.fields.as_ref().is_some_and(|fs| !fs.contains(&f.number)) {
             continue;
@@ -145,6 +154,9 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
                     return Err(invalid(format!("postings doc {d} >= max_doc {max_doc}")));
                 }
                 flat.push(if unit_of.is_empty() { d } else { unit_of[d as usize] });
+            }
+            if aborted(opts) {
+                return Ok(None);
             }
             let df = (flat.len() - start) as u64;
             if df >= opts.min_doc_freq as u64 && df <= max_df {
@@ -177,6 +189,10 @@ fn build_forward(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<For
         start = end as usize;
     }
     Ok(Some(Forward { offsets, terms, num_terms, unit_start }))
+}
+
+fn aborted(opts: &BpOptions) -> bool {
+    opts.abort.as_ref().is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
 /// `log2` with 8 bits of mantissa precision (Lucene's `fastLog2`); `log2(0)` is taken as 0.
@@ -223,7 +239,7 @@ pub fn bp_reorder(src: &dyn SegmentSource, opts: &BpOptions) -> Result<Option<Do
     let ctx = Ctx { fwd: &fwd, opts, min_part, log2: Log2::new() };
     let mut bufs = Bufs::new(fwd.num_terms);
     ctx.bisect(&mut units, &mut bufs, depth_threads);
-    if units.iter().enumerate().all(|(i, &u)| i as u32 == u) {
+    if aborted(opts) || units.iter().enumerate().all(|(i, &u)| i as u32 == u) {
         return Ok(None);
     }
     let mut new_to_old = Vec::with_capacity(max_doc as usize);
@@ -262,7 +278,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn bisect(&self, units: &mut [u32], bufs: &mut Bufs, parallel_levels: usize) {
-        if units.len() < self.min_part * 2 {
+        if units.len() < self.min_part * 2 || aborted(self.opts) {
             return;
         }
         self.partition(units, bufs);
@@ -307,6 +323,9 @@ impl Ctx<'_> {
             }
         }
         for iter in 0..self.opts.max_iters {
+            if aborted(self.opts) {
+                break;
+            }
             biases.clear();
             let (mut max_left, mut min_right) = (f32::NEG_INFINITY, f32::INFINITY);
             for (i, &u) in units.iter().enumerate() {

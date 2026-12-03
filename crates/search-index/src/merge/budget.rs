@@ -3,15 +3,17 @@
 //!
 //! **Threads.** A shard with merges to do runs one of them on a thread of its own: its *own*
 //! thread. At most [`MergeLimits::own`] shards hold one at once, node-wide; a shard past that
-//! waits its turn (below). Merges beside a shard's own one each take an *extra* thread from the
+//! waits its turn (below). Merges beside a shard's own one each take a *pool* thread from the
 //! node's pool ([`MergeLimits::pool`]) for their duration, up to [`MergeLimits::per_shard`]
-//! merges per shard. When the own merge ends first, one of the extras becomes the own one and its
-//! pool thread goes back at once. A merge's own fan-out (BP reordering's and HNSW graph building's
-//! threads) beyond the one it runs on is borrowed from the pool the same way, so the node never
-//! runs more than `own + pool` merge threads; a merge on an extra thread fans out to none.
-//! Elasticsearch 9.1 runs every shard's merges on one node pool of as many threads as
-//! processors; roll's default `own + pool` is the same count, and quiet tenants keep a thread
-//! of their own while it isn't contended.
+//! merges per shard; a pool thread takes the shard's smallest queued merge, so the pool turns
+//! over quickly and a max-sized merge waits for the own thread. When the own merge ends first,
+//! one of the pool merges becomes the own one and its pool thread goes back at once. A merge's
+//! fan-out (BP reordering's and HNSW graph building's threads) beyond the one it runs on is
+//! borrowed from the pool the same way, and a merge on a pool thread fans out to none. Forced
+//! merges run on their request's thread, at most [`MergeLimits::forced`] at once. So a node
+//! runs at most `own + pool + forced` merge threads (`cores + max(1, cores / 8)` by default);
+//! Elasticsearch 9.1 runs background merges on a pool of `cores` and forced ones on a
+//! `force_merge` pool of `max(1, cores / 8)`.
 //!
 //! **The fairness rule.** Merging shards form a tree: payer (the person a cluster counts
 //! toward: its owner, else who made it in a project), tenant (its project, else the person),
@@ -20,37 +22,38 @@
 //! threads; of those a project with `C` merging siblings at most `⌈⌈P / T⌉ / C⌉`, and so on down
 //! to the shard. A person with many projects or clusters gets no more than a person with one. A
 //! share is checked when a merge (or a fan-out) starts, never taken away while it runs: when
-//! another payer starts merging, the shares shrink and the busy payer's extra threads stop after
-//! their current merge, so a newcomer waits at most one merge. Own threads past
-//! [`MergeLimits::own`] go to waiting shards by the same tree: the one whose payer holds the
-//! fewest own threads first, then in arrival order.
+//! another payer starts merging, the shares shrink and the busy payer's pool threads stop after
+//! their current merge, so a newcomer waits at most one (pool merges being the small ones). Own
+//! threads and forced-merge slots go to waiters by the payer level: the one whose payer holds the
+//! fewest first, then in arrival order.
 //!
-//! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): BP's
-//! forward index (up to its RAM budget, 512 MiB) and BP's per-document arrays when it reorders,
-//! up to 64 MiB in each of the writer's spill streams that grow side by side, and the doc maps.
-//! A merge on an extra thread starts only while every running merge's reservation and its own fit
-//! in [`MergeLimits::memory`]; a shard's own merge and a forced merge always start, and count. The
-//! shard reports what its running merges reserve ([`crate::shard::ShardStats::merges_memory_bytes`]),
-//! which a node adds to the cluster's resident memory against its memory budget.
-//!
-//! **Forced merges** (`_forcemerge`) run on the request's thread, at most [`MergeLimits::forced`]
-//! at once per node (Elasticsearch's `force_merge` pool), and borrow their fan-out from the pool.
+//! **Memory.** Before a merge starts it reserves what it may hold ([`merge_bytes`]): when it
+//! BP-reorders, BP's forward index, whose RAM budget is set to the reservation so it can't hold
+//! more (12 bytes a posting of its inputs, at most 768 MiB), and about 28 bytes a document;
+//! the writer's spill streams that grow side by side (64 MiB each, never more than the data);
+//! 16 bytes a document of doc maps; and for vector fields the HNSW graph. Any merge starts only
+//! while every running merge's reservation and its own fit in [`MergeLimits::memory`], except
+//! when no shard of the node is merging (one always may), and forced merges (bounded by their
+//! slots). A shard waiting for memory waits like one waiting for an own thread. The shard reports
+//! what its running merges reserve ([`crate::shard::ShardStats::merges_memory_bytes`]), which a
+//! node counts against its memory budget.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
 /// What a node's merges may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergeLimits {
-    /// Pool threads: extra merges and merges' fan-out.
+    /// Pool threads: merges beside a shard's own, and merges' fan-out.
     pub pool: usize,
     /// Shards merging at once (one own thread each).
     pub own: usize,
     /// Merges one shard runs at once (`index.merge.scheduler.max_thread_count`).
     pub per_shard: usize,
-    /// Bytes running merges may reserve before an extra merge waits.
+    /// Bytes running merges may reserve before another waits.
     pub memory: usize,
     /// Forced merges running at once.
     pub forced: usize,
@@ -72,8 +75,9 @@ impl MergeLimits {
     }
 }
 
-/// Wakes a shard waiting for an own thread.
-pub(crate) type Wake = Box<dyn FnOnce() + Send>;
+/// Wakes a shard waiting for an own thread; false when the shard is gone (the next waiter is
+/// woken instead).
+pub(crate) type Wake = Box<dyn FnOnce() -> bool + Send>;
 
 /// The node's merge budget ([module docs](self)).
 pub struct MergeBudget {
@@ -91,6 +95,7 @@ impl std::fmt::Debug for MergeBudget {
             .field("lent", &t.root.extra)
             .field("reserved", &t.reserved)
             .field("waiting", &t.waiting.len())
+            .field("forcing", &t.forcing)
             .finish()
     }
 }
@@ -100,10 +105,15 @@ struct Tree {
     root: Level,
     /// Bytes running merges reserved.
     reserved: usize,
-    /// Forced merges running.
+    /// Forced merges running, in all and by payer.
     forcing: usize,
-    /// Shards waiting for an own thread, in arrival order.
-    waiting: Vec<(Arc<[Arc<str>]>, Wake)>,
+    forcing_by: HashMap<Arc<str>, usize>,
+    /// Forced merges waiting for a slot (ticket, payer), and tickets granted one.
+    forced_waiting: Vec<(u64, Arc<str>)>,
+    forced_granted: Vec<u64>,
+    next_ticket: u64,
+    /// Shards waiting for an own thread or memory, in arrival order (share token, payer, wake).
+    waiting: Vec<(u64, Option<Arc<str>>, Wake)>,
 }
 
 /// One level of the tree: what merges under it now.
@@ -130,6 +140,10 @@ fn walk(level: &mut Level, path: &[Arc<str>], f: &mut impl FnMut(&mut Level)) {
         level.prune();
     }
 }
+
+/// Each [`MergeBudget::share`] gets its own: a shard closed and opened again at the same path is
+/// another waiter.
+static TOKENS: AtomicU64 = AtomicU64::new(1);
 
 impl MergeBudget {
     pub fn new(limits: MergeLimits) -> Arc<MergeBudget> {
@@ -161,15 +175,40 @@ impl MergeBudget {
         self.tree.lock().reserved
     }
 
-    /// Shards waiting for an own thread.
+    /// Shards waiting for an own thread or memory.
     pub fn waiting(&self) -> usize {
         self.tree.lock().waiting.len()
+    }
+
+    /// Forced merges running now.
+    pub fn forcing(&self) -> usize {
+        self.tree.lock().forcing
     }
 
     /// A shard's place in the tree, `[payer, tenant, cluster, shard]` (any depth works; each key
     /// is unique among its siblings).
     pub fn share(self: &Arc<Self>, path: impl IntoIterator<Item = impl Into<Arc<str>>>) -> MergeShare {
-        MergeShare { budget: self.clone(), path: path.into_iter().map(Into::into).collect() }
+        MergeShare { budget: self.clone(), path: path.into_iter().map(Into::into).collect(), token: TOKENS.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    /// Wakes waiting shards while an own thread may be free: the one whose payer holds the
+    /// fewest own threads first, the earliest among equals; one that is gone doesn't count.
+    /// Call with no lock held (a wake starts that shard's merges).
+    pub(crate) fn wake_waiters(&self) {
+        loop {
+            let wake = {
+                let mut t = self.tree.lock();
+                if t.waiting.is_empty() || t.root.merging >= self.limits.own {
+                    return;
+                }
+                let held = |p: &Option<Arc<str>>| p.as_ref().and_then(|k| t.root.children.get(k)).map_or(0, |c| c.merging);
+                let Some(i) = (0..t.waiting.len()).min_by_key(|&i| (held(&t.waiting[i].1), i)) else { return };
+                t.waiting.remove(i).2
+            };
+            if wake() {
+                return;
+            }
+        }
     }
 }
 
@@ -178,6 +217,7 @@ impl MergeBudget {
 pub struct MergeShare {
     budget: Arc<MergeBudget>,
     path: Arc<[Arc<str>]>,
+    token: u64,
 }
 
 impl std::fmt::Debug for MergeShare {
@@ -189,6 +229,10 @@ impl std::fmt::Debug for MergeShare {
 impl MergeShare {
     pub fn budget(&self) -> &Arc<MergeBudget> {
         &self.budget
+    }
+
+    fn payer(&self) -> Option<Arc<str>> {
+        self.path.first().cloned()
     }
 
     /// Whether every level's fair share has room for one more pool thread for this shard (one
@@ -214,51 +258,52 @@ impl MergeShare {
         true
     }
 
+    fn memory_fits(&self, tree: &Tree, bytes: usize) -> bool {
+        tree.reserved.saturating_add(bytes) <= self.budget.limits.memory
+    }
+
     /// Whether [`MergeShare::try_take`] of `bytes` would succeed now.
     pub(crate) fn would_lend(&self, bytes: usize) -> bool {
         let t = self.budget.tree.lock();
-        self.fits(&t) && t.reserved.saturating_add(bytes) <= self.budget.limits.memory
+        self.fits(&t) && self.memory_fits(&t, bytes)
     }
 
-    /// Takes an own thread for the shard, or queues it to be woken (`wake`) when one frees.
-    pub(crate) fn try_enter(&self, wake: impl FnOnce() + Send + 'static) -> bool {
+    /// Takes an own thread for the shard and reserves `bytes` for its merge, or queues the shard
+    /// to be woken (`wake`) when one may be free. The memory limit doesn't hold back the node's
+    /// only merging shard.
+    pub(crate) fn try_enter(&self, bytes: usize, wake: impl FnOnce() -> bool + Send + 'static) -> bool {
         let mut t = self.budget.tree.lock();
-        if t.root.merging >= self.budget.limits.own {
-            if !t.waiting.iter().any(|(p, _)| *p == self.path) {
-                t.waiting.push((self.path.clone(), Box::new(wake)));
+        let alone = t.root.merging == 0;
+        if t.root.merging >= self.budget.limits.own || !(alone || self.memory_fits(&t, bytes)) {
+            let payer = self.payer();
+            match t.waiting.iter_mut().find(|(tok, _, _)| *tok == self.token) {
+                Some(w) => w.2 = Box::new(wake),
+                None => t.waiting.push((self.token, payer, Box::new(wake))),
             }
             return false;
         }
-        t.waiting.retain(|(p, _)| *p != self.path);
+        t.waiting.retain(|(tok, _, _)| *tok != self.token);
+        t.reserved = t.reserved.saturating_add(bytes);
         walk(&mut t.root, &self.path, &mut |l| l.merging += 1);
         true
     }
 
-    /// Gives the shard's own thread back; returns a waiting shard to wake (call it with no lock
-    /// held: it starts that shard's merges).
-    #[must_use]
-    pub(crate) fn leave(&self) -> Option<Wake> {
-        let mut t = self.budget.tree.lock();
-        walk(&mut t.root, &self.path, &mut |l| l.merging -= 1);
-        if t.waiting.is_empty() || t.root.merging >= self.budget.limits.own {
-            return None;
-        }
-        // The waiter whose payer holds the fewest own threads; the earliest among equals.
-        let held = |p: &Arc<[Arc<str>]>| p.first().and_then(|k| t.root.children.get(k)).map_or(0, |c| c.merging);
-        let i = (0..t.waiting.len()).min_by_key(|&i| (held(&t.waiting[i].0), i))?;
-        Some(t.waiting.remove(i).1)
+    /// Gives the shard's own thread back. Then call [`MergeBudget::wake_waiters`] with no lock
+    /// held.
+    pub(crate) fn leave(&self) {
+        walk(&mut self.budget.tree.lock().root, &self.path, &mut |l| l.merging -= 1);
     }
 
-    /// No longer waits for an own thread (the shard stopped merging).
+    /// No longer waits for an own thread (the shard stopped merging, or is gone).
     pub(crate) fn forget(&self) {
-        self.budget.tree.lock().waiting.retain(|(p, _)| *p != self.path);
+        self.budget.tree.lock().waiting.retain(|(tok, _, _)| *tok != self.token);
     }
 
-    /// Takes a pool thread and reserves `bytes` for an extra merge, if the pool, every level's
-    /// share and the memory limit allow both.
+    /// Takes a pool thread and reserves `bytes` for a merge beside the shard's own, if the pool,
+    /// every level's share and the memory limit allow both.
     pub(crate) fn try_take(&self, bytes: usize) -> bool {
         let mut t = self.budget.tree.lock();
-        if !self.fits(&t) || t.reserved.saturating_add(bytes) > self.budget.limits.memory {
+        if !self.fits(&t) || !self.memory_fits(&t, bytes) {
             return false;
         }
         t.reserved += bytes;
@@ -284,35 +329,69 @@ impl MergeShare {
         }
     }
 
-    /// Reserves `bytes` whatever the limit (an own or forced merge).
+    /// Reserves `bytes` whatever the limit (a forced merge, bounded by its slots instead).
     pub(crate) fn reserve(&self, bytes: usize) {
         let mut t = self.budget.tree.lock();
         t.reserved = t.reserved.saturating_add(bytes);
     }
 
+    /// Gives `bytes` back. Then call [`MergeBudget::wake_waiters`] with no lock held.
     pub(crate) fn release(&self, bytes: usize) {
         let mut t = self.budget.tree.lock();
         t.reserved = t.reserved.saturating_sub(bytes);
     }
 
-    /// Waits for a forced-merge slot; held until the permit drops.
+    /// Waits for a forced-merge slot, held until the permit drops. Slots go to waiters by payer:
+    /// the one whose payer runs the fewest forced merges first, the earliest among equals. Blocks:
+    /// never call it on an async runtime's worker.
     pub(crate) fn forced_permit(&self) -> ForcedPermit {
+        let payer = self.payer().unwrap_or_else(|| Arc::from(""));
         let mut t = self.budget.tree.lock();
-        while t.forcing >= self.budget.limits.forced {
-            self.budget.forced_free.wait(&mut t);
+        if t.forcing < self.budget.limits.forced && t.forced_waiting.is_empty() {
+            t.forcing += 1;
+            *t.forcing_by.entry(payer.clone()).or_default() += 1;
+        } else {
+            let ticket = t.next_ticket;
+            t.next_ticket += 1;
+            t.forced_waiting.push((ticket, payer.clone()));
+            loop {
+                self.budget.forced_free.wait(&mut t);
+                if let Some(i) = t.forced_granted.iter().position(|&g| g == ticket) {
+                    t.forced_granted.swap_remove(i);
+                    break;
+                }
+            }
         }
-        t.forcing += 1;
-        ForcedPermit(self.budget.clone())
+        ForcedPermit { budget: self.budget.clone(), payer }
     }
 }
 
 /// A running forced merge's slot ([`MergeShare::forced_permit`]).
-pub(crate) struct ForcedPermit(Arc<MergeBudget>);
+pub(crate) struct ForcedPermit {
+    budget: Arc<MergeBudget>,
+    payer: Arc<str>,
+}
 
 impl Drop for ForcedPermit {
     fn drop(&mut self) {
-        self.0.tree.lock().forcing -= 1;
-        self.0.forced_free.notify_one();
+        let mut t = self.budget.tree.lock();
+        t.forcing -= 1;
+        if let Some(n) = t.forcing_by.get_mut(&self.payer) {
+            *n -= 1;
+            if *n == 0 {
+                t.forcing_by.remove(&self.payer);
+            }
+        }
+        if t.forcing < self.budget.limits.forced && !t.forced_waiting.is_empty() {
+            let held = |p: &Arc<str>| t.forcing_by.get(p).copied().unwrap_or(0);
+            let i = (0..t.forced_waiting.len()).min_by_key(|&i| (held(&t.forced_waiting[i].1), i)).expect("not empty");
+            let (ticket, payer) = t.forced_waiting.remove(i);
+            t.forcing += 1;
+            *t.forcing_by.entry(payer).or_default() += 1;
+            t.forced_granted.push(ticket);
+            drop(t);
+            self.budget.forced_free.notify_all();
+        }
     }
 }
 
@@ -320,21 +399,43 @@ impl Drop for ForcedPermit {
 /// metadata and term index, plus a points field's leaves).
 pub const SPILL_STREAMS: usize = 5;
 
+/// BP's forward index per posting of the inputs: the term-major list (whose capacity can reach
+/// twice its length) and its transpose, `u32`s each ([`search_codec::BpOptions`]).
+pub const BP_BYTES_PER_POSTING: usize = 12;
+
+/// The most BP's forward index may take ([`search_codec::BpOptions`]'s default budget).
+pub const BP_MAX_BYTES: usize = 768 << 20;
+
+/// BP's RAM budget for a merge whose inputs hold `postings` postings (every inverted field's
+/// `sum_doc_freq`): enough for all of them, so only the 768 MiB cap ever stops a reordering, and
+/// the reservation BP can't exceed.
+pub fn bp_budget(postings: u64) -> usize {
+    usize::try_from(postings).unwrap_or(usize::MAX).saturating_mul(BP_BYTES_PER_POSTING).clamp(1 << 20, BP_MAX_BYTES)
+}
+
+/// The HNSW graph of `vectors` vectors with `m` connections: level 0 holds `2m` neighbours a
+/// node, upper levels about `m / (m - 1)` more in all, plus each node's lists and the builders'
+/// visited sets (about 48 bytes).
+pub fn hnsw_bytes(vectors: u64, m: u16) -> usize {
+    let per = 8 * usize::from(m.max(2)) + 4 * usize::from(m.max(2)) / usize::from(m.max(2) - 1) + 48;
+    usize::try_from(vectors).unwrap_or(usize::MAX).saturating_mul(per)
+}
+
 /// What one merge may hold in memory: `docs` and `bytes` are its inputs' (deleted docs
-/// included), `bp_ram` BP's RAM budget when it reorders, `spill` the bytes each spill stream
-/// keeps in memory.
+/// included), `bp_ram` BP's budget when it reorders ([`bp_budget`]), `spill` the bytes each
+/// spill stream keeps in memory, `hnsw` its vector fields' graphs ([`hnsw_bytes`]).
 ///
 /// - BP: its forward index (at most `bp_ram`), and per document its unit and offset arrays and
 ///   the bias scratch (about 28 bytes).
 /// - The writer: each spill stream holds at most `spill` and never more than the data it
 ///   writes (`bytes` in all), and the doc maps of the merge and of a reordering (16 bytes a
 ///   document).
-pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize) -> usize {
+pub fn merge_bytes(docs: u64, bytes: u64, bp_ram: Option<usize>, spill: usize, hnsw: usize) -> usize {
     let docs = usize::try_from(docs).unwrap_or(usize::MAX);
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     let bp = bp_ram.map_or(0, |ram| ram.saturating_add(docs.saturating_mul(28)));
     let writer = SPILL_STREAMS.saturating_mul(spill).min(bytes).saturating_add(docs.saturating_mul(16));
-    bp.saturating_add(writer)
+    bp.saturating_add(writer).saturating_add(hnsw)
 }
 
 #[cfg(test)]
@@ -350,7 +451,7 @@ mod tests {
     }
 
     fn enter(s: &MergeShare) {
-        assert!(s.try_enter(|| {}));
+        assert!(s.try_enter(0, || true));
     }
 
     /// Takes pool threads until refused; returns how many it got.
@@ -380,7 +481,7 @@ mod tests {
         assert_eq!(take_all(&s), 4);
         assert_eq!(b.lent(), 4);
         s.give(4);
-        assert!(s.leave().is_none());
+        s.leave();
         assert_eq!((b.lent(), b.merging()), (0, 0));
         assert!(b.tree.lock().root.children.is_empty(), "nothing left in the tree");
     }
@@ -472,12 +573,12 @@ mod tests {
         let b = budget(4, 8, 100);
         let a = shard(&b, "p", "c", "s0");
         enter(&a);
-        a.reserve(70); // its own merge: counted, never refused
+        a.reserve(70); // its own merge: counted
         assert!(!a.try_take(40), "70 + 40 is past the limit");
         assert!(a.try_take(30));
         assert_eq!((b.reserved(), b.lent()), (100, 1));
         a.reserve(50);
-        assert_eq!(b.reserved(), 150, "an own merge starts past the limit");
+        assert_eq!(b.reserved(), 150, "a forced merge reserves past the limit");
         a.release(150);
         a.give(1);
         assert_eq!(b.reserved(), 0);
@@ -489,7 +590,10 @@ mod tests {
         let woke = Arc::new(Mutex::new(Vec::new()));
         let wake = |name: &'static str| {
             let w = woke.clone();
-            move || w.lock().push(name)
+            move || {
+                w.lock().push(name);
+                true
+            }
         };
         let a1 = shard(&b, "busy", "c1", "s0");
         let a2 = shard(&b, "busy", "c2", "s0");
@@ -497,16 +601,95 @@ mod tests {
         enter(&a2);
         let a3 = shard(&b, "busy", "c3", "s0");
         let q = shard(&b, "quiet", "c1", "s0");
-        assert!(!a3.try_enter(wake("busy-c3")), "the node's own threads are all held");
-        assert!(!q.try_enter(wake("quiet")));
+        assert!(!a3.try_enter(0, wake("busy-c3")), "the node's own threads are all held");
+        assert!(!q.try_enter(0, wake("quiet")));
         assert_eq!(b.waiting(), 2);
         // A busy shard ends: the quiet payer holds none, so it goes first though it came later.
-        a1.leave().expect("a waiter")();
+        a1.leave();
+        b.wake_waiters();
         assert_eq!(*woke.lock(), ["quiet"]);
         enter(&q);
-        a2.leave().expect("a waiter")();
+        a2.leave();
+        b.wake_waiters();
         assert_eq!(*woke.lock(), ["quiet", "busy-c3"]);
         assert_eq!(b.waiting(), 0);
+    }
+
+    #[test]
+    fn a_gone_waiter_passes_its_turn_and_a_reopened_shard_waits_anew() {
+        let b = budget(0, 1, usize::MAX);
+        let holder = shard(&b, "x", "c", "s0");
+        enter(&holder);
+        // The same path twice: a shard closed while waiting, and the one opened after it.
+        let old = shard(&b, "p", "c", "s1");
+        let new = shard(&b, "p", "c", "s1");
+        let woke = Arc::new(Mutex::new(0));
+        assert!(!old.try_enter(0, || false), "gone by the time it's woken");
+        let w = woke.clone();
+        assert!(!new.try_enter(0, move || {
+            *w.lock() += 1;
+            true
+        }));
+        assert_eq!(b.waiting(), 2, "a reopened shard queues though its path waits already");
+        holder.leave();
+        b.wake_waiters();
+        assert_eq!(*woke.lock(), 1, "the gone waiter didn't take the wake");
+        assert_eq!(b.waiting(), 0);
+        // And a shard that forgets (stops merging) leaves no entry behind.
+        enter(&new);
+        assert!(!old.try_enter(0, || true));
+        old.forget();
+        assert_eq!(b.waiting(), 0);
+    }
+
+    #[test]
+    fn own_merges_wait_for_memory_unless_alone() {
+        let b = budget(0, 4, 100);
+        let a = shard(&b, "p1", "c", "s0");
+        let z = shard(&b, "p2", "c", "s0");
+        assert!(a.try_enter(150, || true), "the node's only merging shard starts past the limit");
+        assert!(!z.try_enter(10, || true), "another waits for memory");
+        a.release(150);
+        a.leave();
+        assert!(z.try_enter(10, || true));
+        assert_eq!(b.reserved(), 10);
+    }
+
+    #[test]
+    fn forced_slots_go_to_the_payer_running_fewest() {
+        let b = MergeBudget::new(MergeLimits { pool: 0, own: 1, per_shard: 1, memory: usize::MAX, forced: 2 });
+        let busy = shard(&b, "busy", "c", "s0");
+        let quiet = shard(&b, "quiet", "c", "s0");
+        let (first, second) = (busy.forced_permit(), busy.forced_permit());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|sc| {
+            let (o1, o2) = (order.clone(), order.clone());
+            let (busy2, quiet2) = (busy.clone(), quiet.clone());
+            sc.spawn(move || {
+                let _p = busy2.forced_permit();
+                o1.lock().push("busy");
+            });
+            // The busy payer's third call queues first.
+            while b.tree.lock().forced_waiting.is_empty() {
+                std::thread::yield_now();
+            }
+            sc.spawn(move || {
+                let p = quiet2.forced_permit();
+                o2.lock().push("quiet");
+                drop(p);
+            });
+            while b.tree.lock().forced_waiting.len() < 2 {
+                std::thread::yield_now();
+            }
+            // A slot frees while busy still runs one: quiet runs none, so it goes first.
+            drop(first);
+            while order.lock().is_empty() {
+                std::thread::yield_now();
+            }
+            drop(second);
+        });
+        assert_eq!(*order.lock(), ["quiet", "busy"]);
+        assert_eq!(b.forcing(), 0);
     }
 
     #[test]
@@ -520,11 +703,19 @@ mod tests {
     }
 
     #[test]
+    fn bp_budget_covers_every_posting_up_to_the_cap() {
+        assert_eq!(bp_budget(10_000_000), 120_000_000);
+        assert_eq!(bp_budget(1_000_000_000), BP_MAX_BYTES);
+        assert_eq!(bp_budget(0), 1 << 20);
+        assert_eq!(hnsw_bytes(1000, 16), 1000 * (128 + 4 + 48));
+    }
+
+    #[test]
     fn merge_bytes_is_bounded_by_its_parts() {
         // A small merge reserves about its own size, not 5 streams of 64 MiB.
-        assert_eq!(merge_bytes(1000, 100_000, None, 64 << 20), 100_000 + 16_000);
+        assert_eq!(merge_bytes(1000, 100_000, None, 64 << 20, 0), 100_000 + 16_000);
         // A BP-sized one: the forward index, its arrays, the streams and the doc maps.
         let docs = 1u64 << 18;
-        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20), (512 << 20) + ((5 * 64) << 20) + 44 * (1 << 18));
+        assert_eq!(merge_bytes(docs, 10 << 30, Some(512 << 20), 64 << 20, 7), (512 << 20) + ((5 * 64) << 20) + 44 * (1 << 18) + 7);
     }
 }
