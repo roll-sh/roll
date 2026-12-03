@@ -664,8 +664,12 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
     // RFC 8693: a token's holder narrows it for a sub-agent. No client: the subject token is the
     // credential. No refresh token: the child ends within the hour.
     if grant.as_deref() == Some(crate::exchange::GRANT) {
+        // The child is bound to the proof's key too, unless its holder asks for a bearer child
+        // (`dpop_bound=false`: git can't send proofs, so `roll preview` pushes with one). Only the
+        // key's holder can ask for one of a bound token: the exchange takes a proof by its key.
+        let child_jkt = jkt.filter(|_| get("dpop_bound").as_deref() != Some("false"));
         return match crate::exchange::exchange(a.clone(), &headers, &f, ip, jkt).await {
-            Ok((child, token)) => match bind(&a, jkt, &[&token]).await {
+            Ok((child, token)) => match bind(&a, child_jkt, &[&token]).await {
                 Ok(bound) => (
                     [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
                     Json(json!({

@@ -675,10 +675,14 @@ impl Working {
         // handle can be (handles are `a-z0-9-`), so nobody shares its branches.
         let who = segment(me["user"]["handle"].as_str().or(me["as_user"].as_str()).unwrap_or("_operator"));
         let branch = format!("preview/{who}/{}", segment(&name));
-        let auth = api.key.as_ref().map(|k| {
-            use base64::Engine as _;
-            format!("Authorization: Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:{k}")))
-        });
+        let auth = match api.key.as_ref() {
+            Some(k) => {
+                use base64::Engine as _;
+                let k = crate::login::for_git(&api.base, k).await?;
+                Some(format!("Authorization: Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:{k}"))))
+            }
+            None => None,
+        };
         Ok(Working { top, repo, branch, who, clone_url, auth })
     }
 

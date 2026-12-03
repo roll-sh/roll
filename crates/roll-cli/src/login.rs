@@ -95,6 +95,29 @@ pub(crate) fn with_proof(method: &str, url: &str, headers: &[(String, String)]) 
         .collect()
 }
 
+/// A credential for git (which sends one header on every request, so no proof): `token` itself,
+/// unless it's this login's bound one, which is exchanged (RFC 8693, with a proof by its key) for
+/// a bearer child of the same rules that ends in 15 minutes.
+pub(crate) async fn for_git(api: &str, token: &str) -> anyhow::Result<String> {
+    let Some(key) = bound_key(token) else { return Ok(token.to_string()) };
+    let endpoint = format!("{api}/v1/access/oauth/token");
+    let fields = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("subject_token", token),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ("expires_in", "900"),
+        ("name", "roll CLI (git push)"),
+        ("dpop_bound", "false"),
+    ];
+    let res = proven(form(oauth_client().post(&endpoint), &fields), Some(&key), &endpoint).send().await.with_context(|| format!("can't reach {api}"))?;
+    let ok = res.status().is_success();
+    let v: Value = res.json().await.unwrap_or(Value::Null);
+    if !ok {
+        bail!("a credential for git: {}", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("refused"));
+    }
+    str_of(&v, "access_token")
+}
+
 /// [`authorization`] on a request being built: what every request to roll with a token uses in
 /// place of `bearer_auth`.
 pub(crate) trait RollAuth {

@@ -177,6 +177,17 @@ mod tests {
         assert!(check(&proof, "POST", "https://roll.example/v1/projects", Some("rlo_x"), now).is_err(), "htu");
         assert!(check(&proof, "POST", "https://roll.example/v1/mcp", Some("rlo_y"), now).is_err(), "ath");
         assert!(check(&proof, "POST", "https://roll.example/v1/mcp", Some("rlo_x"), now + WINDOW_S + 1).is_err(), "stale");
+        // EdDSA too (an Ed25519 key's JWK, signed by hand).
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let header = serde_json::json!({ "typ": "dpop+jwt", "alg": "EdDSA", "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(ed.verifying_key().as_bytes()) } });
+        let claims = serde_json::json!({ "jti": "e1", "htm": "GET", "htu": "https://roll.example/v1/mcp", "iat": now });
+        let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        let signed = format!("{input}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ed.sign(input.as_bytes()).to_bytes()));
+        assert!(check(&signed, "GET", "https://roll.example/v1/mcp", None, now).is_ok());
+        let none = format!("{}.{}.", b64(br#"{"typ":"dpop+jwt","alg":"none"}"#), b64(claims.to_string().as_bytes()));
+        assert!(check(&none, "GET", "https://roll.example/v1/mcp", None, now).is_err(), "never alg none");
         let seen = Seen::default();
         assert!(seen.first("t", &p, now).is_ok());
         assert!(seen.first("t", &p, now).is_err(), "a jti once");

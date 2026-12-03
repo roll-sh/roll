@@ -1064,6 +1064,88 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     assert!(!d.access.expiry_digest().await.unwrap(), "once a day");
 }
 
+/// DPoP (RFC 9449): a client that proves a key at the token endpoint gets tokens bound to it. The
+/// access token works only as `DPoP` with a fresh proof by that key for that very request (never
+/// as Bearer, never a replayed proof, never one for another token, URL or key); its refresh token
+/// spends only with the key and keeps the binding; a bound token narrows only with the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_binds_a_connections_tokens_to_its_key() {
+    use roll_auth::dpop::Key;
+    let d = Daemon::new(50);
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["dpop_signing_alg_values_supported"].as_array().is_some_and(|a| a.iter().any(|v| v == "ES256")), "{meta}");
+    let redirect = "http://127.0.0.1:43111/callback";
+    let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "bound", "redirect_uris": [redirect] }))).await;
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] });
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let (key, other) = (Key::generate().unwrap(), Key::generate().unwrap());
+    const API: &str = "http://127.0.0.1:7070";
+    let token_url = format!("{API}/v1/access/oauth/token");
+    let token_req = |form: &[(&str, &str)], proof: Option<String>| {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let mut req = Request::builder().method(Method::POST).uri("/v1/access/oauth/token").header("content-type", "application/x-www-form-urlencoded");
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (s, tokens) = token_req(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client_id), ("code_verifier", verifier)], Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, tokens["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    // A request with the token (`DPoP <token>`, or Bearer) and a proof: its status and challenge.
+    let get = |token: &str, scheme: &str, proof: Option<String>| {
+        let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("{scheme} {token}"));
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            (resp.status(), resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string())
+        }
+    };
+    let projects = format!("{API}/v1/projects");
+    let proof = key.proof("GET", &projects, Some(&access));
+    assert_eq!(get(&access, "DPoP", Some(proof.clone())).await.0, StatusCode::OK, "a bound token with its proof");
+    let (s, challenge) = get(&access, "Bearer", None).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.starts_with("DPoP error=\"invalid_token\""), "as Bearer: {s} {challenge}");
+    let (s, challenge) = get(&access, "DPoP", Some(proof)).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof") && challenge.contains("jti"), "replayed: {s} {challenge}");
+    for (why, proof) in [
+        ("another token's ath", key.proof("GET", &projects, Some("rlo_someone_elses"))),
+        ("another URL", key.proof("GET", &format!("{API}/v1/projects/pa"), Some(&access))),
+        ("another key", other.proof("GET", &projects, Some(&access))),
+        ("no proof", String::new()),
+    ] {
+        let (s, challenge) = get(&access, "DPoP", Some(proof).filter(|p| !p.is_empty())).await;
+        assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof"), "{why}: {s} {challenge}");
+    }
+    // The refresh token: only with the key (nothing spent otherwise), and the new pair is bound.
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client_id.as_str())];
+    assert_eq!(token_req(&form, None).await.1["error"], "invalid_dpop_proof");
+    assert_eq!(token_req(&form, Some(other.proof("POST", &token_url, None))).await.1["error"], "invalid_dpop_proof");
+    let (s, next) = token_req(&form, Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, next["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{next}");
+    let fresh = next["access_token"].as_str().unwrap();
+    assert_eq!(get(fresh, "DPoP", Some(key.proof("GET", &projects, Some(fresh)))).await.0, StatusCode::OK);
+    assert_eq!(get(fresh, "Bearer", None).await.0, StatusCode::UNAUTHORIZED, "a refresh keeps the binding");
+    // Narrowing it (RFC 8693) takes the key too: a copy of the token alone makes no bearer child.
+    let exchange = [("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", fresh), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token")];
+    assert_eq!(token_req(&exchange, None).await.1["error"], "invalid_dpop_proof");
+}
+
 /// An MCP client connects with OAuth: it registers (at most 20 a minute from one network) or is
 /// known by its metadata document, the operator consents (narrowing what it gets), the code is
 /// exchanged once with PKCE, the access token works within the consented rules, refreshing rotates
@@ -1123,6 +1205,7 @@ async fn oauth_connects_an_mcp_client() {
         assert_eq!(exchange(verifier, code).await.1["error"], "invalid_grant", "a code works once");
         let access = tokens["access_token"].as_str().unwrap().to_string();
         assert!(access.starts_with("rlo_"));
+        assert_eq!(tokens["token_type"], "Bearer", "no DPoP proof, a bearer token as before");
         // It asked for the MCP server (RFC 8707), so it works through that server only: the API
         // directly refuses it (lockdown, the credential guard and a read-only URL can't be stepped
         // around), and a token request for another resource is refused.
