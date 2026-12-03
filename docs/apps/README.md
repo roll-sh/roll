@@ -289,9 +289,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     tenant's steps run in its network namespace or read its cache. The builders run on the
     node's build network, `roll-apps-build`, made as a closed build's is ("Egress":
     `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
-    It's one network for every project, because a network a project would take one of the
-    host's Docker address pools (about 30 by default), which the environments' own networks
-    need. The first try, with one a project, ran the Docker tests out of them.
+    It's one network for every project, a /22 of `ROLL_APPS_NETWORKS` ("Isolation", "Networks'
+    addresses"). The first try, with one a project from Docker's own address pools (about 30
+    on a host), ran the Docker tests out of them.
   - **Its only way out is an egress proxy** that lets any host through on 443 and 80. It dials
     public addresses only, never:
     - loopback, RFC 1918 or CGNAT (100.64/10);
@@ -1103,6 +1103,39 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   a value with a line break.
 - Every container, network, volume and image roll apps makes is named `roll-apps-…` and carries
   the label `sh.roll.apps=<service id>`, so leftovers are found and removed by exact name.
+- **Networks' addresses** (on your own host; `runtime/subnets.rs`, `roll_net::subnets`). Every
+  network roll apps makes takes its subnet from a range of roll's own, `ROLL_APPS_NETWORKS`
+  (`--apps-networks`), by default `10.252.0.0/16`, never from Docker's default pools. Those are
+  shared by every network on the host and hold about 30 (a /16 or a /20 each), so a node topped
+  out at about 30 environments, previews included, and then every network Docker made, roll's or
+  anyone's, failed with "all predefined address pools have been fully subnetted" (ai-server,
+  2026-12-01 and 12-02). Sizes:
+  - an environment's network (open or closed) is a /24, 254 addresses: it holds the instances
+    of the project's services in that environment (a sandbox's address each; sidecars and
+    wakers share it), one service at `max_instances`' cap of 100 twice over while a deploy
+    overlaps, plus its jobs, sandboxes, runs, relays and peer;
+  - the node's build network, `roll-apps-build`, is a /22 (1,022): a running builder for each
+    project that built on the node, and each rolld's build proxy;
+  - every other network (a closed build's, a sandbox's own, a private network peer's way out,
+    the metadata probe's) is a /27 (30).
+
+  So a node holds 256 environments in the default /16, fewer by one for every eight small
+  networks. Blocks are taken lowest first, so small ones pack together and leave the /24s whole.
+  The search reads every network's subnet on the host (another rolld's too), and when another
+  process takes the chosen one first ("Pool overlaps") it looks again. Networks made before this
+  keep their Docker-pool subnets until their environment goes. Each product has its own range:
+  Postgres projects `ROLL_PG_COMPUTE_NETWORKS` (`10.251.0.0/16`), apps `10.252.0.0/16`, previews
+  `ROLL_PREVIEWS_NETWORKS` (`10.253.0.0/16`). rolld refuses to start when apps' range overlaps
+  either of the others or a route of the host's (a VPN's, a LAN's; Docker's own networks
+  aside). To change it, set `ROLL_APPS_NETWORKS` to an IPv4 range from a /8 to a /22 (the build
+  network's size) that the host doesn't route, for example `10.240.0.0/14` for 1,024
+  environments. Change it only on a node with no environments: existing networks keep their
+  subnets, and a network outside the new range isn't moved.
+  Every network carries `sh.roll.apps.home=<rolld home>/apps` too: at start rolld removes its own
+  home's networks that nothing is on (stopped containers count) and that are more than five
+  minutes old, with their relays (an environment that went while rolld was down, a sandbox's
+  left behind). It never removes another home's network, nor `roll-apps-build`, which every
+  rolld on the host shares.
 - A service's variables reach only its own instances. They're stored sealed
   (`ROLL_SECRET_KEY`, AES-256-GCM; locally a key file under `<home>/apps/key` made 0600 on first
   start), never logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
@@ -5829,8 +5862,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   ignores the proxy variables gets no network. The builder is made on the first closed build and
   goes, with its cache, when the project's last service does. A network of a process that stopped
   without deleting its projects (a test's, a killed node's) goes once nothing has run on it for
-  ten minutes (`Runtime::sweep_build_networks`, each prune): it would otherwise hold one of the
-  host's Docker address pools for good (about 30 by default). The build still gets no variable
+  ten minutes (`Runtime::sweep_build_networks`, each prune): it would otherwise hold a /27 of
+  `ROLL_APPS_NETWORKS` for good. The build still gets no variable
   that is a secret (sealed, a roll secrets value that isn't plain, a link's credential), carries
   a URL password, or holds a secret value of eight characters or more (a reference that copied
   one), since public hosts are reachable (`ResolvedVars::without_secrets`). Its instances still
@@ -5877,7 +5910,7 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   with network sandboxes off (`ROLL_APPS_NETNS=0`) closed networks keep it too. Deleting an
   environment removes everything labelled for it first (`Runtime::list_env`: an earlier
   process's instances, sandboxes, wakers and runs too), so its network and its relays go with it
-  (a network left behind holds one of the host's address pools).
+  (a network left behind holds a block of `ROLL_APPS_NETWORKS`).
   Its links' relays are on the same network, so roll's databases are reached as before; the
   project's other closed services there by name.
 - **Listed hosts through a proxy** (`runtime/egress.rs`). `hosts` (`api.stripe.com`, or
