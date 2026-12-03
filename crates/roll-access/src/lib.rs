@@ -961,8 +961,9 @@ impl Access {
     }
 
     /// Run `f` after every elevation's start (`false`) and end (`true`), from a durable outbox
-    /// (rolld: roll secrets' chain rows and its member re-check): at least once each; an `Err`
-    /// has it run again on the next round.
+    /// (rolld: roll secrets' chain rows and its member re-check): at least once each, so `f` is
+    /// idempotent. A row is marked told only after every hook returned `Ok`; an `Err`, or a node
+    /// that stopped first, has it run again (`store::CLAIM_MS`).
     pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
         self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
@@ -1587,7 +1588,7 @@ impl Access {
                 .policy_now()
                 .gates(&a)
                 .into_iter()
-                .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| g.may_approve(b)).count(), approvals: g.approvals, approvers: g.approvers })
+                .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| self.rule_counts(&g, b)).count(), approvals: g.approvals, approvers: g.approvers })
                 .collect();
             a.fresh_factor_required = self.needs_fresh_factor(&a);
         }
@@ -1649,10 +1650,10 @@ impl Access {
             if owner.as_deref() == Some(by) {
                 return Err(Error::Forbidden("this was asked with your own token: someone else approves it".into()));
             }
-            if !gates.iter().any(|g| g.may_approve(by)) {
+            if !gates.iter().any(|g| self.rule_counts(g, by)) {
                 let names: Vec<&str> = gates.iter().filter_map(|g| g.approvers.as_ref()).flatten().map(String::as_str).collect();
                 return Err(Error::Forbidden(if names.is_empty() {
-                    "roll's policy asks signed-in people to approve this (an admin, or a person it names): the operator's token and chat approvers not linked to an account don't count".into()
+                    "roll's policy asks roll's admin accounts to approve this (it names nobody else): the operator's token and other people don't count".into()
                 } else {
                     format!("roll's policy names who approves this: {}", names.join(", "))
                 }));
@@ -1664,7 +1665,42 @@ impl Access {
             _ => None,
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
-        self.store.decide(id, approve, by, reason, &|who| gates.iter().all(|g| g.met(who)), grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+        // Who counts is read now, outside the write (it asks the accounts), for everyone who has
+        // approved and `by`; an approval landing meanwhile counts once its name is a rule's.
+        let mut known: Vec<String> = found.approved_by.clone();
+        known.push(by.to_string());
+        let counted: Vec<(String, Vec<bool>)> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
+        let enough = |who: &[String]| {
+            gates.iter().enumerate().all(|(i, g)| {
+                let n = who.iter().filter(|w| counted.iter().find(|(k, _)| k == *w).map_or_else(|| g.approvers.as_ref().is_some_and(|l| l.contains(w)), |(_, c)| c[i])).count();
+                n >= usize::from(g.approvals)
+            })
+        };
+        self.store.decide(id, approve, by, reason, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+    }
+
+    /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person
+    /// approvals"): the one decision, for a token's approval and a person's elevation alike. A rule
+    /// that names its approvers counts the names it lists (a person while they can sign in); one
+    /// that names none counts the people the operator chose: roll's admin accounts, and the
+    /// accounts the operator linked to chat approvers (`/v1/access/notify`); never any signed-in
+    /// person, who may be another tenant's. The operator's token and chat ids count only where a
+    /// rule names them: they aren't one person each (anyone may hold the token; a chat id isn't
+    /// tied to an account).
+    pub fn rule_counts(&self, r: &ApprovalRule, by: &str) -> bool {
+        let person = |u: &str| self.people.get().and_then(|p| p.person_now(u).ok().flatten());
+        match &r.approvers {
+            Some(l) => l.iter().any(|x| x == by) && (!by.starts_with("usr_") || person(by).is_some()),
+            None => {
+                let linked = || self.store.setting("notify").ok().flatten().is_some_and(|n| n["chat"]["people"].as_object().is_some_and(|m| m.values().any(|v| v == by)));
+                by.starts_with("usr_") && person(by).is_some_and(|p| p.admin || linked())
+            }
+        }
+    }
+
+    /// Whether `by` are enough for rule `r` ([`Access::rule_counts`] each).
+    pub fn rule_met(&self, r: &ApprovalRule, by: &[String]) -> bool {
+        by.iter().filter(|b| self.rule_counts(r, b)).count() >= usize::from(r.approvals)
     }
 
     /// A press in chat: decide, when it came from the install approvals go to and from one of the
@@ -1954,17 +1990,6 @@ impl ApprovalRule {
             }
     }
 
-    /// Whether `by` counts toward it: a name it lists, or, when it lists none, a signed-in person
-    /// (`usr_…`). The operator's token and chat approvers count only where a rule names them: they
-    /// aren't one person each (anyone may hold the token; a chat id isn't tied to an account), so
-    /// one human could otherwise count twice, or approve their own token's request from chat.
-    pub fn may_approve(&self, by: &str) -> bool {
-        match &self.approvers {
-            Some(l) => l.iter().any(|x| x == by),
-            None => by.starts_with("usr_"),
-        }
-    }
-
     /// Whether it covers what `rule` allows (some of its actions, in some of its environments): a
     /// rule an approval remembered for a while that a gate now covers asks again.
     pub fn covers_rule(&self, rule: &roll_auth::scope::Rule) -> bool {
@@ -1974,11 +1999,6 @@ impl ApprovalRule {
                 (Some(gate), Some(envs)) => envs.iter().any(|e| gate.iter().any(|p| roll_auth::scope::env_covers(p, e) || roll_auth::scope::env_covers(e, p))),
                 _ => true,
             }
-    }
-
-    /// Whether these approvers are enough for it.
-    pub fn met(&self, by: &[String]) -> bool {
-        by.iter().filter(|b| self.may_approve(b)).count() >= usize::from(self.approvals)
     }
 
     fn problems(&self, at: &str) -> Option<String> {
@@ -2284,6 +2304,23 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.within_grant(&grant.id, user).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_elevations`]: `user`'s live elevations now, with their rules.
+    fn try_elevations(&self, user: &str) -> std::result::Result<Vec<roll_auth::Elevated>, String> {
+        let s = self.session(user, None).map_err(|e| e.to_string())?;
+        let mut out: Vec<roll_auth::Elevated> = Vec::new();
+        for t in s.elevations {
+            let Some(id) = t.approval else { continue };
+            match out.iter_mut().find(|e| e.approval == id) {
+                Some(e) => e.rules.push(t.rule),
+                None => {
+                    let by = self.store.elevation_row(&id).ok().flatten().map(|r| r.approved_by).unwrap_or_default();
+                    out.push(roll_auth::Elevated { rules: vec![t.rule], until: t.until, approval: id, by });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).

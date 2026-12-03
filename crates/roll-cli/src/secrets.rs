@@ -1779,6 +1779,10 @@ pub enum SshCasCmd {
         /// The longest a host certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_host_days: Option<u32>,
+        /// An environment it links in, linked by whoever may reveal and write there (repeatable).
+        /// None: any, linked by whoever may reveal and write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
     },
     /// Print an SSH CA's public key, for servers' TrustedUserCAKeys.
     Key { id: String },
@@ -1823,6 +1827,10 @@ pub enum CasCmd {
         /// The longest a certificate lives (days, 397 at most; 90 by default).
         #[arg(long)]
         max_days: Option<u32>,
+        /// An environment it links in, linked by whoever may write there (repeatable). None: any,
+        /// linked by whoever may write the whole project.
+        #[arg(long = "environment")]
+        environments: Vec<String>,
         /// An intermediate under your own root: prints its CSR (or writes it to --csr) for the root
         /// to sign; it signs nothing until `roll secrets cas chain` installs the certificate.
         #[arg(long)]
@@ -4149,8 +4157,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}  up to {} h", s(&a["id"]), s(&a["name"]), p.join(","), a["max_hours"]);
                 }
             }
-            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days } => {
-                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains });
+            SshCasCmd::Add { name, principals, max_hours, host_domains, max_host_days, environments } => {
+                let mut body = json!({ "name": name, "principals": principals, "host_domains": host_domains, "environments": environments });
                 if let Some(h) = max_hours {
                     body["max_hours"] = json!(h);
                 }
@@ -4216,8 +4224,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     println!("{}  {:<16} {}{}  up to {} days", s(&a["id"]), s(&a["name"]), domains.join(","), if a["allow_ip"] == true { " +IPs" } else { "" }, a["max_days"]);
                 }
             }
-            CasCmd::Add { name, domains, allow_ip, max_days, intermediate, csr } => {
-                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "intermediate": intermediate });
+            CasCmd::Add { name, domains, allow_ip, max_days, environments, intermediate, csr } => {
+                let mut body = json!({ "name": name, "domains": domains, "allow_ip": allow_ip, "environments": environments, "intermediate": intermediate });
                 if let Some(d) = max_days {
                     body["max_days"] = json!(d);
                 }
