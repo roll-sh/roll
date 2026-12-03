@@ -64,15 +64,22 @@ func sameOrigin(rawURL, origin string) bool {
 	return a != "" && a == of(origin)
 }
 
+// replaceUnlessAtOrigin: roll answers a URL's origin alone, so an imported one has no URL in the
+// state; the configuration's is taken as roll's when it's at the origin the state has, and
+// replaces it otherwise (as any other change of it does).
+func replaceUnlessAtOrigin(desc string) planmodifier.String {
+	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+		var origin types.String
+		req.State.GetAttribute(ctx, path.Root("origin"), &origin)
+		resp.RequiresReplace = !req.StateValue.IsNull() || !sameOrigin(req.PlanValue.ValueString(), origin.ValueString())
+	}, desc, desc)
+}
+
 func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	// roll never answers a URL, so an imported upstream has none in the state: the configuration's
 	// is taken as roll's when it's at the origin roll shows, and replaces the upstream otherwise.
-	urlMoves := stringplanmodifier.RequiresReplaceIf(func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-		var origin types.String
-		req.State.GetAttribute(context.Background(), path.Root("origin"), &origin)
-		resp.RequiresReplace = !req.StateValue.IsNull() || !sameOrigin(req.PlanValue.ValueString(), origin.ValueString())
-	}, "A new URL registers the upstream again.", "A new URL registers the upstream again.")
+	urlMoves := replaceUnlessAtOrigin("A new URL registers the upstream again.")
 	limit := func(desc string) schema.Int64Attribute {
 		return schema.Int64Attribute{Optional: true, Description: desc, Validators: []validator.Int64{int64validator.Between(1, 100000)}}
 	}
