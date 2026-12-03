@@ -1726,7 +1726,7 @@ Checked against Elasticsearch 9.5.5 (captures in
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only
     the operator sets: `--search-memory-mb`, shared with what the loaded clusters hold resident
-    (else half of the host's memory). The node divides what residents leave fairly: a cluster
+    (else half of the host's memory, or of its cgroup's `memory.max` when lower). The node divides what residents leave fairly: a cluster
     holding more than its share (that room over the clusters holding request memory, at least
     two) may grow only while an eighth of it stays free, so one busy tenant never takes the last
     of it from the others. A refusal is Elasticsearch's `[parent]` breaker
@@ -2741,7 +2741,8 @@ the rest are skipped by the tests' own prerequisites.
   intervals only while a write could meet a size or document condition, or a failure is
   retried, and that poll never wakes a cluster.
 - Cross-cluster replication (`xpack/ccr.rs`; [cross-cluster-replication.md](cross-cluster-replication.md)):
-  `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`, `GET …/_ccr/info` and
+  `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`, `POST …/_ccr/resume_follow`,
+  `GET …/_ccr/info`, `GET …/_ccr/stats`, `GET /_ccr/stats` and
   `POST …/_ccr/unfollow`, with Elasticsearch's answers and errors as observed on a 9.5.5 pair
   (security off). A follower index is read-only by its follow record, with Elasticsearch's
   refusals for writes, `PUT _mapping` and alias actions, and shows
@@ -2764,18 +2765,25 @@ the rest are skipped by the tests' own prerequisites.
   - The follower shares its leader's segments and replays its write-ahead log from object
     storage: nothing is copied, and the leader does no work for it. The ten tuning fields are
     validated and echoed by `_ccr/info`, and change nothing.
-  - The follower copies the leader's mapping before the operations that need it. Aliases and the
-    parse-time settings don't follow yet, and neither do `resume_follow`, `_ccr/stats`,
-    `forget_follower` and auto-follow (they answer as not implemented).
-  - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
+  - The follower copies the leader's mapping before the operations that need it, its aliases
+    (each with `is_write_index: false`) and its parse-time settings (every `index.mapping.*`
+    setting, `index.max_ngram_diff`, `index.max_shingle_diff`, as 9.5.5 does), at the look that
+    sees them rather than with the next operation read. A resume asks the leader as a follow
+    does, so it needs the same remote privileges. `forget_follower`, the leader's retention leases
+    in `_stats` and auto-follow answer as not implemented.
+  - `_ccr/stats` counts reads of the leader's WAL objects, not read requests to a primary:
+    `outstanding_read_requests` is 1, the write buffer fields 0, and the leader's checkpoint is
+    the highest `seq_no` the follower has seen. Its counters start again when the follower's
+    cluster loads.
   - A follower held by an operation it can't apply shows `paused` in `_ccr/info`, with the
     reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`), until it applies it.
     It can still be paused. Unfollowing it answers 409 `illegal_state_exception` with that
     reason, unless `drop_held_operations=true` (roll's parameter) chooses to drop what it can't
     apply; the answer then counts the dropped operations and names the first 100. A document
     whose last operation was dropped keeps its previous version, or is missing if it was new.
-  - A follower index looks at its leader every second while it finds something and backs off
-    to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
+  - A follower index looks at its leader when the leader's owner says it shipped something the
+    follower reads, about a second after the write; a look every 1 s to 30 s is the fallback
+    when such a message is lost.
   - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.
   - A `_flush` or force merge on a following index answers 200; while it follows, the index
     commits nothing of its own (its commit points are its leader's segments and its cursor).

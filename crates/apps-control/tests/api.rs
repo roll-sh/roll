@@ -331,7 +331,10 @@ impl apps_control::integrations::Resources for FakeResources {
     async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
         use apps_control::model::RedisLength;
         REDIS_READ.lock().push(format!("{redis} {what:?}"));
-        anyhow::ensure!(!REDIS_DOWN.load(Ordering::SeqCst), "connection refused");
+        if REDIS_DOWN.load(Ordering::SeqCst) {
+            REDIS_FAILED.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("connection refused");
+        }
         Ok(match what {
             RedisLength::List(k) if k == "queue:default" => REDIS_DEPTH.load(Ordering::SeqCst),
             RedisLength::Due(_) => 1,
@@ -353,6 +356,9 @@ static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REDIS_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reads refused while it was down: counted before the read returns, so never fewer than the
+/// failed reads scaling has seen.
+static REDIS_FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 struct World {
     apps: Arc<Apps>,
@@ -1951,6 +1957,84 @@ async fn a_deploy_that_fails_its_health_check_leaves_the_old_one_serving() {
     assert_eq!(d["status"], "failed", "{d}");
     assert!(d["error"].as_str().unwrap().contains("listens on 127.0.0.1:8080 only") && d["error"].as_str().unwrap().contains("0.0.0.0:8080"), "{d}");
     assert!(t.elapsed() < Duration::from_secs(4), "not the whole health timeout: {:?}", t.elapsed());
+}
+
+/// One push deploys web (with a pre-deploy, a migration) and a worker that goes live after it
+/// (`run.release_after`): the worker builds, waits at ready while web's pre-deploy runs, and goes
+/// live after web; web's failing pre-deploy fails it as `held_by_release`; a deploy of the worker
+/// alone goes straight through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_goes_live_after_its_leaders_release() {
+    let w = world().await;
+    let w = &w;
+    let make = move |name: &'static str, run: Value| async move { call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "repo", "repo": "acme/site"}, "run": run }))).await };
+    let (st, web) = make("web", json!({"pre_deploy": "exit 0"})).await;
+    assert_eq!(st, StatusCode::CREATED, "{web}");
+    // A leader that isn't a service of the project, or a cycle, is refused in settings.
+    assert_eq!(make("jobs", json!({"type": "worker", "release_after": "nope"})).await.0, StatusCode::BAD_REQUEST);
+    let (st, worker) = make("worker", json!({"type": "worker", "release_after": "web"})).await;
+    assert_eq!(st, StatusCode::CREATED, "{worker}");
+    let (web_id, worker_id) = (web["id"].as_str().unwrap(), worker["id"].as_str().unwrap());
+    let (st, v) = call(&w.api, "PATCH", &format!("/v1/apps/services/{web_id}"), Some(json!({"run": {"release_after": "worker"}}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && v.to_string().contains("cycle"), "{v}");
+    for (id, s) in [(web_id, &web), (worker_id, &worker)] {
+        assert_eq!(settled(w, id, "production", s["environments"][0]["latest"]["id"].as_str().unwrap()).await["status"], "active");
+    }
+    // Web's migration runs until the test ends it.
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{web_id}"), Some(json!({"run": {"pre_deploy": "migrate"}}))).await;
+    let deploys = |id: &str| format!("/v1/apps/services/{id}/environments/production/deploys");
+    let of = |all: &Value, rev: &str| all.as_array().unwrap().iter().find(|d| d["revision"] == rev).cloned();
+    let migration = move || w.fake.instances(web_id).into_iter().find(|(n, _, st)| n.contains("-pre-") && *st == FakeState::Running).map(|(n, ..)| n);
+    let push = move |sha: &'static str| async move {
+        w.code.push(sha, sha, &[("server.js", sha)]);
+        // (Landings are read every 2 s. A list reads the deployments, then their waits: its status
+        // is ready once both are read after it began waiting.)
+        let mut wd = Value::Null;
+        for _ in 0..1000 {
+            if let Some(d) = of(&call(&w.api, "GET", &deploys(worker_id), None).await.1, sha).filter(|d| d["status"] == "ready" && d["release"]["state"] == "waiting") {
+                wd = d;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let webd = of(&call(&w.api, "GET", &deploys(web_id), None).await.1, sha).unwrap();
+        // Built and waiting at ready for web's deployment of the same push, whose pre-deploy runs.
+        assert_eq!((wd["status"].as_str(), &wd["release"]["leader"], wd["release"]["leader_name"].as_str()), (Some("ready"), &webd["id"], Some("web")), "{wd}");
+        for _ in 0..500 {
+            if migration().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (wd["id"].as_str().unwrap().to_string(), webd["id"].as_str().unwrap().to_string(), migration().expect("web's pre-deploy runs"))
+    };
+    let (wd, webd, pre) = push("b2b2b2b2b2b2").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let d = call(&w.api, "GET", &format!("{}/{wd}", deploys(worker_id)), None).await.1;
+    assert_eq!((d["status"].as_str(), d["release"]["state"].as_str()), (Some("ready"), Some("waiting")), "still waiting while web migrates: {d}");
+    // Web's migration ends: web goes live, then the worker, with the build it made.
+    let builds = apps_control::runtime::fake::Fake::count(&w.fake.counts.builds);
+    w.fake.exit(&pre, 0);
+    let web_live = settled(w, web_id, "production", &webd).await;
+    assert_eq!(web_live["status"], "active", "{web_live}");
+    let d = get_until(&w.api, &format!("{}/{wd}", deploys(worker_id)), |d| d["status"] == "active").await;
+    assert!(d["finished_at"].as_i64() >= web_live["finished_at"].as_i64(), "the worker after web: {d} {web_live}");
+    assert_eq!((d["release"]["state"].as_str(), apps_control::runtime::fake::Fake::count(&w.fake.counts.builds)), (Some("released"), builds), "{d}");
+    // Web's migration fails: the worker's deploy of that push fails as held_by_release.
+    let (wd, webd, pre) = push("c3c3c3c3c3c3").await;
+    w.fake.exit(&pre, 3);
+    assert_eq!(settled(w, web_id, "production", &webd).await["status"], "failed");
+    let d = get_until(&w.api, &format!("{}/{wd}", deploys(worker_id)), |d| d["status"] == "failed").await;
+    let error = d["error"].as_str().unwrap();
+    assert!(error.starts_with("held_by_release:") && error.contains(&webd) && d["release"]["state"] == "held_by_release", "{d}");
+    let ev = get_until(&w.api, "/v1/apps/events?after=0", |l| l["events"].as_array().is_some_and(|e| e.iter().any(|e| e["kind"] == "deploy.failed" && e["deployment"] == wd.as_str()))).await;
+    assert!(ev["events"].as_array().unwrap().iter().any(|e| e["deployment"] == wd.as_str() && e["data"]["reason"] == "held_by_release" && e["data"]["leader"] == webd.as_str()), "{ev}");
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{worker_id}/environments/production"), None).await;
+    assert_ne!(env["active"]["revision"], "c3c3c3c3c3c3", "{env}");
+    // A deploy of the worker alone has no leader's to wait for.
+    let (_, own) = call(&w.api, "POST", &deploys(worker_id), Some(json!({}))).await;
+    let own = settled(w, worker_id, "production", own["id"].as_str().unwrap()).await;
+    assert!(own["status"] == "active" && own["release"].is_null(), "{own}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3827,6 +3911,89 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(*snaps.0.lock(), [("pv-1".to_string(), "home".to_string(), 108)]);
     assert_eq!(send("", Some(bypass), png()).await.0, StatusCode::BAD_REQUEST, "roll previews' own refusal");
     assert_eq!(send("home&head=0dd", Some(bypass), png()).await.0, StatusCode::CONFLICT, "a picture of an older head: roll previews' head check");
+}
+
+/// CI opens a private preview with its own OIDC token (roll previews' `bypass_issuers`, #1652):
+/// a token from the issuer for the rule's subject gets in and the app never sees it; a wrong
+/// subject, audience or key gets the gate's 401, as does any token with no key fetcher or on a
+/// fork's preview. Only the operator (roll previews) sets the issuers, and a shared issuer's
+/// subject names one repo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_opens_a_private_preview_with_its_oidc_token() {
+    use base64::Engine as _;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    const ISS: &str = "https://ci.acme.test";
+    struct Issuer(String);
+    impl roll_oidc::Fetch for Issuer {
+        fn get(&self, url: &str, _limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            match url.strip_prefix(ISS) {
+                Some("/.well-known/openid-configuration") => Ok(json!({ "issuer": ISS, "jwks_uri": format!("{ISS}/jwks") }).to_string().into_bytes()),
+                Some("/jwks") => Ok(self.0.clone().into_bytes()),
+                _ => Err(format!("{url} isn't this test's issuer").into()),
+            }
+        }
+    }
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let (ci_key, other_key) = (SigningKey::from_slice(&[7u8; 32]).unwrap(), SigningKey::from_slice(&[9u8; 32]).unwrap());
+    let point = ci_key.verifying_key().to_encoded_point(false);
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "ci", "use": "sig", "x": b64(point.x().unwrap()), "y": b64(point.y().unwrap()) }] }).to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let token = |key: &SigningKey, sub: &str, aud: &str| {
+        let head = b64(json!({ "alg": "ES256", "kid": "ci", "typ": "JWT" }).to_string().as_bytes());
+        let claims = json!({ "iss": ISS, "aud": aud, "sub": sub, "iat": now - 10, "nbf": now - 10, "exp": now + 300 });
+        let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
+        let sig: Signature = key.sign(signed.as_bytes());
+        format!("{signed}.{}", b64(&sig.to_bytes()))
+    };
+
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let pv = format!("/v1/apps/services/{}/environments/pv-1", svc["id"].as_str().unwrap());
+    let put = |body: Value, person: bool| {
+        let mut r = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        if person {
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+        } else {
+            r.extensions_mut().insert(roll_auth::Operator);
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let visitors = "visitor-token-0123456789abc";
+    let rule = json!({ "issuer": ISS, "audience": "roll-previews", "subject": "repo:acme/web:*" });
+    let (st, e) = put(json!({"ephemeral": true, "access": {"token": visitors, "bypass_issuers": [rule]}}), false).await;
+    assert_eq!((st, &e["bypass_issuers"]), (StatusCode::OK, &json!([rule])), "{e}");
+    assert_eq!(put(json!({"access": {"token": visitors, "bypass_issuers": [rule]}}), true).await.0, StatusCode::FORBIDDEN, "a person's");
+    let github_wide = json!({ "issuer": "https://token.actions.githubusercontent.com", "audience": "roll-previews", "subject": "repo:*" });
+    assert_eq!(put(json!({"access": {"token": visitors, "bypass_issuers": [github_wide]}}), false).await.0, StatusCode::BAD_REQUEST, "open to every repo of GitHub's");
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    settled(&w, svc["id"].as_str().unwrap(), "pv-1", d["id"].as_str().unwrap()).await;
+    let h = host(&e["url"]);
+    let open = |token: String| {
+        let req = Request::builder().uri("/hello").header("host", &h).header("x-roll-preview-oidc", token).body(Body::empty()).unwrap();
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let ours = "repo:acme/web:environment:preview/pr-1";
+    assert_eq!(open(token(&ci_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "no key fetcher: no token opens it");
+    w.apps.set_oidc_fetch(Arc::new(Issuer(jwks)));
+    let (st, body) = open(token(&ci_key, ours, "roll-previews")).await;
+    assert_eq!((st, &body["path"], &body["saw_oidc"]), (StatusCode::OK, &json!("/hello"), &json!(false)), "{body}");
+    assert_eq!(open(token(&ci_key, "repo:acme/webshop:ref:refs/heads/main", "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "another repo");
+    assert_eq!(open(token(&ci_key, ours, "sts.amazonaws.com")).await.0, StatusCode::UNAUTHORIZED, "another audience");
+    assert_eq!(open(token(&other_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "another key");
+    // A fork's preview never opens to it, as it never does to the bypass secret (the issuers
+    // kept when left out).
+    assert_eq!(put(json!({"access": {"token": visitors, "untrusted": true}}), false).await.0, StatusCode::OK);
+    assert_eq!(open(token(&ci_key, ours, "roll-previews")).await.0, StatusCode::UNAUTHORIZED, "a fork's preview");
 }
 
 /// A private preview's services on roll apps reach each other as on roll's own runtime (roll
@@ -6983,13 +7150,27 @@ async fn a_worker_follows_a_redis_queue() {
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     assert!(["List(\"queue:default\")", "Due(\"schedule\")", "Due(\"retry\")"].iter().all(|k| REDIS_READ.lock().contains(&format!("rd_jobs {k}"))), "{:?}", REDIS_READ.lock());
-    // The Redis stops answering: what it wanted stays a while, then one instance runs.
+    // The Redis stops answering: what it wanted stays a while, then one instance runs. The
+    // reaper's own pass (every ten seconds) reads it too, so count the reads that failed, not
+    // the passes made here: while fewer than FAILED_READS have (counted after `up`), three run.
+    let failed_reads = apps_control::scale::FAILED_READS;
+    REDIS_FAILED.store(0, Ordering::SeqCst);
     REDIS_DOWN.store(true, Ordering::SeqCst);
-    for _ in 0..apps_control::scale::FAILED_READS - 1 {
+    let mut kept = 0;
+    for _ in 0..300 {
         w.apps.scale_workers().await;
+        live.tick().await;
+        let n = up(&w);
+        let failed = REDIS_FAILED.load(Ordering::SeqCst);
+        if failed < failed_reads {
+            assert_eq!(n, 3, "{failed} failed reads keep what it wanted");
+            kept = failed;
+        }
+        if failed >= failed_reads - 1 {
+            break;
+        }
     }
-    live.tick().await;
-    assert_eq!(up(&w), 3, "a few failed reads keep what it wanted");
+    assert!(kept > 0, "a failed read kept what it wanted");
     settle(1).await;
     // Answering again and drained: down to none.
     REDIS_DOWN.store(false, Ordering::SeqCst);
@@ -11411,4 +11592,54 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let (_, ev) = call(&w.api, "GET", "/v1/apps/events?after=0", None).await;
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
+}
+
+/// A project's audit log (Vercel's, Render's team audit logs): its own changes (drains, limits)
+/// and every service's in one listing, newest first, a page at a time; a plain setting before and
+/// after, a variable only by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projects_audit_log_has_every_services_changes_and_its_own() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap();
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"min_instances": 2}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"API_KEY": "sk-very-secret"}}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let base = format!("/v1/apps/projects/{}", w.project);
+    let (st, d) = call(&w.api, "POST", &format!("{base}/drains"), Some(json!({"url": "http://127.0.0.1:9/logs", "headers": {"DD-API-KEY": "k-123"}}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{d}");
+    let (st, _) = call(&w.api, "PUT", &format!("{base}/limits"), Some(json!({"alert_usd": 50, "hard_usd": 100}))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, log) = call(&w.api, "GET", &format!("{base}/activity"), None).await;
+    assert_eq!(st, StatusCode::OK, "{log}");
+    let entries = log.as_array().unwrap();
+    let kinds: Vec<&str> = entries.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in ["audit.limits", "audit.drain.added", "audit.variables", "audit.settings"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(entries.windows(2).all(|p| p[0]["seq"].as_i64() > p[1]["seq"].as_i64()), "newest first");
+    let settings = entries.iter().find(|e| e["kind"] == "audit.settings").unwrap();
+    assert_eq!(settings["service"], id, "a service's entry is in its project's listing");
+    assert!(settings["data"]["changes"].as_array().unwrap().contains(&json!({"key": "run.min_instances", "before": 0, "after": 2})), "{settings}");
+    let limits = entries.iter().find(|e| e["kind"] == "audit.limits").unwrap();
+    assert!(limits["data"]["changes"].as_array().unwrap().contains(&json!({"key": "hard_usd", "before": null, "after": 100.0})), "{limits}");
+    let text = log.to_string();
+    assert!(text.contains("API_KEY") && !text.contains("sk-very-secret"), "a variable by name only");
+    assert!(!text.contains("k-123") && !text.contains("/logs"), "a drain's header value and URL path never");
+
+    // Narrowed and paged: one service's, one kind's, then older than the newest.
+    let (_, only) = call(&w.api, "GET", &format!("{base}/activity?action=drain"), None).await;
+    assert_eq!(only.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["audit.drain.added"]);
+    let (_, mine) = call(&w.api, "GET", &format!("{base}/activity?service={id}"), None).await;
+    assert!(mine.as_array().unwrap().iter().all(|e| e["service"] == id) && !mine.as_array().unwrap().is_empty(), "{mine}");
+    let (_, page) = call(&w.api, "GET", &format!("{base}/activity?limit=1"), None).await;
+    let newest = page[0]["seq"].as_i64().unwrap();
+    let (_, next) = call(&w.api, "GET", &format!("{base}/activity?limit=1&before={newest}"), None).await;
+    assert_eq!(next[0]["seq"], entries[1]["seq"]);
+    assert_eq!(call(&w.api, "GET", &format!("{base}/activity?action=Drain%25"), None).await.0, StatusCode::BAD_REQUEST);
+    // Another project's listing has none of it.
+    let (_, other) = call(&w.api, "GET", "/v1/apps/projects/elsewhere/activity", None).await;
+    assert_eq!(other, json!([]));
 }

@@ -397,6 +397,45 @@ pub struct Access {
     /// A preview of code from outside the repo (a fork's), as roll previews says: it registers no
     /// service worker. The operator's to set, a `pv-` environment's only.
     pub untrusted: bool,
+    /// CI that opens a preview by its own OIDC token (roll previews' `bypass_issuers`, each with
+    /// its subject resolved for this preview): a request whose `x-roll-preview-oidc` one of these
+    /// takes, verified by roll-oidc, gets in as the bypass secret's does. Never on a fork's
+    /// preview. The operator's to set, a `pv-` environment's only.
+    pub bypass_issuers: Vec<BypassIssuer>,
+}
+
+/// An issuer whose CI tokens open a preview ([`Access::bypass_issuers`]): roll previews' rule,
+/// its subject always given (roll previews resolves its default, the preview's own repo).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BypassIssuer {
+    /// The token's `iss`, an `https://` URL.
+    pub issuer: String,
+    /// The token's `aud`.
+    pub audience: String,
+    /// The token's `sub`, or a pattern of it with `*` (roll-oidc's shared-issuer rule holds).
+    pub subject: String,
+    /// Other claims the token must match exactly (roll-oidc's claim rules), at most 10.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub claims: std::collections::BTreeMap<String, String>,
+}
+
+/// The most issuers a preview trusts (roll previews' `MAX_BYPASS_ISSUERS`).
+pub const MAX_BYPASS_ISSUERS: usize = 5;
+
+impl BypassIssuer {
+    /// roll previews' rule: an `https://` issuer, an audience, a subject that isn't only `*`, each
+    /// at most so long, and roll-oidc's identity check (a shared issuer's subject names one
+    /// tenant: never optional).
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let url_ok = self.issuer.strip_prefix("https://").is_some_and(|h| !h.is_empty() && !h.ends_with('/')) && self.issuer.len() <= 512 && !self.issuer.chars().any(|c| c.is_control() || c.is_whitespace());
+        let aud_ok = (1..=256).contains(&self.audience.len()) && !self.audience.chars().any(|c| c.is_control() || c.is_whitespace());
+        let sub_ok = (1..=512).contains(&self.subject.len()) && !self.subject.chars().all(|c| c == '*') && !self.subject.chars().any(char::is_control);
+        if !url_ok || !aud_ok || !sub_ok {
+            return Err(format!("access.bypass_issuers: at most {MAX_BYPASS_ISSUERS} of {{issuer: an https:// URL of at most 512 characters, audience: 1-256 characters, subject: the token's sub or a pattern of it with *, claims?}}"));
+        }
+        roll_oidc::check_identity(&self.issuer, &self.subject, &self.claims).map_err(|why| format!("access.bypass_issuers: {why}"))
+    }
 }
 
 /// Whether each secret's digest is set, never the digest: the password's is guessable offline.
@@ -414,6 +453,7 @@ impl std::fmt::Debug for Access {
             .field("webhooks", &self.webhooks)
             .field("key_hash", &set(&self.key_hash))
             .field("untrusted", &self.untrusted)
+            .field("bypass_issuers", &self.bypass_issuers)
             .finish()
     }
 }
@@ -834,6 +874,14 @@ pub struct Run {
     /// removed. Two minutes at most; a failure is said, never holding the delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teardown: Option<String>,
+    /// Another service of the project (by name) this one goes live after (Heroku's release
+    /// phase across process types): a deploy made for the same push as one of the leader's
+    /// waits at `ready` until the leader's has passed its pre-deploy and gone live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_after: Option<String>,
+    /// How long such a deploy waits for its leader (60–21600 s; 1800 when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_wait_s: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// The zone a cron schedule's fields are in (IANA, `Europe/Budapest`); UTC when unset.
@@ -1686,6 +1734,8 @@ impl Default for Run {
             start: None,
             pre_deploy: None,
             teardown: None,
+            release_after: None,
+            release_wait_s: None,
             schedule: None,
             timezone: None,
             timeout_s: None,
@@ -2110,6 +2160,14 @@ impl Run {
         if self.teardown.as_ref().is_some_and(|c| c.trim().is_empty() || c.len() > 2000 || c.contains('\0')) {
             return bad("teardown is a command of at most 2000 characters");
         }
+        if let Some(n) = &self.release_after
+            && check_name("release_after", n).is_err()
+        {
+            return bad("release_after is another service's name in the project");
+        }
+        if self.release_wait_s.is_some_and(|s| !(60..=21600).contains(&s)) {
+            return bad("release_wait_s is 60–21600 seconds");
+        }
         if let Some(v) = &self.volume {
             if !v.mount.starts_with('/') || v.mount == "/" || v.mount.len() > 200 || v.mount.contains("..") {
                 return bad("volume.mount is an absolute path other than /");
@@ -2315,6 +2373,9 @@ pub struct Environment {
     /// The paths a preview's webhook URLs open (`access.webhooks`; their tokens never shown).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub webhook_paths: Vec<String>,
+    /// The issuers whose CI tokens open a preview (`access.bypass_issuers`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bypass_issuers: Vec<BypassIssuer>,
     /// Visitors may type its password (`access.password`; never returned).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,
@@ -3777,7 +3838,61 @@ pub struct Deployment {
     /// none for a worker, a service with a volume, one not public over HTTP, one never built,
     /// removed, pruned or waiting for its approvals.
     pub url: Option<String>,
+    /// Its leader's release it waits for or waited for (`run.release_after`): a push's deploy
+    /// that waits at `ready` until the leader's deployment went live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
 }
+
+/// A follower's deploy and the leader's deployment it goes live after ([`Run::release_after`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Release {
+    /// The leader's deployment (made for the same push, in the same environment).
+    pub leader: String,
+    pub leader_service: String,
+    /// The leader's name when it began waiting.
+    pub leader_name: String,
+    pub state: ReleaseState,
+    /// When it stops waiting (unix ms): past it, it fails as `held_by_release`.
+    pub until: i64,
+}
+
+/// Where a follower's wait for its leader's release is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseState {
+    /// Built, at `ready`: the leader's deployment hasn't gone live yet.
+    Waiting,
+    /// The leader went live: it's queued to go live itself (with the build it made).
+    Released,
+    /// The leader failed, was canceled or replaced, or never went live in time: it failed.
+    HeldByRelease,
+    /// It was canceled, or something newer went live, while it waited.
+    Ended,
+}
+
+impl ReleaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReleaseState::Waiting => "waiting",
+            ReleaseState::Released => "released",
+            ReleaseState::HeldByRelease => "held_by_release",
+            ReleaseState::Ended => "ended",
+        }
+    }
+
+    pub fn parse(s: &str) -> ReleaseState {
+        match s {
+            "waiting" => ReleaseState::Waiting,
+            "released" => ReleaseState::Released,
+            "held_by_release" => ReleaseState::HeldByRelease,
+            _ => ReleaseState::Ended,
+        }
+    }
+}
+
+/// How long a follower waits for its leader's release when `run.release_wait_s` doesn't say.
+pub const RELEASE_WAIT_S: u32 = 1800;
 
 /// The Git checkout an upload came from (`roll up`'s `X-Roll-Branch` and `X-Roll-Dirty`): its
 /// instances' `ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, beside the deployment's revision.

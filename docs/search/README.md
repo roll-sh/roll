@@ -1776,12 +1776,9 @@ Then:
     at 4 GiB);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
-  - `search-dev`'s node budget from the cgroup's `memory.max`;
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
-- item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
 - the review's other gaps, in its order: app search without a designed mapping (8); a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
@@ -1790,6 +1787,11 @@ Then:
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
   LOW-5 (a drop recorded in the index's metadata).
+
+In review (#1664): the node's memory is its cgroup's `memory.max`
+when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
+judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
+word joiners as `·` (item 11).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
@@ -2170,9 +2172,10 @@ deterministic (#396).
    tokens in and out and concurrency per key and per derived key's user; #358's keys still can't
    call `_inference`), `roll search chat`, `search_chat`, and the Playground's "Save as profile".
    Left: chat tokens in the cluster's usage totals (rag.md, "Metering"), the `openai` client in Docker, the
-   retrieval fixture, phase 3 (memory, query rewriting, OpenSearch's processor), and `roll search
-   chat` on a TTY: a visible break instead of the joiner, if a terminal deletes it (iTerm2
-   appears to: rag.md, "Left to the renderer").
+   retrieval fixture, and phase 3 (memory, query rewriting, OpenSearch's processor). `roll search
+   chat` on a TTY shows each word joiner between two non-space characters as `·`
+   (`https:·/·/evil.·com`), so a terminal that deletes U+2060 (iTerm2 appears to: rag.md, "Left
+   to the renderer") can't join a broken URL back into a link; piped, it prints the joiners.
 12. **The first query in a minute** (the guides landed in #604; sample data and a guided first
    query landed (#658): one click loads 1,000 generated products or 2,000 ECS log lines on the
    Overview of a cluster with no indices or from the Indices tab, then three queries run in place
@@ -2230,11 +2233,12 @@ deterministic (#396).
    search application's template and its experiment's variants scored the same way landed in
    #1163. Phase 1 of judgments is in review: lists kept as indices and evaluated by name
    (#1189), lists built from clicks with COEC (#1194), and OpenSearch's Search Relevance
-   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). Then: classify
-   the judgment-list routes by the list's index (`roll-judgments-<name>`) instead of the whole
-   cluster, so a grant limited to some indices can manage its lists; `_from_clicks` then needs read
-   on its body's `index` too, through `OtherIndex`. Left: the `roll_` rule types and
-   dynamic re-ranking.
+   Workbench on OpenSearch-flavor clusters (`feature/search-relevance-workbench`). The
+   judgment-list routes are classified by the list's index (`roll-judgments-<name>`, the
+   catalogue's `index_named`), not the whole cluster, so a grant limited to some indices manages
+   its lists; the list of lists answers those the grant reaches (`filters_index`), and
+   `_from_clicks` needs read on its body's `index` too, through `OtherIndex`. Left: the `roll_`
+   rule types and dynamic re-ranking.
 16. **Cold start at size**: the 19.8 ms cold start is a 50k-document index from local cache.
    Measured at 1M documents (docs/benchmarks/search.md, "Cold start at size"): a wake from the
    local cache answers its first query in 18-24 ms; a node with an empty disk, reading everything
@@ -2756,9 +2760,11 @@ deterministic (#396).
    (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
    follower keeps what it applied in segments of its own; garbage collection lets go of a
    follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
-   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
-   settings and alias sync, the leader's notification instead of polling, the retention view,
-   `forget_follower`).
+   as built" says what was settled and what waits. Slice 1b (#1607) adds `_ccr/resume_follow`,
+   `_ccr/stats`, the leader's mapping, aliases and parse-time settings reaching the follower, and
+   the leader's owner telling followers when it ships what they read (polling stays the
+   fallback); its "Slice 1b as built" defers `forget_follower` and the retention view to the
+   followers routes. Next: OpenSearch's flavor (slice 3).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the

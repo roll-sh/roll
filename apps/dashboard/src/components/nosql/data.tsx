@@ -170,7 +170,7 @@ export function DataBrowser({
         ) : rows.rows.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No rows.</p>
         ) : (
-          <div className={`overflow-x-auto transition-opacity ${loading ? "opacity-60" : ""}`}>
+          <div className={`scroll-fade-x overflow-x-auto transition-opacity ${loading ? "opacity-60" : ""}`}>
             <table className="w-full border-collapse font-mono text-[12px]">
               <thead>
                 <tr className="border-b border-line text-left">

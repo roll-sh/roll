@@ -848,6 +848,12 @@ mod tests {
         // No grant (a person's session, the operator's token): the link isn't opened.
         let refused = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.url)).send().await.unwrap();
         assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "only the gateway's own token or login opens its link");
+        // Nor a token with secrets `write` on every resource (an operator's scoped token, an
+        // admin's agent): only a rule naming this gateway does.
+        let every = roll_auth::scope::Rule { resources: roll_auth::scope::Resources::All, ..roll_secrets::gateways::rule(&gw) };
+        let (wide, _) = r.tokens.add("tok", "wide", every);
+        let refused = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.url)).bearer_auth(&wide).send().await.unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN, "a grant on every resource doesn't open a project's gateway");
         let echo = echo_server().await;
         let written = Arc::new(AtomicUsize::new(0));
         let flood = flood_server(written.clone()).await;
