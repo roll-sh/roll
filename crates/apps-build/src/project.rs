@@ -52,6 +52,10 @@ pub struct AppEntry {
     /// new commit on `branch` (its default branch when none is named).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
+    /// Or one of roll's templates ([`crate::templates::TEMPLATES`]: `mysql`): its image, run
+    /// settings and generated variables are filled in when the service is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// `web`, `worker` or `cron`.
@@ -174,9 +178,13 @@ pub fn parse_project(text: &str) -> Result<ProjectFile, ProjectError> {
         if let Some(r) = &a.root {
             ensure(!r.starts_with('/') && !r.split('/').any(|c| c == ".."), || format!("app {n}: root is a directory inside this one (or the repo)"))?;
         }
+        if let Some(t) = &a.template {
+            ensure(crate::templates::TEMPLATES.contains(&t.as_str()), || format!("app {n}: template is {}", crate::templates::TEMPLATES.join(", ")))?;
+            ensure([a.root.is_some(), a.image.is_some(), a.repo.is_some(), a.git.is_some(), a.build.is_some()].iter().all(|x| !x), || format!("app {n}: a template is its own source: no root, image, repo, git or build"))?;
+        }
         let sources = [a.image.is_some(), a.repo.is_some(), a.git.is_some()].into_iter().filter(|s| *s).count();
-        if !(sources == 1 && !(a.image.is_some() && a.root.is_some()) || sources == 0 && a.root.is_some()) {
-            return Err(err(format!("app {n}: give one of root (a directory to upload), image, repo or git (with root inside it)")));
+        if a.template.is_none() && !(sources == 1 && !(a.image.is_some() && a.root.is_some()) || sources == 0 && a.root.is_some()) {
+            return Err(err(format!("app {n}: give one of root (a directory to upload), image, repo, git (with root inside it) or template")));
         }
         ensure(a.branch.is_none() || a.repo.is_some() || a.git.is_some(), || format!("app {n}: branch is for a repo or git"))?;
         ensure(a.kind.as_deref().is_none_or(|k| ["web", "worker", "cron"].contains(&k)), || format!("app {n}: type is web, worker or cron"))?;
@@ -279,8 +287,12 @@ pub fn entry_run(a: &AppEntry) -> serde_json::Map<String, Value> {
     run
 }
 
-/// The source a new service from this entry is made with (`POST /v1/apps/services`' `source`).
+/// The source a new service from this entry is made with (`POST /v1/apps/services`' `source`):
+/// a template's is its image (the service is made with `template` too).
 pub fn entry_source(a: &AppEntry) -> Value {
+    if let Some(i) = a.template.as_deref().and_then(crate::templates::image) {
+        return serde_json::json!({ "kind": "image", "image": i });
+    }
     let mut s = match (&a.repo, &a.git, &a.image) {
         (Some(r), _, _) => serde_json::json!({ "kind": "repo", "repo": r }),
         (None, Some(u), _) => serde_json::json!({ "kind": "git", "url": u }),
@@ -304,7 +316,7 @@ pub fn entry_kind(a: &AppEntry) -> &'static str {
         "repo"
     } else if a.git.is_some() {
         "git"
-    } else if a.image.is_some() {
+    } else if a.image.is_some() || a.template.is_some() {
         "image"
     } else {
         "upload"

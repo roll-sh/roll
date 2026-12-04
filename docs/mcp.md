@@ -150,12 +150,20 @@ dropping wins. A name no tool has is a 400 (a typo would hide a tool otherwise);
 that isn't on the connection is an error result. Like toolsets, this is context size, never
 permission: the token's rules decide every call.
 
-Clients that can't take the whole list get search mode to start with: the connect panel turns it
-on when the picked client's limit is passed (VS Code, Cursor), and `roll mcp config vscode` or
-`cursor` writes `?tools=search` (`--all-tools` for the whole list; `--toolsets`, `--readonly` and
+Every client gets search mode to start with: the connect panel starts with it on for each client,
+and `roll mcp config`, `install` and `adopt` write `?tools=search` (`--all-tools` for the whole
+list, with a warning for a client whose limit it passes: VS Code, Cursor; `--toolsets`, `--readonly` and
 `--lockdown` set the rest of the mode; `--toolsets apps.observe,postgres` takes products and areas, and a product roll doesn't have is refused before a config is written). The server itself doesn't switch on `clientInfo`: the
 2026-07-28 revision makes it optional and asks servers not to change behaviour on it. A
 `claude mcp add` line quotes a URL with a mode, so its `&` doesn't end the command.
+
+Decided 2026-12-04: search mode is where every connect path starts, and the server's own default
+stays the whole list. Why: the whole list is about 680 tools and 93,000 tokens of an agent's context
+before it does anything, whatever the client's limit (the user, 2026-11-30: "we need search
+tools"), so what roll hands out (the connect panel, `roll mcp config`/`install`/`adopt`, Home's
+setup prompt) asks for `?tools=search`. A bare `/v1/mcp` keeps answering the whole list because
+connections made before this, the sweep and the conformance suite read it; switching the default
+under them would hide every tool they call by name.
 
 ### Read-only
 
@@ -645,7 +653,7 @@ Claude.ai: Settings → Connectors → Add custom connector → `https://api.rol
 Codex's `~/.codex/config.toml`; `--client` for some, `--dry-run` to see first), each with OAuth so no
 token is written. It merges: a file's other servers and settings stay, a server already named
 `roll` is left alone (and said so), and a file it can't read as JSON or TOML is left as it is.
-Clients with a tool limit get search mode unless `--all-tools`; `--toolsets`, `--readonly` and
+Every client gets search mode unless `--all-tools`; `--toolsets`, `--readonly` and
 `--lockdown` are as for `roll mcp config`.
 
 `roll mcp plugin --out roll-plugin` writes roll as an Agent Plugin (agent-plugins.org 1.0, the
@@ -3595,8 +3603,12 @@ those rows and a product's own tests can't see a gap in them (roll apps' #1296 r
 production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/code/mcp` takes
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
+Naming (2026-12-04 review): a token is a grant's secret, a connection is an OAuth client's grant;
+each page uses those words when it's next touched. Storage's routes are one nested service on
+rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
+catalogue's.
 
-1. **The approved upstreams as a private MCP Registry** (the registry's v0 API, GitHub Copilot's
+1. **The approved upstreams as a private MCP Registry** (in progress, `feat/mcp-private-registry`; the registry's v0 API, GitHub Copilot's
    "Registry only" policy, Docker's catalogue, Cloudflare's portals): `GET
    /v1/mcp/registry/v0/servers` lists the gateway upstreams the caller may reach as registry
    entries that point at roll's gateway URL, so an organisation's clients (Copilot, VS Code) can be
@@ -3604,11 +3616,12 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    caller's grant reaches, no credential and no upstream URL (the entry's remote is roll's
    gateway). It's a deployment's own list for its members; listing roll itself in the public
    registry stays the user's decision (item 13).
-2. **Small fixes from the 2026-12-04 review:** the guardrail list's Remove button shows for
-   admins only (others got a 403 on click); rolld/tests/auth.rs's loose checks made exact
-   (`starts_with` matches, a duplicate `/v1/apps/hooks` line, storage's nested routes); one name
-   for each thing across docs/mcp.md, docs/permissions.md and the dashboard (a token is a grant's
-   secret, a connection is an OAuth client's grant).
+2. **Machine clients a shared issuer now refuses, found before CI breaks** (after roll secrets'
+   #1823: CircleCI and Bitbucket Pipelines are shared issuers in roll-oidc, as GitHub, GitLab and
+   Azure Pipelines are). A trusted machine client registered against one with a subject that names
+   no one project or repository is refused at its next login; `security_checkup` names it first, on
+   roll-oidc's own rule (`open_to_others` and its issuer normalization), never a copy. Decided
+   2026-12-04 (safest): refuse at login and report, never grandfather a broad subject.
 3. **Requiring DPoP, a deployment policy** (RFC 9449; the binding offered to every client
    landed 2026-12-03, docs/permissions.md, "DPoP: tokens bound to a key"). An admin's policy
    (`dpop_required`) refuses a token request without a proof, and the protected resource metadata

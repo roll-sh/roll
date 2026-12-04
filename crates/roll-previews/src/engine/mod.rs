@@ -127,6 +127,9 @@ pub struct Config {
     /// How long a masked base serves new branches before the next one is made from the parent as
     /// it is then (`ROLL_PREVIEWS_MASK_BASE_HOURS`; zero: every masked branch masks its own copy).
     pub mask_base_for: Duration,
+    /// Where a person reaches rolld's API from their mail program (its public URL): the one-click
+    /// unsubscribe link in the mail about notes. `None`: mail goes without one.
+    pub api_url: Option<String>,
 }
 
 impl Default for Config {
@@ -144,6 +147,7 @@ impl Default for Config {
             routes_every: Duration::from_secs(60),
             new_errors_every: Duration::from_secs(300),
             mask_base_for: Duration::from_secs(24 * 3600),
+            api_url: None,
         }
     }
 }
