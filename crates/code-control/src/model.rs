@@ -116,7 +116,12 @@ impl RepoRow {
     /// The previews rules that hold the repo's changes: every project's, in [`PREVIEW_RULES`]'
     /// order.
     pub fn required_preview_rules(&self) -> Vec<&'static str> {
-        PREVIEW_RULES.into_iter().filter(|r| self.preview_rules.values().any(|rules| rules.iter().any(|x| x == r))).collect()
+        self.preview_rules_of(|_| true)
+    }
+
+    /// The previews rules of the projects `holds` says hold a change, in [`PREVIEW_RULES`]' order.
+    pub fn preview_rules_of(&self, holds: impl Fn(&str) -> bool) -> Vec<&'static str> {
+        PREVIEW_RULES.into_iter().filter(|r| self.preview_rules.iter().any(|(project, rules)| holds(project) && rules.iter().any(|x| x == r))).collect()
     }
 }
 
@@ -527,6 +532,18 @@ pub struct PreviewHold {
     /// Its last environment as the rules read it (links and untrusted text left out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<PreviewEnvironment>,
+    /// The projects whose own filters left it out (`ignore_paths`, `paths`, `skip_authors`), by
+    /// project, at the head roll previews read: no preview is coming, so their rules don't hold
+    /// it at that head. Never what its author chose (`[skip preview]`, `no-preview`, its branch).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left_out: std::collections::BTreeMap<String, PreviewLeftOut>,
+}
+
+/// A project's filters left a change out at `head`: `why` names the filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewLeftOut {
+    pub head: String,
+    pub why: String,
 }
 
 impl PreviewHold {
@@ -546,7 +563,7 @@ impl PreviewHold {
             schema_overlaps: Vec::new(),
             ..gone.clone()
         };
-        PreviewHold { last: Some(last) }
+        PreviewHold { last: Some(last), left_out: Default::default() }
     }
 }
 

@@ -101,14 +101,36 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     "wait for its preview", until its preview reports and passes them. While the change has a
     preview they read it, as below, and a rule whose result isn't in yet holds it (a visual
     review not compared with main's at its head, notes not counted yet). Without one (never
-    made: skipped from the start, outside `branches` or `paths`, `manual`; or skipped later,
-    past its TTL, deleted), each rule holds the change unless the preview it last had passed it
-    at the change's current head: what that preview said when it went is kept on the change
-    (`preview_hold`, off the API; its open notes, visual review, rehearsal, browser checks and
-    regressions). The blocker says what to do: wait for the preview, take `[skip preview]` out of
-    the title or the `no-preview` label off, put `[preview]` in the title, push again after a
-    deletion, or have an admin land it over the rule (`bypass`, audited as `preview_bypass`; on a
-    queue repo the queue's own bypass). A visual review counts only with `github.screenshot` on,
+    made: skipped from the start, outside `branches`, `manual`; or skipped later, past its TTL,
+    deleted), each rule holds the change unless the preview it last had passed it at the change's
+    current head: what that preview said when it went is kept on the change (`preview_hold`, off
+    the API; its open notes, visual review, rehearsal, browser checks and regressions). The
+    blocker says what to do: wait for the preview, take `[skip preview]` out of the title or the
+    `no-preview` label off, put `[preview]` in the title (also on a branch outside `branches`),
+    push again after a deletion, or have an admin land it over the rule (`bypass`, audited as
+    `preview_bypass`; on a queue repo the queue's own bypass).
+  - **What the project's own filters leave out isn't held.** A change the project's filters
+    leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
+    it changes since its merge base taken by `paths` and `ignore_paths` (a README). Holding it
+    would hold every such change forever, so roll previews tells roll code, at the change's head,
+    that the project left it out and why (`Code::report_left_out`, kept by project in
+    `preview_hold.left_out`), and that project's rules don't hold it at that head; another
+    project's still do. As Vercel's Ignored Build Step and Netlify's "no content change" count
+    as passing. Only the project's filters count: what the author chooses (`[skip preview]`, the
+    `no-preview` label, the branch's name against `branches`, a draft, a project that previews
+    only on request) still holds, and a push holds the change again until roll previews reads
+    the new head (a few seconds; it's nudged by the push).
+  - **A renamed repo stays held.** A canvas keeps the name a repo was put on it by (`acme/web`),
+    and a repo's rename keeps a redirect from its old name. roll previews and
+    `Code::report_preview_rules` follow it (`Code::find_repo_following`) to the repo it names
+    now, so renaming a repo, which anyone who manages it may do, doesn't free its changes from a
+    project's rules or take its previews away. The canvas isn't rewritten on a rename: the
+    workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
+    rewriting them belongs to a workspace-wide rename, not to roll previews. Until then, what
+    looks a repo up by its new name finds no project: an event about it discovers its project
+    at the next sweep (`discover_every`) rather than at once, and `POST
+    /v1/code/changes/{id}/preview` makes roll code's own preview. A new repo made at the old name
+    takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
     a release check only with a `release`. Turning a rule off, turning previews off for the
     project, deleting the project, or taking the repo off its canvas lets go of its rules on the
     next pass (before its previews go). What's kept is roll code's, so this survives a restart

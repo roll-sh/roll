@@ -337,6 +337,67 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(held(c.id.clone()).await.is_empty(), "previews off before a restart, the rules hold nothing after it");
 }
 
+/// The canvas keeps the name a repo was put on it by: renamed since, the project's `required`
+/// rules still hold its changes, and its previews stay (anyone who manages the repo can rename it,
+/// which must not free its changes from the project's rules).
+#[tokio::test]
+async fn a_renamed_repo_stays_held_by_its_projects_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required" })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    engine.pass().await.unwrap();
+    let p = store.row_by_change(&c.id).unwrap().expect("its preview");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["notes"]);
+
+    code.update_repo(&admin, "acme", "web", &json!({ "name": "site" })).await.unwrap();
+    for _ in 0..3 {
+        engine.want(&shop.id);
+        engine.pass().await.unwrap();
+    }
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["notes"], "renamed, the project's rule still holds it");
+    assert_eq!(store.row(&p.id).unwrap().desired, Desired::Active, "and its preview stays");
+}
+
+/// A change the project's own filters leave out (`ignore_paths`) has no preview coming, so the
+/// project's `required` rules don't hold it, as a build step that ignores a commit passes. What
+/// its author chose (`[skip preview]`) still holds. Real roll code in process, as above.
+#[tokio::test]
+async fn a_change_the_projects_filters_leave_out_isnt_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let docs = code.create_change(&repo, &admin, &json!({ "title": "docs", "message": "docs", "author": "ada", "files": { "docs/guide.md": { "content": "guide" } } }), None).await.unwrap();
+    let skipped = code.create_change(&repo, &admin, &json!({ "title": "more docs [skip preview]", "message": "more", "author": "ada", "files": { "docs/more.md": { "content": "more" } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required", "ignore_paths": ["docs/**"] })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store.clone(), ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    engine.pass().await.unwrap();
+    assert!(store.row_by_change(&docs.id).unwrap().is_none(), "no preview of it");
+    assert!(held_by(&code, &repo, &docs.id).await.is_empty(), "left out by the project's ignore_paths, it isn't held");
+    assert_eq!(held_by(&code, &repo, &skipped.id).await, ["notes"], "skipped by its author, it is");
+
+    // Pushed again with code that runs: held from that head on, until its preview passes it.
+    let now = code.change_or_404(&docs.id).unwrap();
+    code.revise_change(&repo, &admin, &now, &json!({ "message": "page", "files": { "index.html": { "content": "page" } } })).await.unwrap();
+    assert_eq!(held_by(&code, &repo, &docs.id).await, ["notes"], "a new head isn't left out until it's read");
+}
+
 /// A repo on two projects' canvases: each project's `required` rules hold its changes, by the
 /// union of them, and passes that change nothing say nothing (no change event each time).
 #[tokio::test]

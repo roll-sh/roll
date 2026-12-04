@@ -320,6 +320,9 @@ pub struct Engine {
     /// The `required` rules last told roll code per open change, by project
     /// ([`Source::hold`](crate::ports::Source::hold)).
     holds_told: Mutex<HashMap<String, HoldsTold>>,
+    /// What was last told roll code of each open change the project's own filters leave out, by
+    /// (project, change): the head and why, or nothing ([`Source::left_out`](crate::ports::Source::left_out)).
+    left_out_told: Mutex<HashMap<(String, String), Option<(String, String)>>>,
     /// The rules' references last left out per preview, their writers unable to now (told once).
     refs_told: Mutex<HashMap<String, Vec<String>>>,
     /// Code run on roll's runtime on a copy of a preview's data, by (preview, service as it runs:
@@ -406,6 +409,7 @@ impl Engine {
             },
             secrets_told: Mutex::new(HashMap::new()),
             holds_told: Mutex::new(HashMap::new()),
+            left_out_told: Mutex::new(HashMap::new()),
             refs_told: Mutex::new(HashMap::new()),
             main_runs: Mutex::new(HashMap::new()),
             bound_told: Mutex::new(HashMap::new()),
@@ -704,6 +708,7 @@ impl Engine {
         *self.swept.lock() = None;
         // Whatever this node told may be another's word by the time it discovers again.
         self.holds_told.lock().clear();
+        self.left_out_told.lock().clear();
         let wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().collect();
         if !wanted.is_empty()
             && let Err(e) = self.store.want_discovery(&wanted)
@@ -883,6 +888,27 @@ impl Engine {
                 warn!(change = %c.id, error = %e, "previews: reading a change's paths");
                 true
             }
+        }
+    }
+
+    /// Why the project's own filters leave `c` out, when nothing its author chose does (no
+    /// `[skip preview]`, `[preview]` or label, a branch the rules take, not a draft they skip,
+    /// previews not only on request): its author in `skip_authors`, or nothing it changes since its
+    /// merge base taken by `paths` and `ignore_paths`. `None` otherwise, or when what it changes
+    /// can't be read.
+    pub(super) async fn left_out_by(&self, s: &Settings, c: &ChangeInfo) -> Option<String> {
+        if !c.open || asks(c).is_some() || s.manual || (c.draft && !s.drafts) || !crate::glob::any(&s.branches, c.branch.as_deref().unwrap_or("*")) {
+            return None;
+        }
+        if crate::glob::any(&s.skip_authors, &c.author) {
+            return Some(format!("its author {} is in the project's skip_authors", c.author));
+        }
+        if s.paths.is_empty() && s.ignore_paths.is_empty() {
+            return None;
+        }
+        match self.paths_of(&c.repo, &c.head, None).await {
+            Ok(Some(p)) if !touches(s, &p) => Some("it changes only paths the project's paths and ignore_paths leave out".into()),
+            _ => None,
         }
     }
 
@@ -1262,6 +1288,9 @@ pub(super) fn project_env(s: &Settings, branch: Option<&str>) -> Vec<(String, St
 
 /// Heads whose paths [`Engine::wanted`] keeps.
 const PATHS_KEPT: usize = 4096;
+
+/// Open changes whose word on the project's filters [`Engine::tell_left_out`] keeps.
+const LEFT_OUT_KEPT: usize = 4096;
 
 /// Whether `paths` has one the path filters count: matched by `paths` (or `paths` is empty) and
 /// not by `ignore_paths`.

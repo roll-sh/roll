@@ -1141,6 +1141,21 @@ impl Code {
         Ok(())
     }
 
+    /// roll previews: project `project`'s own filters (`ignore_paths`, `paths`, `skip_authors`)
+    /// left change `change_id` out at `head` (`left`: the head and why), so no preview of it is
+    /// coming and the project's rules don't hold it at that head; `None`: they don't (any more).
+    /// Never for what its author chose (`[skip preview]`, the `no-preview` label, its branch).
+    /// Cheap to repeat: nothing is written or emitted unless it changes something.
+    pub fn report_left_out(&self, change_id: &str, project: &str, left: Option<(&str, &str)>) -> Result<()> {
+        let left = left.map(|(head, why)| crate::model::PreviewLeftOut { head: head.to_string(), why: why.to_string() });
+        if self.db.set_preview_left_out(change_id, project, left.as_ref())?
+            && let Ok(c) = self.change_or_404(change_id)
+        {
+            self.emit_change(&c);
+        }
+        Ok(())
+    }
+
     /// The projects whose previews rules hold some repo's changes ([`Code::report_preview_rules`]):
     /// roll previews lets go of those whose previews or project went.
     pub fn preview_rule_projects(&self) -> Result<Vec<String>> {

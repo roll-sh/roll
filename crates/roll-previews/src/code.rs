@@ -650,6 +650,10 @@ impl Source for CodeSource {
         Ok(self.code.report_preview_rules(project, repos, rules)?)
     }
 
+    async fn left_out(&self, project: &str, change: &str, left: Option<(&str, &str)>) -> anyhow::Result<()> {
+        Ok(self.code.report_left_out(change, project, left)?)
+    }
+
     async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
         Ok(self.code.preview_rule_projects()?)
     }
