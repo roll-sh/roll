@@ -339,7 +339,7 @@ pub fn encode_lens(vals: &[u8], lens: &[u32], keys: &[u8], kends: &[u32], vbase:
         o += *l as usize;
     }
     let ks: Vec<&[u8]> = kends.iter().scan(0usize, |a, &e| Some(&keys[std::mem::replace(a, e as usize)..e as usize])).collect();
-    encode_keyed(&rows, &ks, vbase, out)
+    encode_with(&rows, &ks, Some(&vals[..o]), vbase, out)
 }
 
 /// The rows (`rows`, each a stored row's bytes) as a column section appended to `out` (the block's
@@ -351,15 +351,20 @@ pub fn encode(rows: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
 /// `encode`, with the rows' keys (`keys`, ascending, one a row; empty: none) as a key column
 /// when they are of its form.
 pub fn encode_keyed(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
+    encode_with(rows, keys, None, vbase, out)
+}
+
+/// `encode_keyed`; `whole`: the rows one after another (`encode_lens`'), compared at once.
+fn encode_with(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
     let start = out.len();
-    let ok = encode_in(rows, keys, vbase, out);
+    let ok = encode_in(rows, keys, whole, vbase, out);
     if !ok {
         out.truncate(start);
     }
     ok
 }
 
-fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
+fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
     let Some(s) = split(rows) else { return false };
     let n = rows.len();
     let vlen: usize = rows.iter().map(|r| r.len()).sum();
@@ -574,20 +579,44 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) ->
     // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
     // there: so a seek finds each where it is.)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
-    let all: Vec<u32> = (0..n as u32).collect();
-    let (mut buf, mut ends) = (Vec::with_capacity(vlen + n * 8), Vec::with_capacity(n));
-    d.rows_into(out, &all, None, &mut buf, &mut ends);
-    let mut o = 0;
-    for (row, &e) in rows.iter().zip(&ends) {
-        if buf[o..e] != **row {
-            return false;
+    let same = CHECK.with(|c| {
+        // (The row numbers, the rows made and their ends: kept from block to block.)
+        let (all, buf, ends) = &mut *c.borrow_mut();
+        if all.len() < n {
+            all.extend(all.len() as u32..n as u32);
         }
-        o = e;
+        buf.clear();
+        ends.clear();
+        buf.reserve(vlen + n * 8);
+        d.rows_into(out, &all[..n], None, buf, ends);
+        let mut e = 0;
+        let same = ends.iter().zip(rows).all(|(&x, r)| {
+            e += r.len();
+            x == e
+        }) && match whole {
+            Some(w) => buf[..] == *w,
+            None => rows.iter().zip(std::iter::once(0).chain(ends.iter().copied())).all(|(r, a)| buf[a..a + r.len()] == **r),
+        };
+        if buf.capacity() > CHECK_KEEP {
+            *buf = Vec::new();
+        }
+        same
+    });
+    if !same {
+        return false;
     }
     if kc.is_some() && !d.keys_are(out, keys) {
         return false;
     }
     true
+}
+
+/// A block's buffer the encoder's check keeps between blocks, at most.
+const CHECK_KEEP: usize = 1 << 20;
+
+thread_local! {
+    /// The encoder's check's buffers (`encode_in`).
+    static CHECK: std::cell::RefCell<(Vec<u32>, Vec<u8>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 impl ColDir {
@@ -1162,14 +1191,19 @@ impl ColDir {
         // (Per row its length, then where its next byte goes.)
         let hdr = 1 + varint_len(self.ncols as u64);
         // (On the stack for a few rows: a lookup's run is often one row.)
-        let mut at: smallvec::SmallVec<[usize; 8]> = rows
-            .iter()
-            .map(|&r| {
+        // (The header's fixed bytes for every row first, then its numbers': a loop of its own, no
+        // iterator's call a row.)
+        let mut at: smallvec::SmallVec<[usize; 8]> = smallvec::smallvec![hdr; rows.len()];
+        for (a, &r) in at.iter_mut().zip(rows) {
+            let r = r as usize;
+            *a += varint_len(self.xmin.get(d, r));
+        }
+        if self.tid {
+            for (a, &r) in at.iter_mut().zip(rows) {
                 let r = r as usize;
-                let tid = if self.tid { varint_len(self.tb.get(d, r)) + varint_len(self.to.get(d, r)) } else { 0 };
-                hdr + varint_len(self.xmin.get(d, r)) + tid
-            })
-            .collect();
+                *a += varint_len(self.tb.get(d, r)) + varint_len(self.to.get(d, r));
+            }
+        }
         // (A run of columns not read: a NULL each, the run at once.)
         let unread = |c: usize| (c..self.ncols as usize).take_while(|&x| !read(x)).count();
         let mut c = 0;
