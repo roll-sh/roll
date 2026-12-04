@@ -771,6 +771,8 @@ struct Failures {
 #[derive(Clone, Copy)]
 struct Failure {
     count: u32,
+    /// When it failed, and the end of its wait.
+    at: Instant,
     until: Instant,
     set: u64,
 }
@@ -2153,7 +2155,7 @@ impl Shard {
                 let count = f.by_segment.get(&g.uid).map_or(0, |r| r.count);
                 most = most.max(count);
                 let until = now + Duration::from_secs(1 << count.min(MAX_BACKOFF_STEP));
-                f.by_segment.insert(g.uid, Failure { count: count + 1, until, set });
+                f.by_segment.insert(g.uid, Failure { count: count + 1, at: now, until, set });
             }
             most.min(MAX_BACKOFF_STEP)
         };
@@ -3160,8 +3162,7 @@ fn bp_postings(group: &[Arc<SegEntry>]) -> u64 {
     for field in fields {
         let mut iters: Vec<_> = readers.iter().filter_map(|r| r.terms(field)).map(|t| t.iter()).collect();
         let mut heads: Vec<Option<(Vec<u8>, u64)>> = iters.iter_mut().map(next).collect();
-        loop {
-            let Some(term) = heads.iter().flatten().map(|(t, _)| t).min().cloned() else { break };
+        while let Some(term) = heads.iter().flatten().map(|(t, _)| t).min().cloned() {
             let mut df = 0;
             for (k, head) in heads.iter_mut().enumerate() {
                 if head.as_ref().is_some_and(|(t, _)| *t == term) {
@@ -3179,15 +3180,18 @@ fn bp_postings(group: &[Arc<SegEntry>]) -> u64 {
 
 /// The failed segments that may join natural merges now ([`Failures`]): of each set's members
 /// past their deadlines, those failed fewer times than the most-failed, or with no difference,
-/// the lower half by uid.
+/// the lower half by uid; and any member a whole wait past its deadline (once merges stop
+/// failing, a set's last half comes back too, though nothing fails to tell it apart).
 fn returning(by_segment: &HashMap<u64, Failure>, now: Instant) -> HashSet<u64> {
+    let mut back = HashSet::new();
     let mut sets: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
     for (&u, r) in by_segment {
-        if r.until <= now {
+        if r.until + (r.until - r.at) <= now {
+            back.insert(u);
+        } else if r.until <= now {
             sets.entry(r.set).or_default().push((u, r.count));
         }
     }
-    let mut back = HashSet::new();
     for mut due in sets.into_values() {
         let most = due.iter().map(|&(_, c)| c).max().unwrap_or(0);
         if due.iter().any(|&(_, c)| c < most) {
