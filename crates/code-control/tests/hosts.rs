@@ -325,6 +325,13 @@ async fn connected() -> Setup {
     assert_eq!((repo["source"].as_str(), repo["visibility"].as_str()), (Some("gitlab"), Some("private")));
     let repo_id = repo["id"].as_str().unwrap().to_string();
     until("import", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["import"]["state"] == "done" }).await;
+    // Open merge requests and issues come in right after the history.
+    until("merge requests", || async {
+        let changes = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+        changes.as_array().unwrap().iter().filter(|c| !c["origin"].is_null()).count() == 2
+    })
+    .await;
+    until("issues", || async { !a.ok("GET", "/v1/code/repos/acme/app/work", None).await.as_array().unwrap().is_empty() }).await;
     Setup { remote, host, a, repo_id }
 }
 

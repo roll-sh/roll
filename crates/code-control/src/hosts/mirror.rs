@@ -305,6 +305,7 @@ impl Target for RemoteTarget {
         if !rm.connected {
             return Err(format!("roll lost access to {}", rm.kind.display()));
         }
+        code.check_host_url(&rm.clone_url).map_err(|e| e.to_string())?;
         let forge = code.repo_forge(&r, &rm).map_err(|e| e.to_string())?;
         let creds = forge.git_credentials(&rm.repo_path()).await.map_err(|e| e.to_string())?;
         Ok(Endpoint { url: rm.clone_url.clone(), creds: creds.map(super::git_creds) })

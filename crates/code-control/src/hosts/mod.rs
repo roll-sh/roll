@@ -449,6 +449,8 @@ pub(crate) async fn prepare(code: &Code, owner_id: &str, source: &serde_json::Va
     }
     let forge = code.host_forge(kind, &base, login.clone())?;
     let repo = forge.repository(&code_forge::RepoPath(path.clone())).await.map_err(forge_error)?;
+    // Where git will go is the host's answer: checked as the tenant's URL it is.
+    code.check_host_url(&repo.clone_url)?;
     let default_branch = match repo.default_branch.clone() {
         Some(b) => Some(b),
         // A plain remote says it over git: its `HEAD`, read with the login (which checks it).

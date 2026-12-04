@@ -30,6 +30,9 @@ impl HostSide {
         let remote = remote_of(r).ok_or_else(|| Error::Invalid("the repository isn't connected to a host".into()))?;
         let forge = code.repo_forge(r, &remote)?;
         let (_, git) = code.host_clients()?;
+        // Where git goes is the host's answer, so the tenant's: never a private address written
+        // as a literal (the guarded resolver never sees one).
+        code.check_host_url(&remote.clone_url)?;
         Ok(HostSide { forge, remote, git })
     }
 }
@@ -122,9 +125,12 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<()> {
     let r = code.repo_by_id(repo_id)?;
     let remote_head = refs.get(&code_store::full_ref(&r.default_branch)).map(|rf| rf.oid.to_hex());
     update_remote(code, repo_id, |rm| rm.remote_head = remote_head.clone())?;
+    // The hook first: what happens on the host from here on is delivered (and handled once the
+    // import is done; the reconcile after it catches anything in between).
+    let side = HostSide::of(code, &r)?;
+    hook(code, &r, &side).await;
     set_import(code, repo_id, "done", total, Some(total), None);
     // Open issues become work items, open merge requests changes.
-    let side = HostSide::of(code, &r)?;
     let path = side.remote.repo_path();
     let features = side.forge.features();
     if features.issues {
@@ -144,7 +150,6 @@ async fn import(code: &Arc<Code>, repo_id: &str) -> Result<()> {
             }
         }
     }
-    hook(code, &r, &side).await;
     Ok(())
 }
 
