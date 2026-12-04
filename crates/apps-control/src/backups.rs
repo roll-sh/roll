@@ -92,11 +92,11 @@ impl Apps {
         let Some(t) = self.db(move |s| s.service(&sid)).await.ok().and_then(|s| s.template).and_then(|t| crate::template::Template::parse(&t).ok()) else { return };
         let log = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System);
         let Some(inst) = self.live(service, env).instances().into_iter().find(|i| i.state() == crate::model::InstanceState::Running) else {
-            log.line("no instance is running to dump the database: the backup has its files and the last dump".to_string());
+            log.line("no instance is running to dump the database: the backup has its files and the last dump");
             return;
         };
         match self.deps.runtime.exec_output(&inst.name, t.before_backup(), std::time::Duration::from_secs(1800), 4096).await {
-            Ok(o) if o.code == Some(0) => log.line("database dumped beside its files for the backup".to_string()),
+            Ok(o) if o.code == Some(0) => log.line("database dumped beside its files for the backup"),
             Ok(o) => {
                 let why: String = String::from_utf8_lossy(&o.stderr).trim().chars().take(300).collect();
                 log.line(format!("the database's dump before the backup failed ({}): {why}; the backup has its files and the last dump", o.code.map_or("timed out".to_string(), |c| format!("exit {c}"))));

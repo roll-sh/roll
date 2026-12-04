@@ -6607,7 +6607,9 @@ Tests: `api.rs::the_mysql_template_makes_a_private_database_a_link_reaches` (fak
 the service, its sealed variables, the refusal, the link and a new password in the next deploy.
 `docker.rs::the_mysql_template_answers_a_linked_service_on_docker` (`pnpm test:apps --docker`)
 starts it for real: a linked worker's query through the link's variables, and a backup's dump.
-MEASURED_LINE
+Measured on ai-server (2026-12-04, load around 50, the image already pulled): live 11.4 s after
+it was made (the first start initializes the data directory), and the worker's query answered at
+12.9 s.
 
 ## Log drains
 

@@ -1174,16 +1174,17 @@ impl Apps {
             }
             Some(_) => return Err(Error::BadRequest("variables is an object of names to values".into())),
         };
-        // A template's generated ones, under any the request gives.
-        let variables = match template {
-            Some(t) => {
+        // A template's generated ones, under any the request gives, all sealed.
+        let made = template.map(|t| t.variables()).unwrap_or_default();
+        let variables = match made.is_empty() {
+            true => variables,
+            false => {
                 let mut m = variables.and_then(|v| v.as_object().cloned()).unwrap_or_default();
-                for (k, v) in t.variables() {
-                    m.entry(k).or_insert(json!(v));
+                for (k, v) in &made {
+                    m.entry(*k).or_insert(json!(v));
                 }
                 Some(Value::Object(m))
             }
-            None => variables,
         };
         // Which of them are sealed from the start (a template's generated secrets).
         let mut sealed: Vec<Value> = match o.get("sealed") {
@@ -1191,7 +1192,7 @@ impl Apps {
             Some(Value::Array(a)) if a.iter().all(|n| n.as_str().is_some_and(|n| variables.as_ref().is_some_and(|v| v.get(n).is_some()))) => a.clone(),
             Some(_) => return Err(Error::BadRequest("sealed is an array of names in variables".into())),
         };
-        for (k, _) in template.map(|t| t.variables()).unwrap_or_default() {
+        for (k, _) in &made {
             if !sealed.contains(&json!(k)) {
                 sealed.push(json!(k));
             }
