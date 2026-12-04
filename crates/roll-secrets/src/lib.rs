@@ -560,6 +560,7 @@ impl Secrets {
         db.ensure_schema(syncs::SCHEMA)?;
         db.ensure_schema(sinks::SCHEMA)?;
         db.ensure_schema(folder_policy::SCHEMA)?;
+        db.ensure_schema(elevations::SCHEMA)?;
         // The references in a value (`staging.DB_URL`), so listings decrypt nothing; NULL for rows
         // written before it, which are decrypted to find them.
         db.add_column("secrets", "refs", "TEXT")?;
@@ -638,6 +639,11 @@ impl Secrets {
         // Scheduled rotations and revocations that fail, for health (health.rs).
         db.add_column("secrets", "rotation_error", "TEXT")?;
         db.add_column("secrets", "rotation_failed_at", "INTEGER")?;
+        // Who wrote a key's link (write.rs): whose rights a CA's link issues under, through later
+        // changes and rotations that keep it. Rows from before it take their last writer, as
+        // `updated_by` was read until then (readers fall back to it too, for an older node's write).
+        db.add_column("secrets", "linked_by", "TEXT")?;
+        db.migrate("secrets-linked-by", |c| c.execute_batch("UPDATE secrets SET linked_by = updated_by WHERE link IS NOT NULL AND linked_by IS NULL"))?;
         db.add_column("leases", "revoke_error", "TEXT")?;
         // Who a dynamic lease was issued to (the caller's principal; `consumer` is a name it chose):
         // a reader may end its own leases, not another's.

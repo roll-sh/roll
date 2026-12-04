@@ -17,6 +17,9 @@ pub const ELEVATION_STATES: &[&str] = &["unconfirmed", "pending", "active", "end
 /// How long a token's ask waits for its person to confirm it in their session
 /// (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`).
 pub const UNCONFIRMED_MS: i64 = 15 * 60_000;
+/// Unconfirmed asks one person's tokens may have waiting at once (apart from
+/// [`ELEVATIONS_PER_PERSON`], which they never fill).
+pub const UNCONFIRMED_PER_PERSON: i64 = 2;
 /// How long a node holds its claim on telling an elevation's start or end before another retakes it.
 pub const CLAIM_MS: i64 = 5 * 60_000;
 /// Pending and active elevations one person may have at once.
@@ -130,7 +133,9 @@ impl Store {
         let found = self.db.write(|c| {
             let same: Option<String> = c
                 .query_row(
-                    "SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1",
+                    // A session's ask never takes a token's unconfirmed draft as its own (59th review, item 5):
+                    // only a pending one; a token's ask takes either.
+                    &format!("SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state IN ({}) AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1", if a.unconfirmed { "'pending', 'unconfirmed'" } else { "'pending'" }),
                     params![grant, ELEVATE, now, a.project, a.role, a.environment.unwrap_or("")],
                     |r| r.get(0),
                 )
@@ -138,7 +143,14 @@ impl Store {
             if let Some(id) = same {
                 return Ok((id, false));
             }
-            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
+            // Unconfirmed drafts don't fill the person's own limit: they have one of their own.
+            if a.unconfirmed {
+                let drafts: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'unconfirmed' AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
+                if drafts >= UNCONFIRMED_PER_PERSON {
+                    return Err(Error::Code(409, "limit", format!("your tokens have {UNCONFIRMED_PER_PERSON} elevation asks waiting for you to confirm: confirm or withdraw one first")));
+                }
+            }
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
             let active: i64 = c.query_row("SELECT COUNT(*) FROM elevations WHERE user_id = ? AND until > ? AND ended_at IS NULL", params![a.user, now], |r| r.get(0))?;
             if pending + active >= ELEVATIONS_PER_PERSON {
                 return Err(Error::Code(409, "limit", format!("you have {ELEVATIONS_PER_PERSON} elevations waiting or active: end one, or wait for one to be decided")));
@@ -287,10 +299,16 @@ impl Store {
     pub fn confirm_elevation(&self, id: &str, user: &str) -> Result<Option<Approval>> {
         let now = code_sql::now_ms();
         let n = self.db.write(|c| {
-            c.execute(
+            // Confirmed, it counts toward the person's limit like any of their own asks.
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ?", params![session_of(user), ELEVATE, now], |r| r.get(0))?;
+            let active: i64 = c.query_row("SELECT COUNT(*) FROM elevations WHERE user_id = ? AND until > ? AND ended_at IS NULL", params![user, now], |r| r.get(0))?;
+            if pending + active >= ELEVATIONS_PER_PERSON {
+                return Err(Error::Code(409, "limit", format!("you have {ELEVATIONS_PER_PERSON} elevations waiting or active: end one, or wait for one to be decided")));
+            }
+            Ok::<_, Error>(c.execute(
                 "UPDATE approvals SET state = 'pending', expires_at = ? WHERE id = ? AND method = ? AND grant_id = ? AND state = 'unconfirmed' AND expires_at > ?",
                 params![now + ELEVATION_WAIT_MS, id, ELEVATE, session_of(user), now],
-            )
+            )?)
         })?;
         if n == 0 {
             return Ok(None);

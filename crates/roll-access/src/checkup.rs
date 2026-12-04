@@ -12,13 +12,14 @@ pub const UNUSED_DAYS: i64 = 30;
 /// One thing to look at, most serious first by kind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
-    /// `pending`, `unapproved`, `everything`, `never_expires`, `secret_client`, `unused`,
-    /// `narrower` or `roams`.
+    /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `never_expires`,
+    /// `secret_client`, `unused`, `narrower`, `roams` or `no_sponsor`.
     pub kind: &'static str,
     /// In words, for the person.
     pub why: String,
     /// What fixes it: `tighten`, `expire`, `revoke`, `limit_addresses`, `rotate_client` (to a key
-    /// or CI's own identity), or `approve` (an admin's decision on a person's pending token).
+    /// or CI's own identity), `approve` (an admin's decision on a person's pending token), `resume`,
+    /// `confirm` (its sponsor's review) or `sponsor` (an admin names who answers for it).
     pub fix: &'static str,
 }
 
@@ -29,7 +30,14 @@ pub struct Seen {
     pub narrower: bool,
     /// For a machine client's grant: how it signs in and when it last did.
     pub machine: Option<Machine>,
+    /// Its access review is due (the policy's `reviews`; docs/permissions.md, "Access reviews").
+    pub review_due: bool,
 }
+
+/// The findings that are their own news: roll alerts them itself when they happen (`suspended`,
+/// `review_due`), or they'd be news about every old token at once (`no_sponsor`), so the hourly
+/// look at the checkup (`Access::checkup_alerts`) leaves them out.
+pub const NOT_NEWS: [&str; 3] = ["suspended", "review_due", "no_sponsor"];
 
 /// A machine client, as the checkup sees it.
 pub struct Machine {
@@ -44,9 +52,21 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    // First: a person waits on it (GitHub's pending requests).
+    // First: it's stopped, waiting for someone to resume it.
+    if let Some(s) = &g.suspended {
+        let why = match s.why.as_str() {
+            crate::store::SUSPENDED_REVIEW => "it's suspended: its access review was missed (its sponsor confirms it, or an admin resumes it)",
+            crate::store::SUSPENDED_OFFBOARDED => "it's suspended: its sponsor was offboarded (an admin names a new sponsor, or resumes it)",
+            _ => "it's suspended: it's refused until someone resumes it",
+        };
+        out.push(Finding { kind: "suspended", why: why.into(), fix: if s.why == crate::store::SUSPENDED_OFFBOARDED { "sponsor" } else { "resume" } });
+    }
+    // A person waits on it (GitHub's pending requests).
     if g.pending {
         out.push(Finding { kind: "pending", why: "it waits for an admin's approval: it doesn't work until one approves or denies it".into(), fix: "approve" });
+    }
+    if seen.review_due && g.suspended.is_none() {
+        out.push(Finding { kind: "review_due", why: "its sponsor's access review is due: confirm it still needs what it has, or revoke it".into(), fix: "confirm" });
     }
     let day = 86_400_000;
     let strong = [Action::Admin, Action::Reveal, Action::Delete];
@@ -75,6 +95,10 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
     }
     if seen.networks >= ROAMING && g.ip_allow.is_empty() {
         out.push(Finding { kind: "roams", why: format!("it's been used from {} networks, with no address limit", seen.networks), fix: "limit_addresses" });
+    }
+    // No person owns it and nobody answers for it (docs/permissions.md, "Sponsors").
+    if g.sponsorable() && g.sponsor.is_none() {
+        out.push(Finding { kind: "no_sponsor", why: "no person owns it, and it has no sponsor to answer for it".into(), fix: "sponsor" });
     }
     out
 }

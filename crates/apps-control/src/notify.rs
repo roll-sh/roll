@@ -446,7 +446,9 @@ impl Apps {
             .await?;
         let mut v = serde_json::to_value(&mine).expect("JSON");
         v["member"] = json!(role.is_some());
-        v["targets"] = serde_json::to_value(&reaching).expect("JSON");
+        // Only what says what reaches them: never which services a target follows, nor where it
+        // escalates (a member's session reads none of the targets themselves).
+        v["targets"] = reaching.iter().map(|t| json!({ "id": t.id, "to": t.to, "host": t.host, "events": t.events, "environments": t.environments, "previews": t.previews })).collect();
         v["project_environments"] = json!(names);
         Ok(v)
     }
@@ -827,10 +829,20 @@ impl Apps {
             k if k.starts_with("audit.") => {
                 let what = if e.environment.is_empty() { name.clone() } else { what };
                 let who = e.data["actor"].as_str().unwrap_or("someone");
-                let mut fields = e.data.as_object().cloned().unwrap_or_default();
-                fields.remove("actor");
-                let said = if fields.is_empty() { String::new() } else { format!(" {}", Value::Object(fields)) };
-                (format!("{what}: {}", &k[6..]), format!("{who} did {}{said}.", &k[6..]))
+                // What changed by name only, never its values: an email target can reach members
+                // the audit log itself answers 403. The log has the rest.
+                let mut named: Vec<&str> = e.data["changes"].as_array().map(|c| c.iter().filter_map(|x| x["key"].as_str()).collect()).unwrap_or_default();
+                if named.is_empty() {
+                    named = e.data.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "actor").collect()).unwrap_or_default();
+                }
+                let more = named.len().saturating_sub(20);
+                named.truncate(20);
+                let said = match (named.is_empty(), more) {
+                    (true, _) => String::new(),
+                    (false, 0) => format!(" ({})", named.join(", ")),
+                    (false, n) => format!(" ({} and {n} more)", named.join(", ")),
+                };
+                (format!("{what}: {}", &k[6..]), format!("{who} did {}{said}. What changed is in the audit log.", &k[6..]))
             }
             "deploy.failed" => (format!("{what}: deploy failed"), format!("The deploy{rev} failed: {}. The live deployment keeps serving.", e.data["error"].as_str().unwrap_or("no reason given"))),
             "deploy.active" => (format!("{what}: deployed"), format!("A new deployment{rev} is live.")),

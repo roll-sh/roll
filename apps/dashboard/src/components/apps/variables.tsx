@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { appsApi, describePending, parseEnv, toEnv, VARIABLE_NAME, type Environment, type Link, type LinkKind, type VariableSource, type Variables } from "@/lib/apps-api";
 import { KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { btn, Connecting, input, panel, primary } from "../ui";
+import { btn, Connecting, input, LoadError, panel, primary } from "../ui";
 import { looksSecret } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
 import type { RefCatalog } from "@/lib/var-refs";
@@ -494,7 +494,18 @@ function Links({ service, project, runner, onChange }: { service: string; projec
   const [pick, setPick] = useState("");
   const [prefix, setPrefix] = useState("");
 
-  const load = useCallback(() => appsApi.links(service).then(setLinks, () => setLinks([])), [service]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(
+    () =>
+      appsApi.links(service).then(
+        (l) => {
+          setLinks(l);
+          setFailed(null);
+        },
+        (e: unknown) => setFailed(message(e)),
+      ),
+    [service],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -530,6 +541,11 @@ function Links({ service, project, runner, onChange }: { service: string; projec
         <span className="text-[12px] text-subtle">A link adds a resource's connection variables, or another service's URLs.</span>
       </div>
       <ul className="divide-y divide-line">
+        {!links && failed && (
+          <li>
+            <LoadError what="its links" error={failed} onRetry={() => void load()} />
+          </li>
+        )}
         {links?.length === 0 && <li className="px-5 py-4 text-[13px] text-muted">Nothing linked.</li>}
         {links?.map((l) => (
           <li key={`${l.kind}:${l.ref}`} className="flex flex-wrap items-center gap-3 px-5 py-3">

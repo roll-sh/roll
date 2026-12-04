@@ -88,7 +88,7 @@ pub struct Line {
 /// What a product's resource ids are, as its catalogue rows name them (`one(…, kind)`): the kind
 /// [`Access::resource_with`] resolves. Tasks' ids say their kind (`queue:emails`); `None`: the
 /// product has no resources by id (observability, access).
-fn kind(product: &str) -> Option<&'static str> {
+pub(crate) fn kind(product: &str) -> Option<&'static str> {
     Some(match product {
         "workspace" | "secrets" => "project",
         "postgres" => "postgres-project",

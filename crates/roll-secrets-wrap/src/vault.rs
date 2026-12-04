@@ -295,6 +295,43 @@ mod tests {
         (base, seen)
     }
 
+    /// A real OpenBao: `pnpm test:secrets --docker` runs its dev mode in Docker with transit on and the
+    /// key `roll-test`, and passes its address and dev root token (ROLL_TEST_VAULT_ADDR,
+    /// ROLL_TEST_VAULT_TOKEN) and what `roll secrets key wrap --vault` printed for it
+    /// (ROLL_TEST_VAULT_CLI_SETTING). Without them the test says so and passes.
+    #[tokio::test]
+    async fn a_real_openbao_wraps_unwraps_and_rotates() {
+        let (Ok(addr), Ok(token)) = (std::env::var("ROLL_TEST_VAULT_ADDR"), std::env::var("ROLL_TEST_VAULT_TOKEN")) else {
+            eprintln!("skipped: no ROLL_TEST_VAULT_ADDR (pnpm test:secrets --docker runs it on OpenBao)");
+            return;
+        };
+        let bao = VaultTransit::new(Auth::Token(Zeroizing::new(token.clone())), None, None).unwrap();
+        let target = format!("{addr}/v1/transit/keys/roll-test");
+        let key = "fake-deployment-key-0123456789abcdef";
+
+        // Every field roll sends (plaintext, context, associated_data) is accepted, and binds.
+        let v1 = bao.wrap(&target, key, crate::DEPLOYMENT_KEY).await.unwrap();
+        assert!(v1.starts_with(&format!("{target}#vault:v1:")) && !v1.contains(key), "{v1}");
+        let chosen = crate::Chosen::from_env(|k| (k == "ROLL_SECRET_KEY_VAULT_TRANSIT").then(|| v1.clone())).unwrap().unwrap();
+        assert_eq!(chosen.unwrap(&bao).await.unwrap().0.as_str(), key);
+        let e = bao.unwrap(&v1, Context(&[("roll", "apps")])).await.unwrap_err();
+        assert!(e.starts_with("Vault couldn't unwrap the deployment key: 400 ") && e.contains("message authentication failed"), "{e}");
+
+        // Rotating the Transit key: what the old version wrapped still unwraps; new wraps use the new one.
+        let rotated = reqwest::Client::new().post(format!("{target}/rotate")).header("x-vault-token", token).send().await.unwrap();
+        assert!(rotated.status().is_success(), "rotate: {}", rotated.status());
+        let v2 = bao.wrap(&target, key, crate::DEPLOYMENT_KEY).await.unwrap();
+        assert!(v2.starts_with(&format!("{target}#vault:v2:")), "{v2}");
+        for setting in [&v1, &v2] {
+            assert_eq!(bao.unwrap(setting, crate::DEPLOYMENT_KEY).await.unwrap().as_str(), key);
+        }
+
+        // `roll secrets key wrap --vault`'s setting opens too.
+        let cli = std::env::var("ROLL_TEST_VAULT_CLI_SETTING").expect("ROLL_TEST_VAULT_CLI_SETTING: what roll secrets key wrap --vault printed");
+        assert!(cli.starts_with(&format!("{target}#vault:v1:")), "{cli}");
+        assert_eq!(bao.unwrap(&cli, crate::DEPLOYMENT_KEY).await.unwrap().as_str(), key);
+    }
+
     #[tokio::test]
     async fn an_approle_wraps_and_unwraps_the_key_through_transit() {
         let (base, seen) = fake().await;

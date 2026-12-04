@@ -1,7 +1,8 @@
 import { Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, BOARD_METRICS, PRODUCTION, type BoardPanel, type Service } from "@/lib/apps-api";
-import { btn, input, panel, primary } from "../ui";
+import { btn, input, LoadError, panel, primary } from "../ui";
+import { message } from "./shared";
 import { appPanelSeries, BoardChart, panelSeries } from "./metrics";
 
 /** A metric's name on a panel. */
@@ -60,9 +61,26 @@ export function ProjectBoard({ project, services, minutes }: { project: string; 
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<BoardPanel>({ service: "", metric: "requests" });
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = () =>
+    appsApi.board(project).then(
+      (b) => {
+        setPanels(b.panels);
+        setFailed(null);
+      },
+      (e: unknown) => setFailed(message(e)),
+    );
   useEffect(() => {
-    appsApi.board(project).then((b) => setPanels(b.panels), () => setPanels([]));
+    void load();
   }, [project]);
+  // Never an empty board to edit: saving it would drop the charts it couldn't read.
+  if (panels === null && failed)
+    return (
+      <section aria-label="Board" className="space-y-3">
+        <h2 className="text-[13px] font-medium">Board</h2>
+        <LoadError what="the board" error={failed} onRetry={() => void load()} className="" />
+      </section>
+    );
   if (panels === null) return null;
   const save = async (next: BoardPanel[]) => {
     setError(null);

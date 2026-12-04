@@ -20,6 +20,8 @@ mod reach;
 mod exchange;
 mod elevations;
 pub use elevations::{CLAIM_MS, ELEVATE, ELEVATION_STATES, UNCONFIRMED_MS, ELEVATION_WAIT_MS, ELEVATIONS_PER_PERSON, ELEVATIONS_ROUTE, ElevationAsk, ElevationRow, session_of};
+mod sponsors;
+pub use sponsors::{Reviewed, review_due_at};
 mod quota;
 pub use quota::{Over, Settled, day_of, resets_at, rule_key};
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
@@ -331,7 +333,43 @@ pub struct Grant {
     /// (docs/permissions.md, "When a client changes"). Read with the grant, never cached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_changed: Option<crate::client_change::Change>,
+    /// The person (`usr_…`) who answers for a grant no person owns (docs/permissions.md,
+    /// "Sponsors"): an operator's token, machine client or connection. A person's own grant has
+    /// none ([`Grant::sponsorable`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sponsor: Option<String>,
+    /// Stopped for now, everything kept ("Suspending a grant"): refused at the gate with 401
+    /// `suspended` until someone resumes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<Suspension>,
+    /// When its sponsor last confirmed it (or it was given one, or resumed): an access review's
+    /// clock ("Access reviews").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<i64>,
 }
+
+/// Why and since when a grant is suspended ([`Grant::suspended`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Suspension {
+    pub at: i64,
+    /// [`SUSPENDED_ADMIN`], [`SUSPENDED_PERSON`], [`SUSPENDED_REVIEW`] or [`SUSPENDED_OFFBOARDED`].
+    pub why: String,
+    /// Who: `operator`, a person (`usr_…`), a token (`tok_…`), or `roll`.
+    pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An admin (the operator, an admin's session, a token of no person's with `admin` on `access`)
+/// suspended it: only an admin resumes it.
+pub const SUSPENDED_ADMIN: &str = "admin";
+/// Its owner or sponsor suspended it (themselves, or with a token of theirs): they may resume it.
+pub const SUSPENDED_PERSON: &str = "person";
+/// Its sponsor didn't confirm it in time (an access review's grace ran out): they, or an admin,
+/// resume it, and confirming it resumes it too.
+pub const SUSPENDED_REVIEW: &str = "review_missed";
+/// Its sponsor was offboarded: an admin gives it a new sponsor (which resumes it) or resumes it.
+pub const SUSPENDED_OFFBOARDED: &str = "sponsor_offboarded";
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
 pub const AUDIENCE_MCP: &str = "mcp";
@@ -442,9 +480,22 @@ impl Grant {
         self.read_only = true;
     }
 
-    /// Honoured now: live, and past its `not_before`.
+    /// Honoured now: live, past its `not_before`, and not suspended.
     pub fn usable(&self, now: i64) -> bool {
+        self.started(now) && self.suspended.is_none()
+    }
+
+    /// Live, approved and past its `not_before`: [`Grant::usable`] but for a suspension, which the
+    /// gate answers as its own refusal (`crate::Standing::Suspended`).
+    pub fn started(&self, now: i64) -> bool {
         self.live(now) && !self.pending && self.not_before.is_none_or(|b| b <= now)
+    }
+
+    /// No person owns it, so a person answers for it as its sponsor: not a person's own (they
+    /// answer for it already, and offboarding ends it), not a workload's (minutes long, fixed),
+    /// not a decoy (it never works).
+    pub fn sponsorable(&self) -> bool {
+        self.user.is_none() && self.kind != "workload" && !self.decoy
     }
 }
 
@@ -556,6 +607,10 @@ pub struct NewGrant {
     /// (a repo, a config, a wiki) gives them away.
     #[serde(default)]
     pub decoy: bool,
+    /// Set by roll, never by the caller: who answers for it (a grant no person owns made by a
+    /// token: that token's sponsor). An admin names one with `PUT …/sponsor`.
+    #[serde(skip)]
+    pub sponsor: Option<String>,
 }
 
 /// A change to a grant: only the fields it has.
@@ -899,10 +954,11 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (35 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (41 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
      c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented, \
-     g.untrusted_at, g.untrusted_what, g.private_at, g.private_what, c.facts, g.client_facts";
+     g.untrusted_at, g.untrusted_what, g.private_at, g.private_what, c.facts, g.client_facts, \
+     g.sponsor, g.suspended_at, g.suspended_why, g.suspended_by, g.suspended_note, g.reviewed_at";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -981,6 +1037,12 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
         taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)? },
         client_changed,
+        sponsor: r.get(35)?,
+        suspended: match r.get::<_, Option<i64>>(36)? {
+            Some(at) => Some(Suspension { at, why: r.get::<_, Option<String>>(37)?.unwrap_or_default(), by: r.get::<_, Option<String>>(38)?.unwrap_or_default(), note: r.get(39)? }),
+            None => None,
+        },
+        reviewed_at: r.get(40)?,
     })
 }
 
@@ -1328,6 +1390,13 @@ impl Store {
                 db.add_column("grants", col, ty)?;
             }
         }
+        // Sponsors, suspensions and access reviews (docs/permissions.md, "Sponsors").
+        for (col, ty) in [("sponsor", "TEXT"), ("suspended_at", "INTEGER"), ("suspended_why", "TEXT"), ("suspended_by", "TEXT"), ("suspended_note", "TEXT"), ("reviewed_at", "INTEGER"), ("review_told", "INTEGER")] {
+            if !db.has_column("grants", col)? {
+                db.add_column("grants", col, ty)?;
+            }
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_sponsor ON grants (sponsor) WHERE sponsor IS NOT NULL;")?;
         // A person's yes to one destination of a marked grant, for the guard's hour.
         // Daily quotas' counts (store/quota.rs).
         db.ensure_schema(quota::SCHEMA)?;
@@ -1487,6 +1556,8 @@ impl Store {
         let rules = serde_json::to_string(&new.rules).map_err(|e| Error::Internal(e.to_string()))?;
         let ip = serde_json::to_string(&new.ip_allow).map_err(|e| Error::Internal(e.to_string()))?;
         let kind_s = if kind == GrantKind::Oauth { "oauth" } else { "token" };
+        // Only a grant no person owns has a sponsor (`Grant::sponsorable`).
+        let sponsor = new.sponsor.as_deref().filter(|_| user.is_none() && !new.decoy);
         self.db.write(|c| {
             // Live ones: a revoked token doesn't keep a place.
             let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
@@ -1502,8 +1573,8 @@ impl Store {
             }
             let shown = (kind == GrantKind::Token).then(|| hint(&token));
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy, consented) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                params![id, new.name.trim(), kind_s, rules, new.expires_at, ip, created_by, now, client_id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.not_before, new.pending, shown, new.decoy],
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy, consented, sponsor, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                params![id, new.name.trim(), kind_s, rules, new.expires_at, ip, created_by, now, client_id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.not_before, new.pending, shown, new.decoy, sponsor, sponsor.map(|_| now)],
             )?;
             name_rules(c, &id)?;
             c.execute(
@@ -1703,7 +1774,8 @@ impl Store {
         // Only what signs a request in: a token's secret or an access token (never a refresh
         // token, spent or not).
         // An exchanged child only while its ancestors hold it.
-        match row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)) {
+        // A suspended one is found: the gate answers it as suspended (`Access::standing`).
+        match row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.started(now)) {
             Some((g, ..)) if self.lineage_holds(&g, now)? => Ok(Some(g)),
             _ => Ok(None),
         }
@@ -2183,7 +2255,11 @@ impl Store {
     ///
     /// `factor`: the fresh second factor `by` proved for it, kept beside their name.
     #[allow(clippy::too_many_arguments)]
-    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
+    ///
+    /// `before`: the approvals the caller counted over; another landed since is "moved" (409), and
+    /// the caller counts again (`crate::counted_again`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, before: &[String], enough: &dyn Fn(&[String]) -> bool, grants: Option<(&roll_auth::scope::Rule, i64, bool)>, factor: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
             let row: Option<Pending> = c
@@ -2203,6 +2279,9 @@ impl Store {
             let mut who: Vec<String> = so_far.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             if who.iter().any(|w| w == by) {
                 return Err(Error::Conflict("you've approved this already: it needs someone else too".into()));
+            }
+            if who != before {
+                return Err(Error::Code(409, "moved", "another approval landed meanwhile".into()));
             }
             who.push(by.to_string());
             let list = serde_json::to_string(&who).unwrap_or_default();
@@ -2596,6 +2675,52 @@ impl Store {
                 Some(crate::tighten::Used { product, action, resource, count, last_at })
             })
             .collect())
+    }
+
+    /// The requests a what-if replays ([`crate::simulate`]): every token's and person's own
+    /// request since `since` that a rule decided (not roll's own rows about tokens, nor a product's
+    /// events), newest first, at most `limit`. `grants`: only these grants' rows; `route`: only
+    /// this route's, about `resource` or what's under it (after `sep`).
+    pub fn replay_rows(&self, since: i64, grants: Option<&[String]>, route: Option<(&str, &str, char)>, limit: usize) -> Result<Vec<crate::simulate::Replayed>> {
+        let mut sql = String::from(
+            "SELECT id, at, grant_id, user_id, source, method, route, product, action, resource, decision FROM audit WHERE at >= ? AND source IN ('api', 'mcp', 'session') AND method <> '' AND product IS NOT NULL AND action IS NOT NULL",
+        );
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(since)];
+        if let Some(ids) = grants {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            sql.push_str(&format!(" AND grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
+            args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+        }
+        // `sep`: what follows the resource in what's under it (`/`, or a tool's `:` before its value),
+        // as a range up to the character after it.
+        if let Some((route, resource, sep)) = route {
+            sql.push_str(" AND route = ? AND (resource = ? OR (resource >= ? AND resource < ?))");
+            args.push(code_sql::Value::Text(route.to_string()));
+            args.push(code_sql::Value::Text(resource.to_string()));
+            args.push(code_sql::Value::Text(format!("{resource}{sep}")));
+            args.push(code_sql::Value::Text(format!("{resource}{}", char::from_u32(sep as u32 + 1).unwrap_or(sep))));
+        }
+        sql.push_str(" ORDER BY at DESC, id DESC LIMIT ?");
+        args.push(code_sql::Value::Int(limit as i64));
+        Ok(self.db.read(|c| {
+            c.query(&sql, args.as_slice(), |r| {
+                Ok(crate::simulate::Replayed {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    grant: r.get(2)?,
+                    user: r.get(3)?,
+                    source: r.get(4)?,
+                    method: r.get(5)?,
+                    route: r.get(6)?,
+                    product: r.get(7)?,
+                    action: r.get(8)?,
+                    resource: r.get(9)?,
+                    decision: r.get(10)?,
+                })
+            })
+        })?)
     }
 
     /// The MCP tools a grant ran since `since` (allowed, or run on an approval; not roll's own labels

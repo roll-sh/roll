@@ -318,7 +318,9 @@ impl Engine {
     /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]). A KILL always sweeps
     /// too, after the group: what left the group (`setsid`) still carries the marker.
     async fn signal_found(&self, found: &Found, marker: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
-        let host = found.running && host_pid_in(found.pid, &found.container) && self.kernel_runtime(&found.container).await && signal_host_group(found.pid, signal);
+        // The pid is checked to be the container's just before it's signalled, after Docker's
+        // round trip: a pid reused meanwhile is never signalled.
+        let host = found.running && self.kernel_runtime(&found.container).await && host_pid_in(found.pid, &found.container) && signal_host_group(found.pid, signal);
         if host && signal != super::ExecSignal::Kill {
             return Ok(());
         }

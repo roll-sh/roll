@@ -198,6 +198,39 @@ export interface Grant {
   activity?: { allowed: number; denied: number; asked: number };
   /** An OAuth connection held because its client changed since its person consented (docs/permissions.md, "When a client changes"). */
   client_changed?: ClientChange;
+  /** Who answers for a grant no person owns (`usr_…`; docs/permissions.md, "Sponsors"). */
+  sponsor?: string | null;
+  /** Stopped for now, everything kept: refused with 401 `suspended` until someone resumes it. */
+  suspended?: Suspension | null;
+  /** Its sponsor's last confirmation: an access review's clock. */
+  reviewed_at?: number | null;
+}
+
+/** Why and since when a grant is suspended (docs/permissions.md, "Suspending a grant"). */
+export interface Suspension {
+  at: number;
+  /** `admin` and `sponsor_offboarded`: only an admin lifts it; `person` and `review_missed`: its owner or sponsor may. */
+  why: "admin" | "person" | "review_missed" | "sponsor_offboarded";
+  /** `operator`, a person (`usr_…`), a token (`tok_…`) or `roll`. */
+  by: string;
+  note?: string;
+}
+
+/** What a suspension's reason reads as. */
+export const SUSPENDED_WHY: Record<Suspension["why"], string> = {
+  admin: "an admin suspended it",
+  person: "its owner or sponsor suspended it",
+  review_missed: "its access review was missed",
+  sponsor_offboarded: "its sponsor was offboarded",
+};
+
+/**
+ * Who answers for a grant (docs/permissions.md, "Sponsors"): its sponsor, "no sponsor" for a grant
+ * no person owns that has none, or null for one that needs none (a person's own, a workload's, a decoy).
+ */
+export function sponsorOf(g: Pick<Grant, "sponsor" | "user" | "kind" | "decoy">): string | null {
+  if (g.sponsor) return `sponsored by ${g.sponsor}`;
+  return g.user || g.kind === "workload" || g.decoy ? null : "no sponsor";
 }
 
 /**
@@ -253,7 +286,7 @@ export type Activity = {
 export type Alert = {
   seq: number;
   at: number;
-  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | string;
+  kind: "tool_failing" | "decoy_used" | "token_revoked" | "secret_revoked" | "checkup_finding" | "review_due" | "suspended" | string;
   tool?: string;
   calls?: number;
   failed?: number;
@@ -268,6 +301,10 @@ export type Alert = {
   finding?: string;
   why?: string;
   fix?: string;
+  /** review_due: when it was due and when it's suspended unless confirmed (Unix ms). */
+  due_at?: number;
+  suspends_at?: number;
+  sponsor?: string | null;
   /** agent_feedback: the connection that sent it, what it was doing, what happened, what it expected. */
   connection?: string | null;
   title?: string;
@@ -289,6 +326,10 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
       return { text: `${a.what} was revoked: it was found in ${a.found_at}.`, grant: null };
     case "checkup_finding":
       return { text: `"${a.name}": ${a.why}.`, grant };
+    case "review_due":
+      return { text: `"${a.name}" is due for its access review: confirm it still needs what it has${a.suspends_at ? `, by ${new Date(a.suspends_at).toISOString().slice(0, 10)}` : ""}, or it's suspended.`, grant };
+    case "suspended":
+      return { text: `"${a.name}" was suspended: ${SUSPENDED_WHY[a.why as Suspension["why"]] ?? a.why}.`, grant };
     case "agent_feedback":
       return { text: `Feedback from ${a.connection ? `"${a.connection}"` : "an agent"}${a.tool ? ` on ${a.tool}` : ""}: ${a.title} — ${a.text}${a.description ? ` (expected: ${a.description})` : ""}`, grant };
     default:
@@ -298,17 +339,17 @@ export function describeAlert(a: Alert): { text: string; grant: string | null } 
 
 /** A token that needs attention (`GET /v1/access/checkup`). */
 export interface Checkup {
-  grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number };
+  grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "pending" | "unapproved" | "everything" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "no_sponsor";
     why: string;
-    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client";
+    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "rotate_client" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["pending", "unapproved", "everything", "never_expires", "secret_client", "unused", "roams", "narrower"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "never_expires", "secret_client", "unused", "roams", "narrower", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -324,6 +365,9 @@ export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   revoke: "Revoke",
   limit_addresses: "Limit addresses",
   rotate_client: "Rotate to a key",
+  resume: "Resume",
+  confirm: "Confirm",
+  sponsor: "Name a sponsor",
 };
 
 /** A token's rules narrowed to what it used (`GET /v1/access/tokens/{id}/tighten`). */
@@ -336,6 +380,47 @@ export interface Tightened {
   from: Rule[];
   /** Whether `rules` is narrower than the token's. */
   narrower: boolean;
+}
+
+/** A proposed change a what-if replays (`POST /v1/access/simulate`): a token's new rules, the policy's guardrails, agents' asks or flow guard, or an upstream tool's pin. */
+export type SimulateChange =
+  | { token: string; rules: Rule[] }
+  | { policy: { never?: Never[]; agents_ask?: AskRule[]; flow_guard?: FlowGuard } }
+  | { upstream: { id: string; tool: string; action?: Action; constraints?: boolean } };
+
+/** One recent request whose decision the change would change; `may`: it turns on what the audit log didn't keep (a body, a path's environment, a call's arguments). Never a value. */
+export interface SimulatedRow {
+  audit_id: string;
+  at: number;
+  grant: string | null;
+  /** A person's session's request (no token). */
+  user: string | null;
+  route: string;
+  product: string | null;
+  resource: string | null;
+  action: string | null;
+  was: "allow" | "ask" | "deny";
+  would_be: "allow" | "ask" | "deny" | "may";
+  rule_was: DecidedBy | null;
+  rule_would_be: DecidedBy | null;
+}
+
+/** What a change would do to the last days' requests (docs/permissions.md, "What would change"). */
+export interface Simulation {
+  days: number;
+  since: number;
+  rows: SimulatedRow[];
+  totals: { replayed: number; changed: number; gained: number; lost: number; may: number; skipped: number };
+  /** More requests in the window than were read. */
+  capped: boolean;
+}
+
+/** A what-if's answer in one line. */
+export function simulationSummary(s: Simulation): string {
+  const { replayed, changed, gained, lost, may } = s.totals;
+  if (changed === 0) return `None of the last ${s.days} days' ${replayed} requests would be decided differently.`;
+  const parts = [lost && `${lost} that went through would be refused or asked`, gained && `${gained} would go through that didn't`, may && `${may} depend on what the log didn't keep`].filter(Boolean);
+  return `Of the last ${s.days} days' ${replayed} requests, ${changed} would change: ${parts.join(", ")}.${s.capped ? " Older requests weren't read." : ""}`;
 }
 
 /** How long an approval also allows the same action on the same resource. */
@@ -700,6 +785,11 @@ export interface Policy {
   never?: Never[];
   /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
   exempt_admins?: boolean;
+  /**
+   * Access reviews: sponsors confirm their grants every `every_days` (1-365); one missed by a
+   * quarter of that is suspended. Off when left out. `since` is roll's (when they were turned on).
+   */
+  reviews?: { every_days: number; since?: number } | null;
 }
 
 /** One of the policy's guardrails (`never`): a rule's shape with no effect. */
@@ -1177,6 +1267,14 @@ export const accessApi = {
   /** An admin decides a person's pending token: approved it works, denied it's revoked. */
   approveToken: (id: string) => call<Grant>("POST", `${token(id)}/approve`),
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
+  /** Stop it now, everything kept (401 `suspended`): an admin, or its owner or sponsor. */
+  suspend: (id: string, note?: string) => call<Grant>("POST", `${token(id)}/suspend`, note ? { note } : {}),
+  /** Let it work again (an admin's suspension, or its sponsor's offboarding, is an admin's to lift). */
+  resume: (id: string) => call<Grant>("POST", `${token(id)}/resume`),
+  /** An admin names who answers for a grant no person owns (a person who can sign in). */
+  setSponsor: (id: string, sponsor: string) => call<Grant>("PUT", `${token(id)}/sponsor`, { sponsor }),
+  /** Its sponsor's access review: it still needs what it has. */
+  confirmReview: (id: string) => call<Grant>("POST", `${token(id)}/confirm`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
     call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null; code?: "policy_never"; guardrail?: { index: number; text: string; entry: Never } }>(
@@ -1184,6 +1282,8 @@ export const accessApi = {
       "/v1/access/check",
       { method, path, ...opts },
     ),
+  /** Replay the last `days` of requests against a proposed change (an admin's; changes nothing). */
+  simulate: (change: SimulateChange, days?: number) => call<Simulation>("POST", "/v1/access/simulate", { ...change, ...(days ? { days } : {}) }),
   /** The newest approvals, in a state and of one token (`grant`) when given. */
   approvals: (state?: ApprovalState, grant?: string) => call<Approval[]>("GET", `/v1/access/approvals${query({ state, grant })}`),
   /** `remember`: also allow the same action on the same resource for a while, or always. */

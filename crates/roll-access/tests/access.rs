@@ -2273,6 +2273,37 @@ async fn two_people_approve_what_the_policy_names() {
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
 }
 
+/// Two approvers deciding one two-person request at the same moment both count: it ends approved,
+/// never stuck pending with each write having missed the other (decided as elevations are,
+/// counted again when the approvals moved underneath).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_approvals_at_once_both_count() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_bob", "bob"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
+    d.access.policy();
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    for round in 0..8 {
+        let apr = d.call(&token, Method::DELETE, &format!("/v1/projects/race{round}"), None).await.1["approval"].as_str().unwrap().to_string();
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let decide = |who: &'static str| {
+            let (access, apr, both) = (d.access.clone(), apr.clone(), both.clone());
+            tokio::task::spawn_blocking(move || {
+                both.wait();
+                access.decide(&apr, true, who, None, None)
+            })
+        };
+        let (a, b) = tokio::join!(decide("usr_bob"), decide("usr_carol"));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        let (_, got) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+        assert_eq!(got["state"], "approved", "round {round}: {got}");
+    }
+}
+
 /// A person's own token and machine client act as them: within their account's reach, theirs alone
 /// to see and revoke, made from a session only with a recent proof, and stopped when they can't
 /// sign in.
@@ -3195,7 +3226,7 @@ async fn gate_latency() {
 
 /// The access checkup names the tokens that need attention and why, each finding with its fix:
 /// admin over everything and never expiring; used for less than its rules allow; a well-scoped,
-/// expiring token that uses what it has is left alone.
+/// expiring token that uses what it has only wants a sponsor (the operator's tokens have none).
 #[tokio::test]
 async fn the_checkup_names_what_needs_attention() {
     let d = Daemon::new(50);
@@ -3226,9 +3257,9 @@ async fn the_checkup_names_what_needs_attention() {
     let kinds = |id: &str| -> Vec<String> {
         list.as_array().unwrap().iter().find(|e| e["grant"]["id"] == id).map(|e| e["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
     };
-    assert_eq!(kinds(&root), ["everything", "never_expires"], "{list}");
-    assert_eq!(kinds(&wide_id), ["narrower"], "{list}");
-    assert!(kinds(&fit_id).is_empty(), "{list}");
+    assert_eq!(kinds(&root), ["everything", "never_expires", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&wide_id), ["narrower", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&fit_id), ["no_sponsor"], "{list}");
 
     // The hourly look keeps what it saw: the first only remembers; a token made broad since is new,
     // on the operator's alert feed with its fix; looking again finds nothing new.
@@ -4590,6 +4621,11 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     d.people.add("usr_root", "root");
     d.people.set_admin("usr_root", true);
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
+    // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
+    // the grant and an admin alike, so a guardrail can't leave work half done.
+    let may = |who: &str, path: &str| tokio::task::block_in_place(|| d.access.acting_may(who, "DELETE", path, None));
+    assert!(!may(&grant, "/v1/projects/prod-db") && !may("usr_root", "/v1/projects/prod-db"));
+    assert!(may(&grant, "/v1/projects/pa"), "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4782,6 +4818,11 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert!(!cy_sees().await, "an approver doesn't see it yet");
     assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    // The same ask from his own session is its own request, never merged into the token's draft.
+    let (s, own) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, own["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{own}");
+    assert_ne!(own["id"].as_str(), Some(asked_id.as_str()), "{own}");
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{}", own["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
     let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
     assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
     let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
@@ -5083,4 +5124,208 @@ async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
         assert!(a.get("fresh_factor_required").is_none(), "{a}");
         d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
     }
+}
+
+/// The policy what-if (docs/permissions.md, "What would change"): narrower rules for a token list
+/// the requests it would lose and wider ones those it would gain, each decided at its own time by
+/// the gate's own decision. A request whose decision would turn on what its row didn't keep (the
+/// environment its path named) is `may`, and the answer never carries an argument.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulation_lists_what_a_tokens_new_rules_would_change() {
+    let d = Daemon::new(50);
+    let pg = |actions: Value| json!({ "product": "postgres", "resources": "*", "actions": actions });
+    let secrets = json!({ "product": "secrets", "resources": "*", "actions": { "read": "allow" } });
+    let rules = json!([pg(json!({ "read": "allow" })), { "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "delete": "allow" } }, secrets]);
+    let (token, grant) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&token, Method::GET, "/v1/secrets/projects/prj_1/environments/production/secrets", None).await.0, StatusCode::OK);
+    // An agent's call: its row keeps its arguments, which no answer repeats.
+    let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "postgres_list".into(), args: Arc::new(json!({ "note": "hunter2" })), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    assert_eq!(d.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().filter(|r| r["method"] != "").count() >= 4)).await;
+    let simulate = |rules: Value| d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "token": grant, "rules": rules })));
+    let row = |out: &Value, route: &str, resource: &str| out["rows"].as_array().unwrap().iter().find(|r| r["route"] == route && r["resource"] == resource).cloned().unwrap_or_else(|| panic!("{route} {resource}: {out}"));
+
+    // Narrower: no delete, and secrets only in staging.
+    let (s, out) = simulate(json!([pg(json!({ "read": "allow" })), { "product": "secrets", "resources": "*", "environments": ["staging"], "actions": { "read": "allow" } }])).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let lost = row(&out, "DELETE /v1/projects/{id}", "pa");
+    assert_eq!((&lost["was"], &lost["would_be"], &lost["grant"], &lost["rule_was"]["index"]), (&json!("allow"), &json!("deny"), &json!(grant), &json!(1)), "{out}");
+    let may = row(&out, "GET /v1/secrets/projects/{project}/environments/{env}/secrets", "prj_1");
+    assert_eq!((&may["was"], &may["would_be"]), (&json!("allow"), &json!("may")), "{out}");
+    assert_eq!((&out["totals"]["lost"], &out["totals"]["gained"], &out["totals"]["may"], &out["capped"]), (&json!(1), &json!(0), &json!(1), &json!(false)), "{out}");
+    assert!(!out.to_string().contains("hunter2"), "no argument in an answer: {out}");
+
+    // Wider: delete anything.
+    let (_, out) = simulate(json!([pg(json!({ "read": "allow", "delete": "allow" })), secrets])).await;
+    let gained = row(&out, "DELETE /v1/projects/{id}", "pb");
+    assert_eq!((&gained["was"], &gained["would_be"]), (&json!("deny"), &json!("allow")), "{out}");
+    assert_eq!((&out["totals"]["gained"], &out["totals"]["lost"], &out["totals"]["may"]), (&json!(1), &json!(0), &json!(0)), "{out}");
+    // The same rules change nothing.
+    let (_, out) = simulate(rules).await;
+    assert_eq!(out["totals"]["changed"], json!(0), "{out}");
+}
+
+/// A guardrail simulated lists the requests it would refuse, an admin's too unless the policy
+/// exempts admins; simulating is an admin's (it reads every grant's requests).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_guardrail_lists_what_it_would_refuse() {
+    let d = Daemon::new(50);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    assert_eq!(d.as_user("usr_root", Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::OK);
+    d.audit_until("/v1/access/audit?action=delete", |l| l.as_array().is_some_and(|l| l.len() >= 2)).await;
+    let change = json!({ "policy": { "never": [{ "product": "postgres", "actions": ["delete"] }] }, "days": 1 });
+    let refused = |out: &Value| {
+        let mut who: Vec<String> = out["rows"].as_array().unwrap().iter().inspect(|r| assert_eq!((&r["was"], &r["would_be"], &r["rule_would_be"]["kind"]), (&json!("allow"), &json!("deny"), &json!("never")), "{out}")).map(|r| r["grant"].as_str().or(r["user"].as_str()).unwrap().to_string()).collect();
+        who.sort();
+        who
+    };
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(refused(&out), vec![grant.clone(), "usr_root".to_string()], "{out}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "exempt_admins": true }))).await.0, StatusCode::OK);
+    let (_, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(refused(&out), vec![grant.clone()], "an exempt admin passes: {out}");
+
+    // Below admin, nobody simulates: a token that reads access, a person who isn't an admin.
+    let (reader, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&reader, Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    d.people.add("usr_bob", "bob");
+    assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    let (admin, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&admin, Method::POST, "/v1/access/simulate", Some(change)).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Sponsors, suspending and access reviews": an operator's token has no
+/// sponsor until an admin names a person who can sign in (a person's own token takes none); its
+/// sponsor or an admin suspends it, and it's refused with 401 `suspended` from its next request,
+/// kept whole; whoever doesn't answer for it can't; resumed, it works again at once. An admin's
+/// suspension is an admin's to lift.
+#[tokio::test]
+async fn a_suspended_token_is_refused_at_once_and_works_again_when_resumed() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_sam", "sam"), ("usr_eve", "eve"), ("usr_alice", "alice")] {
+        d.people.add(u, h);
+    }
+    let (tok, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let at = |what: &str| format!("/v1/access/tokens/{id}/{what}");
+    let (_, check) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert!(check.to_string().contains("no_sponsor"), "nobody answers for it yet: {check}");
+
+    // Only an admin names its sponsor, and only someone who can sign in.
+    assert_eq!(d.as_user("usr_sam", Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_gone" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, g) = d.call(OPERATOR, Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await;
+    assert_eq!((s, &g["sponsor"]), (StatusCode::OK, &json!("usr_sam")), "{g}");
+    // A person's own token is theirs: it takes no sponsor.
+    let (s, mine) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "mine", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{mine}");
+    assert!(mine["grant"]["sponsor"].is_null(), "{mine}");
+    let theirs = mine["grant"]["id"].as_str().unwrap();
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{theirs}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::CONFLICT);
+
+    // Someone who neither owns nor sponsors it doesn't see it; a token of no person's suspends only
+    // what it covers.
+    assert_eq!(d.as_user("usr_eve", Method::POST, &at("suspend"), None).await.0, StatusCode::NOT_FOUND);
+    let (manager, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&manager, Method::POST, &at("suspend"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+
+    // Its sponsor suspends it: refused at once, everything kept, the change audited.
+    let (s, g) = d.as_user("usr_sam", Method::POST, &at("suspend"), Some(json!({ "note": "looking into a leak" }))).await;
+    assert_eq!((s, &g["suspended"]["why"]), (StatusCode::OK, &json!("person")), "{g}");
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["code"]), (StatusCode::UNAUTHORIZED, &json!("suspended")), "{refused}");
+    assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["rules"][0]["product"], "postgres", "kept whole");
+    let (_, sams) = d.as_user("usr_sam", Method::GET, "/v1/access/checkup", None).await;
+    assert!(sams.as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"][0]["kind"] == "suspended"), "its sponsor's attention list: {sams}");
+    d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["decision"] == "suspend"))).await;
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("suspend"), None).await.0, StatusCode::CONFLICT, "already");
+
+    // Resumed by its sponsor, it works again at once.
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("resume"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+
+    // An admin's suspension: its sponsor can't lift it, a token never resumes one, an admin does.
+    assert_eq!(d.call(OPERATOR, Method::POST, &at("suspend"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("resume"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&manager, Method::POST, &at("resume"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::POST, &at("resume"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Access reviews": with the policy's `reviews`, a sponsored token due for
+/// review is on its sponsor's attention list and alert feed once; confirming starts the clock
+/// again; a review missed by a quarter of the period suspends it (never revokes), with an alert;
+/// its sponsor's confirmation brings it back.
+#[tokio::test]
+async fn a_missed_access_review_suspends_the_token_with_an_alert() {
+    let d = Daemon::new(50);
+    d.people.add("usr_sam", "sam");
+    let (tok, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "reviews": { "every_days": 0 } }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, p) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "reviews": { "every_days": 4 } }))).await;
+    assert!(s == StatusCode::OK && p["reviews"]["since"].is_i64(), "{p}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::OK);
+    let (now, day) = (code_sql::now_ms(), 86_400_000);
+    assert_eq!(d.access.review_scan_at(now).unwrap(), (0, 0), "not due yet");
+
+    // Due: its sponsor hears once, and it's on their attention list.
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 1000).unwrap(), (1, 0));
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 2000).unwrap(), (0, 0), "once per due date");
+    let (_, feed) = d.as_user("usr_sam", Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "review_due" && e["grant"] == id.as_str()), "{feed}");
+    // Confirming starts the clock again (and it's news again when due again).
+    let before = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["reviewed_at"].as_i64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let (s, g) = d.as_user("usr_sam", Method::POST, &format!("/v1/access/tokens/{id}/confirm"), None).await;
+    assert!(s == StatusCode::OK && g["reviewed_at"].as_i64().unwrap() > before, "{g}");
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 1000).unwrap(), (1, 0));
+
+    // Missed: past due and the grace (a day), it's suspended, not revoked, and the alerts say so.
+    assert_eq!(d.access.review_scan_at(now + 5 * day + 1000).unwrap(), (0, 1));
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["why"]), (StatusCode::UNAUTHORIZED, &json!("review_missed")), "{refused}");
+    let (_, ops) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(ops["events"].as_array().unwrap().iter().any(|e| e["kind"] == "suspended" && e["why"] == "review_missed" && e["grant"] == id.as_str()), "{ops}");
+    // Its sponsor confirms it, and it works again.
+    assert_eq!(d.as_user("usr_sam", Method::POST, &format!("/v1/access/tokens/{id}/confirm"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Sponsors": when a sponsor can no longer sign in, every token they sponsor
+/// is suspended (one they don't sponsor isn't), with an alert, until an admin names a new sponsor,
+/// which resumes it. Someone who only lost admin still answers for theirs.
+#[tokio::test]
+async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
+    let d = Daemon::new(50);
+    d.people.add("usr_sam", "sam");
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]);
+    let (tok, id) = d.token(rules.clone(), json!({})).await;
+    let (other, _) = d.token(rules, json!({})).await;
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::OK);
+    let a = d.access.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || a.sponsor_offboarded("usr_sam")).await.unwrap().unwrap(), 0, "sam can still sign in");
+
+    d.people.remove("usr_sam");
+    let a = d.access.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || a.sponsor_offboarded("usr_sam")).await.unwrap().unwrap(), 1);
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["why"]), (StatusCode::UNAUTHORIZED, &json!("sponsor_offboarded")), "{refused}");
+    assert_eq!(d.call(&other, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let (_, ops) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(ops["events"].as_array().unwrap().iter().any(|e| e["kind"] == "suspended" && e["why"] == "sponsor_offboarded" && e["grant"] == id.as_str()), "{ops}");
+
+    // A new sponsor answers for it: it works again.
+    d.people.add("usr_ada", "ada");
+    let (s, g) = d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_ada" }))).await;
+    assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }

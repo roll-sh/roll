@@ -31,7 +31,11 @@ const CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// Google's answers are small; anything bigger isn't one.
 const MAX_ANSWER: usize = 64 << 10;
 
-/// Where the client goes: Google's own, or a fake in tests.
+/// The hosts an EKS Pod Identity or ECS full credentials URI may name: AWS's own container
+/// credential agents, never another address the environment names.
+pub const AWS_CONTAINERS: &[&str] = &["http://169.254.170.23/", "http://[fd00:ec2::23]/", "http://169.254.170.2/"];
+
+/// Where the client goes: Google's own and AWS's own, or a fake in tests.
 #[derive(Clone, Debug)]
 pub struct Endpoints {
     pub kms: String,
@@ -39,13 +43,21 @@ pub struct Endpoints {
     pub sts: String,
     pub iam: String,
     pub metadata: String,
+    /// AWS STS for an EKS service account's web identity (`AssumeRoleWithWebIdentity`); `None`:
+    /// the region's own (`https://sts.<region>.amazonaws.com`).
+    pub aws_sts: Option<String>,
+    /// What `AWS_CONTAINER_CREDENTIALS_FULL_URI` may start with ([`AWS_CONTAINERS`]).
+    pub aws_containers: Vec<String>,
 }
 
 impl Default for Endpoints {
     fn default() -> Endpoints {
-        Endpoints { kms: KMS.into(), token: TOKEN.into(), sts: STS.into(), iam: IAM.into(), metadata: METADATA.into() }
+        Endpoints { kms: KMS.into(), token: TOKEN.into(), sts: STS.into(), iam: IAM.into(), metadata: METADATA.into(), aws_sts: None, aws_containers: AWS_CONTAINERS.iter().map(|h| h.to_string()).collect() }
     }
 }
+
+/// Where AWS's settings are read from: the process's environment, or a fake in tests.
+type Env = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 enum Credentials {
     /// A service account's email and its RSA key (PKCS#8 DER).
@@ -86,6 +98,7 @@ pub struct GcpKms {
     http: reqwest::Client,
     at: Endpoints,
     credentials: Credentials,
+    env: Env,
 }
 
 impl GcpKms {
@@ -119,7 +132,7 @@ impl GcpKms {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Google Cloud KMS's HTTP client: {e}"))?;
-        Ok(GcpKms { http, at, credentials })
+        Ok(GcpKms { http, at, credentials, env: std::sync::Arc::new(|k: &str| std::env::var(k).ok()) })
     }
 
     /// An access token for Cloud KMS.
@@ -183,7 +196,7 @@ impl GcpKms {
     /// naming the pool (`x-goog-cloud-target-resource`), which Google sends on to AWS. The keys
     /// themselves never leave: only the signature does.
     async fn aws_subject(&self, audience: &str, verification: &str, region_url: Option<&str>, credentials_url: Option<&str>, imdsv2_url: Option<&str>) -> Result<String, String> {
-        let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let env = |k: &str| (self.env)(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let mut session = None;
         let region = match env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")) {
             Some(r) => r,
@@ -198,13 +211,31 @@ impl GcpKms {
         if region.is_empty() || region.len() > 32 || !region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
             return Err("AWS's region isn't one (us-east-1)".into());
         }
+        // As AWS's SDKs look, but EKS Pod Identity before an EKS service account's web identity:
+        // keys in the environment, an EKS pod's identity (or an ECS task's full URI), an ECS task's
+        // role, a web identity token (IRSA), then the instance's metadata server.
         let keys = match (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
             (Some(id), Some(secret)) => AwsKeys { id, secret: Zeroizing::new(secret), token: env("AWS_SESSION_TOKEN").map(Zeroizing::new) },
-            _ => match env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+            _ => match (env("AWS_CONTAINER_CREDENTIALS_FULL_URI"), env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), env("AWS_WEB_IDENTITY_TOKEN_FILE")) {
+                (Some(full), _, _) => {
+                    if !self.at.aws_containers.iter().any(|h| full.starts_with(h.as_str())) {
+                        return Err("AWS_CONTAINER_CREDENTIALS_FULL_URI isn't AWS's container credentials agent (169.254.170.23, fd00:ec2::23 or 169.254.170.2)".into());
+                    }
+                    let token = match (env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"), env("AWS_CONTAINER_AUTHORIZATION_TOKEN")) {
+                        (Some(path), _) => Some(read_small(&path, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")?),
+                        (None, t) => t.map(Zeroizing::new),
+                    };
+                    let mut req = self.http.get(full);
+                    if let Some(t) = &token {
+                        req = req.header("authorization", t.as_str());
+                    }
+                    aws_keys(&self.ask("AWS's container credentials agent", req).await?)?
+                }
                 // An ECS task's role (roll's fleet: its tasks don't reach the instance's metadata).
-                Some(rel) if rel.starts_with('/') => aws_keys(&self.ask("ECS's credentials endpoint", self.http.get(format!("http://169.254.170.2{rel}"))).await?)?,
-                Some(_) => return Err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI isn't a path".into()),
-                None => {
+                (None, Some(rel), _) if rel.starts_with('/') => aws_keys(&self.ask("ECS's credentials endpoint", self.http.get(format!("http://169.254.170.2{rel}"))).await?)?,
+                (None, Some(_), _) => return Err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI isn't a path".into()),
+                (None, None, Some(path)) => self.web_identity(&region, &path, env("AWS_ROLE_ARN"), env("AWS_ROLE_SESSION_NAME")).await?,
+                (None, None, None) => {
                     let url = credentials_url.ok_or("AWS's keys: none in the environment, no ECS task role, and the credential source has no url")?;
                     let role = self.imds(url, imdsv2_url, &mut session).await?;
                     let role = std::str::from_utf8(&role).ok().and_then(|r| r.lines().next()).map(str::trim).unwrap_or_default().to_string();
@@ -235,6 +266,28 @@ impl GcpKms {
         listed.extend(headers.iter().map(|(k, v)| json!({ "key": k, "value": v })));
         // As Google's own libraries send it: the request as JSON, URL-encoded.
         Ok(urlencoding::encode(&json!({ "url": url, "method": "POST", "headers": listed }).to_string()).into_owned())
+    }
+
+    /// An EKS service account's keys (IRSA): its projected token exchanged at AWS STS for
+    /// `AWS_ROLE_ARN` (`AssumeRoleWithWebIdentity`, which takes no signature), on the region's own
+    /// STS host.
+    async fn web_identity(&self, region: &str, path: &str, role: Option<String>, session: Option<String>) -> Result<AwsKeys, String> {
+        let role = role.filter(|r| r.starts_with("arn:aws") && r.len() <= 2048 && r.bytes().all(|b| b.is_ascii_graphic())).ok_or("AWS_WEB_IDENTITY_TOKEN_FILE needs AWS_ROLE_ARN, the role it assumes")?;
+        let session = session.filter(|s| (2..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))).unwrap_or_else(|| "roll-secrets".into());
+        let token = read_small(path, "AWS_WEB_IDENTITY_TOKEN_FILE")?;
+        let url = match &self.at.aws_sts {
+            Some(u) => u.clone(),
+            None => format!("https://sts.{region}.amazonaws.com{}/", if region.starts_with("cn-") { ".cn" } else { "" }),
+        };
+        let form = [("Action", "AssumeRoleWithWebIdentity"), ("Version", "2011-06-15"), ("RoleArn", role.as_str()), ("RoleSessionName", session.as_str()), ("WebIdentityToken", token.as_str())];
+        let body: String = form.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect::<Vec<_>>().join("&");
+        let answer = self.ask("AWS STS (AssumeRoleWithWebIdentity)", self.http.post(url).header("content-type", "application/x-www-form-urlencoded").body(body)).await?;
+        let text = std::str::from_utf8(&answer).map_err(|_| "AWS STS: an answer that isn't text".to_string())?;
+        let tag = |t: &str| text.split_once(&format!("<{t}>")).and_then(|(_, rest)| rest.split_once(&format!("</{t}>"))).map(|(v, _)| v.trim().to_string()).filter(|v| !v.is_empty());
+        match (tag("AccessKeyId"), tag("SecretAccessKey")) {
+            (Some(id), Some(secret)) => Ok(AwsKeys { id, secret: Zeroizing::new(secret), token: tag("SessionToken").map(Zeroizing::new) }),
+            _ => Err("AWS STS answered without keys".into()),
+        }
     }
 
     /// A GET from AWS's metadata server, with an IMDSv2 session token once one is asked for.
@@ -439,6 +492,19 @@ fn token_field(body: &[u8], name: &str, who: &str) -> Result<Zeroizing<String>, 
     v[name].as_str().filter(|t| !t.is_empty()).map(|t| Zeroizing::new(t.to_string())).ok_or_else(|| format!("{who}: an answer without {name}"))
 }
 
+/// A token file's contents (16 KiB at most), trimmed. Errors name the file, never its contents.
+fn read_small(path: &str, what: &str) -> Result<Zeroizing<String>, String> {
+    let bad = |why: String| format!("{what} ({path}): {why}");
+    if std::fs::metadata(path).map_err(|e| bad(e.to_string()))?.len() > 16 << 10 {
+        return Err(bad("over 16 KiB".into()));
+    }
+    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?);
+    match text.trim() {
+        "" => Err(bad("empty".into())),
+        t => Ok(Zeroizing::new(t.to_string())),
+    }
+}
+
 /// AWS keys from ECS's or the metadata server's answer.
 fn aws_keys(body: &[u8]) -> Result<AwsKeys, String> {
     let v: Json = serde_json::from_slice(body).map_err(|_| "AWS's credentials answer isn't JSON".to_string())?;
@@ -612,7 +678,30 @@ mod tests {
                 _ => deny(StatusCode::NOT_FOUND, "NOT_FOUND"),
             }
         }
-        let app = axum::Router::new().route("/token", post(token)).route("/sts", post(sts)).route("/iam/v1/{*call}", post(iam)).route("/v1/{*call}", post(kms)).with_state(seen.clone());
+        // AWS's own, for an EKS pod: Pod Identity's agent, and STS's AssumeRoleWithWebIdentity (IRSA).
+        async fn aws_creds(State(seen): State<Seen>, headers: HeaderMap) -> (StatusCode, String) {
+            seen.lock().unwrap().push("aws pod identity".into());
+            match headers.get("authorization").and_then(|h| h.to_str().ok()) == Some("fake-pod-identity-token") {
+                true => (StatusCode::OK, json!({ "AccessKeyId": "ASIAFAKEPODIDENTITY", "SecretAccessKey": "fake-pod-secret", "Token": "fake-pod-session", "Expiration": "2026-12-03T12:00:00Z" }).to_string()),
+                false => (StatusCode::UNAUTHORIZED, "{}".into()),
+            }
+        }
+        async fn aws_sts(State(seen): State<Seen>, body: String) -> (StatusCode, String) {
+            let form: std::collections::HashMap<String, String> = body.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), urlencoding::decode(v).unwrap().into_owned())).collect();
+            seen.lock().unwrap().push(format!("aws sts {} {}", form["Action"], form["RoleArn"]));
+            match form["WebIdentityToken"] == "fake-irsa-token" {
+                true => (StatusCode::OK, "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAFAKEIRSA</AccessKeyId><SecretAccessKey>fake-irsa-secret</SecretAccessKey><SessionToken>fake-irsa-session</SessionToken></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>".into()),
+                false => (StatusCode::FORBIDDEN, "<ErrorResponse><Error><Code>InvalidIdentityToken</Code></Error></ErrorResponse>".into()),
+            }
+        }
+        let app = axum::Router::new()
+            .route("/token", post(token))
+            .route("/sts", post(sts))
+            .route("/iam/v1/{*call}", post(iam))
+            .route("/v1/{*call}", post(kms))
+            .route("/aws/creds", axum::routing::get(aws_creds))
+            .route("/aws/sts", post(aws_sts))
+            .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -627,7 +716,7 @@ mod tests {
         let private = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
         let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
         let sa = json!({ "type": "service_account", "client_email": "roll@fake-project.iam.gserviceaccount.com", "private_key": pem, "token_uri": "https://elsewhere.invalid/token" }).to_string();
-        let at = Endpoints { kms: base.clone(), token: format!("{base}/token"), sts: format!("{base}/sts"), iam: format!("{base}/iam"), metadata: "http://127.0.0.1:9".into() };
+        let at = Endpoints { kms: base.clone(), token: format!("{base}/token"), sts: format!("{base}/sts"), iam: format!("{base}/iam"), metadata: "http://127.0.0.1:9".into(), ..Endpoints::default() };
         let gcp = GcpKms::new(Some(&sa), at.clone()).unwrap();
 
         let name = "projects/fake-project/locations/global/keyRings/roll/cryptoKeys/deployment";
@@ -673,13 +762,54 @@ mod tests {
             "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/roll@fake-project.iam.gserviceaccount.com:generateAccessToken",
             "credential_source": { "file": subject, "format": { "type": "json", "subject_token_field_name": "id_token" } },
         });
-        let federated = GcpKms::new(Some(&external.to_string()), at).unwrap();
+        let federated = GcpKms::new(Some(&external.to_string()), at.clone()).unwrap();
         seen.lock().unwrap().clear();
         let (got, _) = chosen.unwrap(&federated).await.unwrap();
         std::fs::remove_file(&subject).unwrap();
         assert_eq!(got.as_str(), key);
         let iam = "iam projects/-/serviceAccounts/roll@fake-project.iam.gserviceaccount.com:generateAccessToken";
         assert_eq!(*seen.lock().unwrap(), [format!("sts {audience} fake-oidc-subject-token"), iam.to_string(), format!("kms {name}:decrypt")]);
+
+        // From an EKS pod, as an AWS external account: keys from Pod Identity's agent (with its
+        // token file), else the service account's web identity at AWS STS (IRSA). Either signs the
+        // GetCallerIdentity Google checks; the agent is only ever AWS's own host.
+        let aws = json!({
+            "type": "external_account",
+            "audience": audience,
+            "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/roll@fake-project.iam.gserviceaccount.com:generateAccessToken",
+            "credential_source": { "environment_id": "aws1", "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15" },
+        })
+        .to_string();
+        let file = |name: &str, text: &str| {
+            let path = std::env::temp_dir().join(format!("roll-secrets-wrap-{name}-{}", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (pod_token, irsa_token) = (file("pod", "fake-pod-identity-token\n"), file("irsa", "fake-irsa-token"));
+        let pod = [("AWS_REGION", "us-east-1".to_string()), ("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("{base}/aws/creds")), ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", pod_token.clone())];
+        let irsa = [("AWS_REGION", "us-east-1".to_string()), ("AWS_WEB_IDENTITY_TOKEN_FILE", irsa_token.clone()), ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/fake-irsa".to_string())];
+        let eks = |vars: &[(&str, String)], at: Endpoints| {
+            let vars: std::collections::HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            GcpKms { env: std::sync::Arc::new(move |k: &str| vars.get(k).cloned()), ..GcpKms::new(Some(&aws), at).unwrap() }
+        };
+        let aws_at = Endpoints { aws_sts: Some(format!("{base}/aws/sts")), aws_containers: vec![format!("{base}/aws/")], ..at.clone() };
+        for (vars, keys, first) in [(&pod[..], "ASIAFAKEPODIDENTITY", "aws pod identity".to_string()), (&irsa[..], "ASIAFAKEIRSA", "aws sts AssumeRoleWithWebIdentity arn:aws:iam::123456789012:role/fake-irsa".to_string())] {
+            seen.lock().unwrap().clear();
+            let (got, _) = chosen.unwrap(&eks(vars, aws_at.clone())).await.unwrap();
+            assert_eq!(got.as_str(), key);
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen[0], first);
+            let subject = urlencoding::decode(seen[1].rsplit(' ').next().unwrap()).unwrap().into_owned();
+            assert!(subject.contains(&format!("Credential={keys}/")) && subject.contains("x-goog-cloud-target-resource"), "{subject}");
+            assert_eq!(&seen[2..], [iam.to_string(), format!("kms {name}:decrypt")]);
+        }
+        // A full URI elsewhere than AWS's own agent is refused before it's asked.
+        let e = chosen.unwrap(&eks(&pod, at.clone())).await.unwrap_err();
+        assert!(e.contains("isn't AWS's container credentials agent"), "{e}");
+        for path in [pod_token, irsa_token] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     /// AWS's subject token is signed as AWS's published Signature Version 4 example is.

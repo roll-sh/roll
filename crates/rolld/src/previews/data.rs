@@ -66,7 +66,7 @@ fn quiet_first() -> String {
 }
 
 /// The last result's rows of an answer of [`Su::run`] or the query route.
-fn last_rows(v: &Value) -> Vec<Value> {
+pub(super) fn last_rows(v: &Value) -> Vec<Value> {
     v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
 }
 
@@ -396,6 +396,22 @@ impl Brancher for Postgres {
         }
         let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
+    }
+
+    /// What a subset's estimate reads of the parent (`subset::stats`): `main`'s statistics, the
+    /// branch a subset's rows come from, as [`Self::columns`] reads it. A parent whose compute
+    /// sleeps isn't woken for it ([`roll_previews::ports::Asleep`]).
+    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let main = branches.iter().find(|b| b["name"] == "main").or_else(|| branches.iter().find(|b| b["parent_id"].is_null())).ok_or_else(|| anyhow::anyhow!("{parent} has no main branch"))?;
+        let ep = s(&main["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        if main["endpoint"]["state"] != "running" {
+            return Err(roll_previews::ports::Asleep.into());
+        }
+        let uri = s(&main["connection_uri"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules).await.map(Some)
     }
 
     /// [`Self::columns`] on a branch of the parent (one just made from it): read on the branch's
@@ -3170,19 +3186,77 @@ mod tests {
             (roles[0][0].clone(), sessions[0][0].clone())
         };
 
-        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120) };
+        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120), rows: 1_000 };
         let failed = super::super::subset::TEST_LIMITS.scope(per_statement, pg.subset("proj", "pv-slow-rule", &sleeping(30))).await.expect_err("a rule past its statement's limit fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 57014") && failed.contains("runs for at most 200 ms"), "{failed}");
         assert_eq!(left().await, ("0".into(), "0".into()), "roles and sessions left behind");
 
-        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1) };
+        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1), rows: 1_000 };
         let started = Instant::now();
         let failed = super::super::subset::TEST_LIMITS.scope(deadline, pg.subset("proj", "pv-slow-subset", &sleeping(30))).await.expect_err("a subset past its deadline fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("a subset may hold its snapshot of the parent for at most 1 s"), "{failed}");
         assert!(started.elapsed() < Duration::from_secs(20), "the subset waited for its rule: {:?}", started.elapsed());
         assert_eq!(left().await, ("0".into(), "0".into()), "the rule's statement still runs on the parent, or its role is left");
+    }
+
+    /// A subset's estimate, from the parent's statistics alone, is near what the subset then
+    /// keeps, table by table and in all: a `where` by the planner's estimate (planned as a role
+    /// of the estimate's own, gone after), children down from it, and the customers its orders
+    /// reference; it says which tables are kept whole, and a rule set over a lowered cap is
+    /// flagged. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_estimate_is_near_what_it_keeps() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "estimate",
+            "CREATE TABLE countries (code text PRIMARY KEY);
+             CREATE TABLE customers (id bigserial PRIMARY KEY, country text REFERENCES countries);
+             CREATE TABLE orders (id bigserial PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+             CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, PRIMARY KEY (order_id, line));
+             CREATE TABLE notes (id serial PRIMARY KEY);
+             INSERT INTO countries SELECT 'c' || i FROM generate_series(1, 50) i;
+             INSERT INTO customers (country) SELECT 'c' || (1 + i % 50) FROM generate_series(1, 2000) i;
+             INSERT INTO orders (customer_id, placed) SELECT 1 + abs(hashint4(i)) % 2000, date '2025-01-01' + i % 600 FROM generate_series(1, 20000) i;
+             INSERT INTO order_items SELECT o, l FROM generate_series(1, 20000) o, generate_series(1, 3) l;
+             INSERT INTO notes SELECT FROM generate_series(1, 500);
+             ANALYZE;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where placed >= date '2025-01-01' + 540", "public.countries": "all", "public.notes": "none" },
+            "children": { "public.order_items": ["public.orders"] }
+        }))
+        .unwrap();
+        let stats = pg.subset_stats("proj", &rules).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]], "the estimate's role is left");
+        drop(su);
+
+        pg.subset("proj", "pv-estimate", &rules).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let mut kept = 0;
+        for t in ["countries", "customers", "orders", "order_items", "notes"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            kept += got as u64;
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            let near = if got == 0.0 { e.kept == 0 } else { (0.5..=2.0).contains(&(e.kept as f64 / got)) };
+            assert!(near, "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+            eprintln!("{t}: estimated {}, kept {got}", e.kept);
+        }
+        assert!((0.67..=1.5).contains(&(estimate.total as f64 / kept as f64)), "estimated {} rows in all, the subset kept {kept}", estimate.total);
+        let t = |n: &str| estimate.tables.iter().find(|e| e.table == n).unwrap();
+        assert!(t("public.countries").whole && !t("public.orders").whole && t("public.orders").own.is_some(), "{estimate:?}");
+        assert!(!estimate.over_cap && !estimate.over_deadline && estimate.max_rows == 10_000_000, "{estimate:?}");
+
+        let lowered = super::super::subset::Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(900), rows: 5_000 };
+        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules)).await.unwrap().unwrap();
+        let over = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        assert!(over.over_cap && over.max_rows == 5_000 && over.of_cap > 1.0, "{over:?}");
     }
 
     /// Removes the computes and networks a test's own pg-control made (labelled with its home).
