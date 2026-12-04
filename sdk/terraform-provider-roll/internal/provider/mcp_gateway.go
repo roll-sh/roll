@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -80,7 +81,7 @@ func readUpstream(ctx context.Context, c *client, id string) (*upstreamView, err
 	return &v, nil
 }
 
-const gatewayOwner = "an upstream's pins, curation, hook and recording are its managers': the operator's token, one with admin on mcp, or in a project one of its admins' (a hook and recording only the operator's token, or a project admin signed in)"
+const gatewayOwner = "an upstream's pins, curation, hook, recording and mask are its managers': the operator's token, one with admin on mcp, or in a project one of its admins' (a hook, recording and mask only the operator's token, or a project admin signed in)"
 
 // ── roll_mcp_upstream_pins ──
 
@@ -765,5 +766,119 @@ func (r *mcpRecordingResource) Delete(ctx context.Context, req resource.DeleteRe
 	}
 	if err := r.c.call(ctx, http.MethodDelete, upstreamPath(m.Upstream.ValueString())+"/recording", nil, nil); err != nil && !notFound(err) {
 		accessDenied(&resp.Diagnostics, "stopping the upstream's recording", gatewayOwner, err)
+	}
+}
+
+// ── roll_mcp_upstream_mask ──
+
+// The kinds of sensitive data roll finds (docs/mcp.md, "Sensitive data in the gateway").
+var sensitiveKinds = []string{"card", "iban", "email", "ssn", "national_id"}
+
+type mcpMaskResource struct{ c *client }
+
+type mcpMaskModel struct {
+	ID       types.String `tfsdk:"id"`
+	Upstream types.String `tfsdk:"upstream"`
+	Kinds    types.Set    `tfsdk:"kinds"`
+}
+
+func newMcpMaskResource() resource.Resource { return &mcpMaskResource{} }
+
+func (r *mcpMaskResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_mcp_upstream_mask"
+}
+
+func (r *mcpMaskResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "The kinds of sensitive data roll masks in an upstream's answers before its hook, its recording or a model reads them (docs/mcp.md, \"Sensitive data in the gateway\"). Every kind is found and marks the token private for the flow guard, masked or not. The operator's token alone (or a project admin signed in) sets it. Destroying it masks nothing.",
+		Attributes: map[string]schema.Attribute{
+			"id":       schema.StringAttribute{Computed: true, Description: "The upstream's id.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"upstream": schema.StringAttribute{Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}, Description: "The upstream (mcpu_…)."},
+			"kinds": schema.SetAttribute{
+				Required:    true,
+				ElementType: types.StringType,
+				Validators:  []validator.Set{setvalidator.SizeAtLeast(1), setvalidator.ValueStringsAre(stringvalidator.OneOf(sensitiveKinds...))},
+				Description: "What's masked: card ([card ••••1234]), iban, email (in bulk), ssn, national_id.",
+			},
+		},
+	}
+}
+
+func (r *mcpMaskResource) Configure(_ context.Context, req resource.ConfigureRequest, _ *resource.ConfigureResponse) {
+	if c, ok := req.ProviderData.(*client); ok {
+		r.c = c
+	}
+}
+
+func (r *mcpMaskResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("upstream"), req.ID)...)
+}
+
+func (r *mcpMaskResource) set(ctx context.Context, m *mcpMaskModel, d *diag.Diagnostics) {
+	var kinds []string
+	d.Append(m.Kinds.ElementsAs(ctx, &kinds, false)...)
+	if d.HasError() {
+		return
+	}
+	if err := r.c.call(ctx, http.MethodPatch, upstreamPath(m.Upstream.ValueString()), map[string]any{"mask": kinds}, nil); err != nil {
+		accessDenied(d, "masking sensitive data in the upstream's answers", gatewayOwner, err)
+	}
+	m.ID = m.Upstream
+}
+
+func (r *mcpMaskResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var m mcpMaskModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.set(ctx, &m, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+	}
+}
+
+func (r *mcpMaskResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var m mcpMaskModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	u, err := (&mcpUpstreamResource{c: r.c}).find(ctx, m.Upstream.ValueString())
+	if err != nil {
+		accessDenied(&resp.Diagnostics, "reading the upstream", gatewayOwner, err)
+		return
+	}
+	if u == nil || len(u.Mask) == 0 {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	kinds, diags := types.SetValueFrom(ctx, types.StringType, u.Mask)
+	resp.Diagnostics.Append(diags...)
+	m.ID, m.Kinds = m.Upstream, kinds
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+}
+
+func (r *mcpMaskResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var m mcpMaskModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.set(ctx, &m, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+	}
+}
+
+func (r *mcpMaskResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var m mcpMaskModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.c.call(ctx, http.MethodPatch, upstreamPath(m.Upstream.ValueString()), map[string]any{"mask": nil}, nil); err != nil && !notFound(err) {
+		accessDenied(&resp.Diagnostics, "unmasking the upstream's answers", gatewayOwner, err)
 	}
 }

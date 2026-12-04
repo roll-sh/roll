@@ -1150,16 +1150,24 @@ pub(super) fn mask_digest(s: &Settings, res: &ResourceRow) -> String {
 }
 
 /// The rules a branch's data was made by (`kind:parent`'s): its masks, and where the project's
-/// rules make the Postgres resource a subset, the subset's rules too. A branch whose rules moved
-/// is made again, and one with a subset's rules is never reset in place: its rows are chosen anew.
+/// rules make the Postgres resource a subset, the subset's rules too; with either, its relations
+/// (what masks are carried along and a subset follows). A branch whose rules moved is made again,
+/// and one with a subset's rules is never reset in place: its rows are chosen anew.
 pub(super) fn rules_digest(s: &Settings, key: &str) -> String {
     let subset = key.strip_prefix("postgres:").is_some_and(|parent| s.mode_of(Kind::Postgres, parent) == Some(Mode::Subset));
-    if !subset {
-        return mask_digest_of(s.masking.get(key));
-    }
     let mut all = s.masking.get(key).cloned().unwrap_or_default();
-    all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
+    if subset {
+        all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
+    }
+    with_relations(&mut all, s.relations_of(key));
     mask_digest_of(Some(&all))
+}
+
+/// `rules` (a digest's, not empty) with `relations` in them too, where there are any.
+fn with_relations(rules: &mut BTreeMap<String, String>, relations: &[crate::settings::Relation]) {
+    if !rules.is_empty() && !relations.is_empty() {
+        rules.insert("\0relations".into(), serde_json::to_string(relations).unwrap_or_default());
+    }
 }
 
 pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String {
@@ -1175,8 +1183,9 @@ pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String 
 
 /// What a masked base is kept under: its rules, and the project whose salt masked it (two
 /// projects with one parent and the same rules don't share one: each masks with its own salt).
-pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>) -> String {
-    let both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>, relations: &[crate::settings::Relation]) -> String {
+    let mut both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+    with_relations(&mut both, relations);
     mask_digest_of(Some(&both))
 }
 

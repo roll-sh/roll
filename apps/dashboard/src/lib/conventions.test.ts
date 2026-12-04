@@ -198,7 +198,14 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
  * dialog that opens (components/agents/popup-frame.tsx, ui/dialog.tsx's crossfade), never in a
  * page's first load. Static imports only; `import type` and `import()` don't count.
  */
-it("nothing every page loads imports the motion library", () => {
+/** Product clients the shell and Home use only a part of, kept in a file of its own. */
+const WHOLE_CLIENTS = ["access-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api"];
+
+// Every page loads the app shell's static imports first, and Home is the page most visits start
+// on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
+// library, and the product clients whose few calls the shell makes are in a file of their own
+// (`WHOLE_CLIENTS`: access, apps, storage, NoSQL, Redis, the MCP gateway).
+it("nothing every page or Home loads imports the motion library or a whole product client", () => {
   const src = fileURLToPath(new URL("..", import.meta.url));
   const resolve = (from: string, spec: string): string | null => {
     const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
@@ -213,25 +220,25 @@ it("nothing every page loads imports the motion library", () => {
     return null;
   };
   const from = new Map<string, string>(); // file -> the file that imported it
-  const queue = [join(src, "components/app-shell.tsx")];
-  from.set(queue[0], "");
+  const queue = [join(src, "components/app-shell.tsx"), join(src, "routes/dashboard/index.tsx")];
+  for (const root of queue) from.set(root, "");
   const found: string[] = [];
   while (queue.length) {
     const file = queue.shift()!;
     const text = readFileSync(file, "utf8");
     for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
-      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion") {
+      const next = resolve(file, spec);
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && WHOLE_CLIENTS.some((c) => next === join(src, `lib/${c}.ts`)))) {
         const chain = [];
         for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
-        found.push(chain.join(" → "));
+        found.push(`${chain.join(" → ")} → ${spec}`);
         continue;
       }
-      const next = resolve(file, spec);
       if (next && !from.has(next)) {
         from.set(next, file);
         queue.push(next);
       }
     }
   }
-  expect(found, "Load it with the code that animates (`onDemand`, `lazy`, `import()`), not where the shell can reach it statically.").toEqual([]);
+  expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
 });

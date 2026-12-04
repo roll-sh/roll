@@ -66,6 +66,10 @@ const cached = createClient({ api: process.env.ROLL_API_URL!, token: process.env
 // issued, those keys are left out and named in `dynamic`, and the answer can be kept.
 const { values: plain, dynamic } = await secrets.values("staging", { dynamic: false });
 
+// The values as text, as `roll secrets export` writes them: dotenv, shell, json, yaml, docker or
+// kubernetes. Never kept by `cacheTtlMs`.
+const dotenv = await secrets.export("staging", "dotenv", { path: "/api" });
+
 // One key's writes (`PUT`/`DELETE …/secrets/{key}`). A set replaces a link the key had; a
 // delete of a key that isn't there is `{deleted: false}`. A protected environment, or a folder
 // that needs approval, throws `SecretsError` with the code `approval_required` (open a change
@@ -116,6 +120,10 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
+  Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
+  `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
+  logged or stringified answer never carries a value; the values are read through `values`.
 
 
 - **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,
@@ -2802,7 +2810,9 @@ rule reaches exactly one route, the gateway's own link; nothing else in roll nam
 It's made through roll-access (`Access::create_grant`, as `POST /v1/access/tokens`), so it's
 listed, revoked and audited with every other token, and roll-access looks it up on every connect.
 roll makes it for people and the operator only, never for a token (a project-wide rule doesn't
-cover a gateway's id), like identities. A link opens only for a grant with a rule that names the
+cover a gateway's id), like identities. A project admin's is theirs (made from their session, with
+its recent sign-in) and acts within their session: rolld's gate places a gateway in its project
+(`Secrets::gateway_project`), so it opens the link while they may write there. A link opens only for a grant with a rule that names the
 gateway by id with `write`: a rule on every resource (`"resources": "*"`, an operator's scoped
 token, an admin's agent with every right) is refused with a 403, so no broad grant takes a
 project's private network over. A gateway on Kubernetes, EC2 or in CI can instead log in
@@ -3700,7 +3710,8 @@ eab ls NAME`).
     addresses roll's fleet can't reach, so this is the mode internal clusters (cert-manager inside a
     VPC) use. **The binding's HMAC key is then the whole proof**: whoever holds it gets certificates
     for every name the binding takes. Give each cluster its own binding with only its names, and an
-    end.
+    end. Turning it off deactivates, in the same write, the authorizations it made that no challenge
+    proved: an order after that proves its names, whatever it reused before.
 - **Finalize** first checks the order's names against the CA's policy and the account's binding again
   (`unauthorized` if either no longer takes one: an order, or an authorization it reuses, may
   predate the change; a revoked binding stops every request), then goes through the same path as
@@ -3710,7 +3721,9 @@ eab ls NAME`).
   CA's list, its CRL and OCSP have it) and `issued_by: "acme:<binding>"`, and audited
   (`ca.acme.issue`, naming the binding and its maker) in the write that makes the order valid.
   `revoke-cert` takes a certificate issued over ACME, signed by the account that ordered it or with
-  the certificate's own key (`ca.revoke`, audited); it's on the CRL at once.
+  the certificate's own key (`ca.revoke`, audited); it's on the CRL at once. Its `reason` (an RFC
+  5280 code) is kept, `keyCompromise` when the certificate's own key asks without one, and the CRL
+  entry (`reasonCode`) and OCSP's `revoked` carry it (and a backup).
 - **What's checked.** Requests are flattened JWS signed with ES256 (P-256) or RS256 (2048 bits or
   more); `none`, HMAC and anything else are refused (`badSignatureAlgorithm`). The `url` in the
   protected header must be the request's own; each request carries a nonce roll made within the hour
@@ -3934,6 +3947,13 @@ the names with dns-01, renews them, and keys link to the result.
     that would do it (either way round) is a 409 `confirm_required` unless the change sends
     `confirm: "pcr_…"` (a batch's or a key's `PUT`; the dashboard's "Link anyway"). Give each
     protected environment a registration of its own instead.
+  - **Who links it:** `reveal` and `write` on the whole project (besides `admin` on the key's
+    folder, as every link), as a CA's link takes: its private key is the one every linked
+    environment serves, production's names in every browser, so an admin of `staging` alone never
+    reads production's key through a link of their own. A `confirm` is a speed bump, never a
+    permission: it doesn't stand in for these. A change to a key that keeps such a link asks the
+    same, and every issue through it (a renewal's roll to the key) asks it again of whoever wrote
+    the link (`linked_by`), as they are now: a refused one stays on Health (`rotation_failing`).
   - Each key's `expires_at` is the certificate's end, so health's `expiring` and `expired` see it.
 - **Renewal is the registration's.** It renews `rotate_days` after a certificate was issued: by
   default two thirds of the certificate's lifetime (60 days of Let's Encrypt's 90). It's never later
@@ -3978,6 +3998,11 @@ the names with dns-01, renews them, and keys link to the result.
   certificate until the new one is in, within minutes.
   - The `secret.leaked` event says `revoking: [serial]`, and the linked keys' `rotation.succeeded`,
     once they move to the new certificate, says `revoked: <serial>`.
+  - The revocation is sent only for a reporter who may `reveal` the key in every environment that
+    links the certificate, and for roll code's own finds: a key other environments serve is
+    otherwise taken back from them by whoever can read one copy. Otherwise it's **held**: the key
+    is still renewed, the revocation waits for an admin (`held` in the list, health's
+    `revoke_failing` saying an admin revokes it), and their `…/revoke` sends it.
   - Revocation runs outside any write. One the CA doesn't take is `rotation.failed` (`via: leak`),
     stays pending, and the job asks again every 5 minutes (health's `revoke_failing` on the
     registration meanwhile); the new certificate is ordered either way.
@@ -3990,7 +4015,7 @@ the names with dns-01, renews them, and keys link to the result.
     Revoking one already revoked is a no-op; a CA that refuses is a 502 and stays pending (retried).
     Not an MCP tool: taking a certificate back for good is a person's call.
   - The list shows each revocation of a certificate that hasn't ended (`revocations`: serial,
-    reason, `revoked` or `pending` with `last_error`).
+    reason, `revoked`, `pending` with `last_error`, or `held` (a leak's, for an admin) with why).
 - `PATCH …/public-certs/{id} {name?, domains?, dns_credential?, aws_role?, rfc2136?, rotate_days?}`
   (admin; `roll secrets public-certs set NAME`, `--credential` reading stdin). New domains or a new
   credential (for Route 53, a key or a role in place of the other; for RFC 2136, a new secret, or
@@ -8451,7 +8476,7 @@ type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "
 // PATCH …/saas/{id}: the vendor and target stay. `credential_expires_at`: absent keeps it (a new
 // credential drops the old one's), null clears it, ms in the future sets it.
 type SaasRotatorChange = { name?: string; credential?: string; credential_expires_at?: number | null };
-type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
+type PublicCert = { id: string; name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; aws_role?: string; rfc2136?: Rfc2136Target; eab_kid?: string; rotate_days?: number; status: "pending" | "issued" | "failing"; serial?: string; not_after?: number; issued_at?: number; renews_at?: number; renewals_asked: number /* in the last 7 days, of 3 */; renew_after?: number /* while the caps hold one asked for now */; last_error?: string; failed_at?: number; previous_serial?: string; revocations?: { serial: string; reason: RevokeReason; state: "revoked" | "pending" | "held"; asked_at: number; asked_by: string; revoked_at?: number; last_error?: string }[]; created_at: number; created_by: string };
 type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
 type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
 type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
