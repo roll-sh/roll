@@ -4677,8 +4677,6 @@ impl Apps {
         // one only the folder has), written as whoever sets it; an unset there deletes it. What
         // stays roll apps' own (references, files, runtime-only ones, those it still holds) stays.
         let mut request = None;
-        let mut set = set;
-        let mut unset = unset;
         if in_folder {
             let runtime_on: BTreeSet<&String> = runtime.iter().filter(|(_, on)| *on).map(|(n, _)| n).collect();
             let to_folder: Vec<String> = set.iter().filter(|(k, v)| !have.contains_key(*k) && !v.contains("${{") && crate::model::secret_ref_env(v).is_none() && !kept.contains_key(*k) && !runtime_on.contains(k)).map(|(k, _)| k.clone()).collect();
