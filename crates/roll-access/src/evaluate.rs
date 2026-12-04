@@ -911,6 +911,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
         }
     };
+    // A person's own call (a review of someone else's change request): their session decides it,
+    // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's).
+    if let Some(only) = row.session_only.filter(|_| !session) {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
+        return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
+    }
     // The resource as the path names it, for a refusal that answers as if it didn't exist.
     let named: Option<String> = match row.target {
         Tgt::Param(names, _) => Some(names.iter().filter_map(|n| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())).collect::<Vec<_>>().join("/")),

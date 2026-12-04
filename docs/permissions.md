@@ -1465,6 +1465,10 @@ type Approval = {
   API. Only the operator (or an admin) decides, and a person decides their own tokens' requests
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
+- A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
+  secrets' change-request review) is decided only from a person's signed-in session. Every token
+  (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
+  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that

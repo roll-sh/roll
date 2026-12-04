@@ -4833,6 +4833,14 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
+    // Reviewing is a person's own call: the same admin's token, however much its rules allow, is
+    // refused, and told where to review it signed in.
+    let admin_rules = json!([{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }]);
+    let (s, t) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cy-agent", "rules": admin_rules }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
