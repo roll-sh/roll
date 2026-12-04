@@ -2,7 +2,7 @@ import { Check, ChevronsUpDown, FlaskConical, KeyRound, LogOut, Settings, UserRo
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
-import { signOut, useSession } from "@/lib/accounts-api";
+import { signOut, useSession } from "@/lib/accounts-session";
 import { getToken, setToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
 import { seedColor } from "@/lib/agents-identity";

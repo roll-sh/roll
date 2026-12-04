@@ -135,9 +135,35 @@ pub struct Row {
     /// Decided by a person's standing rules only (docs/members-v1-1.md, D16): a time-boxed
     /// elevation does the work, and never decides for others (a review, an accept, a fork's run).
     pub standing: bool,
+    /// A person's own call (a second pair of eyes): only their signed-in session decides it, never a
+    /// token of any kind (their own, `roll login`'s, an agent's or a workload's), as roll-access's
+    /// approvals are. The operator's token isn't decided here, and keeps what it does.
+    pub session_only: Option<SessionOnly>,
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
+}
+
+/// A row only a person's session decides ([`Row::session_only`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SessionOnly {
+    /// What the call is, for the refusal: "{what} needs your signed-in session".
+    pub what: &'static str,
+    /// Where the person does it in the dashboard (`{param}`s from the route's), answered as `url` so
+    /// a tool or an agent can hand it to them.
+    pub page: &'static str,
+}
+
+impl SessionOnly {
+    /// The dashboard page, its `{param}`s filled from the request's path parameters.
+    pub fn url(&self, web: &str, params: &[(String, String)]) -> String {
+        let mut page = self.page.to_string();
+        for (k, v) in params {
+            let v: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+            page = page.replace(&format!("{{{k}}}"), &v);
+        }
+        format!("{web}{page}")
+    }
 }
 
 /// Where a request names other resources it hands to this one ([`Row::lends`]).
@@ -380,7 +406,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -498,6 +524,10 @@ impl Row {
     }
     const fn standing(mut self) -> Row {
         self.standing = true;
+        self
+    }
+    const fn session_only(mut self, what: &'static str, page: &'static str) -> Row {
+        self.session_only = Some(SessionOnly { what, page });
         self
     }
 }
@@ -2030,7 +2060,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", R, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/secrets/projects/{project}/environments/{env}/folder-policies", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing().session_only("reviewing a change request", "/dashboard/projects/{project}/secrets?env={env}&tab=requests"),
     // Values and a folder's list answer only the keys the grant reaches (a rule limited to some
     // keys reads those alone).
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").filters_keys(),

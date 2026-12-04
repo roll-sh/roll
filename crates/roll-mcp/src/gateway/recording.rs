@@ -15,6 +15,10 @@
 //!   [`recordings::CONTENT_MAX`]; past it the rest is cut, leaving a marker of how much.
 //! - **Read as outside text.** The answer is the route's own envelope, so what the upstream wrote
 //!   is still marked `outside`; reading a record's content is `reveal` on the upstream, and audited.
+//! - **A person's own sign-in is theirs.** A call made with a person's own upstream credential
+//!   (an `oauth` upstream's lane: their mail, their GitHub) is kept as metadata only: who, what,
+//!   how it went, how long, its audit row. Never its arguments or its answer, which anyone with
+//!   `reveal` on the upstream could otherwise read.
 //! - **It never decides a call.** A record that can't be kept is logged; the call was already sent.
 
 use super::{Error, G, Gateway, blocking, by, grant_allows, hook, refuse};
@@ -29,6 +33,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// What a record of a call made with a person's own sign-in holds in place of its content.
+pub const WITHHELD: &str = "made with a person's own sign-in at the upstream: only that it happened is kept, never what was sent or answered";
+
 /// A call's arguments kept, at most; its answer takes the rest of the record.
 pub(super) const ARGUMENTS_MAX: usize = 64 << 10;
 
@@ -41,6 +48,8 @@ pub(super) struct Seen {
     method: String,
     arguments: Value,
     started: Instant,
+    /// Made with a person's own sign-in: kept as metadata only.
+    person: bool,
 }
 
 impl Seen {
@@ -48,11 +57,12 @@ impl Seen {
         c.up.recording.as_ref()?;
         // With masking on, what went out is kept masked as its answer is (docs/mcp.md,
         // "Sensitive data in the gateway").
-        let mut arguments = c.arguments.clone();
+        // A person's own call keeps none of what was sent.
+        let mut arguments = if c.person { Value::Null } else { c.arguments.clone() };
         if !c.up.mask.is_empty() {
             roll_auth::sensitive::mask(&mut arguments, &c.up.mask);
         }
-        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now() })
+        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), person: c.person })
     }
 }
 
@@ -110,7 +120,10 @@ impl Gateway {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the call's answer couldn't be read");
         };
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let (kept, cut) = content(&seen.arguments, &answer);
+        let (kept, cut) = match seen.person {
+            true => (json!({ "withheld": WITHHELD }), 0),
+            false => content(&seen.arguments, &answer),
+        };
         let id = recordings::new_record_id();
         match seal.seal(&recordings::bound(&seen.upstream, &id), &kept.to_string()) {
             Err(e) => tracing::warn!(upstream = %seen.upstream, "an upstream MCP call couldn't be recorded: {e}"),

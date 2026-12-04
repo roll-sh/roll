@@ -2273,6 +2273,53 @@ async fn two_people_approve_what_the_policy_names() {
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
 }
 
+/// What `people` has been mailed, once `done` holds (mail goes out in the background).
+async fn mailed(people: &People, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    for _ in 0..100 {
+        if done(&people.1.lock().unwrap()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    people.1.lock().unwrap().clone()
+}
+
+/// A token with no person (the operator's) asks: nobody else can decide, so roll's admins are
+/// mailed, and the approval says which of its rules asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_personless_tokens_approval_mails_the_admins_and_names_the_rule_that_asked() {
+    let d = Daemon::new(0);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let apr = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["approval"].as_str().unwrap().to_string();
+    let told = mailed(&d.people, |m| m.iter().any(|m| m.starts_with("usr_root: "))).await;
+    assert_eq!(told, vec!["usr_root: roll token \"agent\" waits on your approval".to_string()]);
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+    assert_eq!((a["asked_because"]["kind"].as_str(), a["asked_because"]["rule"]["kind"].as_str(), a["asked_because"]["rule"]["index"].as_u64()), (Some("rule"), Some("rule"), Some(1)), "{a}");
+}
+
+/// An approval the policy hands to named approvers mails them, never the person whose token asked
+/// (they don't count), and not the admins (someone named can decide).
+#[tokio::test(flavor = "multi_thread")]
+async fn named_approvers_are_mailed_and_the_requester_is_not() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_alice", "alice"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+    }
+    let rules = json!([{ "product": "workspace", "actions": ["delete"], "approvals": 1, "approvers": ["usr_carol", "usr_alice", "operator"] }]);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": rules }))).await.0, StatusCode::OK);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "write": "allow", "delete": "ask" } }]);
+    let (_, made) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+    let hers = made["token"].as_str().unwrap().to_string();
+    let (_, p) = d.call(&hers, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "scratch" }))).await;
+    let (_, asked) = d.call(&hers, Method::DELETE, &format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), None).await;
+    assert!(asked["approval"].is_string(), "{asked}");
+    mailed(&d.people, |m| m.iter().any(|m| m.contains("waits on your approval"))).await;
+    // A moment more for a mail that shouldn't come.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let told: Vec<String> = d.people.1.lock().unwrap().iter().filter(|m| m.contains("waits on your approval")).cloned().collect();
+    assert_eq!(told, vec!["usr_carol: roll token \"agent\" waits on your approval".to_string()], "{told:?}");
+}
+
 /// Two approvers deciding one two-person request at the same moment both count: it ends approved,
 /// never stuck pending with each write having missed the other (decided as elevations are,
 /// counted again when the approvals moved underneath).
@@ -4700,8 +4747,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
-    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
+    assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4910,6 +4957,14 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
+    // Reviewing is a person's own call: the same admin's token, however much its rules allow, is
+    // refused, and told where to review it signed in.
+    let admin_rules = json!([{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }]);
+    let (s, t) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cy-agent", "rules": admin_rules }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
@@ -5406,6 +5461,66 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
 }
 
+/// docs/permissions.md, "Suspending a grant": a request held for an approval is refused once its
+/// token is suspended or revoked while it waits, whoever approves it then; the approval ends with
+/// the token, and its card says why.
+#[tokio::test]
+async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
+    for stop in ["suspend", "revoke"] {
+        let d = Daemon::new(5000);
+        let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+        let pending = || async {
+            for _ in 0..200 {
+                let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                if let Some(a) = list.as_array().and_then(|l| l.first()) {
+                    return a["id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no approval appeared");
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending().await;
+            let stopped = match stop {
+                "suspend" => d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/suspend"), None).await,
+                _ => d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await,
+            };
+            assert_eq!(stopped.0, StatusCode::OK, "{stop}: {}", stopped.1);
+            // An approver clicks afterwards: nothing runs.
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            (approval, approved)
+        };
+        let ((s, out), (approval, (approved, _))) = tokio::join!(req, decide);
+        let code = if stop == "suspend" { "suspended" } else { "invalid_token" };
+        assert_eq!((s, out["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(code)), "{stop}: {out}");
+        assert_eq!(approved, StatusCode::CONFLICT, "{stop}: the approval ended with its token");
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+        assert_eq!(a["state"], "expired", "{a}");
+        assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
+    }
+}
+
+/// What a product asks before acting for an agent (roll apps' rollback with its data, asked
+/// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
+/// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`
+/// refuse it before anything changes, while the same token's own (non-agent) request passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_for_an_agent_meets_the_agents_only_rules() {
+    let d = Daemon::new(50);
+    let (_, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    let restore = "/v1/projects/pa";
+    assert!(d.access.acting_may(&grant, true, "DELETE", restore, None).await, "no agent rule yet");
+    let never = json!({ "never": [{ "product": "postgres", "actions": ["delete"], "agents_only": true }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "an agents-only never holds an agent's rollback");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await, "the token's own request isn't an agent's");
+    let ask = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(ask)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "agents_ask: an ask is a no");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await);
+}
+
 /// The `unusual` alerts on the operator's feed so far.
 async fn unusual_alerts(d: &Daemon, at_least: usize) -> Vec<Value> {
     let mut found = Vec::new();
@@ -5471,7 +5586,7 @@ async fn an_unusual_request_asks_when_the_policy_says() {
     assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
     let id = out["approval"].as_str().unwrap().to_string();
     let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
-    assert_eq!((s, approved["unusual"].is_string()), (StatusCode::OK, true), "{approved}");
+    assert_eq!((s, approved["unusual"].is_string(), approved["asked_because"]["kind"].as_str()), (StatusCode::OK, true, Some("unusual")), "{approved}");
     assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
     // The yes covers the rest of the day.
     assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);

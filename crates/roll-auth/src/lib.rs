@@ -143,6 +143,13 @@ pub struct ActAs(pub Arc<str>);
 #[derive(Clone, Debug)]
 pub struct ActAsPerson(pub Arc<str>);
 
+/// On a request the gate decided as an agent's (a call through roll's MCP server, held by the
+/// policy's agent rules: `agents_ask`, an agents-only `never`): what a product does later for it on
+/// another product's resources (roll apps' rollback with its data) is decided, and made, as an
+/// agent's too.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentCall;
+
 impl ActAsPerson {
     /// How the person is named where a grant's id goes otherwise (a signed hop's acting slot,
     /// `roll_cluster::Acting`, on the way to a resource's owner node): `person:usr_…`. No grant's
