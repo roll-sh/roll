@@ -8,7 +8,7 @@ import { MachineNode } from "./nodes";
 import { resetSignIns } from "./sign-in";
 import type { SandboxesState } from "./sandbox";
 import { machine, machineConfig, provider, SEAL_KEY, T0 } from "@/test/agents";
-import { agentsHarness, fakeServices, renderAgents, SIZE } from "@/test/agents-render";
+import { agentsHarness, fakeServices, NO_CHARGES, PRICE, renderAgents, SIZE } from "@/test/agents-render";
 
 afterEach(() => resetSignIns());
 
@@ -18,6 +18,7 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
   machine: "mch_1",
   backend: "docker",
   size: SIZE,
+  hourly: PRICE,
   status: "running",
   desired: "running",
   stopped_reason: null,
@@ -30,10 +31,10 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
 
 function state(s: Sandbox, hours = 12.5): SandboxesState {
   return {
-    list: { sandboxes: [s], sizes: [SIZE], max: 5, backend: "docker" },
+    list: { sandboxes: [s], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" },
     error: null,
     byMachine: new Map([[s.machine, s]]),
-    usage: new Map([[s.id, { sandbox: s.id, name: s.name, size: "standard", hourly_cents: 3, running_ms: hours * 3_600_000, running_hours: hours, price_usd: (hours * 3) / 100 }]]),
+    usage: new Map([[s.id, { sandbox: s.id, name: s.name, size: "standard", ...NO_CHARGES, running_ms: hours * 3_600_000, running_hours: hours, cost_usd: hours * 0.025, markup_usd: hours * 0.005, price_usd: hours * 0.03 }]]),
     reload: vi.fn(),
   };
 }
@@ -42,7 +43,7 @@ const sandboxMachine = (status: Sandbox["status"], over: Partial<Machine> = {}) 
   machine({
     name: "box",
     info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: null },
-    sandbox: { backend: "docker", size: "standard", status, hourly_cents: 3 },
+    sandbox: { backend: "docker", size: "standard", status },
     ...over,
   });
 
@@ -80,7 +81,7 @@ describe("a sandbox machine on the canvas", () => {
       online: false,
       last_seen: Date.now() - 3_600_000,
       info: { hostname: "box", os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", providers: [provider({ auth: "missing" })], settings: null },
-      sandbox: { backend: "docker", size: "standard", status: "stopped", hourly_cents: 3, stopped_reason: "owner" },
+      sandbox: { backend: "docker", size: "standard", status: "stopped", stopped_reason: "owner" },
     });
     const h = agentsHarness({ machines: [m], reply: () => ({ type: "created", id: "trm_9" }), ctx: { services: fakeServices(), sandboxes: state(sb({ status: "stopped", desired: "stopped" })) } });
     renderAgents(<MachineNode machine={m} />, h);
@@ -123,18 +124,18 @@ describe("a sandbox machine on the canvas", () => {
 describe("the new-sandbox dialog's endpoint", () => {
   const KEY = "sk-sandbox-never-shown-71";
   const PROFILE: EndpointProfile = { id: "cliproxy", name: "CLIProxyAPI", kind: "cliproxy", base_url: "http://proxy.local:8317", providers: ["claude", "codex", "acp:gemini"], sandbox_default: true, updated_at: T0 };
-  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating", hourly_cents: 3 } });
+  const booting = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating" } });
   const up = machine({
     ...booting,
     online: true,
-    sandbox: { backend: "docker", size: "standard", status: "running", hourly_cents: 3 },
+    sandbox: { backend: "docker", size: "standard", status: "running" },
     info: { ...machine().info!, hostname: "scratch", seal_key: SEAL_KEY, providers: [provider(), provider({ id: "codex", name: "Codex" })], settings: machineConfig() },
   });
 
   function rent(seed: EndpointProfile[] = [PROFILE]) {
     const create = vi.fn(async () => ({ sandbox: sb({ machine: "mch_new", name: "scratch", status: "creating" }), machine: booting }));
     const services = fakeServices({ sandboxes: { create }, endpoints: { seed } });
-    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], max: 5, backend: "docker" } } } });
+    const h = agentsHarness({ machines: [machine()], ctx: { services, sandboxes: { ...state(sb()), list: { sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" } } } });
     const onCreated = vi.fn();
     const view = renderAgents(<AddMachineDialog onClose={vi.fn()} onCreated={onCreated} />, h);
     return { h, onCreated, create, view };

@@ -21,7 +21,7 @@ import { canRunAgents, readiness } from "@/lib/agents-setup";
 import { setAgentsView } from "@/lib/agents-surface";
 import { formatHourly } from "@/lib/sandboxes-api";
 import { btn, input, primary } from "../ui";
-import { SizeOption } from "./add-machine";
+import { PriceNote, SizeOption } from "./add-machine";
 import { SandboxesProblem } from "./sandbox";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
 import { AddProjectDialog, reopenAfterGithub } from "./project-new";
@@ -231,10 +231,11 @@ function SandboxForProject({ project }: { project: Project }) {
             <SizeOption key={s.name} size={s} checked={s.name === chosen?.name} onChange={() => setSize(s.name)} />
           ))}
         </fieldset>
+        {chosen && <PriceNote price={chosen.hourly} backend={list.backend} />}
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (optional)" aria-label="Sandbox name" className={`${input} w-full`} />
         <div className="flex items-center gap-2">
           <button type="submit" className={primary} disabled={full || !chosen}>
-            Rent for {formatHourly(chosen?.hourly_cents ?? 0)} and clone
+            Rent for {formatHourly(chosen?.hourly)} and clone
           </button>
           <span className="text-[11.5px] text-subtle">
             {list.sandboxes.length} of {list.max} in use
