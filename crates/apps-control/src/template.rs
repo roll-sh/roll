@@ -90,7 +90,9 @@ impl Template {
             Template::Mysql => {
                 let get = |k: &str| own.get(k).filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("{k} isn't set on it"));
                 let (user, password, db) = (get("MYSQL_USER")?, get("MYSQL_PASSWORD")?, get("MYSQL_DATABASE")?);
-                let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+                // Everything but RFC 3986's unreserved characters, as drivers decode a URL's parts.
+                const PART: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+                let enc = |s: &str| percent_encoding::utf8_percent_encode(s, PART).to_string();
                 Ok(vec![
                     ("DATABASE_URL".into(), format!("mysql://{}:{}@{host}:{port}/{}", enc(user), enc(password), enc(db))),
                     ("MYSQL_HOST".into(), host.to_string()),

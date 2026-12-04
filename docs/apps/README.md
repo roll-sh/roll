@@ -1642,7 +1642,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   when it's public there. They're read at each deploy (a renamed service's new name, a new
   port), checked to be the same project each time, and the links to a deleted service go with
   it. The canvas draws them like a database's. A scoped token needs `reveal` on the linked
-  service, as on any linked resource.
+  service, as on any linked resource. A service made from the MySQL template gives
+  `DATABASE_URL` and `MYSQL_*` instead, with no prefix unless one is asked for ("MySQL").
 - **Credentials per link**: a kind whose product can make a credential per consumer does so
   once, when the link is made (`Resources::link`: a roll search API key, a native user for
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
@@ -2813,7 +2814,9 @@ kind = "redis"
 kind = "bucket"            # postgres, redis, bucket, stream, nosql or search
 ```
 
-`[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+An app may be `template = "mysql"` in place of a source (`[apps.db]`, "MySQL" below): its image,
+run settings and sealed passwords are filled in when it's made, and an app that links it gets
+`DATABASE_URL` and `MYSQL_*`. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -2855,8 +2858,9 @@ product-only rolld's own Postgres through `roll up --all` and answered through t
 Mattermost's `/api/v4/system/ping`, Listmonk's login page, Umami's heartbeat, and Directus's and
 Metabase's health. That run is why Metabase stays up too: its JVM took minutes to start again
 after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). Plausible isn't one yet: its
-Elixir driver takes no `options` parameter from a URL, which a local endpoint needs, and Ghost and
-WordPress need MySQL, which roll doesn't have. Their variables point
+Elixir driver takes no `options` parameter from a URL, which a local endpoint needs. MySQL is in
+the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
+run on (that section has WordPress's file). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
 empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
 `/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
@@ -6496,6 +6500,114 @@ backups stay a week under its name (an environment made again with the name list
 the sweep (one node on the fleet, hourly) removes them. A daily backup that fails is said in the
 environment's log and is a `volume.backup_failed` event, notified by default; the last one that
 worked stays. `a_volume_is_backed_up_and_restored`.
+
+## MySQL
+
+roll has no MySQL product: MySQL is a **template**, an image service of the project that roll
+sets up (Railway's MySQL template, Render's private services). Ghost, WordPress, Laravel and
+older Rails apps run on it. Make one:
+
+- `roll apps create db -p shop --template mysql`
+- in roll.toml, `[apps.db]` with `template = "mysql"` (`roll up --all`, the dashboard's import)
+- in the dashboard, "MySQL" in the template gallery (an empty project's canvas, New service's "A
+  template or a file", `/dashboard/deploy?template=mysql`)
+
+`POST …/services {template: "mysql"}` is what all three send (`apps_control::template`). The
+service gets:
+
+- **Its image:** `mysql:8.4` (the LTS line), pinned by its index's digest
+  (`apps_build::templates::MYSQL_IMAGE`).
+- **Its network:** a TCP service on 3306 that's never public. It answers only on the project's
+  network, at `db.<env>.internal:3306`. It has no `up.roll.site` name and no public TCP port.
+  `run.public: true` is a 400, at creation and in Settings. To reach it from your machine, use
+  `roll apps proxy -s db`, a tunnel to its port.
+- **Its passwords:** `MYSQL_ROOT_PASSWORD` and `MYSQL_PASSWORD` are 32 random characters, made
+  when the service is. `MYSQL_DATABASE` and `MYSQL_USER` are `app`. All four are sealed service
+  variables: an instance gets them as environment values, and nothing shows them again. The
+  image reads them on its first start, which makes the database and its user.
+- **Its size:** 1 CPU and 1 GiB, one instance (`min_instances` and `max_instances` 1), a 300 s
+  health timeout for the first start's initialization, and 60 s to shut down cleanly.
+- **It stays up:** a database woken by its first query would make that query wait for InnoDB to
+  start, and a frozen mysqld drops its clients' connections. It's billed while up, as any
+  `min_instances: 1` service is.
+- **Its volume:** 10 GB at `/var/lib/mysql`, one writer. A deploy stops the old instance before
+  the new one starts.
+
+**The link.** `roll apps link service db -s web` (or `links = ["db"]` in roll.toml, or the
+canvas) gives `web` these variables:
+
+- `DATABASE_URL=mysql://app:<password>@db.production.internal:3306/app` (each part
+  percent-encoded)
+- `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`
+
+They have no prefix unless the link asks for one (for two databases). The link reads `db`'s
+variables in the same environment at each deploy, so it's always what `db` has now. A staging
+environment of `web` gets `db`'s staging environment. When `db` has none, the variables are left
+out and the deploy's log says so: they never fall back to production's. Previews get none.
+
+**Changing a password.** The image applies `MYSQL_*` only to an empty data directory, so you
+change a password in two steps:
+
+1. Change it in MySQL: `ALTER USER 'app'@'%' IDENTIFIED BY '…'`, run through
+   `roll apps shell -s db`.
+2. Set `MYSQL_PASSWORD` on `db` to the same value, then redeploy the apps that link it.
+
+The link's rotate route answers 400 for a service link: there is no credential of the link's
+own to replace.
+
+**Backups and restore.** The volume is backed up as any volume is ("Volume backups"): daily, the
+newest seven kept, by hand with `roll apps backups -s db --now`. Before each backup, roll runs
+`mysqldump --single-transaction` of every database in the running instance. The dump goes to
+`/var/lib/mysql/roll-dump.sql`, so each backup holds both the files and a consistent dump. The
+password goes in through the instance's environment (`MYSQL_PWD`), never a command line. The
+environment's log says whether the dump worked; one that fails still leaves the files backed up.
+
+To restore, run `roll apps backups -s db --restore <id>`. This puts the files back, and MySQL
+starts on them as it would after a crash. Files copied while mysqld wrote can disagree. If a
+table reads wrong, load the dump from `roll apps shell -s db`:
+`MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot < /var/lib/mysql/roll-dump.sql`.
+
+**Limits:**
+
+- **One instance:** no replicas and no failover.
+- **No point-in-time recovery:** a backup is as recent as its schedule (hourly at most), and the
+  dump needs room on the volume beside the data.
+- **Not a managed product:** upgrades (a new image is yours to set, a major version MySQL's to
+  migrate), tuning, users and grants are the app's. There are no branches, so an environment
+  with data of its own gets nothing from it.
+- **One node:** Fargate has no volumes yet ("Volume backups"), and the fleet's private names are
+  in `## Next`.
+- **The template's name stays with the service:** a duplicate ("Duplicating a service") is a
+  plain image service.
+
+**WordPress on it:**
+
+```toml
+[apps.db]
+template = "mysql"
+
+[apps.wordpress]
+image = "wordpress:6.8-apache"
+port = 80
+links = ["db"]
+[apps.wordpress.run]
+volume = { mount = "/var/www/html", size_gb = 5 }
+[apps.wordpress.variables]
+WORDPRESS_DB_HOST = "${{ MYSQL_HOST }}:${{ MYSQL_PORT }}"
+WORDPRESS_DB_USER = "${{ MYSQL_USER }}"
+WORDPRESS_DB_PASSWORD = "${{ MYSQL_PASSWORD }}"
+WORDPRESS_DB_NAME = "${{ MYSQL_DATABASE }}"
+```
+
+The references read the link's variables at each deploy. Ghost's are the same with
+`database__client = "mysql"` and `database__connection__host`, `__user`, `__password` and
+`__database` (plus `url = "${{ ROLL_PUBLIC_URL }}"`).
+
+Tests: `api.rs::the_mysql_template_makes_a_private_database_a_link_reaches` (fake runtime) covers
+the service, its sealed variables, the refusal, the link and a new password in the next deploy.
+`docker.rs::the_mysql_template_answers_a_linked_service_on_docker` (`pnpm test:apps --docker`)
+starts it for real: a linked worker's query through the link's variables, and a backup's dump.
+MEASURED_LINE
 
 ## Log drains
 
