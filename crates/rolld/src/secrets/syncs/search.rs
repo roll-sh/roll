@@ -398,7 +398,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
             "service": made["service"],
             "pin": pin(&made),
         });
-        let sync = NewSync { environment: s.environment.clone(), path: Some(path), kind: KIND.into(), target, keys: Some(vec![s.key.clone()]), prefix: None };
+        let sync = NewSync { environment: s.environment.clone(), path: Some(path), kind: KIND.into(), target, keys: Some(vec![s.key.clone()]), prefix: None, template: None, keep_removed: false };
         let made_sync = match x.secrets.create_product_sync(&project, sync, &caller) {
             Ok(m) => m,
             Err(e) => {

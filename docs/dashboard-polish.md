@@ -528,12 +528,14 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** At rest it's done (below); what's left
-   is load. Today's work took 100 KiB minified off every page (839 → 739; Home 958 → 850), but
-   bytes are only half of it: what a person feels is the time before the first click answers. Measure the long tasks (`PerformanceObserver`
-   `longtask`, Chromium at 4× CPU slowdown) from navigation to idle on Home, a product page and the
-   agents popup's first open, name the code in each (a profile's bottom-up view), and cut the
-   largest: work that could wait for idle, a store built twice, a list rendered whole.
+1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
+   third less while it loads (both below). Next is the project canvas, which re-renders whole as
+   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
+   958 → 850), but bytes are only half of it: what a person feels is the time before the first
+   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
+   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
+   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
+   commits and what each one rendered), and cut the largest.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -733,6 +735,15 @@ Looked at and fixed on 2026-12-02:
   (`RollMark`) keeps breathing at rest, by design, and already waits offscreen.
 - With #1810 and previews' #1812 on main, a note's replay plays styled under the enforced policy
   with nothing in the console.
+- Loading Home was 21 React commits and 5,600 component renders (counted through the devtools
+  hook on an unminified build, `review-1204/commits.mjs`). Two causes were ours: the shell read the
+  marks' state to hand it to a 15 px logo, so each "thinking" hold and release re-rendered the whole
+  shell, and every `useMarkBusy` read the same context; and each placed resource's spend set the
+  store on its own, eight renders of Home for eight resources. The state and the actions are two
+  contexts now and only `MarkLogo`/`MarkHorizon` read the state; spend that arrives within 50 ms
+  is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
+  the router's own state changes during load, and the canvas re-renders whole as its cards' data
+  arrives.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

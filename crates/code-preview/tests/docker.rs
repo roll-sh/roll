@@ -134,6 +134,7 @@ async fn runner_reports_success_failure_and_timeouts() {
         import: None,
         created_at: 0,
         updated_at: 0,
+        preview_rules: Default::default(),
     };
     let runner = CheckRunner::new(Arc::new(docker::Docker), 3);
     let plan = runner.plan(&repo, dir.path()).await.unwrap();

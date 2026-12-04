@@ -4758,6 +4758,42 @@ impl Store {
         Ok(kept.as_deref().and_then(crate::notes::NoteMail::parse).unwrap_or_default())
     }
 
+    /// When `person` last changed their own setting (ms; 0: never). Their unsubscribe links sign
+    /// it, so a link made before a later change does nothing.
+    pub fn note_mail_changed(&self, person: &str) -> Result<i64> {
+        let at: Option<i64> = self.db.read(|c| c.query_row("SELECT updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| r.get(0)).optional())?;
+        Ok(at.unwrap_or(0))
+    }
+
+    /// Whether an unsubscribe link that signed `signed` as `person`'s last change still works:
+    /// their mail is off, or they haven't changed it since (what [`Self::unsubscribe_note_mail`]
+    /// decides, read only).
+    pub fn unsubscribe_works(&self, person: &str, signed: i64) -> Result<bool> {
+        let kept: Option<(String, i64)> = self.db.read(|c| c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(kept.is_none_or(|(mail, at)| mail == crate::notes::NoteMail::Off.as_str() || at <= signed))
+    }
+
+    /// An unsubscribe link's click: `person`'s mail about notes `off`, unless their setting
+    /// changed after `signed` (the link's moment of it): `false` then, and nothing changes. Off
+    /// already: left as it is (a second click answers the same), until they turn mail back on.
+    pub fn unsubscribe_note_mail(&self, person: &str, signed: i64) -> Result<bool> {
+        let now = self.now_ms()?;
+        let off = crate::notes::NoteMail::Off.as_str();
+        self.db.write(|c| {
+            let kept: Option<(String, i64)> = c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match kept {
+                Some((mail, _)) if mail == off => return Ok::<_, Error>(true),
+                Some((_, at)) if at > signed => return Ok(false),
+                _ => {}
+            }
+            c.execute(
+                "INSERT INTO note_mail_prefs (person, mail, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, updated_at = excluded.updated_at",
+                params![person, off, now],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn set_note_mail(&self, person: &str, mail: crate::notes::NoteMail) -> Result<()> {
         let now = self.now_ms()?;
         self.db.write(|c| {
@@ -5109,7 +5145,9 @@ impl Store {
         let closed = settings.egress_for(r.trusted) == crate::settings::EgressRule::Roll;
         let on_apps = self.runtime_fact::<crate::AppsIntercepted>(&r.id, "intercepted_apps")?.filter(|_| closed);
         let timeline = self.runtime_fact::<crate::Timeline>(&r.id, "timeline")?.filter(|t| t.head == r.head);
-        let browser_checks = self.runtime_fact::<crate::BrowserChecks>(&r.id, "browser_checks")?.filter(|b| b.head == r.head).map(|b| b.checks).unwrap_or_default();
+        let browser_checks = self.runtime_fact::<crate::BrowserChecks>(&r.id, "browser_checks")?.filter(|b| b.head == r.head);
+        let browser_checks_read = browser_checks.is_some();
+        let browser_checks = browser_checks.map(|b| b.checks).unwrap_or_default();
         let intercepted = match (self.runtime_fact::<crate::Intercepted>(&r.id, "intercepted")?.filter(|x| !x.keys.is_empty()), on_apps) {
             (Some(x), on_apps) => Some(crate::Intercepted { on_apps, ..x }),
             (None, Some(a)) => Some(crate::Intercepted { on_apps: Some(a), ..Default::default() }),
@@ -5213,6 +5251,7 @@ impl Store {
             earlier,
             gone,
             browser_checks,
+            browser_checks_read,
             browser_checks_rule: match settings.browser_checks {
                 crate::settings::BrowserChecksRule::Report => None,
                 crate::settings::BrowserChecksRule::Check => Some("check".into()),

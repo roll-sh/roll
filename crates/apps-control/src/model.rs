@@ -4348,6 +4348,16 @@ pub fn secret_ref_env(v: &str) -> Option<Result<String>> {
     }
 }
 
+/// A service's own folder in each of its project's roll secrets environments: where its
+/// variables live once they've moved (docs/apps/README.md, "roll secrets as the env store").
+/// Keyed by the service's id, never its name: access rules, folder policies and remembered
+/// approvals narrow by path, so a rename must not move it and a new service with an old name must
+/// not inherit what was granted for the old one. A deploy reads the environment's root and this
+/// folder, nothing else under `/services`.
+pub fn service_folder(service: &str) -> String {
+    format!("/services/{service}")
+}
+
 /// Whether a `roll://` reference's folder may be read by `service`: one under `/services/<id>`
 /// (where "Move to roll secrets" keeps a service's own) only by that service.
 pub fn secret_ref_folder_ok(v: &str, service: &str) -> bool {
@@ -4379,6 +4389,10 @@ pub struct VarView {
     /// Only its instances get it, never a build's steps.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub runtime_only: bool,
+    /// From roll secrets: the folder it comes from, the environment's root (`/`) or the service's
+    /// own (`/services/<id>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// An environment's own HTML for roll's pages (Heroku's `ERROR_PAGE_URL` and

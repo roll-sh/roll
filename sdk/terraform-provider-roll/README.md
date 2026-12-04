@@ -63,7 +63,15 @@ resource "roll_secrets_token" "web" {
 resource "roll_secrets_sync" "vercel" {
   environment = "production"
   kind        = "vercel"
-  target      = { project = "web", token_key = "VERCEL_TOKEN" }
+  target      = { project = "web", target = "production", token_key = "VERCEL_TOKEN" }
+}
+
+# An organization's GitHub Actions secrets for two of its repos, named PRODUCTION__<key>.
+resource "roll_secrets_sync" "github_org" {
+  environment = "production"
+  kind        = "github"
+  target      = { org = "acme", repos = "web,api" }
+  template    = "{{ENVIRONMENT}}__{{key}}"
 }
 
 data "roll_secrets_values" "production" {

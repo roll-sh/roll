@@ -177,6 +177,7 @@ export interface Preview {
   /** Its routes (from its traces) clearly slower than main's preview's, as its holder last read them. */
   /** The project's rule for production's browser checks (`check`, `required`), when it's more than showing them. */
   browser_checks_rule?: "check" | "required" | null;
+  browser_checks_read?: boolean;
   /** The project's rule for regressions against main (`check`, `required`). */
   regressions?: "check" | "required" | null;
   /** The project's rule for its release at each head (where there's a Postgres branch to rehearse on). */
