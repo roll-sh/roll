@@ -157,9 +157,11 @@ impl CodeSource {
         Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes })
     }
 
+    /// The repo a project's canvas (or a preview's record) names, renamed since or not: the canvas
+    /// keeps the name it was given ([`Code::find_repo_following`]).
     fn repo(&self, full: &str) -> anyhow::Result<RepoRow> {
         let (owner, name) = full.split_once('/').ok_or_else(|| anyhow::anyhow!("{full:?} isn't owner/name"))?;
-        Ok(self.code.find_repo(owner, name)?)
+        Ok(self.code.find_repo_following(owner, name)?)
     }
 
     /// A project's own event (`kind`: `budget`, `masking`) as `{<kind>: data, dashboard_url}`,
@@ -440,7 +442,9 @@ impl Source for CodeSource {
         let mut out = Vec::new();
         for state in [ChangeState::Open, ChangeState::Queued, ChangeState::Conflict] {
             for c in self.code.db.changes(&r.id, Some(state), 1000)? {
-                out.push(self.info(&r, &c));
+                // By the name it was asked by (the canvas's, a renamed repo's old one): the
+                // project's previews are matched to its canvas by it.
+                out.push(ChangeInfo { repo: repo.to_string(), ..self.info(&r, &c) });
             }
         }
         Ok(out)

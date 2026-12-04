@@ -219,6 +219,19 @@ impl Code {
         Err(not_found())
     }
 
+    /// A repo by a full name roll kept itself (a project's canvas, roll previews' records),
+    /// following a rename to the repo the name went to: the repo is the same one, whatever it's
+    /// called now. Never for a name a caller asked for (that answers [`Error::Moved`]).
+    pub fn find_repo_following(&self, owner: &str, name: &str) -> Result<RepoRow> {
+        match self.find_repo(owner, name) {
+            Err(Error::Moved(to)) => {
+                let (o, n) = to.split_once('/').unwrap_or((&to, ""));
+                self.find_repo(o, n)
+            }
+            r => r,
+        }
+    }
+
     pub fn can_read(caller: &Caller, r: &RepoRow) -> bool {
         match caller {
             // A review app reads the repos it's installed on (private ones too).
@@ -1106,8 +1119,18 @@ impl Code {
     /// and whether it has a preview or not; any other repo it held is let go. Each project says
     /// only its own, and a change is held by every project's ([`RepoRow::required_preview_rules`]).
     /// Cheap to repeat: nothing is written or emitted unless it changes something.
+    /// A repo renamed since the project put it on its canvas is still held (the canvas keeps the
+    /// name it was given). Only a repo gone from roll code is let go: a lookup that fails otherwise
+    /// fails the report, to be told again, rather than freeing the repo's changes.
     pub fn report_preview_rules(&self, project: &str, repos: &[String], rules: &[String]) -> Result<()> {
-        let ids: Vec<String> = repos.iter().filter_map(|full| full.split_once('/')).filter_map(|(o, n)| self.find_repo(o, n).ok()).map(|r| r.id).collect();
+        let mut ids = Vec::new();
+        for (o, n) in repos.iter().filter_map(|full| full.split_once('/')) {
+            match self.find_repo_following(o, n) {
+                Ok(r) => ids.push(r.id),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         for repo in self.db.set_preview_rules(project, &ids, rules)? {
             for c in self.db.changes(&repo, Some(ChangeState::Open), 1000)? {
                 if let Ok(c) = self.change_view(c) {
