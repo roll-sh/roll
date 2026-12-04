@@ -1,4 +1,4 @@
-import { FileJson, Folder, PenLine, Plus, Search, Upload } from "lucide-react";
+import { Check, FileJson, Folder, PenLine, Plus, Search, Upload } from "lucide-react";
 import { Suggestions } from "./suggestions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
@@ -228,14 +228,21 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [requested, setRequested] = useState<string[]>([]);
+  // Environments a run that stopped part-way already set (or opened a request in): "Set" again
+  // does only the rest, each with its own `if_version` from the grid.
+  const [done, setDone] = useState<string[]>([]);
+  const left = cols.filter((c) => picked.has(c) && !done.includes(c));
   const unfit = misfit(required.find((r) => r.key === keyName && r.path === path), value);
   const submit = async () => {
-    if (busy || picked.size === 0 || unfit) return;
+    if (busy || left.length === 0 || unfit) return;
     setBusy(true);
     setError(null);
-    const asked: string[] = [];
+    const asked: string[] = [...requested];
+    const set: string[] = [...done];
+    let failed: string | null = null;
     try {
-      for (const env of cols.filter((c) => picked.has(c))) {
+      for (const env of left) {
+        failed = env;
         // Check-and-set against what the grid showed: the environment's own entry at its version,
         // or none (0). An inherited or personal cell says nothing about the own entry. A change
         // request where protected keeps the check.
@@ -248,12 +255,17 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
           await api.openRequest(env, { path, message: `set ${keyName}`, ops: [{ op: "set", key: keyName, value, if_version }] });
           asked.push(names.get(env) ?? env);
         }
+        set.push(env);
       }
       setValue("");
+      setDone([]);
       if (asked.length) setRequested(asked);
       else onDone();
     } catch (e) {
-      setError(errorText(e));
+      setDone(set);
+      setRequested(asked);
+      const where = set.length ? `Set in ${set.map((c) => names.get(c) ?? c).join(", ")}; ` : "";
+      setError(`${where}${failed ? `${names.get(failed) ?? failed}: ` : ""}${errorText(e)}${set.length ? `. Set again to do only the rest` : ""}`);
     }
     setBusy(false);
   };
@@ -277,8 +289,9 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
         <span className="mb-1 block text-[11px] text-subtle">In</span>
         <div className="flex flex-wrap gap-1">
           {cols.map((c) => (
-            <Chip key={c} on={picked.has(c)} onClick={() => setPicked((p) => { const n = new Set(p); if (n.has(c)) n.delete(c); else n.add(c); return n; })}>
+            <Chip key={c} on={picked.has(c)} onClick={() => !done.includes(c) && setPicked((p) => { const n = new Set(p); if (n.has(c)) n.delete(c); else n.add(c); return n; })}>
               {names.get(c) ?? c}
+              {done.includes(c) && <Check className="ml-0.5 inline size-3.5" aria-label="set" />}
             </Chip>
           ))}
         </div>
@@ -287,8 +300,8 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
         <button type="button" className={ghost} onClick={onCancel}>
           Cancel
         </button>
-        <button type="submit" className={primary} disabled={busy || picked.size === 0 || !!unfit}>
-          {busy ? "Setting…" : `Set in ${picked.size}`}
+        <button type="submit" className={primary} disabled={busy || left.length === 0 || !!unfit}>
+          {busy ? "Setting…" : `Set in ${left.length}${done.length ? " more" : ""}`}
         </button>
       </span>
       <ErrorNote error={error} onDismiss={() => setError(null)} className="w-full" />

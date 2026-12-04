@@ -1,0 +1,19 @@
+{
+ "ref": "tmp",
+ "ref_type": "branch",
+ "pusher_type": "user",
+ "repository": {
+  "id": 12,
+  "name": "del",
+  "full_name": "rolladmin/del",
+  "private": false,
+  "default_branch": "main",
+  "html_url": "http://127.0.0.1:41872/rolladmin/del",
+  "clone_url": "http://127.0.0.1:41872/rolladmin/del.git"
+ },
+ "sender": {
+  "id": 1,
+  "login": "rolladmin",
+  "username": "rolladmin"
+ }
+}

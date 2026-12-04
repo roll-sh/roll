@@ -44,6 +44,54 @@ var fromRust = Sealed{V: 1, EPK: "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", 
 // Its seal_version 2 vector: the same values, sealed for the folder /api.
 var fromRustV2 = Sealed{V: 1, EPK: "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", Nonce: "pFQ_N3bty1ao5Qsw", CT: "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw"}
 
+// No answer is an *Error (status 0, io) naming neither the URL's token nor a value; a read is
+// tried again on a 5xx, a write and a 4xx never.
+func TestNoAnswerIsAnErrorAndAReadIsTriedAgain(t *testing.T) {
+	// Nothing listens on port 1: the connection is refused at once.
+	c := &Client{API: "http://127.0.0.1:1", Token: "rlt_fake_token", Project: "prj_a", Retries: -1}
+	_, err := c.Values(context.Background(), "staging", "")
+	var e *Error
+	if !errors.As(err, &e) || e.Status != 0 || e.Code != "io" || e.Err == nil || strings.Contains(e.Error(), "rlt_fake_token") {
+		t.Fatalf("no answer: %#v", err)
+	}
+	var mu sync.Mutex
+	seen := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.Method]++
+		n := seen[r.Method]
+		mu.Unlock()
+		switch {
+		case r.Method != http.MethodGet:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case strings.HasSuffix(r.URL.Path, "/totp"):
+			w.WriteHeader(http.StatusNotFound)
+		case n < 3:
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			_, _ = w.Write([]byte(`{"values":{"FAKE":"fake-value"},"problems":[],"leases":[]}`))
+		}
+	}))
+	defer srv.Close()
+	count := func(m string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen[m]
+	}
+	c = &Client{API: srv.URL, Token: "rlt_fake", Project: "prj_a"}
+	v, err := c.Values(context.Background(), "staging", "")
+	if err != nil || v.Values["FAKE"] != "fake-value" || count(http.MethodGet) != 3 {
+		t.Fatalf("two 502s, then the answer: %v %v %d", v, err, count(http.MethodGet))
+	}
+	if _, err := c.Set(context.Background(), "staging", "", "FAKE", "fake-value-2", SetOptions{}); err == nil || count(http.MethodPut) != 1 {
+		t.Fatalf("a write is tried once: %v %d", err, count(http.MethodPut))
+	}
+	before := count(http.MethodGet)
+	if _, err := c.TOTP(context.Background(), "staging", "", "FAKE"); err == nil || count(http.MethodGet) != before+1 {
+		t.Fatalf("a 4xx is tried once: %v %d", err, count(http.MethodGet))
+	}
+}
+
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	k := vectorPrivateKey(t)
 	if PublicKey(k) != "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw" {

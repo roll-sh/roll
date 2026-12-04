@@ -1,10 +1,11 @@
 //! `/v1/code/agents/{owner}/sandboxes` (docs/code/http-api.md, "Sandboxes"): list, create, start,
-//! stop and delete an owner's sandboxes, and their running time for billing. Every route needs
+//! stop and delete an owner's sandboxes, and what they were charged. Every route needs
 //! `Code::manages` (the owner or admin, not its agents): sandboxes cost money.
 
 use super::reconcile::seal_scope;
 use super::store::{self, Created, NewSandbox, SandboxRow};
-use super::{Desired, price_usd, round_usd};
+use super::{Desired, Size};
+use crate::pricing::usd;
 use crate::agents::api::{machine_name, manageable, new_machine_token};
 use crate::api::{Body, Q};
 use crate::{Caller, Code, Error, Result, hash_token};
@@ -42,6 +43,7 @@ pub fn sandbox_json(s: &SandboxRow) -> Value {
         "machine": s.machine_id,
         "backend": s.backend,
         "size": s.size,
+        "hourly": s.rates.map(|r| r.info()),
         "status": store::status_str(s.status),
         "desired": s.desired,
         "stopped_reason": s.stopped_reason(),
@@ -90,6 +92,13 @@ fn parse_env(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
+/// A size on offer and what an hour of it is charged now.
+fn size_json(code: &Code, size: &Size) -> Value {
+    let mut v = json!(size);
+    v["hourly"] = json!(code.sandboxes.rates(size).info());
+    v
+}
+
 /// `GET …/sandboxes`: the owner's sandboxes, the sizes on offer and the limit.
 async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
@@ -97,7 +106,8 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     let cfg = &code.config.sandboxes;
     Ok(Json(json!({
         "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
-        "sizes": cfg.sizes,
+        "sizes": cfg.sizes.iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
+        "markup_percent": cfg.markup.0,
         "max": cfg.max_per_owner,
         "backend": code.sandboxes.backend_name(),
     })))
@@ -161,6 +171,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
         name: &name,
         backend: backend.name(),
         size: &size,
+        rates: code.sandboxes.rates(&size),
         token_hash: &hash_token(&token),
         sealed: &sealed,
         max: cfg.max_per_owner,
@@ -235,7 +246,8 @@ struct MonthQuery {
     month: Option<String>,
 }
 
-/// `GET …/sandboxes/usage?month=YYYY-MM`: running time and what it costs, per sandbox.
+/// `GET …/sandboxes/usage?month=YYYY-MM`: each sandbox's time, what its provider charged roll and
+/// what it's charged.
 async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<MonthQuery>) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
     let month = match q.month.as_deref() {
@@ -245,21 +257,37 @@ async fn usage(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): 
     };
     let rows = store::usage(code.db.sql(), &o.id, &month)?;
     let hours = |ms: i64| (ms as f64 / 36_000.0).round() / 100.0;
-    let (mut total_ms, mut total_usd) = (0i64, 0.0f64);
+    // Amounts are summed in nano-dollars and rounded once, so the totals are the rows' sums.
+    let amounts = |running: i64, stopped: i64, cost: Option<i64>, price: i64| {
+        json!({
+            "running_ms": running,
+            "running_hours": hours(running),
+            "stopped_ms": stopped,
+            "stopped_hours": hours(stopped),
+            "cost_usd": cost.map(usd),
+            "markup_usd": cost.map(|c| usd(price - c)),
+            "price_usd": usd(price),
+        })
+    };
+    let (mut running, mut stopped, mut cost, mut price) = (0i64, 0i64, Some(0i64), 0i64);
     let sandboxes: Vec<Value> = rows
         .iter()
         .map(|u| {
-            let usd = price_usd(u.running_ms, u.hourly_cents);
-            total_ms += u.running_ms;
-            total_usd += usd;
-            json!({ "sandbox": u.sandbox_id, "name": u.name, "size": u.size, "hourly_cents": u.hourly_cents, "running_ms": u.running_ms, "running_hours": hours(u.running_ms), "price_usd": round_usd(usd) })
+            (running, stopped, price) = (running + u.running_ms, stopped + u.stopped_ms, price + u.price_nanos);
+            cost = cost.zip(u.cost_nanos).map(|(a, b)| a + b);
+            let mut v = amounts(u.running_ms, u.stopped_ms, u.cost_nanos, u.price_nanos);
+            v["sandbox"] = json!(u.sandbox_id);
+            v["name"] = json!(u.name);
+            v["size"] = json!(u.size);
+            v
         })
         .collect();
     Ok(Json(json!({
         "owner": o.name,
         "month": month,
+        "markup_percent": code.config.sandboxes.markup.0,
         "sandboxes": sandboxes,
-        "totals": { "running_ms": total_ms, "running_hours": hours(total_ms), "price_usd": round_usd(total_usd) },
+        "totals": amounts(running, stopped, cost, price),
     })))
 }
 

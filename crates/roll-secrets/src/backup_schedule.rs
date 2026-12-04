@@ -211,9 +211,14 @@ impl Secrets {
         // Sortable as text: oldest first, as pruning reads them.
         let at = format!("{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z", t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute(), t.second(), ms.rem_euclid(1000));
         let key = format!("{}{at}.json", prefix(project));
+        // As `latest_backup` reads it back for the drill.
+        let written = sealed.to_string().len();
+        if written > crate::backup::BODY_MAX {
+            return Err(Error::Conflict("limit", format!("the sealed backup would be {} MiB, over the {} MiB a restore drill reads: it isn't made", written >> 20, crate::backup::BODY_MAX >> 20)));
+        }
         deliver.put_object(&bucket, &key, &sealed)?;
         // Read back (no more than was written): a backup that didn't land whole isn't counted as made.
-        if deliver.get_object(&bucket, &key, sealed.to_string().len())? != sealed {
+        if deliver.get_object(&bucket, &key, written)? != sealed {
             return Err(Error::Link(format!("{key} in {bucket} doesn't read back as written")));
         }
         // Only roll's own backups (`<time>.json` straight under the prefix) are ever pruned. The

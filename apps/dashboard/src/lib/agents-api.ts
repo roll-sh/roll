@@ -1236,11 +1236,28 @@ export type SandboxStatus = "creating" | "starting" | "running" | "stopped" | "f
 /** Why a sandbox is stopped: asleep (`idle`: nothing ran on it for a while) or its owner's stop. A command to either wakes it. */
 export type StopReason = "idle" | "owner";
 
+/** One hour of a sandbox, in US dollars (to the micro-dollar). */
+export interface HourlyPrice {
+  /** What its provider charges roll. */
+  cost_usd: number;
+  /** What it's charged: the cost plus roll's markup. */
+  price_usd: number;
+}
+
+/** What an hour of a sandbox costs: what its provider charges roll, plus roll's markup. */
+export interface SandboxPrice {
+  markup_percent: number;
+  running: HourlyPrice;
+  /** Stopped or asleep: the provider's charge for keeping its disk (zero where it keeps nothing). */
+  stopped: HourlyPrice;
+}
+
 export interface SandboxInfo {
   backend: string;
   size: string;
   status: SandboxStatus;
-  hourly_cents: number;
+  /** Unset until the server has priced it (one look, for a sandbox from before prices followed the provider). */
+  hourly?: SandboxPrice;
   /** Set while `stopped`. */
   stopped_reason?: StopReason;
 }
@@ -2291,6 +2308,8 @@ const machineInfoD = obj<MachineInfo>({
   settings: opt(machineConfigD),
   seal_key: optional(str),
 });
+const hourlyPriceD = obj<HourlyPrice>({ cost_usd: num, price_usd: num });
+export const sandboxPriceD = obj<SandboxPrice>({ markup_percent: int, running: hourlyPriceD, stopped: hourlyPriceD });
 export const machineD = obj<Machine>({
   id: str,
   name: str,
@@ -2301,7 +2320,7 @@ export const machineD = obj<Machine>({
       backend: str,
       size: str,
       status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
-      hourly_cents: int,
+      hourly: optional(sandboxPriceD),
       stopped_reason: optional(literal("idle", "owner")),
     }),
   ),

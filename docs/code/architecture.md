@@ -54,6 +54,7 @@ Previews branch the repository's linked roll Postgres project and roll Redis dat
 | `code-store`   | data model, SQLite metadata, blob store, git object derivation, lander, 3-way merge, reads, materialize | object storage only |
 | `code-git`     | git wire protocol: pkt-line, pack read (with deltas) and write, smart HTTP server (upload-pack v2, receive-pack) and client (fetch for import, push for mirror). Generic over a `GitBackend` trait. | HTTP client |
 | `code-github`  | GitHub App auth (RS256 JWT, installation tokens), webhook verification, REST client, mapping GitHub events to roll records | HTTP client |
+| `code-forge`   | the other git hosts behind one `Forge` trait: GitLab, Bitbucket Cloud, Gitea/Forgejo and Azure DevOps REST clients, webhook verification, host-neutral drafts ([hosts/](hosts/)) | HTTP client (handed in) |
 | `code-control` | control plane: repos, changes, work items, checks, previews, events, API router; adapts `code-store` to `code-git::GitBackend` | yes |
 
 `rolld` mounts `code_control::api::router`. `roll code …` (roll-cli) and `/dashboard/code` both

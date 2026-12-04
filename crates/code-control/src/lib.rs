@@ -12,6 +12,7 @@ pub mod cluster;
 pub mod db;
 mod documents;
 pub mod ext;
+pub mod pricing;
 pub mod git;
 pub mod kept;
 pub mod leaks;

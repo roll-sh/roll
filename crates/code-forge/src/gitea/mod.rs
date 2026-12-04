@@ -1,0 +1,366 @@
+//! Gitea, Forgejo and Codeberg: one REST API under `<instance>/api/v1` (docs/code/hosts/gitea.md).
+//!
+//! A [`Client`] is one connection: an instance and an access token. The two products answer the
+//! same calls with the same shapes for everything roll uses, so nothing here asks which one it
+//! is; where they differ (issue ordering, rename deliveries) the difference is in the comments.
+//! Webhooks: [`verify`], then [`parse`]; [`delivery_id`] de-duplicates.
+
+mod api;
+mod http;
+mod webhook;
+
+pub use webhook::{delivery_id, event_name, parse, parse_all, verify};
+
+use crate::draft::{ChangeDraft, DraftState, WorkItemDraft};
+use crate::error::ForgeError;
+use crate::forge::{
+    CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret, Thread,
+};
+use crate::Result;
+use api::{Branch, Comment, Hook, Issue, Permission, PullRequest, Repository, SearchResults, User};
+use async_trait::async_trait;
+use http::{page_of, page_query};
+use reqwest::Method;
+use serde_json::json;
+use url::Url;
+
+/// What roll's hook subscribes to. A hook's `PATCH` replaces its event list (one without
+/// `events` falls back to push only), so this whole list goes with every update.
+const HOOK_EVENTS: [&str; 13] = [
+    "push",
+    "delete",
+    "pull_request",
+    "pull_request_sync",
+    "pull_request_label",
+    "pull_request_review_approved",
+    "pull_request_review_rejected",
+    "pull_request_review_comment",
+    "pull_request_comment",
+    "issues",
+    "issue_label",
+    "issue_comment",
+    "repository",
+];
+
+/// The most pages of hooks read looking for roll's.
+const MAX_HOOK_PAGES: u32 = 20;
+
+pub struct Client {
+    /// The caller's: public addresses only, no redirects.
+    http: reqwest::Client,
+    /// `<instance>/api/v1`.
+    api: Url,
+    token: Secret,
+    me: tokio::sync::OnceCell<User>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("gitea::Client").field("api", &self.api.as_str()).finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// A connection to the instance at `base` (`https://codeberg.org`, or a self-hosted one,
+    /// with its sub-path if it has one) with an access token.
+    pub fn new(http: reqwest::Client, base: &str, token: Secret) -> Result<Client> {
+        let bad = |why: &str| ForgeError::Invalid(format!("not an instance address: {why}"));
+        let mut url = Url::parse(base.trim()).map_err(|_| bad("unparseable"))?;
+        if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
+            return Err(bad("it needs to be an http(s) address"));
+        }
+        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err(bad("no credentials, query or fragment"));
+        }
+        // People paste the API's address as often as the instance's.
+        let path = url.path().trim_end_matches('/');
+        let path = path.strip_suffix("/api/v1").unwrap_or(path).to_owned();
+        url.set_path(&format!("{path}/api/v1"));
+        Ok(Client { http, api: url, token, me: tokio::sync::OnceCell::new() })
+    }
+
+    /// A repository by the host's id: how a connection finds its repository again after it was
+    /// moved to another owner (a rename is followed on its own).
+    pub async fn repository_by_id(&self, id: &str) -> Result<RemoteRepo> {
+        let id: u64 = id.parse().map_err(|_| ForgeError::Invalid(format!("not a repository id: {id:?}")))?;
+        let repo: Repository = self.get(self.url(&["repositories", &id.to_string()], &[])).await?;
+        Ok(repo.remote())
+    }
+
+    /// One pull request in full, for a delivery or listing that names it without its head.
+    pub async fn change(&self, repo: &RepoPath, number: u64) -> Result<ChangeDraft> {
+        Ok(self.pull(repo, number).await?.draft())
+    }
+
+    /// The token's own account (`read:user`).
+    async fn me(&self) -> Result<&User> {
+        self.me.get_or_try_init(|| self.get(self.url(&["user"], &[]))).await
+    }
+
+    fn repo_url(&self, repo: &RepoPath, rest: &[&str], query: &[(&str, String)]) -> Result<Url> {
+        let (owner, name) = split(repo)?;
+        let mut segments = vec!["repos", owner, name];
+        segments.extend_from_slice(rest);
+        Ok(self.url(&segments, query))
+    }
+
+    async fn pull(&self, repo: &RepoPath, number: u64) -> Result<PullRequest> {
+        self.get(self.repo_url(repo, &["pulls", &number.to_string()], &[])?).await
+    }
+}
+
+/// `owner/name`, both non-empty: the only shape a Gitea repository path has.
+fn split(repo: &RepoPath) -> Result<(&str, &str)> {
+    match repo.as_str().split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => Ok((owner, name)),
+        _ => Err(ForgeError::Invalid(format!("not an owner/name repository path: {:?}", repo.as_str()))),
+    }
+}
+
+/// A branch name as path segments: Gitea's branch routes take its slashes as they are.
+fn branch_segments(branch: &str) -> Vec<&str> {
+    branch.split('/').collect()
+}
+
+/// `since` as given, once it's known to be a time: the host answers a malformed one with a 422.
+fn rfc3339(since: &str) -> Result<String> {
+    chrono::DateTime::parse_from_rfc3339(since).map_err(|_| ForgeError::Invalid(format!("not an RFC 3339 time: {since:?}")))?;
+    Ok(since.to_owned())
+}
+
+fn number(id: &str) -> Result<u64> {
+    id.parse().map_err(|_| ForgeError::Invalid(format!("not a comment id: {id:?}")))
+}
+
+#[async_trait]
+impl Forge for Client {
+    fn kind(&self) -> HostKind {
+        HostKind::Gitea
+    }
+
+    fn features(&self) -> Features {
+        Features { issues: true, changes: true, hooks: true, statuses: true, listing: true }
+    }
+
+    async fn repository(&self, repo: &RepoPath) -> Result<RemoteRepo> {
+        let r: Repository = self.get(self.repo_url(repo, &[], &[])?).await?;
+        Ok(r.remote())
+    }
+
+    /// The repositories the token's account owns, collaborates on or reaches through its
+    /// organizations' teams, most recently updated first when searching.
+    async fn repositories(&self, page: PageRequest) -> Result<Page<RemoteRepo>> {
+        let (n, limit) = page_of(&page)?;
+        let mut query = page_query(n, limit).to_vec();
+        let search = page.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (answer, repos) = match search {
+            None => {
+                let answer = self.send(Method::GET, self.url(&["user", "repos"], &query), None).await?;
+                let repos: Vec<Repository> = answer.json()?;
+                (answer, repos)
+            }
+            Some(q) => {
+                // Without `uid` a search spans every public repository on the instance.
+                let me = self.me().await?;
+                query.extend([("q", q.to_owned()), ("uid", me.id.to_string()), ("sort", "updated".into()), ("order", "desc".into())]);
+                let answer = self.send(Method::GET, self.url(&["repos", "search"], &query), None).await?;
+                let results: SearchResults = answer.json()?;
+                (answer, results.data)
+            }
+        };
+        let got = repos.len();
+        let items: Vec<RemoteRepo> = repos.into_iter().take(limit).map(Repository::remote).collect();
+        let next = self.has_next(&answer.headers, got, limit).then(|| (n + 1).to_string());
+        Ok(Page { items, next })
+    }
+
+    /// The token itself, as the password; the name is ignored by both products (checked against
+    /// Gitea 28.4 and Forgejo 17), so no call is spent finding the account's.
+    async fn git_credentials(&self, _repo: &RepoPath) -> Result<GitCredentials> {
+        Ok(GitCredentials { username: "roll".into(), password: self.token.clone() })
+    }
+
+    async fn branch_protected(&self, repo: &RepoPath, branch: &str) -> Result<Option<bool>> {
+        let mut rest = vec!["branches"];
+        rest.extend(branch_segments(branch));
+        let b: Branch = self.get(self.repo_url(repo, &rest, &[])?).await?;
+        Ok(Some(b.protected))
+    }
+
+    /// Needs the token's account to administer the repository: others may ask only about
+    /// themselves (403). An account that doesn't exist can't push.
+    async fn can_push(&self, repo: &RepoPath, user: &str) -> Result<bool> {
+        match self.get::<Permission>(self.repo_url(repo, &["collaborators", user, "permission"], &[])?).await {
+            Ok(p) => Ok(p.can_push()),
+            Err(ForgeError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn ensure_hook(&self, repo: &RepoPath, hook: &HookSpec) -> Result<String> {
+        let config = json!({"url": hook.url, "content_type": "json", "secret": hook.secret.expose()});
+        let settings = json!({"config": config, "events": HOOK_EVENTS, "branch_filter": "*", "active": true});
+        let mut page = 1;
+        let existing = loop {
+            let answer = self.send(Method::GET, self.repo_url(repo, &["hooks"], &page_query(page, 50))?, None).await?;
+            let hooks: Vec<Hook> = answer.json()?;
+            if let Some(h) = hooks.iter().find(|h| h.url() == Some(hook.url.as_str())) {
+                break Some(h.id);
+            }
+            if page >= MAX_HOOK_PAGES || !self.has_next(&answer.headers, hooks.len(), 50) {
+                break None;
+            }
+            page += 1;
+        };
+        let id = match existing {
+            Some(id) => {
+                self.send(Method::PATCH, self.repo_url(repo, &["hooks", &id.to_string()], &[])?, Some(&settings)).await?;
+                id
+            }
+            None => {
+                // `gitea`, not `forgejo`: Forgejo accepts both and sends its own headers either way.
+                let mut create = settings;
+                create["type"] = json!("gitea");
+                let made: Hook = self.send(Method::POST, self.repo_url(repo, &["hooks"], &[])?, Some(&create)).await?.json()?;
+                made.id
+            }
+        };
+        Ok(id.to_string())
+    }
+
+    async fn remove_hook(&self, repo: &RepoPath, id: &str) -> Result<()> {
+        let id = number(id)?;
+        match self.send(Method::DELETE, self.repo_url(repo, &["hooks", &id.to_string()], &[])?, None).await {
+            Ok(_) | Err(ForgeError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Forgejo lists oldest update first. Gitea ignores `sort` on this list and answers newest
+    /// created first, so there a caller walks every page before moving `since` on.
+    async fn issues(&self, repo: &RepoPath, since: Option<&str>, page: PageRequest) -> Result<Page<WorkItemDraft>> {
+        let (n, limit) = page_of(&page)?;
+        let answer = self.send(Method::GET, self.issues_url(repo, "issues", since, n, limit)?, None).await?;
+        let issues: Vec<Issue> = answer.json()?;
+        let got = issues.len();
+        // `type=issues` already leaves pull requests out; an older instance might not.
+        let items = issues.into_iter().take(limit).filter(|i| !i.is_pull()).map(Issue::draft).collect();
+        let next = self.has_next(&answer.headers, got, limit).then(|| (n + 1).to_string());
+        Ok(Page { items, next })
+    }
+
+    /// Without `since`: every pull request, oldest update first. With it: the pull list can't
+    /// filter by update, so the issues list (which can) names the pull requests updated since,
+    /// in the same order as [`Forge::issues`], and each is read on its own.
+    async fn changes(&self, repo: &RepoPath, since: Option<&str>, page: PageRequest) -> Result<Page<ChangeDraft>> {
+        let (n, limit) = page_of(&page)?;
+        if since.is_none() {
+            let query = [("state", "all".to_owned()), ("sort", "leastupdate".to_owned())];
+            let mut query = query.to_vec();
+            query.extend(page_query(n, limit));
+            let answer = self.send(Method::GET, self.repo_url(repo, &["pulls"], &query)?, None).await?;
+            // The list has `null` for a pull request it couldn't load.
+            let pulls: Vec<Option<PullRequest>> = answer.json()?;
+            let got = pulls.len();
+            let items = pulls.into_iter().take(limit).flatten().map(PullRequest::draft).collect();
+            let next = self.has_next(&answer.headers, got, limit).then(|| (n + 1).to_string());
+            return Ok(Page { items, next });
+        }
+        let answer = self.send(Method::GET, self.issues_url(repo, "pulls", since, n, limit)?, None).await?;
+        let listed: Vec<Issue> = answer.json()?;
+        let got = listed.len();
+        let mut items = Vec::new();
+        for issue in listed.into_iter().take(limit).filter(Issue::is_pull) {
+            match self.change(repo, issue.number).await {
+                Ok(change) => items.push(change),
+                // Deleted between the two calls.
+                Err(ForgeError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let next = self.has_next(&answer.headers, got, limit).then(|| (n + 1).to_string());
+        Ok(Page { items, next })
+    }
+
+    /// Pull requests are issues here too: one comments API for both.
+    async fn comment(&self, repo: &RepoPath, on: Thread, body: &str) -> Result<String> {
+        let (Thread::Issue(n) | Thread::Change(n)) = on;
+        let c: Comment = self.send(Method::POST, self.repo_url(repo, &["issues", &n.to_string(), "comments"], &[])?, Some(&json!({"body": body}))).await?.json()?;
+        Ok(c.id.to_string())
+    }
+
+    async fn edit_comment(&self, repo: &RepoPath, _on: Thread, id: &str, body: &str) -> Result<()> {
+        let id = number(id)?;
+        self.send(Method::PATCH, self.repo_url(repo, &["issues", "comments", &id.to_string()], &[])?, Some(&json!({"body": body}))).await?;
+        Ok(())
+    }
+
+    async fn set_issue_state(&self, repo: &RepoPath, number: u64, state: DraftState) -> Result<()> {
+        let state = if state == DraftState::Open { "open" } else { "closed" };
+        self.send(Method::PATCH, self.repo_url(repo, &["issues", &number.to_string()], &[])?, Some(&json!({"state": state}))).await?;
+        Ok(())
+    }
+
+    async fn close_change(&self, repo: &RepoPath, number: u64) -> Result<()> {
+        let url = self.repo_url(repo, &["pulls", &number.to_string()], &[])?;
+        match self.send(Method::PATCH, url, Some(&json!({"state": "closed"}))).await {
+            Ok(_) => Ok(()),
+            // Already merged (or closed) on the host: nothing left to close.
+            Err(e @ ForgeError::Refused { .. }) => match self.pull(repo, number).await {
+                Ok(pr) if pr.merged || pr.state == "closed" => Ok(()),
+                _ => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Drafts are a title prefix on these hosts. Asking twice returns the one already open.
+    async fn open_change(&self, repo: &RepoPath, new: &NewChange) -> Result<ChangeDraft> {
+        let title = if new.draft && !api::wip_title(&new.title) { format!("WIP: {}", new.title) } else { new.title.clone() };
+        let body = json!({"title": title, "body": new.body, "head": new.head, "base": new.base});
+        match self.send(Method::POST, self.repo_url(repo, &["pulls"], &[])?, Some(&body)).await {
+            Ok(answer) => Ok(answer.json::<PullRequest>()?.draft()),
+            // "pull request already exists for these targets"
+            Err(ForgeError::Refused { status: 409, message }) => {
+                let mut rest = vec!["pulls"];
+                rest.extend(branch_segments(&new.base));
+                rest.extend(branch_segments(&new.head));
+                match self.get::<PullRequest>(self.repo_url(repo, &rest, &[])?).await {
+                    Ok(pr) if pr.state == "open" => Ok(pr.draft()),
+                    _ => Err(ForgeError::Refused { status: 409, message }),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn set_status(&self, repo: &RepoPath, sha: &str, status: &CommitStatus) -> Result<()> {
+        let state = match status.state {
+            CommitState::Pending => "pending",
+            CommitState::Success => "success",
+            CommitState::Failure => "failure",
+            CommitState::Error => "error",
+        };
+        let body = json!({
+            "context": status.context,
+            "state": state,
+            "description": status.description,
+            "target_url": status.target_url.as_deref().unwrap_or(""),
+        });
+        self.send(Method::POST, self.repo_url(repo, &["statuses", sha], &[])?, Some(&body)).await?;
+        Ok(())
+    }
+}
+
+impl Client {
+    /// The repository's issues list, of `kind` `issues` or `pulls`, open and closed, updated
+    /// since `since`.
+    fn issues_url(&self, repo: &RepoPath, kind: &str, since: Option<&str>, n: u32, limit: usize) -> Result<Url> {
+        let mut query = vec![("state", "all".to_owned()), ("type", kind.to_owned()), ("sort", "leastupdate".to_owned())];
+        if let Some(since) = since {
+            query.push(("since", rfc3339(since)?));
+        }
+        query.extend(page_query(n, limit));
+        self.repo_url(repo, &["issues"], &query)
+    }
+}
