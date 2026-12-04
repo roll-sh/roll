@@ -391,6 +391,25 @@ fn is_404(e: &anyhow::Error) -> bool {
     status_of(e) == Some(StatusCode::NOT_FOUND)
 }
 
+/// How long roll's own call to roll search waits for rolld's routes while it starts.
+const ROUTES_WAIT: Duration = Duration::from_secs(30);
+
+/// rolld's product routes once built. roll's own calls to roll search never fall back to loopback
+/// with the operator's token (search lets no loopback caller past a cluster's rules), so one made
+/// while rolld starts waits for them, up to [`ROUTES_WAIT`].
+async fn built(routes: &std::sync::OnceLock<axum::Router>) -> anyhow::Result<axum::Router> {
+    let until = tokio::time::Instant::now() + ROUTES_WAIT;
+    loop {
+        if let Some(r) = routes.get() {
+            return Ok(r.clone());
+        }
+        if tokio::time::Instant::now() >= until {
+            anyhow::bail!("rolld's routes weren't built within {} s, and roll search is called only in process", ROUTES_WAIT.as_secs());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl Api {
     pub fn new(listen: std::net::SocketAddr) -> Api {
         let ip = if listen.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { listen.ip() };
@@ -425,8 +444,12 @@ impl Api {
 
     async fn call_as(&self, method: Method, path: &str, body: Option<Value>, key: Option<&str>, token: Option<&str>) -> anyhow::Result<Value> {
         let own = token == self.token.as_deref();
-        let (status, text) = match self.routes.as_ref().and_then(|r| r.get()) {
-            Some(routes) if own && path.starts_with("/v1/search/") => {
+        let routes = match &self.routes {
+            Some(r) if own && path.starts_with("/v1/search/") => Some(built(r).await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?),
+            _ => None,
+        };
+        let (status, text) = match routes {
+            Some(routes) => {
                 use http_body_util::BodyExt;
                 use tower::ServiceExt;
                 let mut req = axum::http::Request::builder().method(method.as_str()).uri(path).header("content-type", "application/json");
@@ -436,7 +459,7 @@ impl Api {
                 let mut req = req.body(body.map_or(axum::body::Body::empty(), |b| axum::body::Body::from(b.to_string())))?;
                 req.extensions_mut().insert(roll_auth::Operator);
                 req.extensions_mut().insert(search_control::audit::InProcess);
-                let resp = routes.clone().oneshot(req).await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
+                let resp = routes.oneshot(req).await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
                 let status = StatusCode::from_u16(resp.status().as_u16())?;
                 let bytes = resp.into_body().collect().await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?.to_bytes();
                 (status, String::from_utf8_lossy(&bytes).into_owned())

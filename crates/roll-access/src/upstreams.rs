@@ -119,6 +119,37 @@ pub const SEPARATOR: &str = "__";
 pub const UPSTREAMS_MAX: i64 = 50;
 /// A stdio server's `url`: `apps://<service>/<environment>`, never one a caller can register.
 pub const STDIO_SCHEME: &str = "apps://";
+/// A Streamable-HTTP MCP server deployed as one of its project's roll apps services (docs/mcp.md,
+/// "Upstreams"): `apps-service://<service>/<environment><path>`, made by the gateway from
+/// `{service, path?}`, never one a caller can register as a URL. Reached through apps' waking
+/// proxy, never an address.
+pub const SERVICE_SCHEME: &str = "apps-service://";
+
+/// Where a [`SERVICE_SCHEME`] upstream runs: its roll apps service, the environment and the path
+/// its MCP endpoint is on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceTarget {
+    pub id: String,
+    pub environment: String,
+    pub path: String,
+}
+
+impl ServiceTarget {
+    /// From a `url` of [`SERVICE_SCHEME`]; `None` for any other.
+    pub fn of(url: &str) -> Option<ServiceTarget> {
+        let rest = url.strip_prefix(SERVICE_SCHEME)?;
+        let (id, rest) = rest.split_once('/')?;
+        let (environment, path) = match rest.split_once('/') {
+            Some((e, p)) => (e, format!("/{p}")),
+            None => (rest, "/".to_string()),
+        };
+        (!id.is_empty() && !environment.is_empty()).then(|| ServiceTarget { id: id.to_string(), environment: environment.to_string(), path })
+    }
+
+    pub fn url(&self) -> String {
+        format!("{SERVICE_SCHEME}{}/{}{}", self.id, self.environment, self.path)
+    }
+}
 /// Tools pinned per upstream, and the size of one definition, at most.
 pub const TOOLS_MAX: usize = 256;
 pub const DEFINITION_MAX: usize = 64 << 10;
@@ -389,6 +420,10 @@ pub struct Upstream {
     /// its `url` is then `apps://<service>/<environment>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdio: Option<Value>,
+    /// An MCP server deployed as one of its project's roll apps services (`{id, environment,
+    /// path}`), reached privately: read from its `url` ([`SERVICE_SCHEME`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceTarget>,
     /// The operator's hook on its calls (docs/mcp.md, "Hooks"), or `None`: off.
     pub hook: Option<HookView>,
     /// Its calls recorded (docs/mcp.md, "Recording an upstream's calls"), or `None`: off.
@@ -508,6 +543,10 @@ fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S
     // A stdio server's is where it runs on roll apps: its service, nothing secret.
     if url.starts_with(STDIO_SCHEME) {
         return s.serialize_str(url);
+    }
+    // A service's: its service and environment, never its path (as a URL's).
+    if let Some(t) = ServiceTarget::of(url) {
+        return s.serialize_str(&format!("{SERVICE_SCHEME}{}/{}", t.id, t.environment));
     }
     s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
@@ -918,6 +957,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         project: None,
         in_project: r.get::<_, i64>(17)? != 0,
         stdio: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
+        service: ServiceTarget::of(&r.get::<_, String>(2)?),
         hook: match (r.get::<_, Option<String>>(22)?, r.get::<_, Option<i64>>(23)?, r.get::<_, Option<String>>(24)?) {
             (Some(url), Some(set_at), Some(set_by)) => Some(HookView { url, set_at, set_by }),
             _ => None,
