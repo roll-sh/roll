@@ -529,8 +529,8 @@ means a different structure, not a label.
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The flows other threads added today, driven, not only looked at**: a secrets change request
-   is done (below); next a certificate sync, an MCP upstream's recorded calls and its
-   sensitive-data marks, a preview's subset and a mention, apps' MySQL. The seeded rolld has none
+   and an MCP upstream's recorded calls and masking are done (below); next a certificate sync, a
+   preview's subset and a mention, apps' MySQL. The seeded rolld has none
    of these, so each needs its data made first (or the product's own harness): what a person sees
    at each step, against Linear's and Vercel's, at 390 and 1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
@@ -789,6 +789,14 @@ Looked at and fixed on 2026-12-02:
   read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
   request an admin applied without its approvals read like any applied one ("without approval"
   now, the reason being in the audit log).
+- An MCP upstream's recorded calls and sensitive-data masking, driven (`review-1204/mcp-record.mjs`,
+  `mcp-read.mjs`; a fake upstream answering with a card number, a rolld on a fresh home with
+  `ROLL_SECRET_KEY`): added, pinned, Card numbers masked, recording on, `tracker__search` called
+  through `/v1/mcp`. The agent read `[card ••••4242]`, and the record reads well (what was sent with
+  credentials taken out, the answer, its audit row). Two things went to the MCP thread rather than
+  into the dashboard: a record's row can't say it carried sensitive data (the list has no counts;
+  opening one is an audited reveal), and a pinned server's Review tab holds its limits, hook and
+  masking above the tools it's for. Without `ROLL_SECRET_KEY`, adding a server says so plainly.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
