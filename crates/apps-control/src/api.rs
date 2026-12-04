@@ -151,6 +151,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/diff"), get(env_diff))
         .route(&format!("{env}/pending"), get(pending))
         .route(&format!("{env}/variables/values"), get(reveal))
+        .route(&format!("{env}/variables/move"), post(move_variables))
         .route(&format!("{env}/logs"), get(env_logs))
         .route(&format!("{env}/metrics"), get(metrics))
         .route(&format!("{env}/advice"), get(advice))
@@ -1227,6 +1228,7 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
 async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let actor = actor(&ext);
+    let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let key = match headers.get("idempotency-key") {
         Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
@@ -1254,7 +1256,24 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     };
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
-    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
+}
+
+/// A deploy's answer, with what moving the environment's variables into roll secrets did on the
+/// way (`variables_move`), when there's something to say.
+fn with_move<T: serde::Serialize>(d: &T, moved: Option<Value>) -> Result<Value> {
+    let mut v = serde_json::to_value(d).map_err(|e| Error::Internal(e.to_string()))?;
+    if let (Some(m), Some(o)) = (moved, v.as_object_mut()) {
+        o.insert("variables_move".into(), m);
+    }
+    Ok(v)
+}
+
+/// `POST …/variables/move`: the environment's plain variables into the service's own roll secrets
+/// folder, as the caller (`Apps::move_variables`).
+async fn move_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    let v = apps.move_variables(&id, &env, asker(&ext), actor(&ext), false).await?;
+    ok(v.unwrap_or_else(|| json!({})))
 }
 
 /// `GET …/deploys/{dep}/image`: its image as a tar for `docker load`. Layers can hold what the
@@ -1712,10 +1731,11 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
         Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
         None => None,
     };
+    let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
-    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
 
 async fn backups(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
