@@ -22,8 +22,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "-endpoint=/provider/roll.sock"
-            {{- with .Values.apis }}
-            - "-api={{ join "," . }}"
+            - "-api={{ join "," (prepend .Values.apis (required "apiUrl is required: the roll API URL pods' tokens go to" .Values.apiUrl)) }}"
+            {{- with .Values.audiences }}
+            - "-audience={{ join "," . }}"
             {{- end }}
             {{- if .Values.allowHttp }}
             - "-allow-http"
