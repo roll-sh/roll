@@ -37,13 +37,47 @@ pub trait PreviewBackend: Send + Sync {
     }
 }
 
-/// The tree a check plans or runs on: a changeset of a repo. A runner reads files from the store
-/// ([`Tree::read`]) and takes a work tree ([`Tree::checkout`]) only for as long as it copies it:
-/// the work trees are few and shared, so a lease is never held while customer code runs.
+/// The tree a check plans or runs on: a changeset of a repo, where it stands, and whether all of
+/// its code is the repo's own. A runner reads files from the store ([`Tree::read`]) and takes a
+/// work tree ([`Tree::checkout`]) only for as long as it copies it: the work trees are few and
+/// shared, so a lease is never held while customer code runs.
 pub struct Tree<'a> {
     pub code: &'a crate::Code,
     pub repo: &'a str,
     pub cs: ChangesetId,
+    pub stage: Stage,
+    /// `false` when anything in it was written outside the repo (a fork's change, approved to
+    /// run): then it shares nothing with anything (no warm runner, no cache), wherever it's
+    /// tested (a change's checks, a queue batch holding it, a bisect of one).
+    pub trusted: bool,
+}
+
+/// Which runners a tree's checks may share (docs/code/ci.md, "Trust"): nothing an unlanded
+/// change wrote ever reaches what decides a landing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// A change's head, checked before anything decided it may land.
+    Change,
+    /// What decides or guards the default branch: queue batch tips, their baselines and
+    /// bisects, post-merge runs on it and finding the culprit of a red one.
+    Landing,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Change => "change",
+            Stage::Landing => "landing",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Stage> {
+        match s {
+            "change" => Some(Stage::Change),
+            "landing" => Some(Stage::Landing),
+            _ => None,
+        }
+    }
 }
 
 impl Tree<'_> {

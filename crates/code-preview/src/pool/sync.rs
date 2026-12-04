@@ -6,10 +6,11 @@
 //!   stays, so builds are incremental.
 //! - Every other untracked file goes.
 //!
-//! After a job the backend scans its slot for what changed since the slot was synced (by
+//! Nothing a job can write is believed. The host keeps each slot's changeset and the time its
+//! last sync ended; every sync starts by scanning the slot for what changed since that time (by
 //! ctime, which no job can set back), listing the whole of each directory that changed so a
-//! deleted file shows up as missing. The next sync then writes what the store says changed
-//! between the slot's changeset and the wanted one, plus what the job touched, and removes
+//! deleted file shows up as missing. The sync then writes what the store says changed between
+//! the slot's changeset and the wanted one, plus whatever the scan found touched, and removes
 //! strays. Anything odd in a scan (a name it can't read, more output than it should) is a doubt,
 //! and a doubt means a fresh copy. Ignore patterns are matched with roll's glob table
 //! (`code_control::review::pattern`), never a recursive `**`.
@@ -63,11 +64,6 @@ pub struct ScanEntry {
 /// A slot as a scan found it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scan {
-    /// The changeset its last sync wrote: `None` when unknown (its entries are then all
-    /// `changed`).
-    pub cs: Option<ChangesetId>,
-    /// Its last job's exit code and the runner's out-of-memory kills before and after it.
-    pub status: Option<(i32, Option<u64>, Option<u64>)>,
     /// The slot's directory doesn't exist.
     pub missing: bool,
     pub entries: Vec<ScanEntry>,
@@ -87,13 +83,7 @@ pub fn parse_scan(out: &str) -> Option<Scan> {
             }
             return None;
         }
-        if let Some(rest) = line.strip_prefix("status") {
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            scan.status = f.first().and_then(|c| c.parse().ok()).map(|c| (c, f.get(1).and_then(|n| n.parse().ok()), f.get(2).and_then(|n| n.parse().ok())));
-        } else if let Some(rest) = line.strip_prefix("cs") {
-            let rest = rest.trim();
-            scan.cs = if rest.is_empty() { None } else { Some(rest.parse().ok()?) };
-        } else if line == "noslot" {
+        if line == "noslot" {
             scan.missing = true;
         } else if line == "end" {
             ended = true;
@@ -133,7 +123,7 @@ fn under(p: &str, dir: &str) -> bool {
 
 /// Directories a find doesn't descend into: untracked ones the repo ignores (their contents
 /// stay whatever happens in them). `names` prune at any depth, `paths` one directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Prunes {
     pub names: BTreeSet<String>,
     pub paths: BTreeSet<String>,
@@ -242,6 +232,30 @@ fn rules(text: &str) -> Vec<Rule> {
     out
 }
 
+/// A `.gitignore` of the tree: empty when it isn't a regular file, and only read at all when it's
+/// no bigger than [`GITIGNORE_MAX`] (a bigger one is cut there, read from the store in bounds).
+async fn read_gitignore(tree: &Tree<'_>, path: &str) -> anyhow::Result<String> {
+    let store = &tree.code.store;
+    let Some(e) = store.entry(tree.repo, &tree.cs, path)? else { return Ok(String::new()) };
+    if !matches!(e.file_mode(), Some(Mode::Regular | Mode::Executable)) {
+        return Ok(String::new());
+    }
+    if store.blob_size(tree.repo, &e.oid)?.is_none_or(|n| n as usize > GITIGNORE_MAX) {
+        return Ok(String::new());
+    }
+    let data = store.get_blob(tree.repo, &e.oid).await?.unwrap_or_default();
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// Whether going from `from` to `to` changes any `.gitignore` (what stays may then have changed
+/// anywhere): the store's diff between them, O(change).
+pub fn ignores_changed(tree: &Tree<'_>, from: &ChangesetId) -> anyhow::Result<bool> {
+    if *from == tree.cs {
+        return Ok(false);
+    }
+    Ok(tree.code.store.compare(tree.repo, from, &tree.cs)?.iter().any(|d| is_gitignore(d.path.as_str())))
+}
+
 /// gitignore's answer for untracked paths of one changeset: its `.gitignore` files, read from the
 /// store as they're needed (one per directory on the way down).
 struct Ignores<'a> {
@@ -259,14 +273,7 @@ impl<'a> Ignores<'a> {
             return Ok(());
         }
         let path = if dir.is_empty() { ".gitignore".to_string() } else { format!("{dir}/.gitignore") };
-        let store = &self.tree.code.store;
-        let text = match store.entry(self.tree.repo, &self.tree.cs, &path)?.and_then(|e| e.file_mode()) {
-            Some(Mode::Regular | Mode::Executable) => {
-                let data = self.tree.read(&path).await?.unwrap_or_default();
-                String::from_utf8_lossy(&data[..data.len().min(GITIGNORE_MAX)]).into_owned()
-            }
-            _ => String::new(),
-        };
+        let text = read_gitignore(self.tree, &path).await?;
         self.files.insert(dir.to_string(), rules(&text));
         Ok(())
     }
@@ -578,10 +585,7 @@ pub async fn fresh(to: &Tree<'_>, tracked: &BTreeMap<String, Kind>) -> anyhow::R
 /// The root `.gitignore`'s plain names and paths as prunes, less any that would hide a tracked
 /// path.
 async fn root_prunes(to: &Tree<'_>, tracked: &BTreeMap<String, Kind>) -> anyhow::Result<Prunes> {
-    let text = match to.read(".gitignore").await? {
-        Some(d) => String::from_utf8_lossy(&d[..d.len().min(GITIGNORE_MAX)]).into_owned(),
-        None => return Ok(Prunes::default()),
-    };
+    let text = read_gitignore(to, ".gitignore").await?;
     let mut p = prunes_from(&text);
     for t in tracked.keys() {
         p.uncover(t);
@@ -695,10 +699,8 @@ mod tests {
 
     #[test]
     fn scans_parse_and_doubt_what_they_cant_read() {
-        let out = "status 0 1 1\ncs \nC|directory|.\nC|regular file|./a/b.txt\nE|symbolic link|./a/l\nend\n";
+        let out = "C|directory|.\nC|regular file|./a/b.txt\nE|symbolic link|./a/l\nend\n";
         let s = parse_scan(out).unwrap();
-        assert_eq!(s.status, Some((0, Some(1), Some(1))));
-        assert_eq!(s.cs, None);
         assert_eq!(s.entries[1], ScanEntry { changed: true, kind: Kind::File, path: "a/b.txt".into() });
         assert_eq!(s.entries[2].kind, Kind::Symlink);
         // A name with a newline breaks a line; a cut-off scan has no end; `..` is never a path.

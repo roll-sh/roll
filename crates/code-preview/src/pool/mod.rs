@@ -9,9 +9,11 @@
 //! to run on Fargate, on agent37 sandboxes and on customers' machines through a job-pulling
 //! agent. It says nothing about Docker.
 //!
-//! What never shares a runner: a head from outside the repo (`trusted: false`) and a check with
-//! `fresh = true` get a container of their own ([`crate::runner`]), and a job whose runner ran
-//! out of memory or died is lost (never green) and runs again alone.
+//! What never shares a runner: a tree holding code from outside the repo (`trusted: false`) and a
+//! check with `fresh = true` get a container of their own ([`crate::runner`]); a change's checks
+//! and what decides a landing never share one ([`Stage`]). A job whose runner died, ran out of
+//! memory or processes, or was left holding a process nobody accounts for is lost (never green)
+//! and runs again alone; such a runner is removed.
 
 pub mod docker;
 pub mod sync;
@@ -19,7 +21,7 @@ pub mod sync;
 use crate::docker::Tail;
 use async_trait::async_trait;
 use bytes::Bytes;
-use code_control::Tree;
+use code_control::{Stage, Tree};
 use code_store::ChangesetId;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,12 +29,13 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// What a runner is kept for: jobs of one key share runners, jobs of two never do. Only the
-/// repo's own heads run in runners (a fork's always gets a container of its own), so the trust
-/// class is the repo's.
+/// What a runner is kept for: jobs of one key share runners (and the repo's cache of their
+/// stage), jobs of two never do. Only trees that are all the repo's own run in runners.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub repo: String,
+    /// A change's checks, or what decides a landing: what one writes the other never reads.
+    pub stage: Stage,
     pub image: String,
     /// The roll secrets environment its jobs get (`roll.toml`'s `secrets`), if any.
     pub secrets: Option<String>,
@@ -90,6 +93,9 @@ pub struct PoolConfig {
     pub idle: Duration,
     /// An asleep runner is removed after this long.
     pub keep: Duration,
+    /// The most a runner's slots and its repo's cache may hold on disk (MiB): past it, the
+    /// least recently used idle slots go, then the cache.
+    pub disk_mb: u64,
 }
 
 impl PoolConfig {
@@ -106,6 +112,7 @@ impl PoolConfig {
             runners: 64,
             idle: Duration::from_secs(300),
             keep: Duration::from_secs(24 * 3600),
+            disk_mb: 20 << 10,
         }
     }
 
@@ -141,6 +148,9 @@ impl PoolConfig {
         }
         if let Some(n) = num("ROLL_CODE_RUNNER_KEEP_S")? {
             c.keep = Duration::from_secs(n as u64);
+        }
+        if let Some(n) = num("ROLL_CODE_RUNNER_DISK_MB")? {
+            c.disk_mb = n as u64;
         }
         Ok(c)
     }
@@ -183,21 +193,38 @@ pub struct Synced {
     pub files: u64,
 }
 
-/// A job started in a runner: what its sync did, its output as it comes, and its exit code.
+/// A job started in a runner: what its sync did, its output as it comes, and how it ended.
 pub struct Started {
     pub synced: Synced,
     pub output: tokio::sync::mpsc::Receiver<Bytes>,
-    pub exit: tokio::task::JoinHandle<anyhow::Result<i32>>,
+    pub exit: tokio::task::JoinHandle<anyhow::Result<Exit>>,
 }
 
-/// What became of a slot's runner while a job ran in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    pub code: i32,
+    /// What started the job saw it end and ended what it left (`false`: the job took it down).
+    pub clean: bool,
+}
+
+/// What became of a slot's runner while a job ran in it, as the backend saw it from outside the
+/// job (nothing a job can write is believed).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct After {
-    /// The runner ran out of memory during the job (the kernel killed something in it); `None`
-    /// when the backend can't tell.
-    pub oom: Option<bool>,
+    /// The runner hit its memory or process limit during the job (the kernel killed or refused
+    /// something in it, maybe a neighbour's); `None` when the backend can't tell.
+    pub limit: Option<bool>,
     /// The runner isn't there any more (killed, removed, its host gone).
     pub gone: bool,
+    /// A process runs in it outside every live job's tree: something escaped its job.
+    pub stray: bool,
+}
+
+/// What a runner keeps on disk: each slot's tree and its repo's cache (bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub slots: Vec<(usize, u64)>,
+    pub cache: u64,
 }
 
 /// Where runners are. Runners have names the pool picks; a slot is a number within a runner.
@@ -220,11 +247,19 @@ pub trait Backend: Send + Sync {
     /// backend can).
     async fn start(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob) -> anyhow::Result<Started>;
     /// End the job running in a slot: its whole process tree, nothing else in the runner.
-    async fn stop(&self, runner: &str, slot: usize);
-    /// After a job: note what it changed in its slot (for the next sync) and what became of
-    /// the runner.
+    /// Whether its end is confirmed.
+    async fn stop(&self, runner: &str, slot: usize) -> bool;
+    /// After a job: what became of the runner while it ran.
     async fn release(&self, runner: &str, slot: usize) -> After;
-    /// Drop the dependency cache kept for a repo's runners.
+    /// What a runner keeps on disk, where the backend can tell.
+    async fn usage(&self, _runner: &str) -> Option<Usage> {
+        None
+    }
+    /// Empty an idle slot (its next job gets a fresh copy).
+    async fn evict(&self, _runner: &str, _slot: usize) {}
+    /// Empty the cache a runner mounts (its repo's, for its stage).
+    async fn clear_cache(&self, _runner: &str) {}
+    /// Drop the dependency caches kept for a repo's runners.
     async fn drop_cache(&self, _repo: &str) {}
 }
 
@@ -307,13 +342,20 @@ enum Phase {
     Asleep,
 }
 
-#[derive(Default)]
 struct Slot {
     busy: bool,
-    /// Its job ended; the slot is being scanned (still busy).
+    /// Its job ended; the runner is being looked at (still busy).
     releasing: bool,
     cs: Option<ChangesetId>,
     check: Option<String>,
+    /// Last given back.
+    used: Instant,
+}
+
+impl Default for Slot {
+    fn default() -> Slot {
+        Slot { busy: false, releasing: false, cs: None, check: None, used: Instant::now() }
+    }
 }
 
 /// Where a job could go in a runner, best first.
@@ -323,7 +365,7 @@ enum Pick {
     Same(usize),
     /// A free slot that last ran this check (its build outputs).
     Check(usize),
-    /// The slot that just ran this check, still being scanned: worth the moment's wait.
+    /// The slot that just ran this check, still being looked at: worth the moment's wait.
     Wait,
     /// A free slot at this changeset, then any free one, then a new one.
     Cs(usize),
@@ -342,7 +384,12 @@ struct Runner {
     last_used: Instant,
     /// Asleep since.
     asleep: Instant,
+    /// Its disk last measured ([`Pool::check_disk`]).
+    measured: Option<Instant>,
 }
+
+/// How often a runner's disk is measured, at most.
+const DISK_EVERY: Duration = Duration::from_secs(300);
 
 impl Runner {
     fn jobs(&self) -> usize {
@@ -454,7 +501,7 @@ impl Pool {
                 continue;
             }
             let now = Instant::now();
-            st.runners.push(Runner { name, key, size, used: Size::default(), phase: Phase::Asleep, slots: Vec::new(), last_used: now, asleep: now });
+            st.runners.push(Runner { name, key, size, used: Size::default(), phase: Phase::Asleep, slots: Vec::new(), last_used: now, asleep: now, measured: None });
         }
     }
 
@@ -506,6 +553,8 @@ impl Pool {
     /// Run `job` in a runner for `key`, its output into `tail`.
     pub async fn run(self: &Arc<Self>, key: &Key, tree: &Tree<'_>, job: &PoolJob, tail: Arc<Mutex<Tail>>) -> PoolRun {
         let begun = Instant::now();
+        // The slot is held under a guard until it's given back: a run dropped anywhere below (a
+        // merge queue's timeout) still stops its job and frees the slot.
         let mut held = match self.lease(key, job.size, &job.check, &tree.cs).await {
             Ok(l) => l,
             Err(e) => return PoolRun::failed(Ended::Error(format!("{e:#}")), begun.elapsed()),
@@ -523,6 +572,7 @@ impl Pool {
                 let after = self.backend.release(&runner, slot).await;
                 self.lost(&runner);
                 self.give_back(held.take(), None);
+                self.counts.add(LOST, 1);
                 let why = if after.gone { "its runner went away".to_string() } else { format!("its runner couldn't start it: {e:#}") };
                 return PoolRun { ended: Ended::Lost(why), warmth: Some(warmth), synced: None, queued, sync: syncing.elapsed(), run: Duration::ZERO };
             }
@@ -543,8 +593,9 @@ impl Pool {
             }
         };
         let timed_out = tokio::time::timeout(job.timeout, follow).await.is_err();
+        let mut stopped = true;
         if timed_out {
-            self.backend.stop(&runner, slot).await;
+            stopped = self.backend.stop(&runner, slot).await;
             // Its processes are gone: the rest of its output is whatever was buffered.
             let _ = tokio::time::timeout(Duration::from_secs(30), async {
                 while let Some(b) = output.recv().await {
@@ -559,48 +610,130 @@ impl Pool {
             Err(_) => Err(anyhow::anyhow!("its end wasn't reported")),
         };
         let run = running.elapsed();
-        let done = |ended| PoolRun { ended, warmth: Some(warmth), synced: Some(synced), queued, sync, run };
         let at = Some((tree.cs, job.check.clone()));
-        let mut lease = held.take();
-        self.ended(&mut lease, &at);
+        self.ended(held.lease.as_mut().expect("held"), &at);
+        // Every job, passed or not: what the runner holds now is looked at from outside the job
+        // before its result counts.
+        let after = self.backend.release(&runner, slot).await;
+        // The job took down what supervised it, a timeout's kill wasn't confirmed, something
+        // escaped into the runner, or the runner went: it's not reused, and what ran in it runs
+        // again alone.
+        let abnormal = !stopped || (!timed_out && exit.as_ref().is_ok_and(|e| !e.clean));
+        let why = if after.gone {
+            Some("its runner went away")
+        } else if after.stray {
+            Some("its runner was left running a process outside any job")
+        } else if abnormal && !timed_out {
+            Some("it ended what supervised it in its runner")
+        } else {
+            None
+        };
+        if after.gone || after.stray || abnormal {
+            self.lost(&runner);
+        }
+        self.give_back(held.take(), at);
+        self.check_disk(&runner);
+        let done = |ended| PoolRun { ended, warmth: Some(warmth), synced: Some(synced), queued, sync, run };
+        if timed_out {
+            return done(Ended::TimedOut);
+        }
+        let failed = exit.as_ref().is_ok_and(|e| e.code != 0);
+        let why = why.or(match (&exit, after.limit) {
+            // The runner hit its memory or process limit while it ran: maybe a neighbour's doing.
+            (Ok(_), Some(true)) if failed => Some("its runner hit its memory or process limit"),
+            // Can't tell: a SIGKILL may have been the kernel's.
+            (Ok(e), None) if e.code == 137 => Some("it was killed, maybe for its runner's memory"),
+            _ => None,
+        });
+        if let Some(why) = why {
+            self.counts.add(LOST, 1);
+            return done(Ended::Lost(why.into()));
+        }
         match exit {
-            Ok(0) if !timed_out => {
-                // What it changed in its tree is read off the critical path; the slot stays
-                // taken until then.
-                let pool = self.clone();
-                tokio::spawn(async move {
-                    let after = pool.backend.release(&lease.runner, lease.slot).await;
-                    if after.gone {
-                        pool.lost(&lease.runner);
-                    }
-                    pool.give_back(lease, at);
-                });
-                done(Ended::Exited(0))
+            Ok(e) => done(Ended::Exited(e.code)),
+            Err(e) => done(Ended::Error(format!("{e:#}"))),
+        }
+    }
+
+    /// Past its disk bound (`PoolConfig::disk_mb`), at most every few minutes a runner: its least
+    /// recently used idle slots are emptied, then its cache, and it's logged.
+    fn check_disk(self: &Arc<Self>, runner: &str) {
+        let due = {
+            let mut st = self.state.lock();
+            match st.runners.iter_mut().find(|r| r.name == runner) {
+                Some(r) if r.measured.is_none_or(|m| m.elapsed() >= DISK_EVERY) => {
+                    r.measured = Some(Instant::now());
+                    true
+                }
+                _ => false,
             }
-            exit => {
-                let after = self.backend.release(&lease.runner, lease.slot).await;
-                if after.gone {
-                    self.lost(&lease.runner);
+        };
+        if !due {
+            return;
+        }
+        let (pool, runner) = (self.clone(), runner.to_string());
+        tokio::spawn(async move {
+            let Some(u) = pool.backend.usage(&runner).await else { return };
+            let limit = pool.config.disk_mb << 20;
+            let mut total: u64 = u.slots.iter().map(|(_, b)| b).sum::<u64>() + u.cache;
+            if total <= limit {
+                return;
+            }
+            // Idle slots, least recently used first.
+            let idle: Vec<usize> = {
+                let st = pool.state.lock();
+                let Some(r) = st.runners.iter().find(|r| r.name == runner) else { return };
+                let mut v: Vec<(usize, Instant)> = r.slots.iter().enumerate().filter(|(_, s)| !s.busy).map(|(i, s)| (i, s.used)).collect();
+                v.sort_by_key(|(_, t)| *t);
+                v.into_iter().map(|(i, _)| i).collect()
+            };
+            for i in idle {
+                if total <= limit {
+                    break;
                 }
-                self.give_back(lease, at);
-                let lost = match (&exit, after) {
-                    (_, After { gone: true, .. }) => Some("its runner went away"),
-                    (Ok(c), After { oom: Some(true), .. }) if *c != 0 => Some("its runner ran out of memory"),
-                    // Can't tell: a SIGKILL may have been the kernel's.
-                    (Ok(137), After { oom: None, .. }) if !timed_out => Some("it was killed, maybe for its runner's memory"),
-                    _ => None,
-                };
-                if let Some(why) = lost {
-                    self.counts.add(LOST, 1);
-                    return done(Ended::Lost(why.into()));
+                let Some(b) = u.slots.iter().find(|(s, _)| *s == i).map(|(_, b)| *b) else { continue };
+                if !pool.take_idle(&runner, i) {
+                    continue;
                 }
-                match (timed_out, exit) {
-                    (true, _) => done(Ended::TimedOut),
-                    (false, Ok(c)) => done(Ended::Exited(c)),
-                    (false, Err(e)) => done(Ended::Error(format!("{e:#}"))),
-                }
+                pool.backend.evict(&runner, i).await;
+                pool.free_slot(&runner, i);
+                total = total.saturating_sub(b);
+                tracing::info!(runner, slot = i, mib = b >> 20, "a runner's disk passed its bound: emptied its least recently used slot");
+            }
+            if total > limit && pool.key_idle(&runner) {
+                pool.backend.clear_cache(&runner).await;
+                tracing::info!(runner, mib = u.cache >> 20, "a runner's disk passed its bound: emptied its cache");
+            }
+        });
+    }
+
+    /// Take an idle slot for eviction (busy until [`Pool::free_slot`]).
+    fn take_idle(&self, runner: &str, slot: usize) -> bool {
+        let mut st = self.state.lock();
+        match st.runners.iter_mut().find(|r| r.name == runner).and_then(|r| r.slots.get_mut(slot)) {
+            Some(s) if !s.busy => {
+                s.busy = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn free_slot(&self, runner: &str, slot: usize) {
+        {
+            let mut st = self.state.lock();
+            if let Some(s) = st.runners.iter_mut().find(|r| r.name == runner).and_then(|r| r.slots.get_mut(slot)) {
+                *s = Slot::default();
             }
         }
+        self.changed.notify_waiters();
+    }
+
+    /// Nothing runs in any runner sharing `runner`'s cache (its repo and stage).
+    fn key_idle(&self, runner: &str) -> bool {
+        let st = self.state.lock();
+        let Some(k) = st.runners.iter().find(|r| r.name == runner).map(|r| (r.key.repo.clone(), r.key.stage)) else { return false };
+        st.runners.iter().filter(|r| r.key.repo == k.0 && r.key.stage == k.1).all(|r| r.jobs() == 0)
     }
 
     /// A slot for a job, held until it's given back (or its run is dropped).
@@ -746,7 +879,7 @@ impl Pool {
         st.in_use = st.in_use.plus(size);
         let now = Instant::now();
         let name = format!("roll-runner-{}", crate::docker::random_suffix());
-        st.runners.push(Runner { name, key: key.clone(), size, used: Size::default(), phase: Phase::Starting, slots: Vec::new(), last_used: now, asleep: now });
+        st.runners.push(Runner { name, key: key.clone(), size, used: Size::default(), phase: Phase::Starting, slots: Vec::new(), last_used: now, asleep: now, measured: None });
         let r = st.runners.last_mut().expect("just pushed");
         let lease = take(r, 0, Warmth::Cold);
         (Step::Create(lease, key.clone(), size), sleep, remove)
@@ -881,6 +1014,7 @@ impl Pool {
                 if let Some(s) = r.slots.get_mut(lease.slot) {
                     s.busy = false;
                     s.releasing = false;
+                    s.used = Instant::now();
                     match at {
                         Some((cs, check)) => (s.cs, s.check) = (Some(cs), Some(check)),
                         None => s.cs = None,
@@ -962,7 +1096,7 @@ impl Drop for Held {
             h.spawn(async move {
                 pool.backend.stop(&l.runner, l.slot).await;
                 let after = pool.backend.release(&l.runner, l.slot).await;
-                if after.gone {
+                if after.gone || after.stray {
                     pool.lost(&l.runner);
                 }
                 pool.give_back(l, None);

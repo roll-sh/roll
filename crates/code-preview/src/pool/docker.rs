@@ -7,23 +7,32 @@
 //! Docker's init (`/sbin/docker-init`, tini) starts each job as a child subreaper, so whatever a
 //! job leaves running stays in its process tree, where its end (or its timeout) finds it.
 //!
-//! One exec per job does its sync and starts it: the removals and the directories to check
-//! come first on its input, then a tar of what to write; the first line it prints says the sync
-//! is done. After the job a second exec scans its slot (off the job's critical path when it
-//! passed). A slot's tree is at `/workspace/<n>`, its bookkeeping under `/workspace/.roll`.
+//! Nothing a job can write is believed. The host keeps each slot's changeset, the time its last
+//! sync ended and its job's process (persisted under `<home>/code/runners` so a restarted node
+//! adopts them); the container keeps nothing roll reads back. One exec per job, talking with the
+//! host, scans the slot against that time, takes the host's answer (removals and the directories
+//! to check, then a tar of what to write), and starts the job; the first lines it prints say
+//! where the job runs and when its sync ended. After every job a second exec reads the kernel's
+//! own view of the runner (`/proc`, the cgroup's counters): a process outside every live job's
+//! tree means something escaped, and the runner isn't reused.
 
-use super::sync::{self, Plan, Prunes, Scan, TarOut, Writes};
-use super::{After, Backend, Key, PoolJob, Size, Started, SyncKind};
+use super::sync::{self, Prunes, Scan, TarOut, Writes};
+use super::{After, Backend, Exit, Key, PoolJob, Size, Started, Usage};
 use crate::docker::{self as cli, Hardening, LABEL, docker, docker_reads, home_label, private_env_file};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
-use code_control::Tree;
+use code_control::{Stage, Tree};
+use code_store::ChangesetId;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 /// The static busybox roll's scripts use, from its own image.
@@ -31,11 +40,13 @@ pub const TOOLS_IMAGE: &str = "busybox:1.37-musl";
 const TOOLS_VOLUME: &str = "roll-code-tools-1.37-musl";
 const BUSYBOX: &str = "/roll/tools/busybox";
 /// Processes a runner may have, all its jobs together.
-const PIDS: u32 = 4096;
+pub const PIDS: u32 = 4096;
 /// The most of a removal or check list: past it, a fresh copy.
 const LIST_MAX: usize = 32 << 20;
+/// The host's answer to a scan: a fixed-size line.
+const ANSWER: usize = 64;
 
-/// Shared by the wrapper and the stop: end a process tree (`$1`, sparing `$2` and what it
+/// Shared by the job's script and the stop: end a process tree (`$1`, sparing `$2` and what it
 /// runs). Everything in it is stopped first, until no new process appears, so nothing forks
 /// past the kill. Pure busybox: `/proc`, `kill`.
 const TREE: &str = r#"B=/roll/tools/busybox
@@ -51,19 +62,42 @@ end_tree() {
     if [ $new = 0 ]; then kill -KILL $pids 2>/dev/null; kill -CONT $pids 2>/dev/null; fi
     i=$((i+1))
   done
+  return 1
 }
 starttime() { $B awk '{ r=$0; sub(/.*\) /, "", r); split(r, f, " "); print f[20] }' "/proc/$1/stat" 2>/dev/null; }
+events() { echo "events $($B awk '$1=="oom_kill" { print $2; exit }' /sys/fs/cgroup/memory.events 2>/dev/null) $($B awk '$1=="max" { print $2; exit }' /sys/fs/cgroup/pids.events 2>/dev/null)"; }
 "#;
 
-/// A job: sync its slot, run it, end what it left running. Arguments: slot, mode (delta, full,
-/// fresh), changeset, removal list bytes, check list bytes, whether a tar follows, the command.
-const WRAPPER: &str = r#"
-slot=$1 mode=$2 cs=$3 nrm=$4 nchk=$5 tar=$6 run=$7
-c=/workspace/.roll d=/workspace/$1
+/// A job. Arguments: slot, mode (`scan` against `stamp`, `all`, `fresh`), stamp, the command, the
+/// token of its last line, then `find` arguments that skip directories. It prints where it runs,
+/// scans, takes the host's answer on its input, syncs, prints when the sync ended and the
+/// runner's counters, then `roll-sync ok`, and runs the job.
+const RUN: &str = r#"
+slot=$1 mode=$2 stamp=$3 run=$4 token=$5
+shift 5
+c=/workspace/.roll d=/workspace/$slot
+export TZ=UTC0
 refuse() { echo "roll-sync refused: $1"; exit 213; }
+echo "pid $PPID $(starttime $PPID)"
 $B mkdir -p "$c" || refuse "no control directory"
-$B rm -f "$c/$slot.cs" "$c/$slot.status" "$c/$slot.pid" || refuse "no control files"
-if [ "$mode" = fresh ]; then $B rm -rf "$d" || refuse "couldn't empty the slot"; fi
+if [ "$mode" = fresh ] || [ -L "$d" ]; then $B rm -rf "$d" || refuse "couldn't empty the slot"; fi
+if [ -d "$d" ]; then
+  cd "$d" || refuse "no slot directory"
+  if [ "$mode" != fresh ]; then
+    s=
+    [ "$mode" = scan ] && s=$stamp
+    $B find . -xdev "$@" -exec $B stat -c '%z|%F|%n' {} + | $B awk -v s="$s" '{ i=index($0, "|"); z=substr($0, 1, i-1); r=substr($0, i+1); j=index(r, "|"); t=substr(r, 1, j-1); p=substr(r, j+1); d=p; sub(/\/[^\/]*$/, "", d); if (s == "" || z >= s) { print "C|" t "|" p; if (t == "directory") ch[p]=1 } else if (d in ch) print "E|" t "|" p }'
+  fi
+else
+  echo noslot
+fi
+echo end
+h=$($B dd bs=64 count=1 iflag=fullblock 2>/dev/null) || refuse "no answer"
+set -- $h
+what=$1 nrm=$2 nchk=$3 tar=$4
+[ -n "$tar" ] || refuse "no answer"
+cd /
+if [ "$what" = fresh ]; then $B rm -rf "$d" || refuse "couldn't empty the slot"; fi
 $B mkdir -p "$d" && cd "$d" || refuse "no slot directory"
 if [ "$nrm" -gt 0 ]; then $B dd bs="$nrm" count=1 iflag=fullblock 2>/dev/null > "$c/$slot.rm" || refuse "reading the removals"; fi
 if [ "$nchk" -gt 0 ]; then
@@ -74,73 +108,94 @@ if [ "$nrm" -gt 0 ]; then $B xargs -0 $B rm -rf -- < "$c/$slot.rm" || refuse "re
 if [ "$tar" = 1 ]; then $B tar -x -m -o -f - || refuse "writing"; fi
 $B rm -f "$c/$slot.rm" "$c/$slot.chk"
 # The stamp in a clock tick of its own (file times are tick-grained): what the sync wrote is
-# older, whatever the job writes is as new or newer.
+# older, whatever the job writes is as new or newer. Only its time is kept, by the host.
 : > "$c/$slot.pre" && pre=$($B stat -c %z "$c/$slot.pre") || refuse "no stamp"
 i=0
-while [ $i -lt 100 ]; do
+while :; do
   $B rm -f "$c/$slot.stamp" && : > "$c/$slot.stamp" || refuse "no stamp"
-  [ "$($B stat -c %z "$c/$slot.stamp")" != "$pre" ] && break
+  now=$($B stat -c %z "$c/$slot.stamp")
+  [ "$now" != "$pre" ] && break
   i=$((i+1))
+  [ $i -ge 100 ] && break
 done
-echo "$cs" > "$c/$slot.cs" || refuse "no stamp"
-echo "$PPID $(starttime $PPID)" > "$c/$slot.pid"
-oom() { $B awk '$1=="oom_kill" { print $2; exit }' /sys/fs/cgroup/memory.events 2>/dev/null || $B awk '$1=="oom_kill" { print $2; exit }' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null; }
-before=$(oom)
+echo "stamp $now"
+events
 echo "roll-sync ok"
 sh -c "$run" < /dev/null
 code=$?
 end_tree "$PPID" "$$"
-echo "$code $before $(oom)" > "$c/$slot.status"
+echo "roll-job-end-$token $code"
 exit $code
 "#;
 
-/// End the job in slot `$1`: the tree under its init, if that's still the one it recorded.
+/// End the job whose init is `$1` (started at `$2`): its whole tree. Prints `ended` once nothing
+/// of it is left.
 const STOP: &str = r#"
-read -r root start < "/workspace/.roll/$1.pid" || exit 0
-[ -n "$root" ] && [ "$(starttime "$root")" = "$start" ] || exit 0
-end_tree "$root" ""
+[ "$(starttime "$1")" = "$2" ] || { echo ended; exit 0; }
+end_tree "$1" "" || exit 0
+i=0
+while [ $i -lt 50 ]; do
+  [ -z "$(kids "$1" "")" ] && { echo ended; exit 0; }
+  i=$((i+1))
+done
 "#;
 
-/// What changed in slot `$1` since its sync (everything with `$2` = 1), its last job's status,
-/// its changeset; the rest of the arguments skip directories (`find` arguments).
-const SCAN: &str = r#"B=/roll/tools/busybox
-export TZ=UTC0
-c=/workspace/.roll slot=$1 all=$2
-shift 2
-echo "status $($B cat "$c/$slot.status" 2>/dev/null)"
-cs=$($B cat "$c/$slot.cs" 2>/dev/null)
-echo "cs $cs"
-cd "/workspace/$slot" 2>/dev/null || { echo noslot; echo end; exit 0; }
-s=
-if [ "$all" != 1 ] && [ -n "$cs" ]; then s=$($B stat -c %z "$c/$slot.stamp" 2>/dev/null) || s=; fi
-$B find . -xdev "$@" -exec $B stat -c '%z|%F|%n' {} + | $B awk -v s="$s" '{ i=index($0, "|"); z=substr($0, 1, i-1); r=substr($0, i+1); j=index(r, "|"); t=substr(r, 1, j-1); p=substr(r, j+1); d=p; sub(/\/[^\/]*$/, "", d); if (s == "" || z >= s) { print "C|" t "|" p; if (t == "directory") ch[p]=1 } else if (d in ch) print "E|" t "|" p }'
+/// The runner's counters and every process in it (`p <pid> <ppid>`), as the kernel has them.
+const PROCS: &str = r#"
+events
+for f in /proc/[0-9]*/stat; do
+  read -r l < "$f" 2>/dev/null || continue
+  r=${l##*) }
+  set -- $r
+  echo "p ${l%% *} $2"
+done
 echo end
 "#;
 
-/// A slot's sync state on this host.
-#[derive(Clone, Debug)]
+/// A slot as the host knows it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum Slot {
     /// Never written (a runner this process made).
     Empty,
-    /// What a scan after its last job found.
-    Scanned(Scan, Prunes),
-    /// A job is in it, or it went wrong: copy it fresh.
-    Unknown,
+    /// Synced to `cs`, its sync ended at `stamp` (a ctime as the runner's `stat` prints it).
+    Known { cs: String, stamp: String, prunes: Prunes },
+}
+
+/// A job's init in its runner, and the runner's counters when it started.
+#[derive(Clone, Debug)]
+struct Job {
+    pid: u32,
+    start: String,
+    events: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct Runner {
+    slots: HashMap<usize, Slot>,
+    jobs: HashMap<usize, Job>,
+    /// Its own processes outside any job: its init and the shell it keeps running.
+    own: Vec<u32>,
 }
 
 /// Runners as Docker containers ([`super::Backend`]).
-#[derive(Default)]
 pub struct DockerRunners {
-    slots: Mutex<HashMap<(String, usize), Slot>>,
-    /// Runners this process made; others' slots are scanned before their first job.
-    made: Mutex<HashSet<String>>,
+    runners: Mutex<HashMap<String, Runner>>,
     tools: tokio::sync::OnceCell<()>,
+    /// Where slots' state is kept for a restarted node to adopt (`<home>/code/runners`).
+    dir: Option<PathBuf>,
+    pids: u32,
 }
 
-/// The cache volume of a repo's runners.
-fn cache_volume(repo: &str) -> String {
+impl Default for DockerRunners {
+    fn default() -> DockerRunners {
+        DockerRunners::new()
+    }
+}
+
+/// The cache volume of a repo's runners of one stage.
+fn cache_volume(repo: &str, stage: Stage) -> String {
     let safe: String = repo.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(60).collect();
-    format!("roll-code-cache-{safe}")
+    format!("roll-code-cache-{safe}-{}", stage.as_str())
 }
 
 /// `docker exec`: its process, stdin piped when asked, output piped. Values go in the CLI's
@@ -171,34 +226,87 @@ fn exec(runner: &str, env: &[(String, String)], stdin: bool, cmd: &[&str]) -> an
     Ok((c.spawn().context("running docker")?, file))
 }
 
-/// A quick exec's output (at most `max` bytes of stdout; more is an error) and exit code.
-async fn exec_out(runner: &str, cmd: &[&str], max: usize) -> anyhow::Result<(String, i32)> {
-    let (mut child, _env) = exec(runner, &[], false, cmd)?;
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let errs = tokio::spawn(async move {
-        let mut b = Vec::new();
-        let _ = (&mut err).take(16 << 10).read_to_end(&mut b).await;
-        b
-    });
-    let mut buf = Vec::new();
-    (&mut out).take(max as u64 + 1).read_to_end(&mut buf).await?;
-    if buf.len() > max {
-        let _ = child.kill().await;
-        bail!("more than {max} bytes of output");
+/// A quick exec's output (at most `max` bytes of stdout; more is an error), within `within`.
+async fn exec_out(runner: &str, cmd: &[&str], max: usize, within: Duration) -> anyhow::Result<String> {
+    let run = async {
+        let (mut child, _env) = exec(runner, &[], false, cmd)?;
+        let mut out = child.stdout.take().expect("piped");
+        let mut err = child.stderr.take().expect("piped");
+        let errs = tokio::spawn(async move {
+            let mut b = Vec::new();
+            let _ = (&mut err).take(16 << 10).read_to_end(&mut b).await;
+            b
+        });
+        let mut buf = Vec::new();
+        (&mut out).take(max as u64 + 1).read_to_end(&mut buf).await?;
+        if buf.len() > max {
+            let _ = child.kill().await;
+            bail!("more than {max} bytes of output");
+        }
+        let status = child.wait().await?;
+        let errs = errs.await.unwrap_or_default();
+        if !status.success() && buf.is_empty() {
+            bail!("{}", String::from_utf8_lossy(&errs).trim());
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
+    tokio::time::timeout(within, run).await.map_err(|_| anyhow::anyhow!("docker exec took over {} s", within.as_secs()))?
+}
+
+fn script(body: &str) -> String {
+    format!("{TREE}{body}")
+}
+
+/// `events <oom kills> <pids max>` (either may be missing).
+fn parse_events(line: &str) -> Option<(u64, u64)> {
+    let mut f = line.strip_prefix("events")?.split_whitespace();
+    Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+}
+
+/// Processes of a runner (`p <pid> <ppid>` lines) that are neither its own nor in a tree an exec
+/// started (a job's init, roll's own scripts: their parent is outside the container, ppid 0).
+fn strays(procs: &str, own: &[u32]) -> Vec<u32> {
+    let parent: HashMap<u32, u32> = procs
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.strip_prefix("p ")?.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for &p in parent.keys() {
+        if p == 1 || own.contains(&p) {
+            continue;
+        }
+        // Up the tree: an exec's root (ppid 0) accounts for it; the container's init (1) only
+        // through its own processes.
+        let mut at = p;
+        let accounted = loop {
+            match parent.get(&at) {
+                Some(0) => break true,
+                Some(1) => break own.contains(&at),
+                Some(&up) if up != at => at = up,
+                _ => break true, // gone meanwhile
+            }
+        };
+        if !accounted {
+            out.push(p);
+        }
     }
-    let status = child.wait().await?;
-    let errs = errs.await.unwrap_or_default();
-    let code = status.code().unwrap_or(-1);
-    if code != 0 && buf.is_empty() {
-        bail!("{}", String::from_utf8_lossy(&errs).trim());
-    }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), code))
+    out.sort_unstable();
+    out
 }
 
 impl DockerRunners {
     pub fn new() -> DockerRunners {
-        DockerRunners::default()
+        let dir = cli::home_dir().map(|h| h.join("code").join("runners"));
+        DockerRunners { runners: Mutex::default(), tools: tokio::sync::OnceCell::new(), dir, pids: PIDS }
+    }
+
+    /// Runners with this process limit (tests).
+    pub fn with_pids(mut self, pids: u32) -> DockerRunners {
+        self.pids = pids;
+        self
     }
 
     /// The tools volume, made once: the static busybox copied out of its image.
@@ -222,76 +330,153 @@ impl DockerRunners {
             .map(|_| ())
     }
 
-    async fn running(runner: &str) -> bool {
-        cli::running(runner).await
+    fn slot(&self, runner: &str, slot: usize) -> Option<Slot> {
+        self.runners.lock().get(runner).and_then(|r| r.slots.get(&slot).cloned())
     }
 
-    fn slot(&self, runner: &str, slot: usize) -> Slot {
-        let key = (runner.to_string(), slot);
-        match self.slots.lock().get(&key) {
-            Some(s) => s.clone(),
-            None if self.made.lock().contains(runner) => Slot::Empty,
-            None => Slot::Unknown,
+    fn set_slot(&self, runner: &str, slot: usize, s: Option<Slot>) {
+        let all = {
+            let mut rs = self.runners.lock();
+            let r = rs.entry(runner.to_string()).or_default();
+            match s {
+                Some(s) => r.slots.insert(slot, s),
+                None => r.slots.remove(&slot),
+            };
+            r.slots.clone()
+        };
+        self.persist(runner, Some(&all));
+    }
+
+    /// Keep a runner's slots where a restarted node finds them (`None`: forget them).
+    fn persist(&self, runner: &str, slots: Option<&HashMap<usize, Slot>>) {
+        let Some(dir) = &self.dir else { return };
+        let path = dir.join(format!("{runner}.json"));
+        match slots {
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+            Some(s) => {
+                let known: HashMap<usize, &Slot> = s.iter().filter(|(_, v)| matches!(v, Slot::Known { .. })).map(|(k, v)| (*k, v)).collect();
+                let tmp = dir.join(format!("{runner}.json.tmp"));
+                let ok = std::fs::create_dir_all(dir).is_ok() && serde_json::to_vec(&known).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok()) && std::fs::rename(&tmp, &path).is_ok();
+                if !ok {
+                    tracing::debug!(runner, "keeping a runner's slots on disk failed; a restart copies them fresh");
+                }
+            }
         }
     }
 
-    fn set(&self, runner: &str, slot: usize, s: Slot) {
-        self.slots.lock().insert((runner.to_string(), slot), s);
+    fn restore(&self, runner: &str) -> HashMap<usize, Slot> {
+        let Some(dir) = &self.dir else { return HashMap::new() };
+        std::fs::read(dir.join(format!("{runner}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// Scan a slot (`all`: every entry, not just what changed), skipping `prunes`.
-    async fn scan(&self, runner: &str, slot: usize, all: bool, prunes: &Prunes) -> anyhow::Result<Scan> {
-        let n = slot.to_string();
-        let mut cmd: Vec<String> = vec![BUSYBOX.into(), "sh".into(), "-c".into(), SCAN.into(), "scan".into(), n, if all { "1" } else { "0" }.into()];
+    /// Note a runner's own processes (its init's children), once it's started.
+    async fn note_own(&self, runner: &str) -> anyhow::Result<()> {
+        let out = exec_out(runner, &[BUSYBOX, "sh", "-c", &script(PROCS)], 1 << 20, Duration::from_secs(60)).await?;
+        let own: Vec<u32> = out
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.strip_prefix("p ")?.split_whitespace();
+                let (p, pp): (u32, u32) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+                (pp == 1).then_some(p)
+            })
+            .collect();
+        anyhow::ensure!(!own.is_empty(), "the runner's shell isn't running");
+        let mut rs = self.runners.lock();
+        let r = rs.entry(runner.to_string()).or_default();
+        r.own = own;
+        r.jobs.clear();
+        Ok(())
+    }
+
+    /// One exec: scan the slot, answer from what the host knows, sync, start the job. `Ok(Err)`:
+    /// the sync was refused (something on disk isn't what it should be).
+    async fn launch(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob, fresh: bool) -> anyhow::Result<Result<(Started, Slot, Job), String>> {
+        let known = if fresh { Some(Slot::Empty) } else { self.slot(runner, slot) };
+        // What the scan compares against: the host's stamp, never anything in the container.
+        let (mode, stamp, from, prunes) = match &known {
+            Some(Slot::Empty) => ("fresh", String::new(), None, Prunes::default()),
+            Some(Slot::Known { cs, stamp, prunes }) => match cs.parse::<ChangesetId>() {
+                Ok(from) if !sync::ignores_changed(tree, &from)? => ("scan", stamp.clone(), Some(from), prunes.clone()),
+                // What the repo ignores changed: every entry looked at.
+                _ => ("all", String::new(), None, Prunes::default()),
+            },
+            None => ("all", String::new(), None, Prunes::default()),
+        };
+        let token = cli::random_suffix();
+        let slot_s = slot.to_string();
+        let script = script(RUN);
+        let mut cmd: Vec<String> = ["/sbin/docker-init", "-s", "--", BUSYBOX, "sh", "-c", &script, "roll", &slot_s, mode, &stamp, &job.run, &token].iter().map(|s| s.to_string()).collect();
         cmd.extend(prunes.find_args());
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        // A slot waits for its scan (the next job of its check too): never forever.
-        let (out, _) = tokio::time::timeout(Duration::from_secs(120), exec_out(runner, &argv, sync::SCAN_MAX)).await.map_err(|_| anyhow::anyhow!("the scan took over 2 minutes"))??;
-        sync::parse_scan(&out).context("a scan roll can't read")
-    }
-
-    /// What to do with a slot, from what's known of it.
-    async fn plan(&self, runner: &str, slot: usize, tree: &Tree<'_>) -> anyhow::Result<Planned> {
-        let (scan, prunes) = match self.slot(runner, slot) {
-            Slot::Empty => return Ok(Planned::Fresh),
-            Slot::Scanned(scan, prunes) => (scan, prunes),
-            // Left by a previous process (or by a job that went wrong): the slot says which
-            // changeset its last sync wrote (none while a sync is under way), and its stamp
-            // when; what changed since is scanned as after any job.
-            Slot::Unknown => match self.scan(runner, slot, false, &Prunes::default()).await {
-                Ok(s) => (s, Prunes::default()),
-                Err(_) => return Ok(Planned::Fresh),
-            },
+        let (mut child, env_file) = exec(runner, &job.env, true, &argv)?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let mut out = BufReader::new(child.stdout.take().expect("piped"));
+        let stderr = child.stderr.take().expect("piped");
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        // stderr is the job's from its start; before that, it's kept to say why a sync failed.
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let err = tokio::spawn(forward_err(stderr, tx.clone(), err_buf.clone(), started_flag.clone()));
+        let refused = |child: &mut tokio::process::Child, err_buf: &Arc<Mutex<Vec<u8>>>, line: String| {
+            let _ = child.start_kill();
+            let said = String::from_utf8_lossy(&err_buf.lock()).trim().to_string();
+            line.strip_prefix("roll-sync refused: ").map(str::to_string).unwrap_or_else(|| if said.is_empty() { format!("the runner said {line:?}") } else { said })
         };
-        if scan.missing {
-            return Ok(Planned::Fresh);
+        // Where the job runs.
+        let first = read_line(&mut out, 4096).await?;
+        let Some((pid, start)) = first.strip_prefix("pid ").and_then(|r| r.split_once(' ')).and_then(|(p, s)| Some((p.parse::<u32>().ok()?, s.to_string()))) else {
+            return Ok(Err(refused(&mut child, &err_buf, first)));
+        };
+        // The scan, to its end.
+        let mut scan_text = String::new();
+        loop {
+            let l = read_line(&mut out, 1 << 20).await?;
+            // Nothing (its end) or a refusal: no scan to go on.
+            if l.is_empty() || l.starts_with("roll-sync refused") {
+                return Ok(Err(refused(&mut child, &err_buf, l)));
+            }
+            let end = l == "end";
+            // Past the bound it's still read to its end (the runner waits on it), not kept: too
+            // much to account for means a fresh copy.
+            if scan_text.len() <= sync::SCAN_MAX || end {
+                scan_text.push_str(&l);
+                scan_text.push('\n');
+            }
+            if end {
+                break;
+            }
         }
-        let Some(from) = scan.cs else { return Ok(Planned::Full(scan)) };
-        if let Some(p) = sync::delta(tree, &from, &scan, &prunes).await? {
-            return Ok(Planned::Ready(p));
+        let scan: Option<Scan> = if scan_text.len() > sync::SCAN_MAX { None } else { sync::parse_scan(&scan_text) };
+        // The answer.
+        enum Whole {
+            No,
+            Fresh,
+            Full(Scan),
         }
-        // What the repo ignores changed: every entry looked at again.
-        match self.scan(runner, slot, true, &Prunes::default()).await {
-            Ok(s) if !s.missing => Ok(Planned::Full(s)),
-            _ => Ok(Planned::Fresh),
-        }
-    }
-
-    /// Start the wrapper with `plan`: the sync's outcome once its first line came, and the
-    /// job's output and end.
-    async fn launch(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob, planned: Planned) -> anyhow::Result<Result<(Started, Prunes), String>> {
+        let (plan, whole) = match (mode, scan) {
+            ("fresh", _) => (None, Whole::Fresh),
+            (_, Some(s)) if s.missing => (None, Whole::Fresh),
+            ("scan", Some(s)) => match sync::delta(tree, &from.expect("a scan has its changeset"), &s, &prunes).await? {
+                Some(p) => (Some(p), Whole::No),
+                None => (None, Whole::Fresh),
+            },
+            ("all", Some(s)) => (None, Whole::Full(s)),
+            // Anything the scan can't account for: a fresh copy.
+            _ => (None, Whole::Fresh),
+        };
         // A whole tree comes from a work tree, leased only while it's read.
-        let (checkout, plan) = match planned {
-            Planned::Ready(p) => (None, p),
-            whole => {
+        let (checkout, plan, emptied) = match (plan, whole) {
+            (Some(p), _) => (None, p, false),
+            (None, whole) => {
                 let co = tree.checkout().await?;
                 let dir = co.path().to_path_buf();
                 let tracked = tokio::task::spawn_blocking(move || sync::walk(&dir)).await??;
-                let p = match whole {
-                    Planned::Full(scan) => sync::full(tree, &scan, &tracked).await?,
-                    _ => sync::fresh(tree, &tracked).await?,
-                };
-                (Some(co), p)
+                match whole {
+                    Whole::Full(s) => (Some(co), sync::full(tree, &s, &tracked).await?, false),
+                    _ => (Some(co), sync::fresh(tree, &tracked).await?, true),
+                }
             }
         };
         let list = |paths: &[String]| {
@@ -305,29 +490,16 @@ impl DockerRunners {
         };
         let (rm, chk) = (list(&plan.remove), list(&plan.check));
         if rm.len() + chk.len() > LIST_MAX {
+            let _ = child.start_kill();
             return Ok(Err("too much to sync by difference".into()));
         }
-        let mode = match plan.kind {
-            SyncKind::Delta => "delta",
-            SyncKind::Full => "full",
-            SyncKind::Fresh => "fresh",
-        };
         let has_tar = !matches!(plan.write, Writes::Nothing);
-        let script = format!("{TREE}{WRAPPER}");
-        let (cs, slot_s, nrm, nchk) = (code_control::cs_id(&tree.cs), slot.to_string(), rm.len().to_string(), chk.len().to_string());
-        let cmd = ["/sbin/docker-init", "-s", "--", BUSYBOX, "sh", "-c", &script, "roll", &slot_s, mode, &cs, &nrm, &nchk, if has_tar { "1" } else { "0" }, &job.run];
-        let (mut child, env_file) = exec(runner, &job.env, true, &cmd)?;
-        let mut stdin = child.stdin.take().expect("piped");
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-        let (marker_tx, marker_rx) = tokio::sync::oneshot::channel::<String>();
-        let out = tokio::spawn(forward(stdout, tx.clone(), Some(marker_tx)));
-        let err_buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
-        let err = tokio::spawn(forward_err(stderr, tx, err_buf.clone()));
-        // Its input: the lists, then the tar.
+        let answer = format!("{} {} {} {}", if emptied { "fresh" } else { "apply" }, rm.len(), chk.len(), u8::from(has_tar));
+        let mut header = answer.into_bytes();
+        header.resize(ANSWER, b' ');
         let mut files = 0;
         let wrote: anyhow::Result<()> = async {
+            stdin.write_all(&header).await?;
             stdin.write_all(&rm).await?;
             stdin.write_all(&chk).await?;
             if has_tar {
@@ -346,91 +518,95 @@ impl DockerRunners {
         .await;
         drop(stdin);
         drop(checkout);
-        let first = marker_rx.await.unwrap_or_default();
-        if first != "roll-sync ok" {
-            let _ = child.wait().await;
-            let _ = out.await;
-            let _ = err.await;
-            let said = String::from_utf8_lossy(&err_buf.lock()).trim().to_string();
-            let why = first.strip_prefix("roll-sync refused: ").map(str::to_string).unwrap_or_else(|| if said.is_empty() { first.clone() } else { said });
-            if let Err(e) = wrote {
-                return Ok(Err(format!("{why} ({e:#})")));
+        // When the sync ended, the runner's counters, then the job.
+        let (mut stamp, mut events) = (None, None);
+        loop {
+            let l = read_line(&mut out, 4096).await?;
+            if let Some(s) = l.strip_prefix("stamp ") {
+                stamp = Some(s.to_string());
+            } else if l.starts_with("events") {
+                events = parse_events(&l);
+            } else if l == "roll-sync ok" {
+                break;
+            } else {
+                let why = refused(&mut child, &err_buf, l);
+                return Ok(Err(match wrote {
+                    Err(e) => format!("{why} ({e:#})"),
+                    Ok(()) => why,
+                }));
             }
-            return Ok(Err(why));
         }
+        let Some(stamp) = stamp.filter(|s| !s.is_empty()) else {
+            let _ = child.start_kill();
+            return Ok(Err("no stamp".into()));
+        };
         if let Err(e) = wrote {
-            // The wrapper read what it needed and started the job: whatever failed after is
-            // the pipe's end.
+            // The runner took what it needed and started the job: whatever failed after is the
+            // pipe's end.
             tracing::debug!(runner, slot, error = %format!("{e:#}"), "finishing a runner's sync input");
         }
+        started_flag.store(true, Ordering::SeqCst);
         let synced = plan.synced(files);
+        let marker = format!("roll-job-end-{token} ");
+        let out_task = tokio::spawn(forward(out, tx, marker));
         let exit = tokio::spawn(async move {
             let _env_file = env_file;
             let status = child.wait().await?;
-            let _ = out.await;
+            let clean = out_task.await.unwrap_or(false);
             let _ = err.await;
-            Ok(status.code().unwrap_or(-1))
+            Ok(Exit { code: status.code().unwrap_or(-1), clean })
         });
-        Ok(Ok((Started { synced, output: rx, exit }, plan.prunes)))
+        let known = Slot::Known { cs: code_control::cs_id(&tree.cs), stamp, prunes: plan.prunes };
+        Ok(Ok((Started { synced, output: rx, exit }, known, Job { pid, start, events })))
     }
 }
 
-/// What a slot's sync will be: a plan ready to send, or a whole tree (fresh, or full over a
-/// scanned slot) once the work tree is at hand.
-enum Planned {
-    Ready(Plan),
-    Fresh,
-    Full(Scan),
+/// A line of the runner's own output (before the job's), at most `max` bytes.
+async fn read_line(r: &mut BufReader<tokio::process::ChildStdout>, max: usize) -> anyhow::Result<String> {
+    let mut buf = Vec::new();
+    (&mut *r).take(max as u64).read_until(b'\n', &mut buf).await?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// stdout: its first line to `marker`, the rest on.
-async fn forward(mut r: tokio::process::ChildStdout, tx: tokio::sync::mpsc::Sender<Bytes>, mut marker: Option<tokio::sync::oneshot::Sender<String>>) {
-    let mut first = Vec::new();
-    let mut buf = vec![0u8; 32 << 10];
+/// The job's stdout on to `tx`, but for the line its script ends with (`marker`): whether it
+/// came. Whole lines are passed on as they end; a line longer than 16 KiB goes in pieces.
+async fn forward(mut r: BufReader<tokio::process::ChildStdout>, tx: tokio::sync::mpsc::Sender<Bytes>, marker: String) -> bool {
+    let mut clean = false;
+    let mut line = Vec::new();
     loop {
-        let n = match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
+        line.clear();
+        let n = match (&mut r).take(16 << 10).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return clean,
             Ok(n) => n,
         };
-        let mut data = &buf[..n];
-        if let Some(m) = marker.take() {
-            match data.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    first.extend_from_slice(&data[..i]);
-                    let _ = m.send(String::from_utf8_lossy(&first).into_owned());
-                    data = &data[i + 1..];
-                }
-                None => {
-                    if first.len() < 4096 {
-                        first.extend_from_slice(data);
-                    }
-                    marker = Some(m);
-                    continue;
-                }
-            }
+        if line.starts_with(marker.as_bytes()) && line.ends_with(b"\n") {
+            clean = true;
+            continue;
         }
-        if !data.is_empty() && tx.send(Bytes::copy_from_slice(data)).await.is_err() {
-            return;
+        if tx.send(Bytes::copy_from_slice(&line[..n])).await.is_err() {
+            // Nobody follows: keep reading, for the marker.
+            continue;
         }
-    }
-    if let Some(m) = marker {
-        let _ = m.send(String::from_utf8_lossy(&first).into_owned());
     }
 }
 
-/// stderr: on to the job's output, and the start of it kept (why a sync was refused).
-async fn forward_err(mut r: tokio::process::ChildStderr, tx: tokio::sync::mpsc::Sender<Bytes>, keep: std::sync::Arc<Mutex<Vec<u8>>>) {
+/// stderr: kept (bounded) until the job starts, then on to its output.
+async fn forward_err(mut r: tokio::process::ChildStderr, tx: tokio::sync::mpsc::Sender<Bytes>, keep: Arc<Mutex<Vec<u8>>>, started: Arc<AtomicBool>) {
     let mut buf = vec![0u8; 32 << 10];
     loop {
         let n = match r.read(&mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        {
+        if !started.load(Ordering::SeqCst) {
             let mut k = keep.lock();
             if k.len() < 4096 {
                 k.extend_from_slice(&buf[..n.min(4096)]);
             }
+            continue;
         }
         if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
             return;
@@ -446,20 +622,20 @@ impl Backend for DockerRunners {
 
     async fn create(&self, name: &str, key: &Key, size: Size) -> anyhow::Result<()> {
         self.tools().await?;
-        let cache = cache_volume(&key.repo);
+        let cache = cache_volume(&key.repo, key.stage);
         crate::docker::ensure_cache(&cache).await?;
         let mem = format!("{}m", size.memory_mb);
         let mut a: Vec<String> = vec!["run".into(), "-d".into(), "-i".into(), "--name".into(), name.into(), "--label".into(), format!("{LABEL}=runner")];
         if let Some(h) = home_label() {
             a.extend(["--label".into(), h]);
         }
-        a.extend(["--label".into(), format!("{LABEL}.repo={}", key.repo), "--label".into(), format!("{LABEL}.image={}", key.image)]);
-        if let Some(s) = &key.secrets {
-            a.extend(["--label".into(), format!("{LABEL}.secrets={s}")]);
-        }
+        // Every label roll reads back is set (empty when there's nothing), so the image's own
+        // `LABEL`s never stand in for one.
+        a.extend(["--label".into(), format!("{LABEL}.repo={}", key.repo), "--label".into(), format!("{LABEL}.stage={}", key.stage.as_str())]);
+        a.extend(["--label".into(), format!("{LABEL}.image={}", key.image), "--label".into(), format!("{LABEL}.secrets={}", key.secrets.as_deref().unwrap_or(""))]);
         a.extend(["--label".into(), format!("{LABEL}.size={}:{}", size.millicpus, size.memory_mb)]);
         a.extend(Hardening::current().args(true).await?);
-        a.extend(["--pids-limit".into(), PIDS.to_string(), "--memory".into(), mem.clone(), "--memory-swap".into(), mem, "--cpus".into(), format!("{}", size.cpus())]);
+        a.extend(["--pids-limit".into(), self.pids.to_string(), "--memory".into(), mem.clone(), "--memory-swap".into(), mem, "--cpus".into(), format!("{}", size.cpus())]);
         a.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
         a.extend(["--volume".into(), format!("{TOOLS_VOLUME}:/roll/tools:ro"), "--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
         a.extend(["--workdir".into(), "/workspace".into(), "--entrypoint".into(), BUSYBOX.into(), key.image.clone(), "sh".into(), "-c".into(), "while read -r _; do :; done".into()]);
@@ -467,12 +643,13 @@ impl Backend for DockerRunners {
         docker(&argv).await?;
         // Root made /workspace; an image whose user isn't root makes its slots in it too.
         docker(&["exec", "-u", "0", name, BUSYBOX, "chmod", "1777", "/workspace"]).await?;
-        self.made.lock().insert(name.to_string());
-        Ok(())
+        self.runners.lock().insert(name.to_string(), Runner::default());
+        self.note_own(name).await
     }
 
     async fn wake(&self, name: &str) -> anyhow::Result<()> {
-        docker(&["start", name]).await.map(|_| ())
+        docker(&["start", name]).await?;
+        self.note_own(name).await
     }
 
     async fn sleep(&self, name: &str) -> anyhow::Result<()> {
@@ -481,8 +658,8 @@ impl Backend for DockerRunners {
 
     async fn remove(&self, name: &str) {
         cli::remove(name).await;
-        self.slots.lock().retain(|(r, _), _| r != name);
-        self.made.lock().remove(name);
+        self.runners.lock().remove(name);
+        self.persist(name, None);
     }
 
     async fn adopt(&self) -> Vec<(String, Key, Size)> {
@@ -494,77 +671,117 @@ impl Backend for DockerRunners {
         let names = docker(&argv).await.unwrap_or_default();
         let mut out = Vec::new();
         for name in names.split_whitespace() {
-            let fmt = format!("{{{{index .Config.Labels \"{LABEL}.repo\"}}}}|{{{{index .Config.Labels \"{LABEL}.image\"}}}}|{{{{index .Config.Labels \"{LABEL}.secrets\"}}}}|{{{{index .Config.Labels \"{LABEL}.size\"}}}}");
+            let label = |k: &str| format!("{{{{index .Config.Labels \"{LABEL}.{k}\"}}}}");
+            let fmt = ["repo", "stage", "image", "secrets", "size"].map(label).join("|");
             let labels = docker(&["inspect", "-f", &fmt, name]).await.unwrap_or_default();
             let f: Vec<&str> = labels.split('|').collect();
-            let size = f.get(3).and_then(|s| s.split_once(':')).and_then(|(c, m)| Some(Size { millicpus: c.parse().ok()?, memory_mb: m.parse().ok()? }));
-            match (f.as_slice(), size) {
-                ([repo, image, secrets, _], Some(size)) if !repo.is_empty() && !image.is_empty() => {
+            let size = f.get(4).and_then(|s| s.split_once(':')).and_then(|(c, m)| Some(Size { millicpus: c.parse().ok()?, memory_mb: m.parse().ok()? }));
+            let stage = f.get(1).and_then(|s| Stage::parse(s));
+            match (f.as_slice(), size, stage) {
+                ([repo, _, image, secrets, _], Some(size), Some(stage)) if !repo.is_empty() && !image.is_empty() && *secrets != "<no value>" => {
                     // Whatever it ran died with the process that started it.
                     if self.sleep(name).await.is_err() {
-                        cli::remove(name).await;
+                        self.remove(name).await;
                         continue;
                     }
-                    let secrets = (!secrets.is_empty() && *secrets != "<no value>").then(|| secrets.to_string());
-                    out.push((name.to_string(), Key { repo: repo.to_string(), image: image.to_string(), secrets }, size));
+                    let slots = self.restore(name);
+                    self.runners.lock().insert(name.to_string(), Runner { slots, ..Runner::default() });
+                    let secrets = (!secrets.is_empty()).then(|| secrets.to_string());
+                    out.push((name.to_string(), Key { repo: repo.to_string(), stage, image: image.to_string(), secrets }, size));
                 }
-                _ => cli::remove(name).await,
+                _ => self.remove(name).await,
             }
         }
         out
     }
 
     async fn start(&self, runner: &str, slot: usize, tree: &Tree<'_>, job: &PoolJob) -> anyhow::Result<Started> {
-        let planned = self.plan(runner, slot, tree).await?;
-        self.set(runner, slot, Slot::Unknown);
-        let first = self.launch(runner, slot, tree, job, planned).await?;
-        let (started, prunes) = match first {
+        let first = self.launch(runner, slot, tree, job, false).await;
+        // Unknown until the sync says otherwise.
+        self.set_slot(runner, slot, None);
+        let (started, known, j) = match first? {
             Ok(s) => s,
             Err(why) => {
                 // Something on disk wasn't what it should be: the slot copied fresh.
                 tracing::debug!(runner, slot, why, "a runner's sync was refused; copying the slot fresh");
-                match self.launch(runner, slot, tree, job, Planned::Fresh).await? {
+                match self.launch(runner, slot, tree, job, true).await? {
                     Ok(s) => s,
                     Err(why) => bail!("its tree couldn't be written: {why}"),
                 }
             }
         };
-        self.set(runner, slot, Slot::Scanned(Scan { cs: Some(tree.cs), ..Scan::default() }, prunes));
+        self.set_slot(runner, slot, Some(known));
+        self.runners.lock().entry(runner.to_string()).or_default().jobs.insert(slot, j);
         Ok(started)
     }
 
-    async fn stop(&self, runner: &str, slot: usize) {
-        let script = format!("{TREE}{STOP}");
-        let n = slot.to_string();
-        let _ = tokio::time::timeout(Duration::from_secs(60), exec_out(runner, &[BUSYBOX, "sh", "-c", &script, "stop", &n], 4096)).await;
+    async fn stop(&self, runner: &str, slot: usize) -> bool {
+        let Some(j) = self.runners.lock().get(runner).and_then(|r| r.jobs.get(&slot).cloned()) else { return false };
+        let (pid, script) = (j.pid.to_string(), script(STOP));
+        exec_out(runner, &[BUSYBOX, "sh", "-c", &script, "stop", &pid, &j.start], 4096, Duration::from_secs(60)).await.is_ok_and(|o| o.lines().any(|l| l == "ended"))
     }
 
     async fn release(&self, runner: &str, slot: usize) -> After {
-        let prunes = match self.slot(runner, slot) {
-            Slot::Scanned(_, p) => p,
-            _ => Prunes::default(),
+        let (job, own) = {
+            let mut rs = self.runners.lock();
+            let r = rs.entry(runner.to_string()).or_default();
+            (r.jobs.remove(&slot), r.own.clone())
         };
-        match self.scan(runner, slot, false, &prunes).await {
-            Ok(scan) => {
-                let oom = match scan.status {
-                    Some((_, Some(before), Some(after))) => Some(after > before),
+        match exec_out(runner, &[BUSYBOX, "sh", "-c", &script(PROCS)], 4 << 20, Duration::from_secs(120)).await {
+            Ok(out) if out.lines().any(|l| l == "end") => {
+                let now = out.lines().find(|l| l.starts_with("events")).and_then(parse_events);
+                let limit = match (job.and_then(|j| j.events), now) {
+                    (Some((oom0, pids0)), Some((oom1, pids1))) => Some(oom1 > oom0 || pids1 > pids0),
                     _ => None,
                 };
-                self.set(runner, slot, Slot::Scanned(scan, prunes));
-                After { oom, gone: false }
-            }
-            Err(e) => {
-                self.set(runner, slot, Slot::Unknown);
-                let gone = !Self::running(runner).await;
-                if !gone {
-                    tracing::debug!(runner, slot, error = %format!("{e:#}"), "scanning a runner's slot; it's copied fresh next time");
+                let strays = strays(&out, &own);
+                if !strays.is_empty() {
+                    tracing::warn!(runner, ?strays, "a runner holds processes outside every job; it's removed");
                 }
-                After { oom: None, gone }
+                After { limit, gone: false, stray: !strays.is_empty() }
+            }
+            _ => {
+                self.set_slot(runner, slot, None);
+                let gone = !cli::running(runner).await;
+                // A runner that answers nothing about itself isn't reused either.
+                After { limit: None, gone, stray: !gone }
             }
         }
     }
 
+    async fn usage(&self, runner: &str) -> Option<Usage> {
+        let s = "cd /workspace 2>/dev/null && for d in [0-9]*; do [ -d \"$d\" ] && /roll/tools/busybox du -sk \"$d\"; done; /roll/tools/busybox du -sk /roll-cache";
+        let out = exec_out(runner, &[BUSYBOX, "sh", "-c", s], 1 << 20, Duration::from_secs(300)).await.ok()?;
+        let mut u = Usage::default();
+        for l in out.lines() {
+            let Some((kb, path)) = l.split_once(char::is_whitespace) else { continue };
+            let Ok(kb) = kb.trim().parse::<u64>() else { continue };
+            match path.trim() {
+                "/roll-cache" => u.cache = kb << 10,
+                p => {
+                    if let Ok(n) = p.parse::<usize>() {
+                        u.slots.push((n, kb << 10));
+                    }
+                }
+            }
+        }
+        Some(u)
+    }
+
+    async fn evict(&self, runner: &str, slot: usize) {
+        let d = format!("/workspace/{slot}");
+        let _ = exec_out(runner, &[BUSYBOX, "rm", "-rf", &d], 4096, Duration::from_secs(300)).await;
+        self.set_slot(runner, slot, Some(Slot::Empty));
+    }
+
+    async fn clear_cache(&self, runner: &str) {
+        let s = "/roll/tools/busybox find /roll-cache -mindepth 1 -maxdepth 1 -exec /roll/tools/busybox rm -rf {} +";
+        let _ = exec_out(runner, &[BUSYBOX, "sh", "-c", s], 4096, Duration::from_secs(300)).await;
+    }
+
     async fn drop_cache(&self, repo: &str) {
-        let _ = docker(&["volume", "rm", "-f", &cache_volume(repo)]).await;
+        for stage in [Stage::Change, Stage::Landing] {
+            let _ = docker(&["volume", "rm", "-f", &cache_volume(repo, stage)]).await;
+        }
     }
 }

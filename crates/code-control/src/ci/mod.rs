@@ -261,7 +261,9 @@ impl Code {
             self.ci_count(repo, &counters);
             return Ok(out);
         }
-        let tree = crate::Tree { code: self, repo, cs: job.cs };
+        // The runner's class follows the stage: a change's head, or what decides a landing.
+        let class = if job.stage == Stage::Change { crate::Stage::Change } else { crate::Stage::Landing };
+        let tree = crate::Tree { code: self, repo, cs: job.cs, stage: class, trusted: job.trusted };
         let plan = runner.plan(job.repo, &tree).await?;
         let mut out = Vec::new();
         let mut runs = Vec::new();

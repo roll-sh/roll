@@ -790,8 +790,10 @@ impl Code {
         }
         self.emit_queue(&r);
 
-        // A batch holding a fork's change neither reads nor keeps passes.
-        let under = Under { stage: Stage::Queue, base: head, trusted: members.iter().all(|m| m.change.trusted && !m.change.outside) };
+        // A tree holding a fork's change (approved to run) is tested alone, sharing nothing, and
+        // neither reads nor keeps passes or history; a bisect's prefix without it is the repo's own.
+        let trusted = |upto: usize| members[..upto].iter().all(|m| m.change.trusted && !m.change.outside);
+        let under = Under { stage: Stage::Queue, base: head, trusted: trusted(members.len()) };
         let result = self.test_at(&r, &settings, &tip, None, Some(w), under).await?;
         if self.restart_if_dirty(&r, &members, w)? {
             return Ok(true);
@@ -824,7 +826,7 @@ impl Code {
                 v.tip = Some(cs_id(&members[mid - 1].tip));
             }
             self.emit_queue(&r);
-            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), under).await?;
+            let result = self.test_at(&r, &settings, &members[mid - 1].tip, None, Some(w), Under { trusted: trusted(mid), ..under }).await?;
             if self.restart_if_dirty(&r, &members, w)? {
                 return Ok(true);
             }
@@ -975,6 +977,7 @@ impl Code {
         r: &RepoRow,
         settings: &Settings,
         cs: &ChangesetId,
+        trusted: bool,
         only: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
         under: Under,

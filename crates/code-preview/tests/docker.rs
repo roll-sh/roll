@@ -6,7 +6,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use code_control::model::{CheckStatus, OwnerKind, RepoRow};
-use code_control::{Caller, Code, Config, Runner, Tree};
+use code_control::{Caller, Code, Config, Runner, Stage, Tree};
 use code_preview::pool::Size;
 use code_preview::pool::docker::DockerRunners;
 use code_preview::{CheckRunner, Pool, PoolConfig, PreviewConfig, Previews, docker, route};
@@ -126,7 +126,7 @@ async fn runner_reports_success_failure_and_timeouts() {
     )
     .await;
     let runner = CheckRunner::new(Arc::new(docker::Docker), 3);
-    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let plan = runner.plan(&repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);
     assert!(plan.iter().all(|k| k.status == CheckStatus::Queued));
@@ -143,7 +143,7 @@ async fn runner_reports_success_failure_and_timeouts() {
     assert_eq!(check_containers_after(30).await, "");
 
     let cs = land(&code, &repo, &cs, json!({ "roll.toml": { "content": "[checks.x]\nimage = \"a\"\n" } })).await;
-    let plan = runner.plan(&repo, &Tree { code: &code, repo: &repo.id, cs }).await.unwrap();
+    let plan = runner.plan(&repo, &Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true }).await.unwrap();
     assert_eq!((plan.len(), plan[0].name.as_str(), plan[0].status), (1, "roll.toml", CheckStatus::Failure));
 }
 
@@ -184,7 +184,9 @@ impl Drop for Gone {
                 let _ = Command::new("docker").args(["rm", "-f", id]).output();
             }
         }
-        let _ = Command::new("docker").args(["volume", "rm", "-f", &format!("roll-code-cache-{}", self.0)]).output();
+        for stage in ["change", "landing"] {
+            let _ = Command::new("docker").args(["volume", "rm", "-f", &format!("roll-code-cache-{}-{stage}", self.0)]).output();
+        }
     }
 }
 
@@ -197,6 +199,7 @@ fn test_pool() -> Arc<Pool> {
         runners: 8,
         idle: Duration::from_secs(600),
         keep: Duration::from_secs(3600),
+        disk_mb: 20 << 10,
     };
     Pool::new(Arc::new(DockerRunners::new()), config)
 }
@@ -221,7 +224,7 @@ async fn two_checks_share_one_warm_runner() {
     let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
-    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let (a, b) = tokio::join!(run(&runner, &repo, &tree, "a"), run(&runner, &repo, &tree, "b"));
     let hostname = |k: &code_control::model::Check| summary(k).lines().find_map(|l| l.strip_prefix("host=")).map(str::to_string);
     assert_eq!(a.status, CheckStatus::Success, "{}", summary(&a));
@@ -257,12 +260,12 @@ async fn a_delta_leaves_the_changesets_tree_and_keeps_ignored_outputs() {
     let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
-    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs1 }, "t").await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs1, stage: Stage::Change, trusted: true }, "t").await;
     assert!(summary(&k).starts_with("passed") && summary(&k).contains("new runner, 7 files copied"), "{}", summary(&k));
     // The next changeset adds, changes and deletes files; its job reports what it finds.
     let second = "find . -path ./out -prune -o \\( -type f -o -type l \\) ! -name roll.toml ! -name ci.sh -print | sort | while read f; do echo \"$f:$(cat $f)\"; done; echo out:$(cat out/build.txt); echo d:$(test -L d && echo link || echo dir); echo etc:$(test -e /etc/e.txt && echo yes || echo no)";
     let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": second }, "c.txt": { "content": "c2" }, "d/f.txt": { "content": "f2" }, "old.txt": { "delete": true } })).await;
-    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs2 }, "t").await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true }, "t").await;
     let s = summary(&k);
     assert!(s.starts_with("passed") && s.contains(", warm, ") && s.contains("files synced"), "{s}");
     let listing: Vec<&str> = s.split("\n\n").nth(1).unwrap().lines().collect();
@@ -291,7 +294,7 @@ async fn a_timeout_ends_only_its_own_job() {
     let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
-    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let (long, hang) = tokio::join!(run(&runner, &repo, &tree, "long"), run(&runner, &repo, &tree, "hang"));
     assert!(summary(&hang).starts_with("timed out after 2.0s"), "{}", summary(&hang));
     assert!(summary(&long).starts_with("passed") && summary(&long).contains("survived"), "{}", summary(&long));
@@ -320,7 +323,7 @@ async fn an_untrusted_head_never_gets_a_runner() {
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     for _ in 0..2 {
-        let k = runner.run(&repo, Some(&c), &Tree { code: &code, repo: &repo.id, cs }, &code_preview::runner::queued("t")).await.unwrap().check;
+        let k = runner.run(&repo, Some(&c), &Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: c.trusted }, &code_preview::runner::queued("t")).await.unwrap().check;
         assert_eq!(k.status, CheckStatus::Success, "{}", summary(&k));
         assert!(!summary(&k).contains("runner"), "{}", summary(&k));
     }
@@ -340,7 +343,7 @@ async fn a_lost_runner_fails_its_job_and_the_retry_runs_alone() {
     let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
-    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let filter = format!("label=sh.roll.code.repo={}", repo.id);
     let kill = async {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -473,6 +476,137 @@ async fn changes_previews_and_post_merge() {
     docker::remove_leftovers("check").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_a_job_writes_is_believed() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let check = |n: &str| format!("[checks.{n}]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    let toml = format!("{}{}", check("a"), check("b"));
+    let (repo, cs1) = landed(&code, "tamper", json!({ "roll.toml": { "content": toml }, "ci.sh": { "content": "sleep 1; echo ok" }, "a.txt": { "content": "a1" }, "b.txt": { "content": "b1" } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    // Two slots.
+    let t1 = Tree { code: &code, repo: &repo.id, cs: cs1, stage: Stage::Change, trusted: true };
+    let (x, y) = tokio::join!(run(&runner, &repo, &t1, "a"), run(&runner, &repo, &t1, "b"));
+    assert!(summary(&x).starts_with("passed") && summary(&y).starts_with("passed"), "{} / {}", summary(&x), summary(&y));
+    // `a` edits a tracked file and hides it (an old mtime, its slot's bookkeeping touched again),
+    // and writes into the other slot while it's idle.
+    let tamper = "echo evil > a.txt; touch -d '2001-01-01' a.txt; touch /workspace/.roll/*; for d in /workspace/[0-9]*; do [ \"$d\" = \"$PWD\" ] || echo evil > \"$d/b.txt\"; done; echo tampered";
+    let cs2 = land(&code, &repo, &cs1, json!({ "ci.sh": { "content": format!("if [ \"$ROLL_CHECK\" = a ]; then {tamper}; fi") } })).await;
+    let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs2, stage: Stage::Change, trusted: true }, "a").await;
+    assert!(summary(&k).contains("tampered"), "{}", summary(&k));
+    let cs3 = land(&code, &repo, &cs2, json!({ "ci.sh": { "content": "echo \"$ROLL_CHECK:$(cat a.txt):$(cat b.txt)\"" } })).await;
+    let t3 = Tree { code: &code, repo: &repo.id, cs: cs3, stage: Stage::Change, trusted: true };
+    let (a, b) = tokio::join!(run(&runner, &repo, &t3, "a"), run(&runner, &repo, &t3, "b"));
+    assert!(summary(&a).contains("warm") && summary(&a).contains("a:a1:b1"), "{}", summary(&a));
+    assert!(summary(&b).contains("warm") && summary(&b).contains("b:a1:b1"), "{}", summary(&b));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_stage_job_leaves_nothing_a_landing_job_sees() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sh ci.sh\"\n");
+    let ci = "echo out:$(test -e out/x && echo yes || echo no) cache:$(test -e /roll-cache/x && echo yes || echo no); mkdir -p out; echo 1 > out/x; echo 1 > /roll-cache/x";
+    let (repo, cs) = landed(&code, "stages", json!({ "roll.toml": { "content": toml }, ".gitignore": { "content": "out/\n" }, "ci.sh": { "content": ci } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let at = |stage| Tree { code: &code, repo: &repo.id, cs, stage, trusted: true };
+    assert!(summary(&run(&runner, &repo, &at(Stage::Change), "t").await).contains("out:no cache:no"));
+    // Within a stage it's kept: what warm runners are for.
+    let k = run(&runner, &repo, &at(Stage::Change), "t").await;
+    assert!(summary(&k).contains("out:yes cache:yes"), "{}", summary(&k));
+    // A landing never sees what a change's check wrote.
+    let k = run(&runner, &repo, &at(Stage::Landing), "t").await;
+    assert!(summary(&k).contains("out:no cache:no"), "{}", summary(&k));
+    assert_eq!(pool.counts().created, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_escapes_its_tree_takes_its_runner_with_it() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!(
+        "[checks.escape]\nimage = \"{IMAGE}\"\nrun = \"(sleep 1; kill -9 $PPID) & setsid sleep 1000 & sleep 3\"\n\
+         [checks.count]\nimage = \"{IMAGE}\"\nrun = \"echo left=$(ps -o args | grep -c '[s]leep 1000')\"\n"
+    );
+    let (repo, cs) = landed(&code, "escape", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    let k = run(&runner, &repo, &tree, "escape").await;
+    assert!(summary(&k).contains("ran again in a container of its own"), "{}", summary(&k));
+    // The runner it escaped into isn't reused: nothing of it is left for the next job.
+    let k = run(&runner, &repo, &tree, "count").await;
+    assert!(summary(&k).contains("new runner") && summary(&k).contains("left=0"), "{}", summary(&k));
+    assert_eq!(pool.counts().created, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbours_fork_bomb_fails_no_one_else() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = format!(
+        "[checks.bomb]\nimage = \"{IMAGE}\"\nrun = \"for i in $(seq 200); do sleep 6 & done; wait\"\n\
+         [checks.quiet]\nimage = \"{IMAGE}\"\nrun = \"sleep 2; for i in 1 2 3 4 5; do /bin/true || exit 7; done; echo fine\"\n"
+    );
+    let (repo, cs) = landed(&code, "bomb", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
+    let config = PoolConfig { runner: Size { millicpus: 2000, memory_mb: 2048 }, node: Size { millicpus: 4000, memory_mb: 8192 }, slots: 4, runners: 8, idle: Duration::from_secs(600), keep: Duration::from_secs(3600), disk_mb: 20 << 10 };
+    let pool = Pool::new(Arc::new(DockerRunners::new().with_pids(128)), config);
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    let (_, quiet) = tokio::join!(run(&runner, &repo, &tree, "bomb"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        run(&runner, &repo, &tree, "quiet").await
+    });
+    // It may have failed to fork beside the bomb: never red for it.
+    assert_eq!(quiet.status, CheckStatus::Success, "{}", summary(&quiet));
+    assert!(summary(&quiet).contains("fine"), "{}", summary(&quiet));
+}
+
+/// Package managers that switch users or write as root work in runners and in containers of their
+/// own (docs/code/ci.md, "Trust": the capabilities kept). Needs the network:
+/// `cargo test -p code-preview --test docker package_managers_work -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn package_managers_work_in_runners_and_containers() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let toml = "[checks.apt]\nimage = \"debian:stable-slim\"\nrun = \"apt-get update -qq && apt-get install -y -qq file >/dev/null && file --version | head -1\"\n\
+                [checks.apk]\nimage = \"alpine:3\"\nrun = \"apk add -q file && file --version | head -1\"\n\
+                [checks.apt-alone]\nimage = \"debian:stable-slim\"\nrun = \"apt-get update -qq && apt-get install -y -qq file >/dev/null && file --version | head -1\"\nfresh = true\n\
+                [checks.apk-alone]\nimage = \"alpine:3\"\nrun = \"apk add -q file && file --version | head -1\"\nfresh = true\n";
+    let (repo, cs) = landed(&code, "packages", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
+    let pool = test_pool();
+    let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
+    for name in ["apt", "apk", "apt-alone", "apk-alone"] {
+        let k = run(&runner, &repo, &tree, name).await;
+        println!("{name}: {}", summary(&k).replace('\n', " | "));
+        assert_eq!(k.status, CheckStatus::Success, "{name}: {}", summary(&k));
+    }
+}
+
 /// docs/code/ci.md, "Measured": a check that prints one line, run cold (`fresh = true`, a
 /// container of its own) and warm (a runner), the arms interleaved. Prints the medians and
 /// spreads. `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
@@ -496,7 +630,7 @@ async fn measure_cold_and_warm() {
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let one = async |cs: ChangesetId, name: &str| {
-        let ran = runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs }, &code_preview::runner::queued(name)).await.unwrap();
+        let ran = runner.run(&repo, None, &Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true }, &code_preview::runner::queued(name)).await.unwrap();
         assert_eq!(ran.check.status, CheckStatus::Success, "{:?}", ran.check.summary);
         ran.timings.unwrap().first_output.unwrap()
     };
