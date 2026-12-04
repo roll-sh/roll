@@ -1380,9 +1380,9 @@ mod refresh_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         // A refresh runs (held here) with a write due: the search doesn't wait for it.
+        let running = se.refreshing.lock();
         se.shard.index(search_index::IndexOp::new(search_index::IndexableDoc::new(b"2".to_vec()))).unwrap();
         se.wrote();
-        let running = se.refreshing.lock();
         se.dirty_since.store(se.now() - 90_000, Ordering::Release);
         let t = std::time::Instant::now();
         se.before_search(50).unwrap();
