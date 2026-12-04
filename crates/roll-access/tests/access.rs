@@ -2016,7 +2016,8 @@ impl roll_access::sinks::SinkTransport for Loopback {
 /// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
 /// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
 /// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
-/// `partialSuccess` rejected records fails, and the same batch goes again.
+/// `partialSuccess` rejected records is never sent again (OTLP's rule): the cursor moves on, the
+/// sink says `partial` with the collector's words, and the operator's feed hears of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -2058,19 +2059,18 @@ async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
     let days90 = 90 * 86_400_000;
     assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
 
-    // Taken only in part: failed, kept, and sent again whole.
-    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
-    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
-    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("error"), Some("127.0.0.1 rejected 2 of 3 log records")), "{list}");
-    reject.store(false, SeqCst);
-    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/audit/sinks/{id}/retry"), None).await.0, StatusCode::NO_CONTENT);
+    // Taken only in part: never again (OTLP's rule), past it, and said so.
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("partial"), Some("127.0.0.1 rejected 2 of 3 log records: over quota")), "{list}");
     assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "sink_partial" && e["sink"] == id.as_str()), "{feed}");
+    reject.store(false, SeqCst);
     let sent = got.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].1, sent[1].1, "the same batch again");
+    assert_eq!(sent.len(), 1, "the batch went once");
 
-    let (headers, body) = &sent[1];
+    let (headers, body) = &sent[0];
     let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!((h("authorization"), h("content-type")), (Some("Bearer otlp-key-1"), Some("application/json")));
     assert!(h("x-roll-signature-256").is_none() && h("x-roll-sink").is_none(), "the collector's key authenticates it");
