@@ -180,21 +180,26 @@ impl Secrets {
     }
 
     /// The approval whose end ends what `caller` is issued at `at` (docs/members-v1-1.md, "Ending"),
-    /// decided per check: the gate's (`Caller::approval`, when it has an end), else, when only a live
-    /// time-boxed elevation of the caller's person lets them `action` there (their standing rules
-    /// don't), that elevation, the latest-ending one that does. A reference into production read
+    /// decided per check: the gate's (`Caller::approval`, when it has an end and isn't one of the
+    /// person's elevations: a token's remembered rule), else, when only a live time-boxed elevation
+    /// of the caller's person lets them `action` there (their standing rules don't), the
+    /// latest-ending one whose rules reach `at`, whichever let the request itself through. A reference into production read
     /// from development is clamped by the elevation production needed, not by the request's own.
     /// An elevation lookup that fails is an error: never issued as if nothing ended it.
     pub(crate) fn approval_for(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<Option<crate::access::Approval>> {
-        if let Some(a) = caller.approval.as_ref().filter(|a| a.until.is_some()) {
+        let own = caller.approval.as_ref().filter(|a| a.until.is_some());
+        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.clone()) } else { caller.maker.clone().filter(|_| caller.principal.starts_with("token:")) };
+        let (Some(person), Some(grants)) = (person, &self.grants) else { return Ok(own.cloned()) };
+        let live = grants.try_elevations(&person).map_err(|e| Error::Internal(format!("looking up a person's elevations: {e}")))?;
+        // The request's own approval when it isn't one of the person's elevations (a token's
+        // remembered rule): it let this request through. An elevation counts only where its rules
+        // reach `at` (59th review, item 2): never another environment's, which may end later.
+        if let Some(a) = own.filter(|a| !live.iter().any(|e| e.approval == a.id)) {
             return Ok(Some(a.clone()));
         }
-        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.clone()) } else { caller.maker.clone().filter(|_| caller.principal.starts_with("token:")) };
-        let (Some(person), Some(grants)) = (person, &self.grants) else { return Ok(None) };
         if self.standing_allows(caller, action, at)? {
             return Ok(None);
         }
-        let live = grants.try_elevations(&person).map_err(|e| Error::Internal(format!("looking up a person's elevations: {e}")))?;
         let allows = |rules: &[roll_auth::scope::Rule]| {
             let g = roll_auth::Grant { id: "elevation".into(), name: "elevation".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(rules.to_vec())), user: Some(person.as_str().into()), ask_otherwise: false, consented: false };
             crate::access::Grants::allows(&crate::access::GrantGrants(g, self.protected()), action, at)
