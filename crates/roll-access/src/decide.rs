@@ -8,8 +8,8 @@
 //! gate, with the side effects only a request that runs has; the pieces both need are shared
 //! (`target`, `copy_outcome`, `lend_outcome`, the guard, `Grant::effective`, `Grant::decided`).
 //!
-//! roll apps' `Access::acting_may` (#1751: may roll act for a grant on a request) should be
-//! `decide_as_gate(Subject::Grant(id), …).outcome == Outcome::Allow` once it lands.
+//! roll apps' `Access::acting_may` (#1751: may roll act for a grant or a person on a request) is
+//! `decide_as_gate(Subject::Grant(id) | Subject::Session(user), …).outcome == Outcome::Allow`.
 
 use crate::catalog::{self, EnvFrom, Row, Tgt};
 use crate::decided::Decided;
@@ -62,13 +62,15 @@ pub struct Decision {
     pub rule: Option<Decided>,
     pub guardrail: Option<Value>,
     pub quota: Option<Value>,
+    /// What's unusual about it for the token now ([`crate::unusual::Finding`]s), asking or not.
+    pub unusual: Option<Value>,
     /// The rules decided it: the answer names its resource and rule (null when none).
     full: bool,
 }
 
 impl Decision {
     fn said(outcome: Outcome, why: impl Into<String>) -> Decision {
-        Decision { outcome, why: Some(why.into()), code: None, product: None, action: None, resource: None, route: None, rule: None, guardrail: None, quota: None, full: false }
+        Decision { outcome, why: Some(why.into()), code: None, product: None, action: None, resource: None, route: None, rule: None, guardrail: None, quota: None, unusual: None, full: false }
     }
 
     pub(crate) fn deny(why: impl Into<String>) -> Decision {
@@ -104,6 +106,9 @@ impl Decision {
         }
         if let Some(q) = &self.quota {
             out["quota"] = q.clone();
+        }
+        if let Some(u) = &self.unusual {
+            out["unusual"] = u.clone();
         }
         out
     }
@@ -146,6 +151,9 @@ pub(crate) struct Located<'a> {
 pub(crate) struct With<'a> {
     pub policy: &'a crate::Policy,
     pub quotas: bool,
+    /// Unusual behaviour is read, as the token's month is now (never in a replay: a row's month
+    /// then isn't kept).
+    pub unusual: bool,
     /// A token's rules as proposed: the token by id, and the rules (the what-if). Its children
     /// (exchanged from it) are held by them too.
     pub rules_of: Option<(&'a str, &'a Scope)>,
@@ -161,7 +169,7 @@ impl Access {
     /// then; what's held (expiry, temporary rules, memberships) as now. Read-only.
     pub async fn decide_as_gate(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<Decision> {
         let policy = self.policy_now();
-        let with = With { policy: &policy, quotas: true, rules_of: None };
+        let with = With { policy: &policy, quotas: true, unusual: true, rules_of: None };
         let held = match self.held(subject, code_sql::now_ms(), &with).await? {
             Ok(h) => h,
             Err(d) => return Ok(d),
@@ -476,6 +484,32 @@ impl Access {
                 why = Some("roll's policy asks a person first when an agent does this (agents_ask)".into());
             }
         }
+        // Unusual for the token (crate::unusual), as the gate reads its month now: named whatever
+        // the policy, and asked about under `unusual: ask` unless a person let it through today.
+        let mut unusual = None;
+        if with.unusual
+            && outcome == Outcome::Allow
+            && !session
+            && !matches!(row.target, Tgt::AnyGrant)
+            && let Some((g, _)) = named.as_ref().filter(|(g, _)| !g.id.is_empty())
+        {
+            let tool = crate::unusual::tool_of(row.route, crate::evaluate::describe(target).as_deref());
+            let (id, product) = (g.id.clone(), row.product);
+            let open = blocking(self, move |a| {
+                let found = a.store.pattern(&id, at)?.judge(product, asked, tool.as_deref(), at);
+                let keys: Vec<String> = found.iter().map(crate::unusual::Finding::pass).collect();
+                let (passed, _) = a.store.unusual_passes(&id, &keys)?;
+                Ok(found.into_iter().filter(|f| !passed.contains(&f.pass())).collect::<Vec<_>>())
+            })
+            .await?;
+            if !open.is_empty() {
+                unusual = Some(json!(open));
+                if policy.unusual == crate::unusual::Unusual::Ask && !g.read_only {
+                    outcome = Outcome::Ask;
+                    why = Some(format!("would ask: {}", crate::unusual::why(&open)));
+                }
+            }
+        }
         // What a path resolves to (an endpoint's project, a replica's database) only for what the
         // token reaches. A link that decided is reported as itself: the linked resource's product
         // and id.
@@ -497,6 +531,7 @@ impl Access {
             rule: crate::decided::with_unmet(decided, &unmet),
             guardrail: None,
             quota,
+            unusual,
             full: true,
         })
     }

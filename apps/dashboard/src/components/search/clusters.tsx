@@ -241,7 +241,8 @@ function ClusterList({
                       </span>
                     )}
                   </p>
-                  <p className="truncate font-mono text-[11px] text-subtle">
+                  {/* Wraps on a phone (no hover there to read it), cut with the whole line on hover above. */}
+                  <p title={`${c.id} · ${c.flavor} · ${c.url}`} className="font-mono text-[11px] text-subtle [overflow-wrap:anywhere] sm:truncate">
                     {c.id} · {c.flavor} · {c.url}
                   </p>
                 </div>

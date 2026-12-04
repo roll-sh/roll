@@ -17,6 +17,7 @@ search-analysis.workspace = true
 search-codec.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

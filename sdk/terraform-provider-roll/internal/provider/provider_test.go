@@ -127,7 +127,7 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	case r.Method == http.MethodPost && id == "":
 		origin := strings.Join(strings.SplitN(fmt.Sprint(b["url"]), "/", 4)[:3], "/")
 		f.upstreamSeq++
-		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"], "hook": nil, "recording": nil}
+		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"], "hook": nil, "recording": nil, "mask": []any{}}
 		if s, ok := b["stdio"].(map[string]any); ok {
 			// As roll's: on roll apps in its project, its credential in the variable stdio.env.
 			service := fmt.Sprintf("svc_%d", f.upstreamSeq)
@@ -169,6 +169,13 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 		}
 		if _, ok := b["limits"]; ok {
 			limits(f.upstreams[id])
+		}
+		if m, ok := b["mask"]; ok {
+			kinds, _ := m.([]any)
+			if kinds == nil {
+				kinds = []any{}
+			}
+			f.upstreams[id]["mask"] = kinds
 		}
 		write(200, f.upstreams[id])
 	case r.Method == http.MethodDelete:

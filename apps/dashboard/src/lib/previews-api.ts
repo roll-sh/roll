@@ -256,6 +256,33 @@ export interface SubsetRule {
   children?: Record<string, string[]>;
 }
 
+/** What a subset would keep (`POST …/subset-estimate`, docs/previews.md "A subset's size before it
+ * runs"): from the parent's statistics alone, never its rows, so an estimate that leans high. */
+export interface SubsetEstimate {
+  /** The most kept first. `own`: kept for its own rule (null: a `where` the planner couldn't
+   * estimate, counted whole); `whole`: every row (copied without a list). */
+  tables: { table: string; rows: number; own: number | null; kept: number; whole: boolean; rule: string }[];
+  total: number;
+  max_rows: number;
+  /** `total` over `max_rows` (1 is the cap). */
+  of_cap: number;
+  seconds: number;
+  deadline_s: number;
+  over_cap: boolean;
+  over_deadline: boolean;
+  estimated: true;
+  warnings: string[];
+}
+
+/** A subset's estimate in one line: its rows against the cap and its time against the deadline. */
+export function subsetEstimateLine(e: SubsetEstimate): string {
+  const n = (x: number) => x.toLocaleString("en-US");
+  const share = e.of_cap * 100;
+  const pct = share > 0 && share < 0.1 ? "under 0.1" : share.toFixed(share < 10 ? 1 : 0);
+  const time = e.seconds < 120 ? `${e.seconds} s` : `${Math.round(e.seconds / 60)} min`;
+  return `About ${n(e.total)} rows, ${pct}% of the ${n(e.max_rows)}-row cap; about ${time} of its ${Math.round(e.deadline_s / 60)} min.`;
+}
+
 /** A subset's rules as the settings' lines: `* = 10%` (the default share), `schema.table = rule`
  * and `schema.table = with schema.parent, schema.other` (its children). */
 export function subsetLines(rule: SubsetRule | undefined): string {
@@ -285,6 +312,32 @@ export function parseSubset(text: string): { rule: SubsetRule | null; bad: strin
     else rule.tables = { ...rule.tables, [table]: value };
   }
   return { rule: Object.keys(rule).length ? rule : null, bad };
+}
+
+/** A key the database doesn't declare: `from`'s columns hold values of `to`'s, pair by pair, each side
+ * `"schema.table(column[, column…])"`. */
+export interface Relation {
+  from: string;
+  to: string;
+}
+
+/** Relations as the settings' lines, `schema.table(column) -> schema.table(column)`. */
+export function relationLines(relations: Relation[] | undefined): string {
+  return (relations ?? []).map((r) => `${r.from} -> ${r.to}`).join("\n");
+}
+
+/** [`relationLines`] back to relations, and the lines that aren't one (`bad`, said back rather than dropped); the
+ * server checks each side's names and columns. */
+export function parseRelations(text: string): { relations: Relation[]; bad: string[] } {
+  const relations: Relation[] = [];
+  const bad: string[] = [];
+  const side = /^[^\s()]+\.[^\s()]+\s*\([^()]+\)$/;
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const [from, to, ...more] = line.split(/\s*(?:->|→)\s*/);
+    if (from && to && !more.length && side.test(from) && side.test(to)) relations.push({ from, to });
+    else bad.push(line);
+  }
+  return { relations, bad };
 }
 
 /** One of `bypass_issuers`: an issuer whose CI tokens open the project's private previews. */
@@ -699,6 +752,9 @@ export interface PreviewSettings {
   masking: Record<string, Record<string, string>>;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
+  /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them
+   * and masks are carried along them as along foreign keys. A patch replaces the whole map. */
+  relations?: Record<string, Relation[]>;
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */
@@ -964,6 +1020,10 @@ export const previewsApi = {
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),
+  /** What a subset of `resource` (`postgres:<ref>`) would keep under `rules` (a draft; without
+   * it, the saved ones). Reads the parent's statistics: only when asked. */
+  subsetEstimate: (projectId: string, resource: string, rules?: SubsetRule) =>
+    call<SubsetEstimate>("POST", `${project(projectId)}/subset-estimate`, rules ? { resource, rules } : { resource }),
   bypass: (projectId: string) => call<PreviewBypass>("GET", `${project(projectId)}/bypass`),
   /** A new secret (the old one stops working), shown only in this answer. */
   rotateBypass: (projectId: string) => call<PreviewBypass>("POST", `${project(projectId)}/bypass`),

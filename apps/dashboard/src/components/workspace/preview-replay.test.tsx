@@ -82,8 +82,9 @@ it("plays a recording with everything active stripped, in a frame where nothing 
   expect(doc.body.textContent).toBe("CheckoutPaid");
   const markup = doc.documentElement.outerHTML;
   for (const gone of ["<script", "steal()", "evil.example", "onerror", "onclick", "onload", "refresh", "srcdoc", "formaction", "<iframe", "javascript"]) expect(markup, gone).not.toContain(gone);
-  // The page's own things stay, asked of its own origin only.
-  expect(doc.querySelector("link")?.getAttribute("href")).toBe(`${ORIGIN}/app.css`);
+  // The page's own things stay, asked of its own origin only (a stylesheet's link isn't one:
+  // styles come inlined in the recording).
+  expect(doc.querySelector("link")).toBeNull();
   expect([...doc.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual([null, null]);
   expect(doc.getElementById("pay")?.getAttribute("href")).toBe("#");
   expect(doc.querySelector("input")?.getAttribute("value")).toBe("•••••••");

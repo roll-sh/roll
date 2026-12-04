@@ -66,6 +66,20 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// What [`Brancher::subset_stats`] fails with when the settings name what the parent can't
+/// follow (a relation naming a column it doesn't have): the settings' to fix, said as a subset
+/// would fail.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// One data product's branches. Every method is idempotent: the engine may call it again after
 /// a crash, a timeout or a retry.
 #[async_trait]
@@ -78,10 +92,11 @@ pub trait Brancher: Send + Sync {
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
     /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
-    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// foreign key holding and `relations` (the keys the database doesn't declare) followed as
+    /// foreign keys are ([`Mode::Subset`]), or find the branch of `parent` already named `name`
     /// and make its rows that subset again (a crash may have left it half copied). Only for a
     /// kind that [`Kind::has_subset_mode`].
-    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Branched> {
         anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
     }
 
@@ -210,8 +225,9 @@ pub trait Brancher: Send + Sync {
     /// policy, Postgres rewrites them in the branch (`crate::mask`), search rewrites the fields in
     /// the branch's documents. `kept` is what branching kept (a search branch's credentials).
     /// `salt` is the project's ([`crate::store::Store::mask_salt`]): what a rule that hashes is
-    /// keyed by. Products that can't, refuse.
-    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _salt: &crate::mask::Salt) -> anyhow::Result<()> {
+    /// keyed by. `relations` are keys the database doesn't declare (Postgres carries a key's rule
+    /// along them as along its foreign keys). Products that can't, refuse.
+    async fn mask(&self, _parent: &str, _branch: &str, _kept: Option<&str>, _columns: &std::collections::BTreeMap<String, String>, _relations: &[crate::settings::Relation], _salt: &crate::mask::Salt) -> anyhow::Result<()> {
         anyhow::bail!("this product's branches can't mask columns")
     }
 
@@ -238,6 +254,15 @@ pub trait Brancher: Send + Sync {
     /// A parent that sleeps isn't woken for it: [`Asleep`].
     async fn columns(&self, _parent: &str, _max: usize) -> anyhow::Result<Vec<crate::mask::Column>> {
         Ok(Vec::new())
+    }
+
+    /// What the parent's catalog says for a subset's estimate under `rules` and `relations`
+    /// ([`crate::subset`]): its tables' and foreign keys' statistics (each relation among the
+    /// keys), and the planner's estimate for each `where`, never a scan of its rows. `None` from
+    /// products without a subset mode. A parent that sleeps isn't woken for it: [`Asleep`]; a
+    /// relation the subset would refuse is [`Refused`].
+    async fn subset_stats(&self, _parent: &str, _rules: &crate::settings::SubsetRule, _relations: &[crate::settings::Relation]) -> anyhow::Result<Option<crate::subset::Stats>> {
+        Ok(None)
     }
 
     /// [`Brancher::columns`] read on `branch` of the parent, just made from it (so the parent's

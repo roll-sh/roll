@@ -101,6 +101,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/usage", get(usage))
         .route("/v1/previews/projects/{project}/notes", get(project_notes))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
+        .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
@@ -1745,6 +1746,29 @@ async fn mask_suggestions(AxState(e): S, Path(project): Path<String>, grant: Opt
         })
     };
     e.mask_suggestions(&project, may_read).await.map(Json)
+}
+
+/// What a subset of one of the project's Postgres resources would keep, from its statistics:
+/// `{resource, rules?}`, `rules` a draft (the settings form's, before it's saved; else the saved
+/// ones). The route is `admin` on the project, as saving the rules is: a draft's `where` is SQL
+/// the parent's planner reads. A scoped token needs read on the resource too.
+async fn subset_estimate(AxState(e): S, Path(project): Path<String>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<crate::subset::Estimate>> {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Body {
+        resource: String,
+        rules: Option<crate::settings::SubsetRule>,
+    }
+    let Body { resource, rules } = body(&b)?;
+    if let Some(axum::Extension(g)) = &grant {
+        let r#ref = resource.strip_prefix("postgres:").unwrap_or(&resource);
+        let r = Resource { product: crate::Kind::Postgres.as_str().into(), id: Some(r#ref.into()), project: Some(project.clone()), ..Default::default() };
+        if g.allows(&r, Action::Read) != Outcome::Allow {
+            return Err(Error::Forbidden(format!("estimating a subset of {resource} needs read on it")));
+        }
+    }
+    e.subset_estimate(&project, &resource, rules).await.map(Json)
 }
 
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::Settings>> {

@@ -423,7 +423,7 @@ impl Secrets {
     /// Rotate a managed link's credential (with every secret that shares it), or a live link's
     /// resource credential. A rotation doesn't need approval on a protected environment.
     pub fn rotate(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, caller, false, false);
+        let out = self.rotate_now(project, slug, path, key, caller, false, false, true);
         if out.is_ok() {
             self.note_rotation(project, slug, path, key, None, false);
         }
@@ -433,14 +433,46 @@ impl Secrets {
     /// A leaked key's rotation ("When a value leaks"): [`Secrets::rotate`] with no grace for the
     /// leaked credential, which is revoked as soon as its replacement is stored (a failed revoke
     /// is the sweeper's, at once); `rotation.succeeded` says `via: leak`. Its caller checks the
-    /// environment's approvals first: a rotation itself never asks for them.
-    pub(crate) fn rotate_leaked(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, caller, true, false);
+    /// environment's approvals first: a rotation itself never asks for them. `revoke`: whoever
+    /// reported it may also take back at its source a credential other environments hold (a
+    /// public certificate's: [`Secrets::may_revoke_for`]); otherwise that waits for an admin.
+    pub(crate) fn rotate_leaked(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, revoke: bool) -> Result<Applied> {
+        let out = self.rotate_now(project, slug, path, key, caller, true, false, revoke);
         match &out {
             Ok(_) => self.note_rotation(project, slug, path, key, None, true),
             Err(e) => self.note_rotation(project, slug, path, key, Some(&e.to_string()), true),
         }
         out
+    }
+
+    /// Whether a leak of `key` that `caller` reported may take back at its source what its link
+    /// shares with other environments (a public certificate's key): yes when they may reveal it in
+    /// every environment that links the same resource, so nobody revokes, from one copy, what
+    /// another environment serves and they can't read. A key whose link asks nothing more of a
+    /// linker ([`Secrets::link_needs`]): yes.
+    pub(crate) fn may_revoke_for(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<bool> {
+        let link: Option<String> = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            Ok::<_, Error>(c.query_row("SELECT link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?.flatten())
+        })?;
+        let Some(link) = link.and_then(|l| serde_json::from_str::<Link>(&l).ok()) else { return Ok(true) };
+        self.may_revoke_link(project, slug, &link, caller)
+    }
+
+    /// [`Secrets::may_revoke_for`] for a link in `slug`.
+    fn may_revoke_link(&self, project: &str, slug: &str, link: &Link, caller: &Caller) -> Result<bool> {
+        if self.link_needs(project, slug, link)?.is_empty() {
+            return Ok(true);
+        }
+        let rows: Vec<(String, String)> = self.db.read(|c| {
+            Ok::<_, Error>(c.query(
+                "SELECT DISTINCT e.slug, s.link FROM secrets s JOIN environments e ON e.id = s.env_id WHERE s.project_id = ? AND s.link IS NOT NULL AND e.forgotten_at IS NULL",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        let holders = rows.iter().filter(|(_, l)| serde_json::from_str::<Link>(l).is_ok_and(|l| l.kind == link.kind && l.r#ref == link.r#ref)).map(|(e, _)| e);
+        Ok(holders.chain([&slug.to_string()]).all(|e| caller.allows(Action::Reveal, &Scope::env(project, e))))
     }
 
     /// A scheduled or leaked key's rotation's failure, kept on the key for health
@@ -605,7 +637,7 @@ impl Secrets {
     /// A key linked to a public certificate takes the certificate its registration now holds
     /// (public_certs.rs: the background job, once it renewed).
     pub(crate) fn rotate_stored(&self, project: &str, slug: &str, path: &str, key: &str) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, &Caller::consumer(ROTATION), false, true);
+        let out = self.rotate_now(project, slug, path, key, &Caller::consumer(ROTATION), false, true, true);
         if out.is_ok() {
             self.note_rotation(project, slug, path, key, None, false);
         }
@@ -616,7 +648,7 @@ impl Secrets {
     /// it, a public certificate's key asks for a renewal instead: ordering one is slow, so the
     /// background job does it, and rotates the key once it's in.
     #[allow(clippy::too_many_arguments)]
-    fn rotate_now(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, leak: bool, stored: bool) -> Result<Applied> {
+    fn rotate_now(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, leak: bool, stored: bool, revoke: bool) -> Result<Applied> {
         let path = names::path(path)?;
         caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
         let dek = self.project(project)?;
@@ -722,9 +754,17 @@ impl Secrets {
                         return Err(Error::TooMany(crate::public_certs::leak_held_why(&name, next)));
                     }
                 }
-                let revoked = leaked.map(|serial| self.revoke_serial(project, &link.r#ref, serial, crate::public_certs::RevokeReason::KeyCompromise, caller).map(|()| serial));
+                // The certificate other environments serve (production's, often): revoked at the CA
+                // only for someone who could link it, the reporter and whoever rotates; else the
+                // revocation is held for an admin (Health, `…/revoke`) and only a renewal goes on.
+                let may_revoke = revoke && self.may_revoke_link(project, slug, &link, caller)?;
+                let hold = (!may_revoke).then(|| format!("{key} leaked from {slug}, reported by someone who may not reveal it in every environment that holds {name}: an admin revokes it (…/revoke)"));
+                let revoked = leaked.map(|serial| self.revoke_serial(project, &link.r#ref, serial, crate::public_certs::RevokeReason::KeyCompromise, caller, hold.as_deref()).map(|()| serial));
                 if let Some(Ok(serial)) = &revoked {
-                    warnings.push(format!("revoked {name}'s certificate {serial} at the CA"));
+                    warnings.push(match hold {
+                        Some(_) => format!("held the revocation of {name}'s certificate {serial} for an admin: whoever reported the leak may not reveal it in every environment that holds it"),
+                        None => format!("revoked {name}'s certificate {serial} at the CA"),
+                    });
                 }
                 self.request_renewal(project, &link.r#ref, caller, if leak { crate::public_certs::Renewal::Leak } else { crate::public_certs::Renewal::Asked })?;
                 if let Some(Err(e)) = revoked {

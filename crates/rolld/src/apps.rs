@@ -998,7 +998,7 @@ impl Resources for RollResources {
             A::Grant(g) => g.clone(),
         };
         let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p, None)) else { return false };
-        blocking(move || Ok(access.acting_may(&acting, "POST", &path, Some(&body)))).await.unwrap_or(false)
+        access.acting_may(&acting, "POST", &path, Some(&body)).await
     }
 
     /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the

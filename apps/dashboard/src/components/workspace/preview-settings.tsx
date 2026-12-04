@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRouteBudgets, PREVIEW_OIDC_AUDIENCE, parseSubset, previewsApi, routeBudgetLines, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch, type SubsetRule } from "@/lib/previews-api";
+import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -318,8 +318,26 @@ function Form({
                           set("subset", map);
                         }}
                       />
+                      <SubsetSize projectId={projectId} resource={id} rule={s.subset?.[id]} />
                       <p className="mt-1 text-[11px] text-subtle">
                         Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
+                      </p>
+                    </div>
+                  )}
+                  {r.kind === "postgres" && copies && (
+                    <div className="px-2.5 pb-2">
+                      <RelationsField
+                        label={`Relations of ${names.get(id) ?? r.ref}`}
+                        relations={s.relations?.[id]}
+                        onChange={(relations) => {
+                          const map = { ...(s.relations ?? {}) };
+                          if (relations.length) map[id] = relations;
+                          else delete map[id];
+                          set("relations", map);
+                        }}
+                      />
+                      <p className="mt-1 text-[11px] text-subtle">
+                        Keys the database doesn't declare (an ORM's, with no foreign key), one per line: schema.table(column) -&gt; schema.table(key). A subset follows each as it follows a foreign key, and a mask on the key is carried to its column, so the two stay equal.
                       </p>
                     </div>
                   )}
@@ -1076,6 +1094,37 @@ function Choice<T extends string>({ value, options, labels, onChange }: { value:
   );
 }
 
+/** A resource's relations, one per line. A line that isn't one is said back and the text kept as typed: nothing
+ *  is taken in until every line reads. */
+function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
+  const [bad, setBad] = useState<string[]>([]);
+  const lines = relationLines(relations);
+  return (
+    <>
+      <textarea
+        aria-label={label}
+        aria-invalid={bad.length > 0 || undefined}
+        key={lines}
+        defaultValue={lines}
+        placeholder="public.orders(user_id) -> public.users(id)"
+        rows={Math.max(1, lines.split("\n").length)}
+        onBlur={(e) => {
+          const read = parseRelations(e.target.value);
+          setBad(read.bad);
+          if (!read.bad.length) onChange(read.relations);
+        }}
+        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+        spellCheck={false}
+      />
+      {bad.length > 0 && (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
+        </p>
+      )}
+    </>
+  );
+}
+
 /** A resource's subset rules, one per line. A line that isn't a rule is said back and the text
  *  kept as typed: nothing is taken in until every line reads. */
 function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRule | undefined; onChange: (rule: SubsetRule | null) => void }) {
@@ -1104,5 +1153,58 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
         </p>
       )}
     </>
+  );
+}
+
+/** What a subset would keep under the rules as they stand here (saved or not), from the parent's
+ *  statistics: read only when asked, as the mask suggestions are (it plans each `where` on the
+ *  parent). Rules changed since clear it. */
+function SubsetSize({ projectId, resource, rule }: { projectId: string; resource: string; rule: SubsetRule | undefined }) {
+  const [read, setRead] = useState<{ estimate?: SubsetEstimate; error?: string } | "reading" | null>(null);
+  const rules = JSON.stringify(rule ?? null);
+  useEffect(() => setRead(null), [rules]);
+  const estimate = () => {
+    setRead("reading");
+    previewsApi.subsetEstimate(projectId, resource, rule).then(
+      (e) => setRead({ estimate: e }),
+      (e) => setRead({ error: errorText(e) }),
+    );
+  };
+  const e = read && read !== "reading" ? read.estimate : undefined;
+  return (
+    <div className="mt-1 text-[11px]">
+      <button type="button" disabled={read === "reading"} onClick={estimate} className="text-accent hover:underline disabled:opacity-50">
+        {read === "reading" ? "Reading its statistics…" : e ? "Estimate again" : "Estimate its size"}
+      </button>{" "}
+      <span className="text-subtle">(from its statistics, never its rows; a sleeping database isn't woken)</span>
+      {read && read !== "reading" && read.error && <p className="mt-1 text-soft">{read.error}</p>}
+      {e && (
+        <div className="mt-1 space-y-1">
+          <p className="text-soft">{subsetEstimateLine(e)}</p>
+          {(e.over_cap || e.over_deadline) && (
+            <p role="status" className="flex gap-1.5 text-soft">
+              <AlertTriangle className="mt-px size-3.5 shrink-0" strokeWidth={1.5} />
+              {e.over_cap
+                ? "Likely over the cap, where the subset stops: give its tables smaller shares or cheaper rules, or branch it."
+                : "Likely past the deadline, where the subset stops: give its tables smaller shares, or index the keys it follows down."}
+            </p>
+          )}
+          <table className="w-full font-mono text-[11px] text-muted">
+            <tbody>
+              {e.tables.filter((t) => t.kept > 0).slice(0, 8).map((t) => (
+                <tr key={t.table}>
+                  <td className="truncate pr-2">{t.table}</td>
+                  <td className="text-right tabular-nums">{t.kept.toLocaleString("en-US")}</td>
+                  <td className="pl-2 text-subtle">{t.whole ? "whole" : t.own === null ? "its where unknown" : `of ${t.rows.toLocaleString("en-US")}`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {e.warnings.map((w) => (
+            <p key={w} className="text-subtle">{w}</p>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }

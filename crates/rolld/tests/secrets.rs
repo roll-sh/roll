@@ -1608,6 +1608,41 @@ async fn an_environments_delete_names_only_the_tokens_that_reach_it() {
     assert_eq!(delete("?confirm=staging").await.unwrap().status(), 200);
 }
 
+/// A gateway made by a project's admin who isn't the deployment's (real roll-access and rolld's
+/// gate): its token is the person's, within their session, and still opens its link. The gate
+/// checks it against the gateway's own id; only its link refuses anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_admins_gateway_token_opens_its_link_through_the_gate() {
+    const DASHBOARD: &str = "https://roll.sh";
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let outbox = home.path().join("outbox");
+    let r = Rolld::start_in(home, "search", false, &[("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap()), ("ROLL_DASHBOARD_ORIGIN", DASHBOARD)], "/v1/info").await;
+    let cookie = sign_in(&r, &outbox).await;
+    let session = r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json::<Value>().await.unwrap();
+    let csrf = session["csrf"].as_str().unwrap().to_string();
+    let as_ada = |path: &str, body: Value| {
+        let req = r.http.post(format!("{}{path}", r.api)).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", &csrf).json(&body);
+        async move {
+            let a = req.send().await.unwrap();
+            (a.status(), a.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let (_, hers) = as_ada("/v1/workspace/projects", json!({ "name": "notes" })).await;
+    let (status, made) = as_ada(&format!("/v1/secrets/projects/{}/gateways", hers["id"].as_str().unwrap()), json!({ "name": "vpc" })).await;
+    assert!(status.is_success(), "{status} {made}");
+    let (gw, token) = (made["gateway"]["id"].as_str().unwrap(), made["token"].as_str().expect("its token"));
+    // Past the gate and the link's own check, a plain GET only lacks the WebSocket upgrade.
+    let connect = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.api)).bearer_auth(token).send().await.unwrap();
+    let status = connect.status().as_u16();
+    assert!(!matches!(status, 401 | 403), "{status} {}", connect.text().await.unwrap_or_default());
+    // The token is hers (made from her sign-in, never a session's child): offboarding her ends it
+    // at once, with nothing cached.
+    let her = session["user"]["id"].as_str().expect("her id");
+    r.call(reqwest::Method::PATCH, &format!("/v1/accounts/users/{her}"), Some(json!({ "disabled": true }))).await;
+    let after = r.http.get(format!("{}/v1/secrets/gateways/{gw}/connect", r.api)).bearer_auth(token).send().await.unwrap().status().as_u16();
+    assert!(matches!(after, 401 | 403), "a disabled person's gateway token still opens its link: {after}");
+}
+
 /// A machine with no platform identity (docs/secrets.md, "On a VM"): a bootstrap token, exchanged
 /// once, becomes a machine credential that logs in and reads a folder; replaced at half its life,
 /// the new one works and the old one stops. A bootstrap token exchanged a second time is a 401 and
