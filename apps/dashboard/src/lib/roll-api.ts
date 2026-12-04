@@ -355,6 +355,8 @@ export function formatBytes(n: number | null | undefined) {
 
 export function formatUsd(n: number) {
   if (n === 0) return "$0";
+  // Less than four places can show is still something: "$0.0000" read as free.
+  if (n < 0.0001) return "<$0.0001";
   if (n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toFixed(2)}`;
 }

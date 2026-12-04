@@ -419,8 +419,10 @@ pub fn postgres(columns: &BTreeMap<String, String>, keys: &[ForeignKey], salt: &
     //
     // The statement holds the salt, so the server logs none of it: not if it fails (in the
     // transaction), and not for how long it ran (which is written once the transaction is over,
-    // so for the session, which ends with the statement). Nothing here can stop a server set to
-    // log every statement as it arrives.
+    // so for the session, which ends with the statement). Nothing in the statement can stop a
+    // server set to log every statement as it arrives (it's logged before it runs): its caller
+    // sends pg-control's `QUIET` first, as a batch of its own on the same session (rolld's
+    // `Su::run_quiet`).
     let mut update = String::from(
         "BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\n",
     );
