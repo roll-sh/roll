@@ -42,9 +42,8 @@ import { gapsAt, liveProblem } from "@/lib/search-tail";
 import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
 import { btn, Connecting, input, pressable } from "../ui";
-import { confirmAction } from "../confirm-dialog";
 import { FieldChart } from "./discover-chart";
-import { ExportPanel } from "./discover-export";
+import { ExportPanel, useExportJob } from "./discover-export";
 import { GapRow, LiveBar, useHoldOnScrollAndHover, useLiveTail } from "./discover-live";
 import { RequestList, RequestsButton } from "./discover-requests";
 import { SavedSearches } from "./discover-saved";
@@ -115,7 +114,10 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
   // Live mode (the URL's `live=1`): new documents as they come, instead of the range's pages.
   const [live, setLive] = useState(false);
   const [showExport, setShowExport] = useState(false);
-  const [exporting, setExporting] = useState(false);
+  const exportJob = useExportJob();
+  const exporting = exportJob?.state === "running";
+  // Live's own state, for the bar's dot: it pulses only while Live is following.
+  const [following, setFollowing] = useState(false);
   // The server renders in its own zone: the viewer's is read once mounted.
   const [zone, setZone] = useState("UTC");
 
@@ -359,7 +361,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
           aria-pressed={liveOn}
           title={cantLive ?? (liveOn ? "Stop following: back to the range's documents" : "Follow new documents as they arrive")}
         >
-          <i className={`size-1.5 rounded-full ${liveOn ? "pulse-dot bg-accent" : "bg-subtle"}`} aria-hidden /> Live
+          <i className={`size-1.5 rounded-full ${liveOn && following ? "pulse-dot bg-accent" : liveOn ? "bg-muted" : "bg-subtle"}`} aria-hidden /> Live
         </button>
         <button type="button" onClick={() => setShowRequest((v) => !v)} disabled={!request} className={btn} aria-pressed={showRequest} title="Show the request this view sends">
           <Code2 className="size-3.5" strokeWidth={1.5} /> Request
@@ -369,11 +371,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         </button>
         <button
           type="button"
-          onClick={async () => {
-            // Closing the panel cancels a running export: ask first.
-            if (showExport && exporting && !(await confirmAction("Cancel the export? What it has read so far isn't saved."))) return;
-            setShowExport((v) => !v);
-          }}
+          onClick={() => setShowExport((v) => !v)}
           disabled={!state.view || piped(state.mode) || state.timeField === undefined}
           className={btn}
           aria-pressed={showExport}
@@ -410,12 +408,12 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
         />
       )}
 
-      {showExport && state.view && !piped(state.mode) && state.timeField !== undefined && (
+      {/* A running export stays in sight whatever the view becomes: only its Cancel stops it. */}
+      {(showExport || exporting) && (state.view || exporting) && (
         <ExportPanel
           state={state}
           total={!liveOn && result?.kind === "hits" ? result.total : undefined}
           search={(body) => searchHits(cluster.id, viewSearch(state.view, body).path, body).then((r) => ({ hits: r.hits, value: r.value }))}
-          onBusy={setExporting}
         />
       )}
 
@@ -451,6 +449,7 @@ export function DiscoverTab({ cluster, onOpenConsole }: { cluster: SearchCluster
               timeField={state.timeField}
               zone={zone}
               onSurround={setContext}
+              onFollowing={setFollowing}
               onOpenRange={(range) => {
                 setLive(false);
                 setState((s) => ({ ...s, range }));
@@ -550,6 +549,7 @@ function LiveDocuments({
   timeField,
   zone,
   onSurround,
+  onFollowing,
   onOpenRange,
   onOpenConsole,
 }: {
@@ -559,6 +559,8 @@ function LiveDocuments({
   timeField: string;
   zone: string;
   onSurround: (hit: Hit) => void;
+  /** Whether Live is following (polling, nothing holding it): the bar's dot pulses then. */
+  onFollowing: (following: boolean) => void;
   /** A gap's range, as ordinary Discover. */
   onOpenRange: (range: { gte: number; lt: number }) => void;
   onOpenConsole: (text: string) => void;
@@ -572,6 +574,11 @@ function LiveDocuments({
   const [open, setOpen] = useState<string | null>(null);
   const { hold } = tail;
   useEffect(() => hold("open", open !== null), [hold, open]);
+  const followingNow = tail.status === "live" && !tail.holding;
+  useEffect(() => {
+    onFollowing(followingNow);
+    return () => onFollowing(false);
+  }, [onFollowing, followingNow]);
   const { marker, handlers } = useHoldOnScrollAndHover(hold);
   return (
     <div className="min-w-0 overflow-hidden rounded-lg border border-line bg-panel">

@@ -1,7 +1,7 @@
 import { Download, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { formatCount } from "@/lib/search-api";
-import type { DiscoverState } from "@/lib/search-discover";
+import { piped, type DiscoverState } from "@/lib/search-discover";
 import { EXPORT_FROM_MAX, EXPORT_MAX_ROWS, exportColumns, exportHeader, exportLine, exportName, exportPages, type ExportFormat, type ExportPage } from "@/lib/search-export";
 import { btn } from "../ui";
 
@@ -65,106 +65,119 @@ async function openSink(name: string, format: ExportFormat): Promise<Sink | null
   };
 }
 
-type Job = { format: ExportFormat; rows: number; state: "running" | "done" | "cancelled" | "failed"; error?: string; name: string; full?: boolean };
+type Job = { format: ExportFormat; rows: number; cap: number; state: "running" | "done" | "cancelled" | "failed"; error?: string; name: string; full?: boolean };
+
+/**
+ * The export under way, outside any component: closing the panel, switching to ES|QL, clearing
+ * the view or leaving the tab doesn't stop it (only Cancel does), and the bar shows it on return.
+ * One at a time.
+ */
+let job: Job | null = null;
+let stopping = false;
+const listeners = new Set<() => void>();
+const setJob = (j: Job) => {
+  job = j;
+  for (const l of listeners) l();
+};
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+/** The export under way or last finished (the Export button's label, the panel's status). */
+export const useExportJob = () => useSyncExternalStore(subscribe, () => job, () => null);
+
+/** Writes the view's documents as `format`: the save picker or the in-browser file, the pages
+ * through `search`, until the end, the cap, Cancel or the in-browser limit. */
+async function runExport(state: DiscoverState, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
+  if (job?.state === "running") return;
+  // The view as it is now: later edits don't change a running export.
+  const view = { ...state, columns: [...state.columns] };
+  const name = exportName(view.view, Date.now(), format);
+  const cap = view.timeField ? EXPORT_MAX_ROWS : EXPORT_FROM_MAX;
+  const sink = await openSink(name, format);
+  if (!sink) return;
+  stopping = false;
+  let rows = 0;
+  let full = false;
+  setJob({ format, rows, cap, state: "running", name });
+  try {
+    await sink.write(exportHeader(format, exportColumns(view)));
+    for await (const hits of exportPages(view, search, { stop: () => stopping })) {
+      if (!(await sink.write(hits.map((h) => exportLine(format, h, view)).join("")))) {
+        full = true;
+        break;
+      }
+      rows += hits.length;
+      setJob({ format, rows, cap, state: "running", name });
+    }
+    if (stopping) {
+      await sink.abort();
+      setJob({ format, rows, cap, state: "cancelled", name });
+      return;
+    }
+    await sink.close();
+    setJob({ format, rows, cap, state: "done", name, full });
+  } catch (e) {
+    await sink.abort().catch(() => {});
+    setJob({ format, rows, cap, state: "failed", name, error: e instanceof Error ? e.message : String(e) });
+  }
+}
 
 /**
  * The bar's Export panel: the view's documents (its query, filters and range as they are when it
  * starts) as CSV or NDJSON, the time field and the visible columns, at most [`EXPORT_MAX_ROWS`].
- * Pages are read with `search_after` through Discover's own search (lib/search-export.ts).
+ * Pages are read with `search_after` through Discover's own search (lib/search-export.ts). The
+ * export runs outside the panel ([`runExport`]): closing it doesn't stop one.
  */
-export function ExportPanel({
-  state,
-  total,
-  search,
-  onBusy,
-}: {
-  state: DiscoverState;
-  total?: { value: number; relation: string };
-  search: (body: Record<string, unknown> | string) => Promise<ExportPage>;
-  /** Whether an export is running (closing the panel cancels it, so the bar asks first). */
-  onBusy?: (busy: boolean) => void;
-}) {
-  const [job, setJob] = useState<Job | null>(null);
-  const stop = useRef(false);
-  const running = job?.state === "running";
-  useEffect(() => onBusy?.(running), [onBusy, running]);
-  useEffect(
-    () => () => {
-      stop.current = true;
-    },
-    [],
-  );
+export function ExportPanel({ state, total, search }: { state: DiscoverState; total?: { value: number; relation: string }; search: (body: Record<string, unknown> | string) => Promise<ExportPage> }) {
+  const current = useExportJob();
+  const running = current?.state === "running";
   const columns = exportColumns(state);
   const memoryOnly = typeof window !== "undefined" && !("showSaveFilePicker" in window);
   const cap = state.timeField ? EXPORT_MAX_ROWS : EXPORT_FROM_MAX;
-  const run = async (format: ExportFormat) => {
-    const started = Date.now();
-    const name = exportName(state.view, started, format);
-    const sink = await openSink(name, format);
-    if (!sink) return;
-    stop.current = false;
-    let rows = 0;
-    setJob({ format, rows, state: "running", name });
-    let full = false;
-    try {
-      await sink.write(exportHeader(format, columns));
-      for await (const hits of exportPages(state, search, { stop: () => stop.current || full })) {
-        if (!(await sink.write(hits.map((h) => exportLine(format, h, state)).join("")))) {
-          full = true;
-          break;
-        }
-        rows += hits.length;
-        setJob({ format, rows, state: "running", name });
-      }
-      if (stop.current) {
-        await sink.abort();
-        setJob({ format, rows, state: "cancelled", name });
-        return;
-      }
-      await sink.close();
-      setJob({ format, rows, state: "done", name, full });
-    } catch (e) {
-      await sink.abort().catch(() => {});
-      setJob({ format, rows, state: "failed", name, error: e instanceof Error ? e.message : String(e) });
-    }
-  };
+  const exportable = !!state.view && !piped(state.mode) && state.timeField !== undefined;
   const count = total ? `${total.relation === "gte" ? "≥ " : ""}${formatCount(total.value)}` : null;
   return (
     <section aria-label="Export" className="rise space-y-2 rounded-lg border border-line bg-panel px-4 py-3 text-[12px] text-muted">
-      <p>
-        {count ? `The ${count} matching documents` : "The matching documents"} of this range, newest first{state.sort ? ` by ${state.sort.column}` : ""}: <span className="font-mono text-fg">{columns.join(", ")}</span>
-        {state.timeField ? " (times in UTC)" : ""}. At most {cap.toLocaleString("en-US")} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view
-        {memoryOnly ? "; this browser has no save picker, so the file is put together here, up to 200 MB (Chromium saves the whole file as it's read)" : ""}.
-      </p>
+      {exportable ? (
+        <p>
+          {count ? `The ${count} matching documents` : "The matching documents"} of this range, newest first{state.sort ? ` by ${state.sort.column}` : ""}: <span className="font-mono text-fg">{columns.join(", ")}</span>
+          {state.timeField ? " (times in UTC)" : ""}. At most {cap.toLocaleString("en-US")} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view
+          {memoryOnly ? "; this browser has no save picker, so the file is put together here, up to 200 MB (Chromium saves the whole file as it's read)" : ""}. Closing this panel doesn't stop an export.
+        </p>
+      ) : (
+        <p>Export reads KQL and DQL views.</p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        {(["csv", "ndjson"] as const).map((f) => (
-          <button key={f} type="button" disabled={running} onClick={() => void run(f)} className={btn}>
-            <Download className="size-3.5" strokeWidth={1.5} /> {f === "csv" ? "CSV" : "NDJSON"}
-          </button>
-        ))}
+        {exportable &&
+          (["csv", "ndjson"] as const).map((f) => (
+            <button key={f} type="button" disabled={running} onClick={() => void runExport(state, f, search)} className={btn}>
+              <Download className="size-3.5" strokeWidth={1.5} /> {f === "csv" ? "CSV" : "NDJSON"}
+            </button>
+          ))}
         {running && (
           <button
             type="button"
             onClick={() => {
-              stop.current = true;
+              stopping = true;
             }}
             className={btn}
           >
             <X className="size-3.5" strokeWidth={1.5} /> Cancel
           </button>
         )}
-        {job && (
-          <span role="status" className={`font-mono tabular-nums ${job.state === "failed" ? "text-danger" : ""}`}>
-            {job.state === "running" ? (
+        {current && (
+          <span role="status" className={`font-mono tabular-nums ${current.state === "failed" ? "text-danger" : ""}`}>
+            {current.state === "running" ? (
               <span className="shimmer">
-                {job.name}: {formatCount(job.rows)} rows…
+                {current.name}: {formatCount(current.rows)} rows…
               </span>
-            ) : job.state === "done" ? (
-              `${job.name}: ${formatCount(job.rows)} rows${job.full ? " (the first 200 MB: the most this browser holds)" : job.rows >= cap ? ` (the first ${cap.toLocaleString("en-US")})` : ""}`
-            ) : job.state === "cancelled" ? (
-              `Cancelled after ${formatCount(job.rows)} rows; nothing saved`
+            ) : current.state === "done" ? (
+              `${current.name}: ${formatCount(current.rows)} rows${current.full ? " (the first 200 MB: the most this browser holds)" : current.rows >= current.cap ? ` (the first ${current.cap.toLocaleString("en-US")})` : ""}`
+            ) : current.state === "cancelled" ? (
+              `Cancelled after ${formatCount(current.rows)} rows; nothing saved`
             ) : (
-              `Stopped after ${formatCount(job.rows)} rows: ${job.error}`
+              `Stopped after ${formatCount(current.rows)} rows: ${current.error}`
             )}
           </span>
         )}

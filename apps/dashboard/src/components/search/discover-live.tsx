@@ -2,14 +2,14 @@ import { ArrowUp, Pause, Play } from "lucide-react";
 import { type FocusEvent, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatCount } from "@/lib/search-api";
 import { localTime, type DiscoverState } from "@/lib/search-discover";
-import { afterPoll, GAP_COUNT_MAX, hitKey, hitTime, LIVE_ROWS, mergeTail, newestTime, pollTail, startPace, type TailGap, type TailHit, type TailPace } from "@/lib/search-tail";
+import { addGap, afterPoll, GAP_COUNT_MAX, hitKey, keepGaps, LIVE_ROWS, mergeTail, pollTail, startPace, type ShownGap, type TailHit, type TailPace } from "@/lib/search-tail";
 import { btn } from "../ui";
 
 /** Why the shown rows hold still (polling goes on): the pointer or the keyboard is on them, the
  * newest are scrolled away, or a document is open. */
 export type HoldReason = "hover" | "focus" | "scroll" | "open";
 
-export type LiveGap = TailGap & { id: string };
+export type LiveGap = ShownGap;
 
 export type LiveStatus = "starting" | "live" | "hidden" | "paused" | "stopped" | "watching";
 
@@ -70,6 +70,7 @@ export function useLiveTail<H extends TailHit>({
   const [reasons, setReasons] = useState<ReadonlySet<HoldReason>>(() => new Set());
   const all = useRef<H[]>([]);
   const allGaps = useRef<LiveGap[]>([]);
+  const gapIds = useRef(0);
   const shown = useRef<H[]>([]);
   const seeded = useRef(false);
   const holding = reasons.size > 0;
@@ -125,13 +126,12 @@ export function useLiveTail<H extends TailHit>({
       let outcome: "new" | "quiet" | "error";
       try {
         const first = !seeded.current;
-        const r = await pollTail(view.current, tf, newestTime(all.current, tf), nanos, searchRef.current, countRef.current);
+        const r = await pollTail(view.current, tf, all.current, nanos, searchRef.current, countRef.current);
         if (!live) return;
         const m = mergeTail(all.current, r.hits, tf, LIVE_ROWS);
         all.current = m.rows;
-        // A gap stays while a row older than it is kept.
-        const oldest = all.current.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
-        allGaps.current = [...allGaps.current, ...(r.gap ? [{ ...r.gap, id: `gap:${r.gap.from}:${r.gap.to}` }] : [])].filter((g) => oldest < g.to);
+        // One row a gap (overlapping ones merged), while a row older than it is kept.
+        allGaps.current = keepGaps(r.gap ? addGap(allGaps.current, r.gap, `gap:${++gapIds.current}`) : allGaps.current, all.current, tf);
         outcome = m.fresh.length ? "new" : "quiet";
         seeded.current = true;
         if (first || !holdingRef.current) show(first);
@@ -201,7 +201,10 @@ export function useLiveTail<H extends TailHit>({
       setRunning(false);
       setStatus("paused");
     },
-    resume: () => setRunning(true),
+    resume: () => {
+      setRunning(true);
+      setStatus("starting");
+    },
   };
 }
 

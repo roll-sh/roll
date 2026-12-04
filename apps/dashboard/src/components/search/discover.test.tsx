@@ -227,12 +227,14 @@ it("marks a burst Live couldn't read in full with a gap row that opens the range
   render(<DiscoverTab cluster={cluster} onOpenConsole={vi.fn()} />);
 
   expect(await screen.findByText("web-1")).toBeInTheDocument();
-  const gap = (await screen.findByText(/Lines not shown \(2,400 in that range\) between/, {}, { timeout: 4000 })).closest("tr")!;
+  // 2,400 in the range, less web-1 and the burst's oldest line read, both shown.
+  const gap = (await screen.findByText(/Lines not shown \(2,398 in that range\) between/, {}, { timeout: 4000 })).closest("tr")!;
   // It sits between the burst's oldest row read and web-1 (DOM steps: role queries over 400 rows are slow).
   expect(gap.previousElementSibling).toHaveTextContent("burst");
   expect(gap.nextElementSibling).toHaveTextContent("web-1");
 
   await user.click(within(gap).getByRole("button", { name: "Open in Discover" }));
-  await vi.waitFor(() => expect(window.location.hash).toMatch(new RegExp(`range=${T - 10_000}-\\d+`)));
+  // From the newest row before the burst (the cursor) to the burst's oldest line read, inclusive.
+  await vi.waitFor(() => expect(window.location.hash).toMatch(new RegExp(`range=${T}-\\d+`)));
   expect(window.location.hash).not.toContain("live=1");
 });
