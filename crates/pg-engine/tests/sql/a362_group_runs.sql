@@ -48,3 +48,14 @@ SET work_mem = '64kB';
 SELECT count(*), sum(n), md5(string_agg(k::text, ',' ORDER BY k)) FROM (SELECT id / 2 AS k, count(*) AS n FROM a362_g GROUP BY 1) t;
 SELECT string_agg(k1::text, ',') FROM (SELECT k1, count(*) FROM a362_g WHERE k1 < 60 GROUP BY k1) t;
 RESET work_mem;
+
+-- a GroupAggregate over a Sort (no hashing): the groups in the Sort's order, by several keys,
+-- text and dates, NULLs last and first, descending, and with the input sorted for an ORDER BY
+SET enable_hashagg = off;
+SELECT k1, k2, count(*), sum(v) FROM a362_g WHERE id % 9 = 0 GROUP BY k1, k2;
+SELECT c, d, count(*), min(id) FROM a362_g WHERE id <= 500 GROUP BY c, d;
+SELECT d, count(*), sum(v) FROM a362_g WHERE id % 7 = 0 GROUP BY d ORDER BY d DESC;
+SELECT k1 % 11 AS k, k2, count(*) FROM a362_g WHERE id % 5 = 0 GROUP BY 1, 2 ORDER BY 1 NULLS FIRST, 2 DESC;
+SELECT k2, v, count(*) FROM a362_g WHERE id <= 260 GROUP BY k2, v ORDER BY k2;
+SELECT f, k1 % 3 AS m, count(*) FROM a362_g GROUP BY f, 2;
+RESET enable_hashagg;
