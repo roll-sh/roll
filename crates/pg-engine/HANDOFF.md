@@ -28686,6 +28686,10 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-10`** (plain dist, **r32**): format 5's DELETE -0.4% and VACUUM -1.0% (the encoder's
+check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALYZE +8.2%, the rest as
+`cand/a356-9` below. The default stays off.
+
 **`cand/a356-9`** (plain dist, **r31** on `802e070bce`): the bulk rows are valid again. A bulk
 DELETE's rewrite writes LZ4 column blocks, so format 5's reads after it read column blocks.
 Format 4 against format 5: the 22 -11.1%, `count_after` -19.5%, the sums -15.0%. **Still worse with
@@ -28736,6 +28740,75 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: the encoder's round-trip check without its overhead; `rows_into` sizes its rows' headers in plain loops (`cand/a356-10`, agent 356)
+
+Measured on `6d77e381f7` (`cand/a356-9`'s code on `802e070bce`); handed in rebased onto
+`8a3f298f87` (`cand/a356-9` landed, then the planner, EXPLAIN and seek rounds). The patch is
+`storage/colblock.rs` alone, which nothing in between touched, and it applied as it was. Builds,
+plain dist: **r31** `cand/a356-9`, **r32** this candidate on it (`be1bb5ff3d`). BENCH "Storage
+format 5, cand/a356-10" has every cell. Format 5 only.
+
+**The check is the same as before.** Every row made back from the block (`ColDir::rows_into`, all of
+them) must be the row it was, and every key must be the key column's; a block that fails is written as
+rows. The coordinator's decision: options that check fewer blocks (some blocks, or debug builds only)
+are the user's call, and are not built.
+
+**What changed.**
+- The check keeps its row numbers, rows and ends between blocks, a thread's own, up to 1 MB of
+  rows. Before, it allocated them for every block.
+- `encode_lens`' rows lie one after another, so after the ends the block's rows are compared with
+  them in one compare (`encode_with`'s `whole`) instead of one compare a row. `encode_keyed`'s
+  rows (tests) are still compared a row at a time.
+- `rows_into` sized each row's header through an iterator's `next`, a call a row, collected into a
+  `SmallVec`. It now fills the header's fixed bytes for every row, then adds each row's numbers in
+  plain loops. Every format 5 reader of `rows_into` gets this too.
+
+**Measured.**
+- A block of the bulk table's 200 rows (an example under `perf stat`, user instructions, 20,000
+  blocks): encoded and checked 219.4k -> 208.3k instructions (-5.1%); the check alone (`parse`,
+  `rows_into`, compares) 82.0k -> about 71k.
+- The same block, split into its parts: `split` (parsing every row) 52k, the check about 71k, the
+  layouts, key column and directory about 87k. The check is still about a third of the encoder.
+- Gate (r32 against r31, two alternating pairs):
+  - Format 5: DELETE -0.41 / -0.42%, VACUUM -1.02 / -0.99%, ANALYZE +0.09 / +0.09%, the 22 -0.03 /
+    -0.03%.
+  - q11 +0.55 / +0.47% and q13 +0.36 / +0.36% in the pairs. Three alternating exact counts of each
+    (`perf stat` of the engine after a warm-up of the 22) put r32 at -0.2% (q11, 1.6342 against
+    1.6377 G) and -0.3% (q13, 11.014 against 11.050 G).
+  - Switch off: within the spread. `create_index` was +1.48 / +0.34% (its known spread). The reads
+    moved with foreign load (range +8.70% in one pair, point -3.19% in another).
+
+**Where format 5's DELETE +16.1% is** (all threads on the server's CPUs, `instructions:upp`, two
+runs each, format 4 against format 5 on r31):
+- The statement's thread (the scan, the delete, the deletion runs) is level: 17,686 against
+  17,618 samples. The table's files before the DELETE are `\copy`'s linked runs, plain blocks, read
+  by the row path in both.
+- The rewrite's thread is the whole difference: 20,906 -> 27,051 samples (+6,145).
+  - `encode_in` +3,562.
+  - The check +1,552 (`rows_into` and its header closure).
+  - `put_ints` and `encode_lens` +581.
+  - LZ4 compress -1,004.
+- So the DELETE's rewrite is the first time this table is encoded as column blocks. Rebuilding it
+  from source column blocks (a gather) wouldn't reach this case; that is in the coordinator's hands.
+
+**Checks** on `be1bb5ff3d` (this code):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 422 tests in 20 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,701 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` on r32 with `ROLL_COLBLOCKS=1`: seeds 1-5, `--power drop` seeds 1-5, and
+  `--kinds rewrite` seeds 1-5: pass.
+- The storage unit tests and `parallel_scan` with the switch off and on, and clippy: pass.
+
+On the commit rebased onto `3e6d745298`, the all-targets check (`--features powerloss`), the storage
+unit tests and `parallel_scan`, switch off and on: pass.
+
+**Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
+with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
+default stays off.
 
 ## Storage format 5: a bulk DELETE's rewrite writes column blocks again, LZ4 without a dictionary (`cand/a356-9`, agent 356)
 
