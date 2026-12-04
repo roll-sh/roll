@@ -3169,6 +3169,65 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## EXPLAIN ANALYZE's lines counted, second part: the plain dist pair (2026-12-04, agent 361)
+
+HANDOFF "EXPLAIN ANALYZE's lines counted as PostgreSQL 18.6 counts them, second part" has what changed (a grouped
+aggregate's Sort, a merge join's inner side, HashAggregate memory and where it spills, join filters' removed rows,
+unread aggregates): compatibility, so these are the gates only. Plain dist builds (`tools/dist.sh`): **b4** =
+cand/a361-3 rebased onto origin's `f069a3817c` (`8a8e08f922`), **n4** = cand/a361-4's code on it (`8f80dcf84b`).
+Harness `~/.cache/a361/bench` (`tpch.sh run`, `oltp.sh`). G user instructions of the server's cgroup.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b4 / n4 / n4 / b4; hashes equal in every pass)
+
+EXPLAIN of the 22 with costs shown, b4 against n4 on one copy of the data: all 582 lines the same.
+
+| | b4 -> n4, G user instructions | passes |
+|---|---|---|
+| q01 | 6.2695 -> 6.2695 (+0.00%) | 2 / 2 |
+| q02 | 1.6479 -> 1.6478 (-0.01%) | 2 / 2 |
+| q03 | 3.5122 -> 3.5113 (-0.03%) | 2 / 2 |
+| q04 | 0.9611 -> 0.9611 (+0.01%) | 2 / 2 |
+| q05 | 1.8421 -> 1.8416 (-0.02%) | 2 / 2 |
+| q06 | 2.7851 -> 2.7851 (+0.00%) | 2 / 2 |
+| q07 | 2.2949 -> 2.2953 (+0.02%) | 2 / 2 |
+| q08 | 1.0738 -> 1.0734 (-0.03%) | 2 / 2 |
+| q09 | 7.2308 -> 7.2306 (-0.00%) | 2 / 2 |
+| q10 | 4.5122 -> 4.5110 (-0.03%) | 2 / 2 |
+| q11 | 0.6389 -> 0.6403 (+0.23%) | 2 / 2 |
+| q12 | 5.9422 -> 5.9408 (-0.02%) | 2 / 2 |
+| q13 | 3.8632 -> 3.8744 (+0.29%) | 2 / 2 |
+| q14 | 1.3319 -> 1.3320 (+0.01%) | 2 / 2 |
+| q15 | 1.0814 -> 1.0815 (+0.00%) | 2 / 2 |
+| q16 | 1.9875 -> 1.9898 (+0.11%) | 2 / 2 |
+| q17 | 1.3695 -> 1.3697 (+0.01%) | 2 / 2 |
+| q18 | 14.4162 -> 14.4053 (-0.08%) | 2 / 2 |
+| q19 | 0.3805 -> 0.3805 (+0.01%) | 2 / 2 |
+| q20 | 0.5995 -> 0.5997 (+0.05%) | 2 / 2 |
+| q21 | 4.8968 -> 4.8937 (-0.06%) | 2 / 2 |
+| q22 | 0.4753 -> 0.4752 (-0.01%) | 2 / 2 |
+| sum | 69.112 -> 69.110 (-0.00%) | |
+
+Foreign cores on the servers' CPUs per pass: b4 3.42, n4 3.14, n4 3.26, b4 3.11 (over the 1.0 limit in every
+pass: the instructions only). Peak anon + shmem (MB): b4 1610.8, n4 1607.5, n4 1602.0, b4 1607.9. q13 and q11
+are the two with a hashed aggregation over a join; the node now asks once a row whether the table's memory
+model has values to count (`feed_held`'s branch), and q13's +0.29% is inside the layout allowance.
+
+### Point select (`oltp.sh` S8: pgbench -S, scale 32, 8 clients, prepared; lane A; user instructions a read)
+
+| pair | first arm | second arm |
+|---|---|---|
+| 1 | b4: 45,158 (14,065 tps, 3.12 foreign) | n4: 49,378 (7,821 tps, 3.42 foreign) |
+| 2 | n4: 45,244 (13,813 tps, 3.15 foreign) | b4: 44,439 (17,752 tps, 2.98 foreign) |
+| 3 | b4: 42,014 (30,836 tps, 2.32 foreign) | n4: 40,101 (31,594 tps, 2.27 foreign) |
+| 4 | n4: 46,318 (12,486 tps, 3.22 foreign) | b4: 42,705 (9,427 tps, 3.38 foreign) |
+
+No cell is under the 1.0 foreign core limit (the lane's other tenants took 6.4 to 7.4 cores of its eight CPUs
+through all four holds), so none counts for throughput, and the instructions a read moved with the load too:
+40 to 49 thousand in both arms, where a quiet lane gave 36 thousand in the last round. The cells of like
+throughput are level (45,158 / 45,244 at 14 thousand tps; 42,014 / 40,101 at 31 thousand). The change is in the
+aggregation, the joins' EXPLAIN ANALYZE counting and the planner's aggregate costs: a prepared point select
+runs none of it.
+
 ## Planning time of large join searches (2026-12-04, agent 361)
 
 HANDOFF "Planning time of large join searches: the search's repeated work done once" has what changed. Plain dist
