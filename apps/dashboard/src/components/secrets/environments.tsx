@@ -159,7 +159,14 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
             {e.slug} · {e.secrets} {e.secrets === 1 ? "secret" : "secrets"}
           </span>
         </span>
-        <label className="flex items-center gap-2 text-[12px] text-muted" title="Writes to a protected environment open a change request that needs approval">
+        <label
+          className="flex items-center gap-2 text-[12px] text-muted"
+          title={
+            e.protected && e.approvals === 0
+              ? "Protected: checks, sandboxes and previews never reach it; writes apply at once (it asks for no approvals)"
+              : "Protected: checks, sandboxes and previews never reach it, and a write opens a change request that needs approval"
+          }
+        >
           Protected
           <Switch size="sm" checked={e.protected} onCheckedChange={(on) => policy({ protected: on, approvals: on ? Math.max(1, e.approvals) : undefined })} />
         </label>

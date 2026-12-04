@@ -5,11 +5,12 @@ import { secretsApi } from "@/lib/secrets-api";
 import { toFix } from "@/lib/secrets-health";
 import type { Search } from "@/lib/search";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, type ResourceView } from "@/lib/workspace-resources";
 import { saveSecretsSpot, secretsSpot, type SecretsSpot } from "@/lib/workspace-secrets-card";
 import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
-import { useProjectServices } from "../apps/live";
+import { useProjectServices, useProjectTraffic } from "../apps/live";
+import { mainEnvironment } from "@/lib/apps-services";
 import { appsApi, type Service } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
@@ -131,6 +132,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   /** Where a repository's card goes while its sheet is open. */
   const [newRepo, setNewRepo] = useState<Spot | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
+  const calls = useProjectTraffic(project.id, ws.kinds.has("service") && tab === "canvas");
   const staged = ws.staged[project.id] ?? [];
   const busy = staged.some((s) => s.phase === "creating");
   // Services whose environments changed since their live deployment: staged too (Railway's).
@@ -218,6 +220,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         ];
     return lines.filter(([a, b]) => placed.has(a) && placed.has(b));
   }, [live.services, cards, ghosts, staged]);
+  // What the services sent each other lately, on their lines (a pair with no link gets a dashed one).
+  const traffic = useMemo(() => {
+    if (!calls || ghosts.length) return [];
+    const envs = new Map((live.services ?? []).map((s) => [s.id, mainEnvironment(s)?.name]));
+    return trafficLines(calls.edges, edges, new Set(cards.map((c) => c.key)), (s) => envs.get(s), calls.seconds);
+  }, [calls, edges, cards, ghosts.length, live.services]);
   /** What's being made or started: its lines carry a dot, and the field sweeps. */
   const making = useMemo(
     () => new Set(cards.filter((c) => (c.type === "staged" && c.staged.phase === "creating") || (c.type === "placed" && c.view.state === "starting")).map((c) => c.key)),
@@ -450,6 +458,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           foot={64}
           cards={cards}
           edges={edges}
+          traffic={traffic}
           busy={making}
           extent={ghosts.length ? { x0: SKETCH.repo.x, y0: -72, x1: SKETCH.data.x + CARD_W, y1: SKETCH_FOOT + (ws.kinds.has("service") ? 150 : 32) } : undefined}
           selected={selected}
