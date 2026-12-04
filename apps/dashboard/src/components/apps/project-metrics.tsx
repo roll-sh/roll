@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { appsApi, formatMs, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
+import { appsApi, formatMs, isOperatorOnly, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
-import { Connecting, input, panel } from "../ui";
+import { Connecting, input, LoadError, panel } from "../ui";
+import { message } from "./shared";
 import { Link } from "@/components/link";
 import { ProjectBoard } from "./project-board";
 import { NoServices } from "./project-logs";
@@ -60,8 +61,18 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
   const [range, setRange] = useState(RANGES[0]);
   const [rows, setRows] = useState<Row[] | null>(null);
 
+  // A person who isn't roll's admin sees the project's empty state, as before; any other failure says so.
+  const [servicesError, setServicesError] = useState<string | null>(null);
+  const loadServices = () =>
+    appsApi.services(project.id).then(
+      (s) => {
+        setServices(s);
+        setServicesError(null);
+      },
+      (e: unknown) => (isOperatorOnly(e) ? setServices([]) : setServicesError(message(e))),
+    );
   useEffect(() => {
-    appsApi.services(project.id).then(setServices, () => setServices([]));
+    void loadServices();
   }, [project.id]);
   const envs = useMemo(() => [...new Set((services ?? []).flatMap((s) => s.environments.map((e) => e.name)))].sort((a, b) => (a === PRODUCTION ? -1 : b === PRODUCTION ? 1 : a.localeCompare(b))), [services]);
   const shown = useMemo(() => (services ?? []).filter((s) => s.run.type === "web" && s.environments.some((e) => e.name === envName)), [services, envName]);
@@ -72,8 +83,15 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     void Promise.all(
       shown.map(async (s) => {
         try {
-          const [m, e] = await Promise.all([appsApi.metrics(s.id, envName, range.minutes), appsApi.errors(s.id, envName, range.minutes).catch(() => ({ groups: [] }))]);
-          return rowOf(s, m, e.groups);
+          // Its open errors failing to read is said on its row, never a 0.
+          const [m, e] = await Promise.all([
+            appsApi.metrics(s.id, envName, range.minutes),
+            appsApi.errors(s.id, envName, range.minutes).then(
+              (x) => ({ groups: x.groups, failed: undefined }),
+              (x: unknown) => ({ groups: [], failed: `Couldn't load its open errors: ${message(x)}` }),
+            ),
+          ]);
+          return { ...rowOf(s, m, e.groups), failed: e.failed };
         } catch (e) {
           return { id: s.id, name: s.name, requests: 0, errorPct: 0, p95: null, openErrors: 0, series: [], failed: e instanceof Error ? e.message : String(e) } satisfies Row;
         }
@@ -84,6 +102,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     };
   }, [shown, envName, range]);
 
+  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="mx-auto max-w-5xl px-6 py-6" />;
   if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
 
   return (
@@ -110,6 +129,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
         ) : rows.length === 0 ? (
           <p className="px-4 py-3 text-[13px] text-muted">No web service runs in {envName}.</p>
         ) : (
+          <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[12.5px]">
             <thead>
               <tr className="border-b border-line text-left text-[11.5px] text-subtle">
@@ -141,6 +161,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </section>
     </div>

@@ -729,12 +729,14 @@ pub fn declared_args(dockerfile: &str) -> std::collections::HashSet<&str> {
         .collect()
 }
 
-/// An instance [`Runtime::adopt`] took on: where it answers (None for a worker), and whether
-/// it's frozen (suspended, asleep).
+/// An instance [`Runtime::adopt`] took on: where it answers (None for a worker), whether
+/// it's frozen (suspended, asleep), and when its process started (unix ms; None: the runtime
+/// couldn't say), which `run.restart_every_h` counts its age from.
 #[derive(Clone, Copy, Debug)]
 pub struct Adopted {
     pub addr: Option<SocketAddr>,
     pub paused: bool,
+    pub started_at: Option<i64>,
 }
 
 #[async_trait]

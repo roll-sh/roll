@@ -137,6 +137,7 @@ mod tests {
             memory_target: Some(1),
             restart: Restart::Never,
             restart_tries: Some(1),
+            restart_every_h: Some(6),
             affinity: true,
             tcp: true,
             udp: true,

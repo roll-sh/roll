@@ -1556,6 +1556,9 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
 - Approving adds to `approved_by`. The approval stays `pending` until every gate has its approvals
   (`gates: [{approvals, approvers?, approved}]` on a pending approval, from the policy as it is
   then); the request waits on as before, and runs once. Anyone who may decide can deny it.
+  Approvals are counted before the write and the write lands only if `approved_by` hasn't moved
+  since; if it has (two approvers at once), it's counted again. One path does it for a token's
+  approval and a person's elevation alike, so two simultaneous approvals never leave it pending.
 - Such a request is approved once: never remembered, since a rule for a while would let the next
   ones through with fewer people. A rule remembered for a while before a gate covered it asks
   again, and an approval approved before a gate came (one the same request would run with) asks
@@ -1652,7 +1655,8 @@ not a second system:
   and starts `unconfirmed` (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): invisible to approvers,
   unmailed and not approvable (404) until its person confirms it with their own session (`POST
   /v1/access/elevations/{id}/confirm`, the answer's `confirm_url`; a token is refused), and it
-  lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which agents
+  lapses after 15 minutes. A person holds at most 2 unconfirmed asks, which don't count toward the
+  5 below, and a session's ask is never merged into one: it's its own request. Why: D19 lets an elevation reach `roll login`'s connection, which agents
   often run on. The operator's tokens are refused.
   `role` is `developer` or `admin` (never `owner`); `for` is `15m`, `1h`, `4h`, `8h` or `1d`, within
   the project's policy (`GET`/`PUT /v1/workspace/projects/{id}/elevation-policy`, docs/workspace.md).
@@ -2373,6 +2377,57 @@ Decided 2026-12-03 (safest):
   the client says it is, which holds its connections for their people. It's no more than
   registering a lookalike client would give.
 
+### What would change
+
+`POST /v1/access/simulate` (`roll access simulate`, the MCP tool `access_simulate`, the "What would
+change" panel on a token's editor and on the access policy) replays the last days' requests against
+a proposed change, as GCP's Policy Simulator replays recent access. The change is one of:
+
+- a token's new rules (`token` and `rules`): its rows, and its children's (tokens exchanged from it
+  are honoured only while its rules cover theirs);
+- a policy change (`policy`): any of `never`, `agents_ask` and `flow_guard`, each replacing the
+  policy's (the other fields stay as they are), held to `PUT /v1/access/policy`'s checks: everyone's
+  rows;
+- an upstream tool's pin (`upstream: {id, tool, action?, constraints?}`): the calls of that tool, at
+  its new action, or `constraints: true` when its constraint sets would change.
+
+`days` is the window (1 to 90, default 7) and `max` the most rows read (1 to 20,000, default
+5,000), newest first. Each row is decided twice, as the rules and policy are now and with the change,
+at the row's own time (rules' windows, `agents_ask`'s hours), and each row whose decision differs is
+listed: `{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was,
+rule_would_be}` (`user`: a person's session's row). Then `totals: {replayed, changed, gained, lost,
+may, skipped}` and `capped` (more rows than `max` in the window). `skipped`: rows with nothing to
+decide them by any more (a deleted token, a route no row classifies).
+
+**Deciding as the gate.** Both decisions are `Access::decide_as_gate`'s (`roll_access::decide`),
+the function `POST /v1/access/check` answers with: the catalogue row and the action, the target,
+the grant's standing (revoked, expired, idle, a decoy: refused) and the tokens it was exchanged from,
+its temporary rules (those the policy's approval rules now ask again), a person's token within their
+session (D19), the guardrails (admins too unless `exempt_admins`), `agents_ask` for an MCP call, a
+session's "never asks", "ask for anything else", and argument constraints from a tool call's
+`arguments`. A request's own row is replayed as that one check: a copy's or a link's reveal is a row
+of its own. The gate (`evaluate::judge`) keeps what only a request that runs has: audit rows,
+approvals asked, quotas charged, the flow guard's marks.
+
+Decided 2026-12-03 (the safest choice each time):
+
+- **Read-only.** It changes nothing and charges no quota: a quota isn't replayed at all (a day's
+  count is what that day's requests made, and the change would have changed them), so a row is
+  decided as if under its quota.
+- **Admin only:** `admin` on `access`. A replay reads every grant's recent requests, so a token
+  below that, or a person who isn't an admin, is refused (403); a person's own token never reaches it.
+- **No values in answers:** ids, routes, resources, actions and the rules that decide. Never a body,
+  a value or an argument (an MCP call's row keeps its arguments; the answer never repeats them).
+- **One evaluator:** the replay and `/check` call the same function, so a simulated answer and a
+  real one can't drift.
+- **What a row didn't keep is `may`.** An audit row keeps the route, the resource and the action,
+  never the body, the environment or folder a path or body named, a secret's key, or a call's
+  arguments. When a rule, guardrail or agents' ask that reads one of those (`environments`,
+  `unprotected`, `paths`, `keys`, a constraint set) is about the row's product and action and the
+  change touches it, the row is `would_be: "may"` (with `rule_would_be: null`), never gained or
+  lost. So is an agent's call that could send data out when `flow_guard` changes: the guard reads
+  what the token read in the hour before, which no row keeps.
+
 ### Who can do X
 
 `GET /v1/access/reach?product=&resource=&action=` (`roll token who-can <product> <resource>
@@ -2827,6 +2882,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
+| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?}}` or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |

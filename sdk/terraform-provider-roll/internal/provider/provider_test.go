@@ -532,6 +532,27 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.check(r, write)
 		return
 	}
+	// The what-if: a guardrail on delete would refuse the one delete the fake's log has.
+	if r.URL.Path == "/v1/access/simulate" {
+		var b struct {
+			Policy struct {
+				Never []map[string]any `json:"never"`
+			} `json:"policy"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		lost := 0
+		for _, n := range b.Policy.Never {
+			if fmt.Sprint(n["actions"]) == "[delete]" {
+				lost = 1
+			}
+		}
+		rows := []map[string]any{}
+		if lost == 1 {
+			rows = append(rows, map[string]any{"audit_id": "aud_1", "route": "DELETE /v1/projects/{id}", "resource": "prj_a", "action": "delete", "was": "allow", "would_be": "deny"})
+		}
+		write(200, map[string]any{"days": 7, "rows": rows, "totals": map[string]any{"replayed": 3, "changed": lost, "gained": 0, "lost": lost, "may": 0, "skipped": 0}, "capped": false})
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/v1/mcp/upstreams") {
 		f.mcpUpstreams(r, write)
 		return

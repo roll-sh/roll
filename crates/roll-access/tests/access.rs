@@ -2273,6 +2273,37 @@ async fn two_people_approve_what_the_policy_names() {
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
 }
 
+/// Two approvers deciding one two-person request at the same moment both count: it ends approved,
+/// never stuck pending with each write having missed the other (decided as elevations are,
+/// counted again when the approvals moved underneath).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_approvals_at_once_both_count() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_bob", "bob"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
+    d.access.policy();
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    for round in 0..8 {
+        let apr = d.call(&token, Method::DELETE, &format!("/v1/projects/race{round}"), None).await.1["approval"].as_str().unwrap().to_string();
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let decide = |who: &'static str| {
+            let (access, apr, both) = (d.access.clone(), apr.clone(), both.clone());
+            tokio::task::spawn_blocking(move || {
+                both.wait();
+                access.decide(&apr, true, who, None, None)
+            })
+        };
+        let (a, b) = tokio::join!(decide("usr_bob"), decide("usr_carol"));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        let (_, got) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+        assert_eq!(got["state"], "approved", "round {round}: {got}");
+    }
+}
+
 /// A person's own token and machine client act as them: within their account's reach, theirs alone
 /// to see and revoke, made from a session only with a recent proof, and stopped when they can't
 /// sign in.
@@ -4590,6 +4621,11 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     d.people.add("usr_root", "root");
     d.people.set_admin("usr_root", true);
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
+    // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
+    // the grant and an admin alike, so a guardrail can't leave work half done.
+    let may = |who: &str, path: &str| tokio::task::block_in_place(|| d.access.acting_may(who, "DELETE", path, None));
+    assert!(!may(&grant, "/v1/projects/prod-db") && !may("usr_root", "/v1/projects/prod-db"));
+    assert!(may(&grant, "/v1/projects/pa"), "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4782,6 +4818,11 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert!(!cy_sees().await, "an approver doesn't see it yet");
     assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    // The same ask from his own session is its own request, never merged into the token's draft.
+    let (s, own) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, own["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{own}");
+    assert_ne!(own["id"].as_str(), Some(asked_id.as_str()), "{own}");
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{}", own["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
     let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
     assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
     let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
@@ -5083,6 +5124,81 @@ async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
         assert!(a.get("fresh_factor_required").is_none(), "{a}");
         d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
     }
+}
+
+/// The policy what-if (docs/permissions.md, "What would change"): narrower rules for a token list
+/// the requests it would lose and wider ones those it would gain, each decided at its own time by
+/// the gate's own decision. A request whose decision would turn on what its row didn't keep (the
+/// environment its path named) is `may`, and the answer never carries an argument.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulation_lists_what_a_tokens_new_rules_would_change() {
+    let d = Daemon::new(50);
+    let pg = |actions: Value| json!({ "product": "postgres", "resources": "*", "actions": actions });
+    let secrets = json!({ "product": "secrets", "resources": "*", "actions": { "read": "allow" } });
+    let rules = json!([pg(json!({ "read": "allow" })), { "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "delete": "allow" } }, secrets]);
+    let (token, grant) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&token, Method::GET, "/v1/secrets/projects/prj_1/environments/production/secrets", None).await.0, StatusCode::OK);
+    // An agent's call: its row keeps its arguments, which no answer repeats.
+    let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "postgres_list".into(), args: Arc::new(json!({ "note": "hunter2" })), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    assert_eq!(d.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().filter(|r| r["method"] != "").count() >= 4)).await;
+    let simulate = |rules: Value| d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "token": grant, "rules": rules })));
+    let row = |out: &Value, route: &str, resource: &str| out["rows"].as_array().unwrap().iter().find(|r| r["route"] == route && r["resource"] == resource).cloned().unwrap_or_else(|| panic!("{route} {resource}: {out}"));
+
+    // Narrower: no delete, and secrets only in staging.
+    let (s, out) = simulate(json!([pg(json!({ "read": "allow" })), { "product": "secrets", "resources": "*", "environments": ["staging"], "actions": { "read": "allow" } }])).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let lost = row(&out, "DELETE /v1/projects/{id}", "pa");
+    assert_eq!((&lost["was"], &lost["would_be"], &lost["grant"], &lost["rule_was"]["index"]), (&json!("allow"), &json!("deny"), &json!(grant), &json!(1)), "{out}");
+    let may = row(&out, "GET /v1/secrets/projects/{project}/environments/{env}/secrets", "prj_1");
+    assert_eq!((&may["was"], &may["would_be"]), (&json!("allow"), &json!("may")), "{out}");
+    assert_eq!((&out["totals"]["lost"], &out["totals"]["gained"], &out["totals"]["may"], &out["capped"]), (&json!(1), &json!(0), &json!(1), &json!(false)), "{out}");
+    assert!(!out.to_string().contains("hunter2"), "no argument in an answer: {out}");
+
+    // Wider: delete anything.
+    let (_, out) = simulate(json!([pg(json!({ "read": "allow", "delete": "allow" })), secrets])).await;
+    let gained = row(&out, "DELETE /v1/projects/{id}", "pb");
+    assert_eq!((&gained["was"], &gained["would_be"]), (&json!("deny"), &json!("allow")), "{out}");
+    assert_eq!((&out["totals"]["gained"], &out["totals"]["lost"], &out["totals"]["may"]), (&json!(1), &json!(0), &json!(0)), "{out}");
+    // The same rules change nothing.
+    let (_, out) = simulate(rules).await;
+    assert_eq!(out["totals"]["changed"], json!(0), "{out}");
+}
+
+/// A guardrail simulated lists the requests it would refuse, an admin's too unless the policy
+/// exempts admins; simulating is an admin's (it reads every grant's requests).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_guardrail_lists_what_it_would_refuse() {
+    let d = Daemon::new(50);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    assert_eq!(d.as_user("usr_root", Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::OK);
+    d.audit_until("/v1/access/audit?action=delete", |l| l.as_array().is_some_and(|l| l.len() >= 2)).await;
+    let change = json!({ "policy": { "never": [{ "product": "postgres", "actions": ["delete"] }] }, "days": 1 });
+    let refused = |out: &Value| {
+        let mut who: Vec<String> = out["rows"].as_array().unwrap().iter().inspect(|r| assert_eq!((&r["was"], &r["would_be"], &r["rule_would_be"]["kind"]), (&json!("allow"), &json!("deny"), &json!("never")), "{out}")).map(|r| r["grant"].as_str().or(r["user"].as_str()).unwrap().to_string()).collect();
+        who.sort();
+        who
+    };
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(refused(&out), vec![grant.clone(), "usr_root".to_string()], "{out}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "exempt_admins": true }))).await.0, StatusCode::OK);
+    let (_, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(refused(&out), vec![grant.clone()], "an exempt admin passes: {out}");
+
+    // Below admin, nobody simulates: a token that reads access, a person who isn't an admin.
+    let (reader, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&reader, Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    d.people.add("usr_bob", "bob");
+    assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    let (admin, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&admin, Method::POST, "/v1/access/simulate", Some(change)).await.0, StatusCode::OK);
 }
 
 /// docs/permissions.md, "Sponsors, suspending and access reviews": an operator's token has no
