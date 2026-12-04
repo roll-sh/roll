@@ -2749,7 +2749,9 @@ the new one when `(n × 37) mod 100 < share`, so each hundred requests sends exa
 spread out). The proxy counts each deployment's answers and 5xx while a canary runs. The
 rollout reads them every quarter of a step (5 s at most), and a step fails when the new
 deployment answered `error_pct` (default 5) or more of at least 20 requests with a 5xx and more
-often than the old one did, or, with `run.slo`, spent the objective's error budget
+often than the old one did (a step that saw fewer than 20 by `step_s` goes on until it has, for
+at most ten times `step_s`: a 1 s step that got too few requests is no pass; past that it
+passes unjudged, so a service too quiet to judge still deploys, and its log says so), or, with `run.slo`, spent the objective's error budget
 `rollout.slo_burn` (default 14.4, the fast burn alert's) times as fast as it lasts (Argo
 Rollouts' analysis: a 99.9% objective fails a step at 1.44% of 5xx, well before the 5% rule;
 `judge_tests`), or, with `rollout.p95_pct`, answered more slowly than the old one by more
@@ -5487,7 +5489,8 @@ What an environment's instances do is an event with its reason (Render's "scaled
 Heroku's autoscaling events), recorded on the environment's owner at its next tick:
 `scale.out`/`scale.in` `{from, to, reason}` (requests at its concurrency, CPU, memory or p95
 against its target, its backlog, fewer requests; a run of steps the same way is one event, from
-where it started to where it ended), and `instance.crashed` `{instance, reason}` (an exit code, an
+where it started to where it ended: a step within five seconds of the run's last one joins it, so
+the run's event is recorded five seconds after its last step, whichever reaper pass saw each step), and `instance.crashed` `{instance, reason}` (an exit code, an
 OOM kill, a failed health check: each crash, not only a loop of three). They're in the Events
 feed and go to a notification target that asks for them (none does by default).
 `api.rs::a_web_service_scales_on_its_cpu` (scale.out), `a_crashing_worker_restarts_and_its_crash_loop_is_one_event`

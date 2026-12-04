@@ -549,7 +549,8 @@ async fn visit_deployment(w: &World, host: &str, dep: &str) -> (StatusCode, Valu
 
 /// GET `path` until `pred` holds of its answer (about 4 s at most).
 async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool) -> Value {
-    for _ in 0..800 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
         let (_, v) = call(api, "GET", path, None).await;
         if pred(&v) {
             return v;
@@ -561,7 +562,8 @@ async fn get_until(api: &axum::Router, path: &str, pred: impl Fn(&Value) -> bool
 
 /// Wait for a deployment to finish; its final state.
 async fn settled(w: &World, svc: &str, env: &str, dep: &str) -> Value {
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         let (_, d) = call(&w.api, "GET", &format!("/v1/apps/services/{svc}/environments/{env}/deploys/{dep}"), None).await;
         if !["queued", "building", "deploying"].contains(&d["status"].as_str().unwrap_or("")) {
             return d;
@@ -7053,7 +7055,10 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert!(w.fake.instances(&id).iter().all(|(_, dep, _)| *dep == d2["id"]), "the canary's instances are gone");
     // A manual rollout (Vercel's manual rolling releases): its step passes, then it waits for a
     // person; advanced past its last step it's live, rolled back by one it fails.
+    // Its step needs requests to pass, as every step does.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = traffic(&w, stop.clone());
     let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"rollout": {"steps": [50], "step_s": 1, "error_pct": 20, "manual": true}}}))).await;
     assert_eq!(st, StatusCode::OK, "{s}");
     let (_, d4) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
@@ -7078,6 +7083,8 @@ async fn a_gradual_rollout_shares_requests_and_rolls_back_a_deployment_that_erro
     assert_eq!(act(d5.clone(), "abort").await, StatusCode::ACCEPTED);
     let d5 = settled(&w, &id, "production", &d5).await;
     assert!(d5["status"] == "failed" && d5["error"].as_str().unwrap().contains("by a person"), "{d5}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.await.unwrap();
     assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["id"].as_str(), Some(d4.as_str()));
     // A rollout that checks first (`rollout.checks`, Checkly's deployment checks): the browser
     // checks run against the new deployment's own URL before it takes a request; one that fails
@@ -7530,9 +7537,11 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
     // Drained: one at a time, down to none (a floor of 0).
     settle(0, 0).await;
-    // Each run of steps one way is one event, the reason its backlog.
+    // Each run of steps one way is one event, the reason its backlog; the last run's is recorded
+    // once it has stopped for `SCALE_RUN`.
     let mut ev = Value::Null;
-    for _ in 0..500 {
+    let deadline = Instant::now() + apps_control::live::SCALE_RUN + Duration::from_secs(25);
+    while Instant::now() < deadline {
         ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
         let ours: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["kind"].as_str().is_some_and(|k| k.starts_with("scale."))).collect();
         if ours.len() == 2 {

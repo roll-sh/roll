@@ -1588,7 +1588,8 @@ pub const ENV_RUN_FIELDS: [&str; 7] = ["min_instances", "max_instances", "cpu", 
 /// A gradual rollout (Vercel's rolling releases, Cloud Run's traffic splits): the new
 /// deployment takes each of `steps` percent of requests for `step_s` seconds, next to the old
 /// one, then all of them. A step in which the new deployment answers `error_pct` or more of its
-/// requests (at least 20) with a 5xx, and more than the old one does, rolls it back.
+/// requests (at least 20) with a 5xx, and more than the old one does, rolls it back; one that
+/// saw fewer than 20 goes on until it has ([`Rollout::LONGEST_STEP`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rollout {
@@ -1644,8 +1645,12 @@ pub enum RolloutAction {
 }
 
 impl Rollout {
-    /// The fewest requests a step judges by.
+    /// The fewest requests a step judges by: a step that saw fewer by its `step_s` goes on
+    /// until it has, for at most [`Self::LONGEST_STEP`] times `step_s`.
     pub const MIN_REQUESTS: u64 = 20;
+    /// How many times its `step_s` a step waits for [`Self::MIN_REQUESTS`] at most; past that it
+    /// passes unjudged (a service too quiet to judge still deploys), and its log says so.
+    pub const LONGEST_STEP: u32 = 10;
 }
 
 /// Metric and log alerts (Railway's monitors): each 0 (or none) is off. Judged every minute
