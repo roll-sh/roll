@@ -1,5 +1,6 @@
 import { SecretsError } from "./errors.js";
 import { openSealed, publicKey } from "./seal.js";
+import { redacted } from "./redact.js";
 import type { Deleted, ExportFormat, Lease, Problem, SealedValues, Secret, SecretInfo, Totp, TransitPublicKey, Values, ValuesDelta, Written } from "./types.js";
 
 export type ClientOptions = {
@@ -283,9 +284,18 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       const v = (await call("GET", url, undefined, !!o.format)) as Values | string;
       // A fresh read is the newest answer: a kept one for the same folder goes.
       if (o.fresh) cache.delete(url);
-      return v;
+      return typeof v === "string" ? v : redacted(v);
     }
-    return structuredClone(await cached(url, options.cacheTtlMs, o.dynamic === false));
+    return redacted(structuredClone(await cached(url, options.cacheTtlMs, o.dynamic === false)));
+  }
+
+  /**
+   * `environment`'s values under `path` as text in `format`: `dotenv`, `shell`, `json`, `yaml`,
+   * `docker` (an `--env-file`) or `kubernetes` (a Secret), as the other clients' `export`. Never
+   * kept by `cacheTtlMs`.
+   */
+  async function exportValues(environment: string, format: ExportFormat, o: { path?: string; resolve?: boolean; dynamic?: boolean } = {}): Promise<string> {
+    return values(environment, { ...o, format });
   }
 
   /** Values kept for `ttl` ms, then revalidated with their digest (a 304 keeps them). */
@@ -360,7 +370,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       v.values = all;
     }
     held.last = { values: v, digest: digest ?? "", basis, stamps: kept };
-    return structuredClone(v);
+    return redacted(structuredClone(v));
   }
 
   const secretUrl = async (environment: string, key: string, path?: string, suffix = "", q: Record<string, string | undefined> = {}) =>
@@ -433,7 +443,8 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   function resolve(environment: string, o: { consumer: string; path?: string; sealTo: string }): Promise<SealedValues>;
   async function resolve(environment: string, o: { consumer: string; path?: string; sealTo?: string }): Promise<Values | SealedValues> {
     const sealed = o.sealTo === undefined ? {} : { seal_to: o.sealTo, seal_version: 2 };
-    return (await call("POST", `${await env(environment)}/resolve`, { consumer: o.consumer, path: o.path, ...sealed })) as Values | SealedValues;
+    const r = (await call("POST", `${await env(environment)}/resolve`, { consumer: o.consumer, path: o.path, ...sealed })) as Values | SealedValues;
+    return o.sealTo === undefined ? redacted(r as Values) : r;
   }
 
   /** A TOTP key's current code (docs/secrets.md, "TOTP keys"): needs reveal, audited without the code. */
@@ -442,7 +453,7 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   }
 
   /**
-   * The folder's digest. With `since` and `waitSeconds` (at most 60), a long poll: it answers as
+   * The folder's digest. With `since` and `waitSeconds` (at most 25), a long poll: it answers as
    * soon as the digest differs from `since`, or with the same one when the wait runs out.
    */
   async function digest(environment: string, path?: string, o: { since?: string; waitSeconds?: number; signal?: AbortSignal } = {}): Promise<string> {
@@ -579,10 +590,10 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     const r = await resolve(environment, { consumer: o.consumer, path: o.path, sealTo: publicKey(o.secretKey) });
     const values = await open(r, o.secretKey, { environment, consumer: o.consumer, path: o.path });
     const { sealed: _sealed, context: _context, ...rest } = r;
-    return { ...rest, values };
+    return redacted({ ...rest, values });
   }
 
-  return { values, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, watch, open, transit, project: projectId };
+  return { values, export: exportValues, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, watch, open, transit, project: projectId };
 }
 
 export type SecretsClient = ReturnType<typeof createClient>;

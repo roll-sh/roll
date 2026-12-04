@@ -808,7 +808,7 @@ fn runs_by_query(api: Api) -> bool {
 }
 
 /// Whether this thread is a tokio worker that may hand its other tasks to another thread.
-fn can_block_in_place() -> bool {
+pub(crate) fn can_block_in_place() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 

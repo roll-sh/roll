@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GITHUB_ACTIONS_ISSUER, issuerForm, issuerRules, parseSse, parseSubset, previewsApi, subsetLines } from "./previews-api";
+import { GITHUB_ACTIONS_ISSUER, issuerForm, issuerRules, parseSse, parseSubset, previewsApi, subsetEstimateLine, subsetLines, type SubsetEstimate } from "./previews-api";
 import { ROLL_API } from "./roll-api";
 
 /** A fetch that answers from a table (`METHOD /path?query`) and records what it was asked. */
@@ -19,6 +19,19 @@ function fakeFetch(answers: Record<string, [number, unknown]>) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+const estimate: SubsetEstimate = {
+  tables: [{ table: "public.order_items", rows: 60000, own: 0, kept: 6000, whole: false, rule: "children" }],
+  total: 155726,
+  max_rows: 10_000_000,
+  of_cap: 0.0155726,
+  seconds: 16,
+  deadline_s: 900,
+  over_cap: false,
+  over_deadline: false,
+  estimated: true,
+  warnings: [],
+};
+
 describe("previews api", () => {
   it("speaks the documented routes and bodies", async () => {
     const p = { id: "pv_abc", state: "ready" };
@@ -36,6 +49,7 @@ describe("previews api", () => {
       "GET /v1/previews/projects/prj_1/settings": [200, { enabled: false }],
       "PUT /v1/previews/projects/prj_1/settings": [200, { enabled: true }],
       "GET /v1/previews/projects/prj_1/usage": [200, { previews: 1, sleeping_usd_month: 0.4, active_usd_hour: 0.02, month_to_date_usd: 1.5, bytes: 9 }],
+      "POST /v1/previews/projects/prj_1/subset-estimate": [200, estimate],
     });
     expect(await previewsApi.list({ project: "prj_1", state: "sleeping" })).toEqual([p]);
     await previewsApi.create("prj_1", "acme/web", { branch: "feat-x" });
@@ -52,6 +66,7 @@ describe("previews api", () => {
     await previewsApi.settings("prj_1");
     await previewsApi.putSettings("prj_1", { enabled: true, github: { comment: false } });
     expect((await previewsApi.usage("prj_1")).month_to_date_usd).toBe(1.5);
+    expect(subsetEstimateLine(await previewsApi.subsetEstimate("prj_1", "postgres:prj_db", { percent: 5 }))).toBe("About 155,726 rows, 1.6% of the 10,000,000-row cap; about 16 s of its 15 min.");
 
     const bodies = asked.filter((a) => a.body !== undefined).map((a) => [a.method, a.path, a.body]);
     // A create names its project for roll-access too (a member's role there decides it).
@@ -62,6 +77,7 @@ describe("previews api", () => {
       ["POST", "/v1/previews/pv_abc/reset", {}],
       ["POST", "/v1/previews/pv_abc/reset", { resources: ["postgres:prj_db"] }],
       ["PUT", "/v1/previews/projects/prj_1/settings", { enabled: true, github: { comment: false } }],
+      ["POST", "/v1/previews/projects/prj_1/subset-estimate", { resource: "postgres:prj_db", rules: { percent: 5 } }],
     ]);
   });
 

@@ -41,10 +41,32 @@ impl Su {
             Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": sql })).await,
         }
     }
+
+    /// [`Su::run`] for SQL that carries a secret (the masks' salt): [`quiet_first`] runs as a
+    /// batch of its own on the same session first, so neither the server's log nor
+    /// `pg_stat_activity` holds `sql`, whatever the server's admin set. A `SET` in `sql`'s own
+    /// batch can't do it: a simple query is logged and shown whole before any of it runs.
+    pub async fn run_quiet(&self, #[cfg_attr(not(test), allow(unused_variables))] api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+        match self {
+            Su::Internal(c) => {
+                let results = c.query_internal_after(ep, &quiet_first(), sql).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(json!({ "results": results }))
+            }
+            // In pg-control's order: the session as the superuser (at connect there), then the rest.
+            #[cfg(test)]
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": format!("{NO_TRIGGERS}{} {sql}", quiet_first()) })).await,
+        }
+    }
+}
+
+/// What [`Su::run_quiet`] runs first: [`pg_control::roles::QUIET`], and half an hour at most for
+/// what follows (a masked table's rewrite).
+fn quiet_first() -> String {
+    format!("{} SET statement_timeout = '30min';", pg_control::roles::QUIET)
 }
 
 /// The last result's rows of an answer of [`Su::run`] or the query route.
-fn last_rows(v: &Value) -> Vec<Value> {
+pub(super) fn last_rows(v: &Value) -> Vec<Value> {
     v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
 }
 
@@ -298,8 +320,9 @@ impl Brancher for Postgres {
         // Each statement as the superuser ([`Su`], [`NO_TRIGGERS`]), but for `VACUUM`, which can't
         // follow another statement in one query (its session is pinned at connect). The plan keeps
         // its own guard, and switches `session_replication_role` for its transaction (`SET LOCAL`,
-        // over this session's).
-        self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
+        // over this session's). The rewrite holds the salt: quiet ([`Su::run_quiet`]), so no log
+        // line or `pg_stat_activity` row holds it; nothing after it does.
+        self.1.run_quiet(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
         for v in &plan.after {
             let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
             self.1.run(&self.0, &ep, &sql).await?;
@@ -373,6 +396,22 @@ impl Brancher for Postgres {
         }
         let rows = last_rows(&self.1.run(&self.0, &ep, &columns_sql(max)).await?);
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
+    }
+
+    /// What a subset's estimate reads of the parent (`subset::stats`): `main`'s statistics, the
+    /// branch a subset's rows come from, as [`Self::columns`] reads it. A parent whose compute
+    /// sleeps isn't woken for it ([`roll_previews::ports::Asleep`]).
+    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let main = branches.iter().find(|b| b["name"] == "main").or_else(|| branches.iter().find(|b| b["parent_id"].is_null())).ok_or_else(|| anyhow::anyhow!("{parent} has no main branch"))?;
+        let ep = s(&main["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        if main["endpoint"]["state"] != "running" {
+            return Err(roll_previews::ports::Asleep.into());
+        }
+        let uri = s(&main["connection_uri"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules).await.map(Some)
     }
 
     /// [`Self::columns`] on a branch of the parent (one just made from it): read on the branch's
@@ -3147,19 +3186,77 @@ mod tests {
             (roles[0][0].clone(), sessions[0][0].clone())
         };
 
-        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120) };
+        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120), rows: 1_000 };
         let failed = super::super::subset::TEST_LIMITS.scope(per_statement, pg.subset("proj", "pv-slow-rule", &sleeping(30))).await.expect_err("a rule past its statement's limit fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 57014") && failed.contains("runs for at most 200 ms"), "{failed}");
         assert_eq!(left().await, ("0".into(), "0".into()), "roles and sessions left behind");
 
-        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1) };
+        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1), rows: 1_000 };
         let started = Instant::now();
         let failed = super::super::subset::TEST_LIMITS.scope(deadline, pg.subset("proj", "pv-slow-subset", &sleeping(30))).await.expect_err("a subset past its deadline fails");
         let failed = format!("{failed:#}");
         assert!(failed.contains("a subset may hold its snapshot of the parent for at most 1 s"), "{failed}");
         assert!(started.elapsed() < Duration::from_secs(20), "the subset waited for its rule: {:?}", started.elapsed());
         assert_eq!(left().await, ("0".into(), "0".into()), "the rule's statement still runs on the parent, or its role is left");
+    }
+
+    /// A subset's estimate, from the parent's statistics alone, is near what the subset then
+    /// keeps, table by table and in all: a `where` by the planner's estimate (planned as a role
+    /// of the estimate's own, gone after), children down from it, and the customers its orders
+    /// reference; it says which tables are kept whole, and a rule set over a lowered cap is
+    /// flagged. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_estimate_is_near_what_it_keeps() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "estimate",
+            "CREATE TABLE countries (code text PRIMARY KEY);
+             CREATE TABLE customers (id bigserial PRIMARY KEY, country text REFERENCES countries);
+             CREATE TABLE orders (id bigserial PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+             CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, PRIMARY KEY (order_id, line));
+             CREATE TABLE notes (id serial PRIMARY KEY);
+             INSERT INTO countries SELECT 'c' || i FROM generate_series(1, 50) i;
+             INSERT INTO customers (country) SELECT 'c' || (1 + i % 50) FROM generate_series(1, 2000) i;
+             INSERT INTO orders (customer_id, placed) SELECT 1 + abs(hashint4(i)) % 2000, date '2025-01-01' + i % 600 FROM generate_series(1, 20000) i;
+             INSERT INTO order_items SELECT o, l FROM generate_series(1, 20000) o, generate_series(1, 3) l;
+             INSERT INTO notes SELECT FROM generate_series(1, 500);
+             ANALYZE;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where placed >= date '2025-01-01' + 540", "public.countries": "all", "public.notes": "none" },
+            "children": { "public.order_items": ["public.orders"] }
+        }))
+        .unwrap();
+        let stats = pg.subset_stats("proj", &rules).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]], "the estimate's role is left");
+        drop(su);
+
+        pg.subset("proj", "pv-estimate", &rules).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let mut kept = 0;
+        for t in ["countries", "customers", "orders", "order_items", "notes"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            kept += got as u64;
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            let near = if got == 0.0 { e.kept == 0 } else { (0.5..=2.0).contains(&(e.kept as f64 / got)) };
+            assert!(near, "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+            eprintln!("{t}: estimated {}, kept {got}", e.kept);
+        }
+        assert!((0.67..=1.5).contains(&(estimate.total as f64 / kept as f64)), "estimated {} rows in all, the subset kept {kept}", estimate.total);
+        let t = |n: &str| estimate.tables.iter().find(|e| e.table == n).unwrap();
+        assert!(t("public.countries").whole && !t("public.orders").whole && t("public.orders").own.is_some(), "{estimate:?}");
+        assert!(!estimate.over_cap && !estimate.over_deadline && estimate.max_rows == 10_000_000, "{estimate:?}");
+
+        let lowered = super::super::subset::Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(900), rows: 5_000 };
+        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules)).await.unwrap().unwrap();
+        let over = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        assert!(over.over_cap && over.max_rows == 5_000 && over.of_cap > 1.0, "{over:?}");
     }
 
     /// Removes the computes and networks a test's own pg-control made (labelled with its home).
@@ -3182,7 +3279,8 @@ mod tests {
     /// connection strings name no login, the proxy refuses the superuser, and the operator's SQL
     /// runs as the branch's own role. A subset signs in as roles of its own, and it and masking
     /// run roll's superuser SQL in process ([`super::Su::Internal`]): the branch holds the rule's
-    /// rows with their foreign key, the masked column is masked, and no subset role is left.
+    /// rows with their foreign key, the masked column is masked, and no subset role is left. On a
+    /// compute set to log every statement, the masks' salt is in no line of its log.
     /// (Docker: `cargo test -p rolld --bin rolld fleets_path -- --ignored`.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "needs Docker"]
@@ -3223,12 +3321,36 @@ mod tests {
 
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.orders": "where id % 10 = 0", "public.customers": "0%" } })).unwrap();
         let branch = pg.subset(&project.id, "pv-fleet", &rules).await.unwrap().r#ref;
-        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
-        pg.mask(&project.id, &branch, None, &masks, &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
-
         let p = pg.0.get(&format!("/v1/projects/{}", project.id)).await.unwrap();
         let of = |id: &str| p["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
         let branch_ep = of(&branch)["endpoint"]["id"].as_str().unwrap().to_string();
+        // A server whose admin logs every statement as it arrives, and how long each took: the
+        // salt reaches neither its log nor anything else masking leaves behind.
+        for sql in ["ALTER SYSTEM SET log_statement = 'all'", "ALTER SYSTEM SET log_min_duration_statement = 0", "SELECT pg_reload_conf()"] {
+            pg.1.run(&pg.0, &branch_ep, sql).await.unwrap();
+        }
+        let computes_log = || {
+            let home = format!("label=roll.home={}", home.path().display());
+            let ids = std::process::Command::new("docker").args(["ps", "-q", "--filter", &home, "--filter", "label=roll.endpoint"]).output().unwrap();
+            String::from_utf8_lossy(&ids.stdout).split_whitespace().map(|id| {
+                let out = std::process::Command::new("docker").args(["logs", id]).output().unwrap();
+                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            }).collect::<String>()
+        };
+        let started = std::time::Instant::now();
+        for n in 0.. {
+            pg.1.run(&pg.0, &branch_ep, &format!("SELECT 'rpv-logged-{n}'")).await.unwrap();
+            if computes_log().contains(&format!("rpv-logged-{n}")) {
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the compute's log never showed a statement");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
+        pg.mask(&project.id, &branch, None, &masks, &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
+        let logged = computes_log();
+        assert!(logged.contains("VACUUM (FULL, ANALYZE)"), "masking logged nothing at all: {logged}");
+        assert!(!logged.contains("rpv-fleet-salt"), "the salt is in the server's log: {logged}");
         assert!(!of(&main.id)["connection_uri"].as_str().unwrap().contains('@'), "a connection string names a login: {p}");
         let one = async |ep: &str, sql: &str| -> String {
             let results = control.query(ep, sql, pg_control::SqlAs::Internal).await.unwrap();
