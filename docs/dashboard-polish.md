@@ -528,11 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The flows other threads added today, driven, not only looked at**: a secrets change request,
-   an MCP upstream's recorded calls and masking, and apps' MySQL are done (below); next a
-   certificate sync, a preview's subset and a mention. The seeded rolld has none
-   of these, so each needs its data made first (or the product's own harness): what a person sees
-   at each step, against Linear's and Vercel's, at 390 and 1440 px.
+1. **The last two of today's flows, driven**: a certificate sync and a preview's subset and
+   mention. Both need what the seeded rolld hasn't (a certificate issued; a preview built in
+   Docker, with free disk near 100G): use the owning threads' harnesses (previews' `shot.js` and
+   gates, secrets' fake providers) rather than building one here, and check each at 390 and
+   1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -804,6 +804,9 @@ Looked at and fixed on 2026-12-02:
   `lib/templates.ts`) among Databases and storage, opening its deploy page. That page said "What it
   asks is asked below" over a template that asks nothing; it says it asks below if it needs
   anything. Driven to the plan, not applied (it pulls MySQL's image).
+- The change request again at 390 px (`WIDTH=390` on `change-request.mjs`): the offer's message
+  field shared its row with the two buttons and showed "added PH"; on a phone it takes the row now
+  and the buttons go under it. The request, its "not set", and the bypass dialog read well there.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

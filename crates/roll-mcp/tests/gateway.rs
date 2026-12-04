@@ -2559,12 +2559,55 @@ async fn recorded_calls_are_cut_to_size_and_swept_after_their_retention() {
     // One from 31 days ago, on an upstream that keeps 30: never answered, and pruned.
     let old = roll_access::recordings::new_record_id();
     let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
-    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sealed: "x" });
+    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" });
     assert!(kept.unwrap());
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{old}"), None).await.0, StatusCode::NOT_FOUND);
     d.access.store.prune(30).unwrap();
     assert_eq!(d.access.sweep_recordings().unwrap(), 0, "the prune deleted it");
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].as_array().map(Vec::len), Some(1));
+}
+
+/// A recorded call says which kinds of sensitive data it carried, and how many of each, in the
+/// list a reader sees without a reveal: never a value. A call that carried none says `{}`; a
+/// record kept before records said so has no field at all.
+#[tokio::test]
+async fn a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal() {
+    let fake: Arc<Mutex<Moody>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(moody)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let made = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await.1;
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), None).await.0, StatusCode::OK);
+    let call = format!("/v1/mcp/upstreams/{id}/tools/search/call");
+    let list = format!("/v1/mcp/upstreams/{id}/recordings");
+    let reader = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow" } }])).await;
+
+    // One answered nothing sensitive, the next a card (in its text and its structured content).
+    assert_eq!(d.http(&reader, Method::POST, &call, Some(json!({}))).await.0, StatusCode::OK);
+    fake.lock().unwrap().mood = "card";
+    assert_eq!(d.http(&reader, Method::POST, &call, Some(json!({}))).await.0, StatusCode::OK);
+    // And one kept before records said what they carried.
+    let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
+    let old = roll_access::recordings::new_record_id();
+    let at = code_sql::now_ms() - 60_000;
+    assert!(d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" }).unwrap());
+
+    // The reader lists its own two calls, newest first, with kinds and counts and never a value.
+    let (s, own) = d.http(&reader, Method::GET, &list, None).await;
+    let records = own["records"].as_array().cloned().unwrap_or_default();
+    assert_eq!((s, own["whose"].as_str(), records.len()), (StatusCode::OK, Some("own"), 2), "{own}");
+    assert_eq!((&records[0]["sensitive"], &records[1]["sensitive"]), (&json!({ "card": 2 }), &json!({})), "{own}");
+    assert!(!own.to_string().contains("4111"), "{own}");
+    // It still can't open one.
+    assert_eq!(d.http(&reader, Method::GET, &format!("{list}/{}", records[0]["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
+    // The older record says nothing either way.
+    let all = d.http(OPERATOR, Method::GET, &list, None).await.1;
+    let older = all["records"].as_array().unwrap().iter().find(|r| r["id"] == old.as_str()).cloned().unwrap_or_else(|| panic!("{all}"));
+    assert!(older.get("sensitive").is_none(), "{older}");
 }
 
 /// Sensitive data in the gateway (docs/mcp.md, "Sensitive data in the gateway"): an upstream's
