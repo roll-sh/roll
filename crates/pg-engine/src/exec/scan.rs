@@ -1582,6 +1582,24 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, ctx: &ExecCtx) -> Resul
     };
     // The first entry in the direction of the end asked for that isn't a NULL's.
     let rev = min == first.desc;
+    // (From a kept hot range: that one entry, of the entries that aren't a NULL's (they sort
+    // before or after every NULL's); a scan of the range would copy every entry of it.)
+    if let Some(s) = snap.as_deref() {
+        let mut from = prefix.clone();
+        let mut to = end.clone();
+        if null_byte == 0x00 {
+            from.push(0x01);
+        } else {
+            to = prefix.clone();
+            to.push(0xFF);
+        }
+        let found = ctx.txn.borrow().end_snap(&from, &to, s, rev);
+        match found {
+            Some(Some((_, dkey))) => return Ok(value(&dkey)?.map(Some)),
+            Some(None) => return Ok(Some(None)),
+            None => {}
+        }
+    }
     let txn = ctx.txn.borrow();
     let entries: Box<dyn Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>> = match (rev, snap.as_deref()) {
         (true, s) => Box::new(txn.scan_rev(&prefix, &end, s)),

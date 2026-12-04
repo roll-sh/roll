@@ -3738,6 +3738,26 @@ impl TxnState {
         })
     }
 
+    /// `scan_snap`'s first entry of [start, end) as of the snapshot `s`, or (`last`) its
+    /// last, from a kept hot range (`Store::end_kept`: one row read, the range not copied).
+    /// None: scan instead (as `first_snap`, or no kept range holds it). Values as stored: for
+    /// an index's entries.
+    pub fn end_snap(&self, start: &[u8], end: &[u8], s: &Snap, last: bool) -> Option<Option<(Vec<u8>, Bytes)>> {
+        self.catch_up(s);
+        let st = s.st.borrow();
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        if st.mark < self.journal_base
+            || self.runs.is_some()
+            || self.writes.range::<[u8], _>(range).next().is_some()
+            || st.prev.range::<[u8], _>(range).next().is_some()
+            || self.rdels.iter().any(|r| r.ts <= st.mark as u64 && r.overlaps(start, end))
+        {
+            return None;
+        }
+        let row = self.db.store.end_kept(start, end, st.ts, last)?;
+        Some(row.map(|(k, v)| (k.to_vec(), v)))
+    }
+
     /// `it` (a forward `scan_snap` at snapshot `s`) over [start, end) instead, its store
     /// sources keeping their places (`storage::Scan::reseek`): the next of ascending lookups
     /// reads on in the blocks the last one read. False: not such a scan (spilled writes, range
