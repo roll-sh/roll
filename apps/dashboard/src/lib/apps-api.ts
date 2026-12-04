@@ -1395,6 +1395,8 @@ export interface VariablesMove {
   state: VariablesStore["state"] | "declined";
   folder: string;
   moved?: string[];
+  /** Links' keys written as roll secrets' own links in the folder (docs/apps/links-in-secrets.md). */
+  links?: string[];
   kept?: { name: string; why: string }[];
   seq?: number;
   request?: string;

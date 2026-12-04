@@ -1810,8 +1810,20 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
     Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
     target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
-  - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
-    per-environment keys in the service's folder, as roll secrets' links are.
+  - **Links** (docs/apps/links-in-secrets.md): a Postgres link's `DATABASE_URL` and a Redis
+    link's `REDIS_URL` (and its REST pair, where the database has one) move with the variables, in
+    the same change as the caller, as roll secrets' own live links to the resource's field in
+    each environment's folder, tagged `no-inherit`: an environment based on it (a preview) never
+    inherits them, so a preview reads its branch's URL, which roll previews sets at its root, and
+    never production's, even for a parent it didn't branch. A link made after the move goes in
+    each moved environment's folder as whoever links it; unlinking deletes its keys there first,
+    as the caller (refused: it stays linked). Roll apps doesn't resolve a link whose keys are in
+    the folder; a Postgres URL's parts (`PGHOST`…) still come from it. Not moved: a preview's and
+    a `data: "branch"` environment's (their branches come through roll apps), a name roll secrets
+    already holds for the service (it wins over the link, as before), links with credentials of
+    their own (buckets, streams, search, queues, tasks: next, issued per environment by roll
+    secrets) and `service` links.
+    `rolld/tests/secrets.rs::a_links_url_moves_into_the_folder_and_a_preview_gets_its_branchs_never_productions`.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
   (another service of the project in the same environment: its own variables, `PORT`,

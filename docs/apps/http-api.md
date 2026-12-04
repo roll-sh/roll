@@ -1036,7 +1036,7 @@ type Variables = {
   store: { folder: string /* "/services/<service id>" */; state: "apps" | "requested" | "moved" | "folder"; available: boolean; request: string | null };
   request?: string /* a PATCH's: the change request roll secrets opened for what went to the folder */;
 };
-type VariablesMove = { state: "apps" | "requested" | "moved" | "folder" | "declined"; folder: string; moved?: string[] /* names */; kept?: { name: string; why: string }[]; seq?: number /* roll secrets' change */; request?: string; refused?: string /* a deploy's: why roll secrets refused, the variables untouched */; message?: string };
+type VariablesMove = { state: "apps" | "requested" | "moved" | "folder" | "declined"; folder: string; moved?: string[] /* names */; links?: string[] /* links' keys written as roll secrets' own links in the folder (docs/apps/links-in-secrets.md) */; kept?: { name: string; why: string }[]; seq?: number /* roll secrets' change */; request?: string; refused?: string /* a deploy's: why roll secrets refused, the variables untouched */; message?: string };
 // A value set with `${{ VAR }}` / `${{ service.VAR }}` is a reference, filled in at each deploy;
 // setting one that names another service needs `reveal` on it (403), and one naming no service of
 // the project is a 400.
