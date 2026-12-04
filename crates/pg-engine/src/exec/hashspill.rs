@@ -242,8 +242,11 @@ impl HashSpill {
     }
 
     /// The input (or a batch) ended: its partitions become batches (hashagg_spill_finish)
-    /// and the metrics are updated; the table is emptied for what comes next.
-    pub fn end_input(&mut self, from_tape: bool) -> Result<()> {
+    /// and the metrics are updated; the table is emptied for what comes next. `slots`: the
+    /// table's bucket array now (a lookup of a group that is there grows a full table too,
+    /// after the last new group counted it).
+    pub fn end_input(&mut self, from_tape: bool, slots: u64) -> Result<()> {
+        self.mem.table(slots);
         let nparts = self.parts.len() as i64;
         let used_bits = 32 - self.shift;
         for mut part in std::mem::take(&mut self.parts) {
@@ -309,10 +312,7 @@ impl HashSpill {
 
     /// EXPLAIN ANALYZE's "Batches: N  Memory Usage: NkB  Disk Usage: NkB".
     pub fn stats(&self) -> (u64, u64, u64) {
-        // (The meta context's second block, which the table's own structures take, isn't in
-        // the limits' model: PostgreSQL 18.6 shows 32 kB for a table of a few groups and 8 kB
-        // more than the model's peak for bigger ones without spilling.)
-        let peak = self.mem.peak.max(self.mem.total()) + 8192;
+        let peak = self.mem.peak.max(self.mem.total());
         (self.batches_used, (peak as u64).div_ceil(1024), self.disk_peak as u64)
     }
 }

@@ -637,7 +637,7 @@ pub fn agg_transitions(aggs: &[crate::sql::plan::AggCall]) -> (usize, f64) {
             states.push(k);
         }
         n += 1;
-        space += agg_trans_space(oid);
+        space += agg_call_space(a);
     }
     (n, space)
 }
@@ -648,16 +648,53 @@ pub fn agg_transitions(aggs: &[crate::sql::plan::AggCall]) -> (usize, f64) {
 /// arrays, an Int128AggState, the initial value's copied array, initArrayResult's
 /// ArrayBuildState, makeStringInfo). What grows afterwards with the values isn't counted.
 pub fn agg_state_chunks(aggs: &[crate::sql::plan::AggCall]) -> Vec<i64> {
+    agg_state_chunks_but(aggs, &[])
+}
+
+/// The aggregates whose transition state is a by-reference value of their input itself
+/// (min, max: the larger / smaller argument returned, copied into the aggregate's context
+/// when it is the new one), each once (PostgreSQL keeps one state for equal calls): whether
+/// the value comes packed as a tuple has it (a column of the input), or as an expression
+/// made it.
+pub fn agg_held_values(aggs: &[crate::sql::plan::AggCall]) -> Vec<Option<bool>> {
+    let mut calls: Vec<String> = Vec::new();
+    aggs.iter()
+        .map(|a| {
+            let held = matches!(a.def.sig.name, "min" | "max")
+                && a.user.is_none()
+                && !a.distinct
+                && a.order_by.is_empty()
+                && a.args.len() == 1
+                && a.arg_types.first().is_some_and(|t| !t.by_value());
+            if !held {
+                return None;
+            }
+            let call = format!("{}|{:?}|{:?}", a.def.sig.oid, a.args, a.filter);
+            if calls.contains(&call) {
+                return None;
+            }
+            calls.push(call);
+            Some(matches!(a.args[0], crate::sql::expr::Expr::Col(..)))
+        })
+        .collect()
+}
+
+/// `agg_state_chunks` without the aggregates `held` names (`agg_held_values`: counted as
+/// their values come).
+pub fn agg_state_chunks_but(aggs: &[crate::sql::plan::AggCall], held: &[Option<bool>]) -> Vec<i64> {
     let mut calls: Vec<(u32, String)> = Vec::new();
     let mut states: Vec<(u32, String)> = Vec::new();
     let mut out = Vec::new();
-    for a in aggs {
+    for (i, a) in aggs.iter().enumerate() {
         let inputs = format!("{:?}|{:?}|{}|{:?}|{:?}", a.args, a.filter, a.distinct, a.order_by, a.direct);
         let oid = a.def.sig.oid;
         if calls.contains(&(oid, inputs.clone())) {
             continue;
         }
         calls.push((oid, inputs.clone()));
+        if held.get(i).is_some_and(Option::is_some) {
+            continue;
+        }
         let trans = if a.user.is_none() { agg_transfn(oid) } else { None };
         if let Some((t, false)) = trans
             && t != 0
@@ -788,9 +825,64 @@ pub fn agg_clause_costs(aggs: &[crate::sql::plan::AggCall], split: AggSplit) -> 
     (per_row, per_group)
 }
 
-/// get_agg_clause_costs' transition space of an aggregate: its state's average width when
-/// the state type is passed by reference (MAXALIGNed; an internal state without a declared
-/// size: ALLOCSET_DEFAULT_INITSIZE), else 0.
+/// get_agg_clause_costs' transition space of an aggregate call: nothing for a state passed
+/// by value; an internal state's declared size (ALLOCSET_DEFAULT_INITSIZE without one);
+/// any other by-reference state's average width (the declared one, else get_typavgwidth
+/// of the state type, with the argument's type modifier when the state is of the
+/// argument's type, as min and max are), MAXALIGNed, and two pointers of palloc overhead.
+pub fn agg_call_space(a: &crate::sql::plan::AggCall) -> f64 {
+    let oid = a.def.sig.oid;
+    let Some(&(trans_type, declared)) = agg_trans_types().get(&oid).filter(|_| a.user.is_none()) else {
+        return agg_trans_space(oid);
+    };
+    // (A polymorphic state type is the argument's. exprTypmod reads the argument's
+    // expression: a relabeling to the aggregate's declared type over it has dropped the
+    // modifier.)
+    let mut written = a.args.first();
+    while let Some(crate::sql::expr::Expr::Cast(x, from, to, _)) = written
+        && from.same_base(to)
+        && to.typmod() < 0
+    {
+        written = Some(x);
+    }
+    let written = written.map(|e| e.ty());
+    let arg = match (&written, a.arg_types.first()) {
+        (Some(w), Some(t)) if w.same_base(t) && w.typmod() >= 0 => Some(w),
+        (_, t) => t,
+    };
+    let of_arg = arg.filter(|t| {
+        t.oid() == trans_type || matches!(trans_type, 2276 | 2277 | 2283 | 2776 | 3500 | 3831 | 4537 | 5077 | 5078 | 5079 | 5080 | 4538)
+    });
+    if trans_type == 2281 || of_arg.is_none() && agg_trans_space(oid) == 0.0 {
+        return agg_trans_space(oid);
+    }
+    let width = match of_arg {
+        Some(t) if t.by_value() => return 0.0,
+        _ if declared > 0.0 => declared,
+        Some(t) => crate::sql::costs::type_width(t) as f64,
+        None => agg_trans_space(oid),
+    };
+    (width / 8.0).ceil() * 8.0 + 16.0
+}
+
+/// pg_aggregate's aggtranstype and aggtransspace by aggregate.
+fn agg_trans_types() -> &'static std::collections::HashMap<u32, (u32, f64)> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<u32, (u32, f64)>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        include_str!("../../catalog/data/pg_aggregate.tsv")
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let oid = f.first()?.parse::<u32>().ok()?;
+                Some((oid, (f.get(16)?.parse::<u32>().unwrap_or(0), f.get(17)?.parse::<f64>().unwrap_or(0.0))))
+            })
+            .collect()
+    })
+}
+
+/// A transition state's width as `agg_call_space` counts it, by the aggregate alone (the
+/// state type's own width, without the palloc overhead): what a state of an aggregate not
+/// modelled otherwise is taken to allocate (`agg_state_chunks`).
 pub fn agg_trans_space(oid: u32) -> f64 {
     static MAP: std::sync::OnceLock<std::collections::HashMap<u32, f64>> =
         std::sync::OnceLock::new();
