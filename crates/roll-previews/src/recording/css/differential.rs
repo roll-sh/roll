@@ -229,7 +229,7 @@ fn cleaned_css_read_by_a_browsers_tokenizer_imports_loads_and_runs_nothing() {
     }
     let mut cases: Vec<String> = HAND.iter().map(|s| s.to_string()).collect();
     cases.push(HAND.concat());
-    cases.extend(generated(0x5eed_c55, 20_000));
+    cases.extend(generated(0x05ee_dc55, 20_000));
     let mut failures = Vec::new();
     for case in &cases {
         let out = super::sheet(case);
