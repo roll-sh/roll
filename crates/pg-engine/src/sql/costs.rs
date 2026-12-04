@@ -540,6 +540,12 @@ pub(crate) fn slot_values(
 
 /// Compare as the column's type does: bpchar ignores trailing spaces.
 fn cmp_as(a: &Value, b: &Value, ty: &DataType) -> Ordering {
+    // (Integers first: a statistics slot's hundred values are compared one by one.)
+    match (a, b) {
+        (Value::Int4(x), Value::Int4(y)) => return x.cmp(y),
+        (Value::Int8(x), Value::Int8(y)) => return x.cmp(y),
+        _ => {}
+    }
     if let (Value::Text(x), Value::Text(y)) = (a, b) {
         let (x, y) = match ty {
             DataType::Bpchar(_) => (x.trim_end_matches(' '), y.trim_end_matches(' ')),
