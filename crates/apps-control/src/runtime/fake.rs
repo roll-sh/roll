@@ -435,13 +435,16 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
     });
     // Served by hand so a kill ends every connection too, kept-alive ones included, as the
     // kernel closes a killed process's sockets (axum::serve's connections outlive its loop).
+    // The kill is looked at first (`biased`): a request that arrives after it, before this task
+    // ran again, is never answered (the kernel's close is at once; a select's order is random).
     loop {
         let sock = tokio::select! {
+            biased;
+            _ = killed.cancelled() => return,
             r = listener.accept() => match r {
                 Ok((s, _)) => s,
                 Err(_) => continue,
             },
-            _ = killed.cancelled() => return,
         };
         let (app, killed) = (app.clone(), killed.clone());
         tokio::spawn(async move {
@@ -452,8 +455,9 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
             let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(sock), svc);
             tokio::select! {
-                _ = conn => {}
+                biased;
                 _ = killed.cancelled() => {}
+                _ = conn => {}
             }
         });
     }

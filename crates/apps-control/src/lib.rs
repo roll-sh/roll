@@ -1311,6 +1311,7 @@ impl Apps {
         let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()?, template: template.map(|t| t.name().to_string()) };
         let r = row.clone();
         self.db(move |s| s.create_service(&r)).await?;
+        self.drains_wanted().await;
         if let Some(ws) = self.deps.workspace.clone() {
             let (id, project) = (row.id.clone(), project.clone());
             let spot = (x.unwrap_or(0.0), y.unwrap_or(0.0));
