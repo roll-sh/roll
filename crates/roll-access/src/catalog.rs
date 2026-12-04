@@ -526,6 +526,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/code/mcp", "roll code's own MCP server calls roll code's routes without the gate: grants use /v1/mcp"),
     ("/v1/access/approvals/{id}/approve", "a grant never approves a request"),
     ("/v1/access/approvals/{id}/deny", "a grant never decides a request"),
+    ("/v1/access/elevations/{id}/confirm", "a person confirms an elevation their token asked for in their own session, never with a token"),
     ("/v1/access/approvals/{id}/factor", "a grant never approves a request: a person proves a fresh second factor"),
     ("/v1/access/oauth/authorize", "the consent screen is the operator's"),
     ("/v1/access/oauth/devices/{code}", "only a person signs a device in, as on the consent screen"),
@@ -1299,12 +1300,20 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/catalog", "access", R, Tgt::AnyGrant),
     row("POST", "/v1/access/check", "access", R, Tgt::AnyGrant),
+    // The policy what-if: it replays every grant's recent requests, so it's admin (it changes nothing).
+    row("POST", "/v1/access/simulate", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens", "access", R, Tgt::Product),
     row("POST", "/v1/access/tokens", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens/{id}", "access", R, Tgt::Product),
     row("PATCH", "/v1/access/tokens/{id}", "access", ADMIN, Tgt::Product),
     row("DELETE", "/v1/access/tokens/{id}", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/rotate", "access", ADMIN, Tgt::Product),
+    // Sponsors, suspending and access reviews (docs/permissions.md): each route checks who it is
+    // too (an admin, or the person who owns or sponsors the token).
+    row("POST", "/v1/access/tokens/{id}/suspend", "access", ADMIN, Tgt::Product),
+    row("POST", "/v1/access/tokens/{id}/resume", "access", ADMIN, Tgt::Product),
+    row("PUT", "/v1/access/tokens/{id}/sponsor", "access", ADMIN, Tgt::Product),
+    row("POST", "/v1/access/tokens/{id}/confirm", "access", ADMIN, Tgt::Product),
     // Deciding a person's pending token is an admin's (the handler refuses any token).
     row("POST", "/v1/access/tokens/{id}/approve", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/deny", "access", ADMIN, Tgt::Product),
@@ -1330,6 +1339,9 @@ static ROWS: &[Row] = &[
     // A person's elevations (docs/members-v1-1.md): a token of theirs lists, reads and ends them
     // (ending only narrows); the handler keeps it to its person's own.
     row("GET", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
+    // A person's token asks for its person (`TOKENS_ASK_FOR_ELEVATION`, named on the ask); the
+    // elevation never reaches that token (D19).
+    row("POST", "/v1/access/elevations", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("DELETE", "/v1/access/elevations/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
@@ -1369,6 +1381,15 @@ static ROWS: &[Row] = &[
     // call is sent would be a way out), so the secret its PUT answers once reaches no token.
     row("PUT", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}/hook", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // Its calls recorded (docs/mcp.md, "Recording an upstream's calls"): turning it on or off is
+    // managing it, and like a hook the route takes it only from the operator or a person in their
+    // own session. A list is what was called, by whom and how it went (`read`; a caller who
+    // neither manages it nor may reveal on it lists only their own calls); a record's content is
+    // whatever the upstream answered anyone, so reading it is `reveal`.
+    row("PUT", "/v1/mcp/upstreams/{id}/recording", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("DELETE", "/v1/mcp/upstreams/{id}/recording", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("GET", "/v1/mcp/upstreams/{id}/recordings", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    row("GET", "/v1/mcp/upstreams/{id}/recordings/{rec}", "mcp", REVEAL, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -1666,6 +1687,9 @@ static ROWS: &[Row] = &[
     // ── search (feature/roll-search) ──
     row("GET", "/v1/search", "search", R, Tgt::AnyGrant),
     row("GET", "/v1/search/clusters", "search", R, list("id")).reveals(SEARCH_SECRETS),
+    // Usage summed over the clusters the caller reaches (the route narrows the list as roll-access
+    // decides; the gate filters `clusters` too).
+    row("GET", "/v1/search/usage", "search", R, Tgt::List { items: Some("clusters"), id_field: "cluster_id", kind: None }),
     row("POST", "/v1/search/clusters", "search", W, create("search", "id")).reveals(SEARCH_SECRETS).lends(Lend::Each(search_parent)),
     row("GET", "/v1/search/clusters/{id}", "search", R, one(PG, "cluster")).reveals(SEARCH_SECRETS),
     row("PATCH", "/v1/search/clusters/{id}", "search", ADMIN, one(PG, "cluster")).reveals(SEARCH_SECRETS),
@@ -2306,6 +2330,13 @@ static ROWS: &[Row] = &[
     // A data copy writes the linked database from a source the caller only names (a variable,
     // a reference read as them): deploy on production, write elsewhere, as a deploy there is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
+    // A copy that follows its source: reading how far behind it is is read; a cutover redeploys
+    // the environment onto the database it followed into (deploy); a cancel drops the
+    // subscription and the source's slot, and stops a copy still writing the linked database:
+    // deploy on production, write elsewhere, as starting one is.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),

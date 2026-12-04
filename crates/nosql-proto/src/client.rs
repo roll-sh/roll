@@ -58,7 +58,7 @@ impl TlsConfig {
     }
 
     pub fn with_roots(roots: rustls::RootCertStore, server_name: impl Into<String>) -> Result<Self, ClientError> {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = rustls::ClientConfig::builder_with_provider(roll_tls::provider(rustls::crypto::ring::default_provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| ClientError::Tls(e.to_string()))?
             .with_root_certificates(roots)

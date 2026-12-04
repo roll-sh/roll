@@ -81,6 +81,29 @@ pub enum Upstream {
         #[arg(long)]
         off: bool,
     },
+    /// The upstream's recorded calls (docs/mcp.md, "Recording an upstream's calls"): who called
+    /// what and how it went, newest first. `--show REC` prints one record with what it sent and
+    /// what it answered (reading it takes `reveal`, and is audited). `--on` records its calls from
+    /// the next one, `--off` stops (the operator's, or a project admin's signed in).
+    Recordings {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// One record (rec_…), with its content.
+        #[arg(long, value_name = "REC", conflicts_with_all = ["on", "off", "retention_days"])]
+        show: Option<String>,
+        /// Record its calls (kept 30 days unless `--retention-days`).
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// How long records are kept, 1 to 365 days (turns recording on).
+        #[arg(long, value_name = "DAYS", conflicts_with = "off")]
+        retention_days: Option<u32>,
+        /// Record nothing more; what was kept stays until it expires.
+        #[arg(long)]
+        off: bool,
+        /// At most this many records (1 to 200).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// Whether people signed in to roll through an enterprise SSO connection get their token at
     /// an `oauth` upstream through it, with no Connect (Enterprise-Managed Authorization; the
     /// operator's). Without a flag, what it is.
@@ -298,7 +321,7 @@ pub fn seen(text: &str) -> String {
 }
 
 /// [`seen`] for something printed on one line: its line breaks and tabs are code points too.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     escaped(text, |c| unseen(c) || c == '\n' || c == '\t')
 }
 
@@ -310,7 +333,7 @@ fn cell(v: &Value) -> String {
 /// `v` as JSON a terminal can be shown: what [`unseen`] names is written as JSON's own `\uXXXX`
 /// (the same value to whatever parses it). serde_json escapes the controls below a space itself,
 /// so the only line breaks left are its own layout.
-fn json_text(v: &Value) -> String {
+pub(crate) fn json_text(v: &Value) -> String {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -550,12 +573,87 @@ fn print_upstream(d: &Value) {
     if let Some(h) = d["hook"].as_object() {
         println!("hook: {} (before each call, and on its answer)", cell(&h["origin"]));
     }
+    if let Some(r) = d["recording"].as_object() {
+        println!("recording: its calls, kept {} days", cell(&r["retention_days"]));
+    }
     if d["stats"].is_object() {
         print_stats(&d["stats"]);
     }
     if d["reachable"] == false {
         println!("unreachable: {}", cell(&d["error"]));
     }
+}
+
+/// Who made a recorded call, on one line.
+fn recorded_caller(c: &Value) -> String {
+    if c["operator"] == true {
+        return "operator".into();
+    }
+    match (c["person"].as_str(), c["grant"].as_str()) {
+        (Some(p), Some(g)) => format!("{} ({})", line(p), line(g)),
+        (Some(p), None) => line(p),
+        (None, Some(g)) => line(g),
+        (None, None) => "-".into(),
+    }
+}
+
+/// `roll mcp upstream recordings`: turn recording on or off, list the records, or show one.
+async fn recordings(api: &Api, json_out: bool, upstream: &str, show: Option<String>, (on, days, off): (bool, Option<u32>, bool), limit: u32) -> anyhow::Result<()> {
+    let path = format!("{}/recording", at(upstream));
+    if on || off {
+        let up = if off {
+            api.call(reqwest::Method::DELETE, &path, None).await?;
+            find(api, upstream).await?
+        } else {
+            api.call(reqwest::Method::PUT, &path, Some(json!({ "retention_days": days }))).await?
+        };
+        if json_out {
+            println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "recording": up["recording"] })));
+            return Ok(());
+        }
+        match up["recording"].as_object() {
+            Some(r) => println!("{}: its calls are recorded from the next one, kept {} days", cell(&up["name"]), cell(&r["retention_days"])),
+            None => println!("{}: its calls aren't recorded (what was kept stays until it expires)", cell(&up["name"])),
+        }
+        return Ok(());
+    }
+    if let Some(rec) = show {
+        let r = api.get(&format!("{}/recordings/{}", at(upstream), urlencoding::encode(&rec))).await?;
+        if json_out {
+            println!("{}", json_text(&r));
+            return Ok(());
+        }
+        println!("{}  {}  {} {}  by {}", cell(&r["id"]), r["at"].as_i64().map_or_else(String::new, |t| crate::ago(t / 1000)), cell(&r["kind"]), cell(&r["name"]), recorded_caller(&r["caller"]));
+        println!("{}: {} (HTTP {}) in {} ms; audit row {}", cell(&r["method"]), cell(&r["outcome"]), cell(&r["status"]), cell(&r["duration_ms"]), r["audit"].as_str().map_or_else(|| "none".to_string(), line));
+        if r["cut_bytes"].as_i64().unwrap_or(0) > 0 {
+            println!("cut: {} bytes past what a record keeps", cell(&r["cut_bytes"]));
+        }
+        // What the upstream answered is its text, not roll's: printed escaped, as JSON.
+        println!("arguments (credentials redacted):\n{}", json_text(&r["content"]["arguments"]));
+        println!("answer (the upstream's words, outside roll):\n{}", json_text(&r["content"]["answer"]));
+        return Ok(());
+    }
+    let list = api.get(&format!("{}/recordings?limit={limit}", at(upstream))).await?;
+    if json_out {
+        println!("{}", json_text(&list));
+        return Ok(());
+    }
+    match list["recording"].as_object() {
+        Some(r) => println!("{}: recording, kept {} days", cell(&list["name"]), cell(&r["retention_days"])),
+        None => println!("{}: not recording", cell(&list["name"])),
+    }
+    if list["whose"] == "own" {
+        println!("(your own calls only)");
+    }
+    let records = list["records"].as_array().cloned().unwrap_or_default();
+    if records.is_empty() {
+        println!("no records");
+    }
+    for r in &records {
+        let cut = if r["cut_bytes"].as_i64().unwrap_or(0) > 0 { "  cut" } else { "" };
+        println!("{}  {}  {} {}  {}  {}  {} ms  {}{cut}", cell(&r["id"]), r["at"].as_i64().map_or_else(String::new, |t| crate::ago(t / 1000)), cell(&r["kind"]), cell(&r["name"]), recorded_caller(&r["caller"]), cell(&r["outcome"]), cell(&r["duration_ms"]), cell(&r["bytes"]));
+    }
+    Ok(())
 }
 
 fn at(upstream: &str) -> String {
@@ -1017,6 +1115,7 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 println!("signing secret (shown once; requests carry webhook-id, webhook-timestamp and webhook-signature): {}", line(&secret));
             }
         }
+        Upstream::Recordings { upstream, show, on, retention_days, off, limit } => recordings(api, json_out, &upstream, show, (on || retention_days.is_some(), retention_days, off), limit).await?,
         Upstream::Ema { upstream, ema_connection, off } => {
             let up = match (ema_connection, off) {
                 (Some(c), _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": { "connection": c } }))).await?,

@@ -18,6 +18,9 @@ POST /v1/access/tokens/{id}/deny                                               a
 POST /v1/access/tokens/{id}/rotate                                             answers or sets a credential
 DELETE /v1/access/tokens/{id}/temporary/{approval}                             a person's call (approving, accepting, cutting off)
 POST /v1/access/tokens/{id}/tighten                                            a person's call (approving, accepting, cutting off)
+POST /v1/access/tokens/{id}/resume                                             a person's call (what was suspended works again only on a person's say, never an agent's)
+PUT /v1/access/tokens/{id}/sponsor                                             a person's call (an admin names who answers for a token)
+POST /v1/access/tokens/{id}/confirm                                            a person's call (an access review is its sponsor's own word, never a token's)
 GET /v1/access/tokens/{id}/tools                                               the dashboard's (what a token's connection lists)
 GET /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
 PUT /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
@@ -246,9 +249,8 @@ POST /v1/tasks/keys/rotate                                                     a
 POST /v1/tasks/publish/{*destination}                                          the data plane (clients' own protocol)
 DELETE /v1/tasks/topics/{name}/endpoints                                       covered by tasks_set_topic (a topic's endpoints, whole)
 POST /v1/tasks/topics/{name}/endpoints                                         covered by tasks_set_topic (a topic's endpoints, whole)
-GET /v1/access/elevations                                                      no tool yet: access_list_elevations (members v1.1 part 4, docs/members-v1-1.md)
-GET /v1/access/elevations/{id}                                                 no tool yet: read through access_list_elevations (members v1.1 part 4)
-DELETE /v1/access/elevations/{id}                                              no tool yet: access_end_elevation (members v1.1 part 4; ending only narrows)
+POST /v1/access/approvals/{id}/approve                                         a person's call (deciding an elevation or a token's ask takes a signed-in approver, never a token)
+GET /v1/access/elevations/{id}                                                 one elevation: access_elevations lists them, with the same fields
 GET /v1/workspace/projects/{id}/elevation-policy                               the dashboard's (a project's elevation policy, in its settings)
 PUT /v1/workspace/projects/{id}/elevation-policy                               a person's call: who may elevate in a project, and who approves, is its admins' (members v1.1)
 GET /v1/workspace/projects/{id}/events                                         an MCP Events feed (workspace.event), mapped by roll MCP's feed table
@@ -257,6 +259,9 @@ GET /v1/workspace/projects/{id}/invites                                        a
 DELETE /v1/workspace/projects/{id}/invites/{invite}                            a person's call: invites are a signed-in person's (#501)
 DELETE /v1/workspace/projects/{id}/members/me                                  a person's call: leaving a project is the person's own (#501)
 POST /v1/apps/services/{id}/environments/{env}/data/copy                       a person's call: moving a database's data in (which source, into which database and when is theirs)
+GET /v1/apps/services/{id}/environments/{env}/data/copy/{copy}                 goes with the copy, which has no tool: a person follows the copy they started
+DELETE /v1/apps/services/{id}/environments/{env}/data/copy/{copy}              a person's call: stopping a copy that follows its source (the copy has no tool)
+POST /v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover        a person's call: moving production onto another database, with downtime
 GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
 GET /v1/apps/services/{id}/environments/{env}/checks/{check}/trace             a Playwright trace archive, not JSON: for `npx playwright show-trace`
 PUT /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
@@ -269,6 +274,9 @@ POST /v1/mcp/upstreams/{id}/review                                             a
 PUT /v1/mcp/upstreams/{id}/hook                                                a person's call (where roll sends every call of an upstream), and it answers a secret (the hook's)
 DELETE /v1/mcp/upstreams/{id}/hook                                             a person's call (taking a safeguard off every call of an upstream)
 GET /v1/mcp/upstreams/{id}/connections                                         the operator's (who signed in to an upstream: other people's names)
+PUT /v1/mcp/upstreams/{id}/recording                                           a person's call (keeping what every call of an upstream sent and answered: the operator's, or a project admin's in their own session)
+DELETE /v1/mcp/upstreams/{id}/recording                                        a person's call (taking a record of every call of an upstream off)
+GET /v1/mcp/upstreams/{id}/recordings/{rec}                                    a credential-like value: a person's call (a record holds whatever an upstream answered anyone; read as reveal, in the dashboard or the CLI)
 DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
 PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name, in whose words and at what action)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

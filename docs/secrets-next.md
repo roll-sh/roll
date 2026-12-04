@@ -4,6 +4,42 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-03 13:30.** The fifty-eighth review is done. It found four live security bugs on main, all in roll secrets and roll access: three are fixed and landed, and the fourth (#1746's items) is landing. The root of trust beyond AWS KMS is built. Landed since 06:15, each with main's CI green:
+- #1709: the gate decides a share in the environment and folder its `from` names (the 56th review's item 6).
+- #1715: the 57th review's items 4 and 5. Queue credentials, storage, tasks and search key rotations need `admin` plus `reveal`, and roll code stops blocking on a credential its provider confirmed invalid.
+- #1727: a live rotation's product call waits at most 5 minutes (20 through roll apps). After that it's recorded as one that may have changed.
+- The root of trust, one wrapper at a time in `roll-secrets-wrap`:
+  - #1723: Azure Key Vault and Managed HSM (`ROLL_SECRET_KEY_AZURE_KV`).
+  - #1726: Vault or OpenBao Transit (`ROLL_SECRET_KEY_VAULT_TRANSIT`).
+  - #1741: PKCS#11 HSMs (`ROLL_SECRET_KEY_PKCS11`), tested on SoftHSM in `--docker`.
+- The fifty-eighth review's fixes:
+  - #1736 (item 1): linking an SSH or TLS CA asks what signing with it asks. That's `reveal` and `write` on the whole project, or one environment's writers when the CA lists `environments`, re-checked at every issue.
+  - #1744 (items 2, 3, 4, 5 and 9's groups):
+    - An approval rule with no approvers counts only roll's admin accounts and operator-linked chat approvers who can still sign in (`Access::rule_counts`, one function for approvals and elevations).
+    - Leases end by an elevation's `until` in each key's own environment.
+    - The elevation outbox marks a row only after its hooks succeed.
+    - Counting and starting are one write.
+    - Other tenants' groups can't be named as approvers.
+  - #1734 and #1745: docs. members-v1-1.md names the real standing-rules API, and permissions.md says who counts under an approver-less rule.
+- #1742: `test:secrets` lints rolld when its secrets code changes. Nothing did before, so #1727's test lint reached main (fixed by #1735).
+- From the other threads:
+  - roll MCP's #1720: approving a risky request takes a fresh passkey or TOTP.
+  - roll MCP's #1739: `roll mcp adopt`.
+  - roll MCP's #1749: DPoP sender-constrained tokens, used by `roll login`.
+
+In flight (each a PR or a branch):
+- #1746: the 58th review's items 7, 8 and 9.
+  - roll queues refuses to re-password a link's user (409).
+  - Cloud KMS takes Google's `external_account` credentials and checks CRC32C.
+  - SSH certificates take `source_address` and `force_command`.
+- #1753: elevation part 4. It adds the `access_request`, `access_elevations` and `access_end` MCP tools, and "Request access" on a member's 403. It waits on roll MCP's yes to `TOKENS_ASK_FOR_ELEVATION` (a person's token may ask; the elevation still never reaches it, D19).
+- FIPS step 1: a `fips` build of rolld and `roll` on aws-lc-rs's FIPS module, which refuses to start when FIPS mode is off. Four decisions wait on the user: MD5 and SHA-1 for non-security uses, argon2 or PBKDF2, Ed25519 or P-256, and the P-256 sealed box in all six clients at once.
+
+Ranked next:
+1. The work in flight above.
+2. The fifty-ninth review (cold, read only), once #1746 and #1753 have landed.
+3. FIPS past step 1, once the user has decided the four questions.
+
 **State, 2026-12-03 06:15.** The fifty-seventh review is done. It found four live security bugs on main: three in roll secrets, all fixed, and one in other products' routes, which is in flight. It also found a UX gap, now in flight. The fifty-sixth review's live bugs are all fixed. Landed since 14:15, each with main's CI green:
 - #1637: `roll login` → `roll run` works for a person. The `developer` preset belongs to roll's own CLI only (the fixed `roll-cli` client: loopback redirects and the device flow). PKCE S256 is required for every client.
 - #1643: the UX review's items 5, 7, 8 and 9–17: overrides as their own rows, people by name, phone widths, the Add form, Paste .env, the clipboard clear and the CLI fixes.

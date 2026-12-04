@@ -388,6 +388,8 @@ fn raise_open_files_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A FIPS build refuses to start unless aws-lc's FIPS module is in FIPS mode (roll-tls).
+    roll_tls::require_fips().map_err(anyhow::Error::msg)?;
     // Return freed memory to the OS right away (mimalloc's default waits 1 s), and have each worker
     // collect its heap when it goes idle: otherwise memory freed after a burst stays with threads
     // that are parked. Measured: no throughput cost; idle footprint after 256 MB of writes 36–56 MB
@@ -706,6 +708,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let ws = workspace.clone();
         offboarding.on_offboarded(Box::new(move |user| ws.person_deactivated(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // A sponsor who can't sign in any more: every grant they answer for is suspended until an admin
+    // names a new sponsor or resumes it (docs/permissions.md, "Sponsors, suspending and access
+    // reviews").
+    {
+        let a = access.clone();
+        offboarding.on_offboarded(Box::new(move |user| a.sponsor_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
+    }
     // SCIM's groups are the workspace's (docs/members-v1-1.md): a person's grant reads their
     // group roles in the same query as their memberships.
     accounts.set_directory(std::sync::Arc::new(workspace::Directory(workspace.clone())));
@@ -937,6 +946,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {
         a.apps.set_gated(gated.clone());
+        // A rollback with its data asks roll-access whether its caller may rewind each database.
+        let _ = a.access.set(access.clone());
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());

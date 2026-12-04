@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { appsApi, type AppEvent, type AuditChange } from "@/lib/apps-api";
-import { Connecting, Panel } from "../ui";
-import { clock } from "./shared";
+import { Connecting, LoadError, Panel } from "../ui";
+import { clock, message } from "./shared";
 
 /** A setting's value as one short line: none for null, a string as it is, the rest as JSON. */
 export function shownValue(v: unknown): string {
@@ -85,6 +85,8 @@ export function describe(e: AppEvent): string {
       return "removed the registry login";
     case "audit.console.opened":
       return `opened a console${where}`;
+    case "audit.instance.restarted":
+      return `restarted ${String(d.instance ?? "an instance")}${d.scheduled ? ` on schedule (every ${String(d.every_h ?? "")} h)` : ""}${where}`;
     case "audit.deleted":
       return "deleted the service";
     case "audit.restored":
@@ -171,6 +173,14 @@ export function describe(e: AppEvent): string {
       return d.reason === "claimed" ? `lost ${String(d.hostname)}: whoever holds its DNS proved it and took it` : `removed ${String(d.hostname)}: unverified for 7 days`;
     case "volume.full":
       return `saw the volume reach ${String(d.pct ?? "")}% of its ${String(d.size_gb ?? "")} GB${where}`;
+    case "data.copy_expiring":
+      return `warned copy ${String(d.copy ?? "")} into postgres ${String(d.database ?? "")} stops following its source tomorrow unless it's cut over`;
+    case "data.copy_cutover_recovered":
+      return d.outcome === "put_back"
+        ? `put back what copy ${String(d.copy ?? "")}'s stopped cutover had stopped; it follows its source again`
+        : `${d.outcome === "redeployed" ? "finished" : "couldn't finish"} copy ${String(d.copy ?? "")}'s stopped cutover onto postgres ${String(d.database ?? "")}: ${String(d.said ?? "")}`;
+    case "data.copy_slot_left":
+      return `couldn't drop copy ${String(d.copy ?? "")}'s slot on its source: run ${String(d.sql ?? "")} there`;
     case "volume.backup_failed":
       return `couldn't back up the volume${where}: ${String(d.error ?? "no reason given")}`;
     case "domain.tls_failed":
@@ -187,12 +197,23 @@ export function describe(e: AppEvent): string {
  *  part of its events (the Events tab has the rest). */
 export function ActivityPanel({ service }: { service: string }) {
   const [events, setEvents] = useState<AppEvent[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    appsApi.activity(service).then(
+      (e) => {
+        setEvents(e);
+        setError(null);
+      },
+      (e: unknown) => setError(message(e)),
+    );
   useEffect(() => {
-    appsApi.activity(service).then(setEvents, () => setEvents([]));
+    void load();
   }, [service]);
   return (
     <Panel title="Audit log">
-      {events === null ? (
+      {events === null && error ? (
+        <LoadError what="its audit log" error={error} onRetry={() => void load()} />
+      ) : events === null ? (
         <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : events.length === 0 ? (
         <p className="px-5 py-4 text-[13px] text-muted">Nothing changed yet. Who changed settings, variables, environments, domains and links shows here (90 days); the Events tab has deploys, alerts and the rest.</p>

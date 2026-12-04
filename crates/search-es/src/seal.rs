@@ -273,7 +273,7 @@ fn secret_values(raw: &[u8], out: &mut std::collections::HashSet<String>) {
     }
     let Ok(Some(v)) = crate::json::parse(raw) else { return };
     let xpack = crate::xpack::store::XpackState::from_stored(v.get("xpack").or_else(|| v.get("metadata").and_then(|m| m.get("xpack"))));
-    for family in [inference::SECRETS, crate::opensearch::ml::SECRETS, connectors::SECRETS, fleet::SECRETS, watcher::WATCHES] {
+    for family in [inference::SECRETS, crate::opensearch::ml::SECRETS, connectors::SECRETS, fleet::SECRETS, watcher::WATCHES, crate::notify::secure::FAMILY] {
         for (_, rec) in xpack.iter(family) {
             out.insert(rec.to_json());
             strings(rec, out);
@@ -338,6 +338,23 @@ fn plan(cluster: &Cluster, st: &crate::meta::ClusterState, sealer: &Sealer, bran
                     m.insert("config".into(), Value::Obj(settled));
                 }
                 changes.push((n::CONFIGS, id.clone(), rec.clone(), Some(r), taken));
+            }
+        }
+    }
+    // Notification accounts' secure settings, each bound to its own name.
+    {
+        use crate::notify::secure;
+        for (id, rec) in st.metadata.xpack.iter(secure::FAMILY) {
+            let Some(stored) = rec.as_str() else { continue };
+            // An SMTP credential is bound to its server too, which only the update that set it
+            // knew: it's taken out on a branch, otherwise left as it is.
+            let settled = if secure::server_bound(id) {
+                if branch && stored != INHERITED && copied(stored) { INHERITED.to_string() } else { stored.to_string() }
+            } else {
+                settle(sealer, branch, copied, secure::KIND, &secure::kind(cluster, id, None), stored)
+            };
+            if settled != stored {
+                changes.push((secure::FAMILY, id.clone(), rec.clone(), Some(Value::from(settled.clone())), settled == INHERITED));
             }
         }
     }

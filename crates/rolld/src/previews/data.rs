@@ -412,6 +412,30 @@ fn columns_sql(max: usize) -> String {
     format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
 }
 
+/// SQL: whether two values that the unique B-tree index `$ix`'s column for attribute `$att` (of
+/// its table) calls equal are always the same bytes, the catalog's answer for its operator class
+/// (`equalimage`, B-tree support function 4, which deduplication asks too). Only pg_catalog's
+/// `btequalimage` (always) and `btvarstrequalimage` (under a deterministic collation) count, and
+/// neither is called: anything else (none: `citext`, `numeric`, `float8`; an extension's) is a no.
+/// A mask carried along a foreign key needs a yes: `PERSON1` references `Person1` under `citext`,
+/// and the two would mask to two values.
+macro_rules! byte_equal_sql {
+    ($ix:literal, $att:literal) => {
+        concat!(
+            "coalesce((SELECT ap.amproc = 'pg_catalog.btequalimage'::regproc OR (ap.amproc = 'pg_catalog.btvarstrequalimage'::regproc AND co.collisdeterministic) \
+              FROM pg_index i JOIN pg_opclass oc ON oc.oid = (i.indclass::oid[])[array_position(i.indkey::int2[], ",
+            $att,
+            ")] JOIN pg_am am ON am.oid = oc.opcmethod AND am.amname = 'btree' \
+              JOIN pg_amproc ap ON ap.amprocfamily = oc.opcfamily AND ap.amproclefttype = oc.opcintype AND ap.amprocrighttype = oc.opcintype AND ap.amprocnum = 4 \
+              LEFT JOIN pg_collation co ON co.oid = (i.indcollation::oid[])[array_position(i.indkey::int2[], ",
+            $att,
+            ")] WHERE i.indexrelid = ",
+            $ix,
+            "), false)"
+        )
+    };
+}
+
 /// [`FOREIGN_KEYS_SQL`] as the superuser ([`NO_TRIGGERS`]) for at most 10 s.
 fn foreign_keys_sql() -> String {
     format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {FOREIGN_KEYS_SQL}")
@@ -426,7 +450,9 @@ fn foreign_key(row: &str) -> anyhow::Result<roll_previews::mask::ForeignKey> {
 /// out), one JSON object each, as `roll_previews::mask::ForeignKey` reads it: masking carries a
 /// key's rule to the columns that reference it. `references` is the referenced table, then each
 /// table it's a partition or an inheritance child of, upward (a rule on one of those rewrites it).
-const FOREIGN_KEYS_SQL: &str = r"
+/// `byte_equal`, pair by pair: [`byte_equal_sql`].
+const FOREIGN_KEYS_SQL: &str = concat!(
+    r"
 SELECT json_build_object(
   'name', k.conname,
   'table', json_build_array(s.nspname, c.relname),
@@ -434,11 +460,15 @@ SELECT json_build_object(
   'references', ARRAY(WITH RECURSIVE up (rel, depth) AS (SELECT k.confrelid, 0 UNION SELECT i.inhparent, up.depth + 1 FROM up JOIN pg_inherits i ON i.inhrelid = up.rel)
                       SELECT json_build_array(us.nspname, uc.relname) FROM up JOIN pg_class uc ON uc.oid = up.rel JOIN pg_namespace us ON us.oid = uc.relnamespace ORDER BY up.depth, uc.oid),
   'referenced', ARRAY(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY AS u (n, i) JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.n ORDER BY u.i),
+  'byte_equal', ARRAY(SELECT ",
+    byte_equal_sql!("k.conindid", "u.n"),
+    r" FROM unnest(k.confkey) WITH ORDINALITY AS u (n, o) ORDER BY u.o),
   'on_update', k.confupdtype,
   'enforced', coalesce((to_jsonb(k) ->> 'conenforced')::boolean, true))::text
 FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace s ON s.oid = c.relnamespace
 WHERE k.contype = 'f' AND k.conparentid = 0
-ORDER BY s.nspname, c.relname, k.conname";
+ORDER BY s.nspname, c.relname, k.conname"
+);
 
 /// One row of [`COLUMNS_SQL`].
 fn column(row: &str) -> Option<roll_previews::mask::Column> {
@@ -462,13 +492,15 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
 /// - `none` (nothing): a CHECK, an exclusion constraint, a unique index's expression or
 ///   predicate, a partition key, a domain with constraints; and a key that a foreign key `ON
 ///   UPDATE SET NULL` or `SET DEFAULT` points at, or one whose referencing column wouldn't take
-///   the rule it carries there (another type, or held by one of these);
+///   the rule it carries there (another type, or held by one of these), or whose equality isn't
+///   byte equality ([`byte_equal_sql`]: the rule it carries wouldn't match);
 /// - `null` (only a null): a foreign key's own column, an array, a range, an enum, a composite;
 /// - `unique`: a unique index's column; `nnd`: one `NULLS NOT DISTINCT` (a null fails too).
 ///
 /// `carries`: the columns a rule on it is carried to (`roll_previews::mask::ForeignKey`), or that
 /// a cascade rewrites with it: those of the foreign keys that point at it.
-const COLUMNS_SQL: &str = r"
+const COLUMNS_SQL: &str = concat!(
+    r"
 WITH tbl AS MATERIALIZED (
   SELECT c.oid, s.nspname, c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
    WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -484,12 +516,15 @@ own (rel, k, how) AS (
   UNION ALL SELECT p.partrelid, a.attnum, 'none' FROM pg_partitioned_table p JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum > 0
     WHERE p.partexprs::text ~ (':varattno ' || a.attnum || ' ')),
 pairs AS (
-  SELECT k.conrelid, k.confrelid, k.confupdtype, u.fk, u.pk FROM pg_constraint k, unnest(k.conkey, k.confkey) AS u (fk, pk) WHERE k.contype = 'f' AND k.conparentid = 0),
+  SELECT k.conrelid, k.confrelid, k.confupdtype, u.fk, u.pk, k.conindid FROM pg_constraint k, unnest(k.conkey, k.confkey) AS u (fk, pk) WHERE k.contype = 'f' AND k.conparentid = 0),
 held (rel, k, how) AS (
   SELECT * FROM own
   UNION ALL SELECT p.confrelid, p.pk, 'none' FROM pairs p JOIN pg_attribute fa ON fa.attrelid = p.conrelid AND fa.attnum = p.fk JOIN pg_attribute pa ON pa.attrelid = p.confrelid AND pa.attnum = p.pk
     WHERE p.confupdtype IN ('n', 'd') OR (fa.atttypid, fa.atttypmod) <> (pa.atttypid, pa.atttypmod)
-       OR EXISTS (SELECT 1 FROM own o WHERE o.rel = p.conrelid AND o.k = p.fk AND o.how = 'none')),
+       OR EXISTS (SELECT 1 FROM own o WHERE o.rel = p.conrelid AND o.k = p.fk AND o.how = 'none')
+       OR (p.confupdtype IN ('a', 'r') AND NOT ",
+    byte_equal_sql!("p.conindid", "p.pk"),
+    r")),
 hows AS (
   SELECT tree.top, ca.attname, array_agg(held.how) AS hows FROM tree JOIN held ON held.rel = tree.rel
     JOIN pg_attribute ca ON ca.attrelid = held.rel AND ca.attnum = held.k GROUP BY 1, 2)
@@ -505,7 +540,8 @@ SELECT json_build_object('path', tbl.nspname || '.' || tbl.relname || '.' || a.a
   LEFT JOIN hows h ON h.top = tbl.oid AND h.attname = a.attname
  WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity <> 'a'
    AND strpos(tbl.nspname || tbl.relname || a.attname, '.') = 0
- ORDER BY tbl.nspname, tbl.relname, a.attnum";
+ ORDER BY tbl.nspname, tbl.relname, a.attnum"
+);
 
 /// One line per object in the user's schemas, for `roll_previews::schema::diff`: tables, views,
 /// sequences, columns (type, nullability, default), indexes, constraints, enums, functions and
@@ -2388,6 +2424,33 @@ mod tests {
         assert!(refused.contains("constraint checked on table fk.orders calls fk.ok(text)"), "{refused}");
     }
 
+    /// A masked key whose equality isn't byte equality (`citext`: `PERSON1` references `Person1`,
+    /// so the two would mask to two values and the foreign key would fail) can't carry its rule:
+    /// the mask is refused, naming the foreign key, and suggestions offer no rule for the key.
+    /// (Docker, as above.)
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_refuse_a_key_whose_equality_isnt_byte_equality() {
+        let server = Postgres18::start("citext").await;
+        server
+            .parent(
+                "CREATE EXTENSION citext;
+                 CREATE TABLE users (handle citext PRIMARY KEY, email text);
+                 CREATE TABLE posts (id int PRIMARY KEY, author citext NOT NULL REFERENCES users);
+                 INSERT INTO users VALUES ('Person1', 'person1@corp.example');
+                 INSERT INTO posts VALUES (1, 'PERSON1');",
+            )
+            .await;
+        let pg = server.connect("parent").await;
+        let keys: Vec<_> = rows(&pg, &super::foreign_keys_sql()).await.iter().map(|r| super::foreign_key(&r[0]).unwrap()).collect();
+        let rules = [("public.users.handle".to_string(), "hash".to_string())].into_iter().collect();
+        let refused = roll_previews::mask::postgres(&rules, &keys, &roll_previews::mask::Salt::new("s")).expect_err("a citext key's rule can't be carried");
+        assert!(refused.starts_with("public.posts.author references public.users.handle (foreign key posts_author_fkey), whose equality isn't byte equality"), "{refused}");
+        let columns: Vec<_> = rows(&pg, &super::columns_sql(100)).await.iter().filter_map(|r| super::column(&r[0])).collect();
+        let handle = columns.iter().find(|c| c.path == "public.users.handle").expect("users.handle");
+        assert_eq!(handle.takes, roll_previews::mask::Takes::Nothing, "{handle:?}");
+    }
+
     /// The rules that read like the data, on a real Postgres 18: the same value masks to the same
     /// output under one salt (in another table too, so a join on it still matches) and to another
     /// under another salt; names, addresses and their parts come from the word lists; a phone, a
@@ -3062,5 +3125,131 @@ mod tests {
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 22P02") && !failed.contains("corp.example"), "{failed}");
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
+    }
+
+    /// A subset's time on the parent is bounded (the limits here a test's, `TEST_LIMITS`): a rule
+    /// past the reading role's limit per statement fails, saying so, and one past the deadline
+    /// fails naming it, its statement ended at once rather than left running on the parent.
+    /// Either way no subset role or session is left. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_stops_at_its_limits() {
+        use roll_previews::ports::Brancher;
+        use std::time::{Duration, Instant};
+        let (server, pg) = subset_parent("limits", "CREATE TABLE customers (id serial PRIMARY KEY); INSERT INTO customers SELECT FROM generate_series(1, 10);").await;
+        let sleeping = |secs: u32| -> roll_previews::settings::SubsetRule {
+            serde_json::from_value(serde_json::json!({ "tables": { "public.customers": format!("where (SELECT true FROM pg_catalog.pg_sleep({secs}))") } })).unwrap()
+        };
+        let left = async || {
+            let su = server.connect("postgres").await;
+            let roles = rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await;
+            let sessions = rows(&su, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND pid <> pg_backend_pid()").await;
+            (roles[0][0].clone(), sessions[0][0].clone())
+        };
+
+        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120) };
+        let failed = super::super::subset::TEST_LIMITS.scope(per_statement, pg.subset("proj", "pv-slow-rule", &sleeping(30))).await.expect_err("a rule past its statement's limit fails");
+        let failed = format!("{failed:#}");
+        assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 57014") && failed.contains("runs for at most 200 ms"), "{failed}");
+        assert_eq!(left().await, ("0".into(), "0".into()), "roles and sessions left behind");
+
+        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1) };
+        let started = Instant::now();
+        let failed = super::super::subset::TEST_LIMITS.scope(deadline, pg.subset("proj", "pv-slow-subset", &sleeping(30))).await.expect_err("a subset past its deadline fails");
+        let failed = format!("{failed:#}");
+        assert!(failed.contains("a subset may hold its snapshot of the parent for at most 1 s"), "{failed}");
+        assert!(started.elapsed() < Duration::from_secs(20), "the subset waited for its rule: {:?}", started.elapsed());
+        assert_eq!(left().await, ("0".into(), "0".into()), "the rule's statement still runs on the parent, or its role is left");
+    }
+
+    /// Removes the computes and networks a test's own pg-control made (labelled with its home).
+    struct PgControlComputes(String);
+
+    impl Drop for PgControlComputes {
+        fn drop(&mut self) {
+            let label = format!("label=roll.home={}", self.0);
+            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-f"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
+                let Ok(out) = std::process::Command::new("docker").args(&list[..2]).args(["--filter", &label, "--format", list[2]]).output() else { continue };
+                let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+                if !names.is_empty() {
+                    let _ = std::process::Command::new("docker").args(rm).args(&names).output();
+                }
+            }
+        }
+    }
+
+    /// roll's hosted fleet's path (#1691), through a real pg-control with `tenant_superuser` off:
+    /// connection strings name no login, the proxy refuses the superuser, and the operator's SQL
+    /// runs as the branch's own role. A subset signs in as roles of its own, and it and masking
+    /// run roll's superuser SQL in process ([`super::Su::Internal`]): the branch holds the rule's
+    /// rows with their foreign key, the masked column is masked, and no subset role is left.
+    /// (Docker: `cargo test -p rolld --bin rolld fleets_path -- --ignored`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs Docker"]
+    async fn subset_and_masks_on_real_pg_control_take_the_fleets_path() {
+        use roll_previews::ports::Brancher;
+        let home = tempfile::Builder::new().prefix("rpv-fleet-").tempdir().unwrap();
+        let _computes = PgControlComputes(home.path().display().to_string());
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut config = pg_control::Config::local(home.path().to_path_buf());
+        config.public_port = proxy_listen.port();
+        config.learn_answers_at_start = false;
+        config.tenant_superuser = false;
+        let control = pg_control::Control::new(config).await.unwrap();
+        let router = pg_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(api_listener, router).await });
+        let proxy = pg_proxy::Proxy::new(pg_control::api::proxy_router(control.clone()), pg_proxy::ProxyConfig { listen: proxy_listen, default_endpoint: None });
+        tokio::spawn(async move { proxy.serve().await });
+
+        let project = control.create_project("rpv-fleet", Some(18)).await.unwrap();
+        let main = control.branch_in(&project.id, "main").unwrap();
+        let main_ep = control.store.endpoint_for_branch(&main.id).unwrap().expect("main's endpoint").id;
+        control.ensure_running(&main_ep).await.unwrap();
+        let started = std::time::Instant::now();
+        while control.store.bases(&main.id).unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "no base image of main");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let pg = super::Postgres(super::super::Api::new(api_addr), super::Su::Internal(control.clone()));
+        // The tenant's tables, made as the operator: as the branch's own role here.
+        let made = pg.0.post(&format!("/v1/endpoints/{main_ep}/query"), serde_json::json!({ "sql":
+            "CREATE TABLE customers (id int PRIMARY KEY, email text NOT NULL);
+             CREATE TABLE orders (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customers);
+             INSERT INTO customers SELECT i, 'person' || i || '@corp.example' FROM generate_series(1, 100) i;
+             INSERT INTO orders SELECT i, 1 + i % 100 FROM generate_series(1, 300) i;" })).await.unwrap();
+        assert_eq!(made["ran_as"], serde_json::json!(main.id), "{made}");
+
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.orders": "where id % 10 = 0", "public.customers": "0%" } })).unwrap();
+        let branch = pg.subset(&project.id, "pv-fleet", &rules).await.unwrap().r#ref;
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
+        pg.mask(&project.id, &branch, None, &masks, &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
+
+        let p = pg.0.get(&format!("/v1/projects/{}", project.id)).await.unwrap();
+        let of = |id: &str| p["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
+        let branch_ep = of(&branch)["endpoint"]["id"].as_str().unwrap().to_string();
+        assert!(!of(&main.id)["connection_uri"].as_str().unwrap().contains('@'), "a connection string names a login: {p}");
+        let one = async |ep: &str, sql: &str| -> String {
+            let results = control.query(ep, sql, pg_control::SqlAs::Internal).await.unwrap();
+            results.last().and_then(|r| r.rows.first()).and_then(|r| r[0].clone()).unwrap_or_default()
+        };
+        // The rule's 30 orders and the 10 customers they reference, the key intact; nothing else.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FILTER (WHERE id % 10 = 0) || '/' || count(*) FROM public.orders").await, "30/30");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers").await, "10");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.orders o WHERE NOT EXISTS (SELECT FROM public.customers c WHERE c.id = o.customer_id)").await, "0");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'public.orders'::regclass AND convalidated").await, "1");
+        // Masked on the branch only.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers WHERE email NOT LIKE '%@example.invalid'").await, "0");
+        assert_eq!(one(&main_ep, "SELECT count(*) FROM public.customers WHERE email LIKE '%@corp.example'").await, "100");
+        // The subset's roles went, on both computes.
+        for ep in [&main_ep, &branch_ep] {
+            assert_eq!(one(ep, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, "0", "a subset role is left on {ep}");
+        }
+        // The fleet's conditions: the superuser doesn't sign in through the proxy.
+        let mut su = tokio_postgres::Config::new();
+        su.host("127.0.0.1").port(proxy_listen.port()).user(pg_control::control::SUPERUSER).password(&project.password).dbname("main").options(format!("endpoint={main_ep}"));
+        let Err(refused) = su.connect(tokio_postgres::NoTls).await else { panic!("the superuser signed in through the proxy") };
+        assert!(refused.as_db_error().is_some_and(|e| e.message().contains("doesn't sign in from outside")), "{refused:?}");
     }
 }

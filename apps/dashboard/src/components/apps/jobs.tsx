@@ -1,7 +1,7 @@
 import { Play, Square, TerminalSquare, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { appsApi, followChanges, followLog, runStatus, type CronRun, type Environment, type Job, type LogLine, type Scheduled } from "@/lib/apps-api";
-import { btn, EmptyPanel, input, Panel, primary } from "../ui";
+import { btn, EmptyPanel, input, LoadError, Panel, primary } from "../ui";
 import { usePageVisible } from "./live";
 import { SandboxesPanel } from "./sandboxes";
 import { clock, LogView, message, SureButton, until, type Runner } from "./shared";
@@ -285,7 +285,18 @@ function ScheduledRuns({ service, env, runner }: { service: string; env: string;
   const [open, setOpen] = useState<string | null>(null);
   const [lines, setLines] = useState<LogLine[]>([]);
   const visible = usePageVisible();
-  const load = useCallback(() => appsApi.runs(service, env).then(setRuns).catch(() => {}), [service, env]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(
+    () =>
+      appsApi.runs(service, env).then(
+        (r) => {
+          setRuns(r);
+          setFailed(null);
+        },
+        (e: unknown) => setFailed(message(e)),
+      ),
+    [service, env],
+  );
   useEffect(() => {
     if (!visible) return;
     void load();
@@ -332,7 +343,9 @@ function ScheduledRuns({ service, env, runner }: { service: string; env: string;
         )
       }
     >
-      {!runs?.length ? (
+      {!runs && failed ? (
+        <LoadError what="its runs" error={failed} onRetry={() => void load()} />
+      ) : !runs?.length ? (
         <p className="px-5 py-4 text-[13px] text-muted">No runs yet. The schedule starts one; Run now on this page starts one at once.</p>
       ) : (
         <>

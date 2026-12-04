@@ -91,6 +91,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   other pull requests landed lately, to read.
 - **Rust:**
   - Edition 2024. Declare dependencies in the root `Cargo.toml` `[workspace.dependencies]`.
+  - A TLS config takes its provider from `roll_tls::provider(<the one you'd use>)`, never one made
+    in place: a FIPS build (`--features fips` on rolld and roll, docs/secrets.md "A FIPS build")
+    swaps it for aws-lc's FIPS module there, and a roll-tls test fails on any other.
   - `crates/pg-proxy` is the Postgres wire proxy. `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
@@ -369,8 +372,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     (`/v1/secrets`); `crates/roll-secrets-chain` is the audit log's hash chain and signed digests (no
     I/O; `roll secrets audit verify --file` uses it offline); `crates/roll-secrets-wrap` is the one
     interface for a KMS wrapping the deployment key, one at a time (Google Cloud KMS, Azure Key
-    Vault, Vault Transit and PKCS#11 in it, AWS KMS in rolld; PKCS#11's test runs on SoftHSM in
-    `pnpm test:secrets --docker`); `crates/rolld/src/secrets.rs` mounts it and implements the link providers;
+    Vault, Vault Transit and PKCS#11 in it, AWS KMS in rolld; PKCS#11's test runs on SoftHSM and Vault
+    Transit's on OpenBao in `pnpm test:secrets --docker`); `crates/rolld/src/secrets.rs` mounts it and implements the link providers;
     `roll secrets …` and `roll run` are `crates/roll-cli/src/secrets.rs`. `roll` builds for Windows
     too (docs/secrets.md, "On Windows"): a `cfg(unix)` path in roll-cli gets a Windows equivalent or
     a clear refusal, and `release-cli.yml`'s `windows-check` must pass. Runtime clients:

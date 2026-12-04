@@ -13,6 +13,7 @@ import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 import { startEarly, viaEarly } from "./prefetch";
+import { noteRefusal } from "./elevation-offer";
 import { reaching } from "./reach";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
@@ -89,6 +90,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
   }
   if (!res.ok) {
     const err = (data ?? {}) as { error?: string; code?: string };
+    noteRefusal(res.status, data);
     throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
   }
   return data as T;
@@ -363,9 +365,9 @@ export function secretsApi(project: string) {
     deleteCa: (id: string) => req<null>("DELETE", `${P}/cas/${enc(id)}`),
     /** SSH CAs (ssh links): servers trust their public keys. */
     sshCas: () => req<SshCa[]>("GET", `${P}/ssh-cas`),
-    addSshCa: (c: { name: string; principals: string[]; max_hours?: number; host_domains?: string[]; max_host_days?: number; environments?: string[] }) => req<SshCa>("POST", `${P}/ssh-cas`, c),
+    addSshCa: (c: { name: string; principals: string[]; max_hours?: number; host_domains?: string[]; max_host_days?: number; environments?: string[]; source_address?: string[]; force_command?: string }) => req<SshCa>("POST", `${P}/ssh-cas`, c),
     /** Certify a person's own key (its public half) for logins the CA allows (reveal). */
-    signUserKey: (id: string, b: { public_key: string; principals: string[]; ttl_minutes?: number }) => req<UserCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-user`, b),
+    signUserKey: (id: string, b: { public_key: string; principals: string[]; ttl_minutes?: number; source_address?: string[]; force_command?: string }) => req<UserCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-user`, b),
     /** Sign a server's host key for names under the CA's host domains (admin). */
     signHostKey: (id: string, b: { public_key: string; hosts: string[]; days?: number }) => req<HostCertificate>("POST", `${P}/ssh-cas/${enc(id)}/sign-host`, b),
     deleteSshCa: (id: string) => req<null>("DELETE", `${P}/ssh-cas/${enc(id)}`),

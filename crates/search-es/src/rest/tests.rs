@@ -109,3 +109,15 @@ async fn shared_nodes_report_synthetic_metrics() {
         assert_ne!(node.pointer(&["os", "mem", "total_in_bytes"]).and_then(|x| x.as_i64()), Some(1 << 30));
     }
 }
+
+/// What stays free at a spend cap is a list of reads, in both dialects: a GET that runs work isn't.
+#[test]
+fn reads_free_at_a_spend_cap() {
+    let (es, os) = (Dialect::Elasticsearch, Dialect::OpenSearch);
+    for (d, m, p) in [(es, "GET", "/_cat/indices"), (es, "GET", "/i/_mapping"), (es, "HEAD", "/i/_doc/1"), (es, "GET", "/_security/api_key"), (os, "GET", "/_plugins/_security/api/internalusers"), (os, "GET", "/_plugins/_ism/policies")] {
+        assert!(reads_only(d, m, p), "{m} {p}");
+    }
+    for (d, m, p) in [(es, "GET", "/i/_search"), (es, "GET", "/_scripts/painless/_execute"), (es, "GET", "/_ingest/pipeline/_simulate"), (es, "GET", "/_cat/count"), (es, "POST", "/_cat/indices"), (os, "PUT", "/_plugins/_security/api/internalusers/x")] {
+        assert!(!reads_only(d, m, p), "{m} {p}");
+    }
+}

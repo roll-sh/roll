@@ -291,6 +291,10 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_eq!(upgrade(Some("https://web-pr1-shop.preview.example"), Some(cookie.clone()), None).await, 403, "a session's WebSocket from another page");
     assert_eq!(upgrade(None, Some(cookie.clone()), None).await, 403, "a session's WebSocket with no Origin");
     assert_ne!(upgrade(Some(DASHBOARD), Some(cookie.clone()), None).await, 403, "a session's WebSocket from the dashboard");
+    // A public route is public with a session too: a plain form's POST (an unsubscribe page's
+    // button, signed in on the API's site) carries no CSRF header and isn't refused for it.
+    let form = http.post(format!("{api}/v1/apps/unsubscribe?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
+    assert_eq!(form.status().as_u16(), 400, "the page for a bad token, not a CSRF refusal");
     // Disabling the account cuts off what the person made in roll code too, not just the session:
     // a token minted with the session stops working at once.
     let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
@@ -431,10 +435,11 @@ async fn every_control_plane_route_needs_the_operator_token() {
     .await;
     assert_eq!(s, 201, "{wide}");
     let wide = wide["token"].as_str().unwrap().to_string();
-    // Asking for a time-boxed elevation takes her session; her token never asks for her
-    // (docs/members-v1-1.md). A project's policy is off until its admin turns it on (D13).
+    // A time-boxed elevation is asked for by her session or a token of hers (docs/members-v1-1.md);
+    // a project's policy is off until its admin turns it on (D13), for both.
     let ask = serde_json::json!({ "project": hers, "role": "admin", "for": "1h", "reason": "incident" });
-    assert_eq!(http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().status().as_u16(), 403, "a token never asks");
+    let by_token: serde_json::Value = http.post(format!("{api}/v1/access/elevations")).bearer_auth(&wide).json(&ask).send().await.unwrap().json().await.unwrap();
+    assert_eq!(by_token["code"], "elevation_off", "past the gate, held to the policy: {by_token}");
     let (s, off) = ada_does(reqwest::Method::POST, "/v1/access/elevations".into(), Some(ask), None).await;
     assert_eq!((s, off["code"].as_str()), (403, Some("elevation_off")), "{off}");
     let create_in = |path: &'static str, project: String, body: serde_json::Value| {

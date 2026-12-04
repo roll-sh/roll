@@ -132,6 +132,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
         .route(&format!("{env}/deploys/{{dep}}/rollout"), post(rollout_action))
         .route(&format!("{env}/rollback"), post(rollback_previous))
+        .route(&format!("{env}/data-rollback"), get(data_rollback))
         .route(&format!("{env}/deploys/{{dep}}/cancel"), post(cancel))
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
@@ -186,6 +187,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/shell/sessions/{{sh}}/resize"), post(session_resize))
         .route(&format!("{env}/private-network"), get(private_network).put(set_private_network).delete(delete_private_network))
         .route(&format!("{env}/data/copy"), post(data_copy))
+        .route(&format!("{env}/data/copy/{{copy}}"), get(data_copy_status).delete(data_copy_cancel))
+        .route(&format!("{env}/data/copy/{{copy}}/cutover"), post(data_copy_cutover))
         .route(&format!("{env}/sandboxes"), get(sandboxes).post(create_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}"), get(get_sandbox).delete(delete_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}/exec"), post(sandbox_exec))
@@ -925,13 +928,11 @@ async fn unsubscribe_page(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> 
     unsubscribe_html(StatusCode::OK, "Unsubscribe from this project's email?", "You won't get roll apps' email notifications from this project. Your notification settings in roll turn them back on.", Some(&q.t))
 }
 
-/// `POST /v1/apps/unsubscribe?t=…` with `List-Unsubscribe=One-Click` (RFC 8058; a mail program's
-/// one click, or the page's button): the link's person gets none of the project's email now.
-async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>, b: Bytes) -> Response {
-    let one_click = b.len() <= crate::notify::UNSUBSCRIBE_MAX && b.split(|c| *c == b'&').any(|kv| kv == b"List-Unsubscribe=One-Click");
-    if !one_click {
-        return unsubscribe_html(StatusCode::BAD_REQUEST, "Nothing was changed", "An unsubscribe is a POST of List-Unsubscribe=One-Click.", None);
-    }
+/// `POST /v1/apps/unsubscribe?t=…` (RFC 8058; a mail program's one click, or the page's button):
+/// the link's person gets none of the project's email now. The token is the credential and a POST
+/// is never a scanner's, so the body isn't read: mail programs send `List-Unsubscribe=One-Click`
+/// urlencoded or as `multipart/form-data` (RFC 8058's own example).
+async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match apps.unsubscribe(&q.t).await {
         Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "This project's roll apps email won't reach you. Your notification settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),
@@ -1819,6 +1820,9 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 
 async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let o = with_override(body(&b)?, &headers)?;
+    if o.get("data") == Some(&Value::Bool(true)) && (o.get("no_traffic").is_some() || o.get("variables").is_some()) {
+        return Err(Error::BadRequest("data rolls back what's live with its databases; a view (no_traffic, variables) changes neither".into()));
+    }
     // A view with values of its own (roll previews' earlier pushes): never live.
     if let Some(vars) = o.get("variables").filter(|v| !v.is_null()) {
         if o.get("no_traffic") != Some(&Value::Bool(true)) {
@@ -1834,6 +1838,9 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
         return Err(Error::BadRequest("no_traffic on a rollback makes a view, with variables of its own".into()));
     }
     let (keep, over) = (o.get("keep_variables").and_then(Value::as_bool).unwrap_or(false), o.get("override").and_then(Value::as_bool).unwrap_or(false));
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, Some(&dep), None, &ext, keep, dry).await;
+    }
     let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
@@ -1859,8 +1866,57 @@ async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String
         Some(f) => Some(f.as_str().filter(|f| !f.is_empty() && f.len() <= 80).ok_or_else(|| Error::BadRequest("from is the deployment you saw live (dep_…)".into()))?),
         None => None,
     };
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, None, from, &ext, keep, dry).await;
+    }
     let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+/// `data: true` on a rollback (and `dry_run`): `Some(dry_run)`; `None` without data.
+fn with_data(o: &Value) -> Result<Option<bool>, Error> {
+    let flag = |k: &str| match o.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::BadRequest(format!("{k} is a boolean"))),
+    };
+    match (flag("data")?, flag("dry_run")?) {
+        (true, dry) => Ok(Some(dry)),
+        (false, true) => Err(Error::BadRequest("dry_run goes with data: true (it lists what a rollback with its data would rewind)".into())),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Who a request is, for another product's route roll apps calls for them: their own token, a
+/// signed-in person (as their session), or the operator (its token, an open daemon). Anyone else
+/// is refused: roll apps never calls another product with rights nobody showed.
+fn acting(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
+    use crate::integrations::Acting;
+    if let Some(g) = token(ext) {
+        return Ok(Acting::Grant(g.id.to_string()));
+    }
+    if let Some(u) = ext.get::<roll_auth::SignedIn>() {
+        return Ok(Acting::Person(u.user.clone()));
+    }
+    match roll_auth::Operator::on(ext) || apps.cfg.open {
+        true => Ok(Acting::Operator),
+        false => Err(Error::Forbidden("a rollback with its data calls each database's restore route as you: sign in, or use a token".into())),
+    }
+}
+
+/// A rollback with its data (`crate::data_rollback`): what it would rewind (`dry_run`), or 202
+/// with its record as it began.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_with_data(apps: &Arc<Apps>, id: &str, env: &str, to: Option<&str>, from: Option<&str>, ext: &Extensions, keep: bool, dry_run: bool) -> R {
+    if dry_run {
+        return ok(apps.data_rollback_plan(id, env, to, from, &acting(apps, ext)?).await?);
+    }
+    let d = apps.start_data_rollback(id, env, to, from, acting(apps, ext)?, actor(ext), keep).await?;
+    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+async fn data_rollback(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.latest_data_rollback(&id, &env).await?)
 }
 
 async fn cancel(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>) -> R {
@@ -2448,12 +2504,41 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let body = body(&b)?;
     // What it was asked for: names, never the URL they hold.
-    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
+    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link"), "follow": body.get("follow").and_then(Value::as_bool).unwrap_or(false), "publication": body.get("publication") });
     let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
     let mut data = asked;
     data["job"] = json!(job.id);
     apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+/// `GET …/data/copy/{copy}`: a copy that follows its source, and how far behind it the target
+/// is; see `crate::data_follow`.
+async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>) -> R {
+    ok(apps.data_copy(&id, &env, &copy).await?)
+}
+
+/// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
+/// into, each step's outcome answered.
+async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
+    apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;
+    ok(out)
+}
+
+#[derive(Deserialize)]
+struct CancelCopyQuery {
+    /// A follow left with only the source's slot to drop, forgotten without reaching the source.
+    forget: Option<String>,
+}
+
+/// `DELETE …/data/copy/{copy}`: a follow canceled, its subscription and the source's slot dropped
+/// (`forget`: one whose source is gone for good, forgotten).
+async fn data_copy_cancel(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, Query(q): Query<CancelCopyQuery>, ext: Extensions) -> R {
+    let forget = truthy(&q.forget);
+    let out = apps.cancel_data_copy(&id, &env, &copy, forget).await?;
+    apps.audit("data.copy_canceled", &id, &env, actor(&ext), json!({ "job": copy, "ended": out["ended"], "forgotten": forget })).await;
+    ok(out)
 }
 
 async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

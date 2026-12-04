@@ -291,7 +291,11 @@ impl Control {
             if (wanted.is_empty() && orphans.is_empty()) || self.wakes.is_deleting(&name) {
                 continue;
             }
+            // At its spend cap a cluster builds nothing (it's due again once the cap lifts).
             let Ok(c) = self.get(&name).await else { continue };
+            if c.spend_capped_at.is_some() {
+                continue;
+            }
             for o in orphans {
                 let path = format!("/{}", urlencoding::encode(&o));
                 if let Err(e) = self.suggest_call(&c, "deleting suggestions whose source has no analytics", "DELETE", &path, None).await {
@@ -335,7 +339,8 @@ impl Control {
         for (id, row) in due {
             let Ok(c) = self.get(&id).await else { continue };
             // Loaded here, the metering pass builds it; elsewhere, its owner does.
-            if self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) || !self.wakes_here(&c.name) {
+            // Nor is one at its spend cap woken for it.
+            if c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) || !self.wakes_here(&c.name) {
                 continue;
             }
             let at = now_ms();

@@ -12,6 +12,14 @@ pub const ELEVATE: &str = "ELEVATE";
 pub const ELEVATIONS_ROUTE: &str = "/v1/access/elevations";
 /// How long an ask waits for its approvers (other approvals keep the policy's minutes).
 pub const ELEVATION_WAIT_MS: i64 = 24 * 3_600_000;
+/// The states an elevation reads as (`Access::elevation_view`).
+pub const ELEVATION_STATES: &[&str] = &["unconfirmed", "pending", "active", "ended", "denied", "expired"];
+/// How long a token's ask waits for its person to confirm it in their session
+/// (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`).
+pub const UNCONFIRMED_MS: i64 = 15 * 60_000;
+/// Unconfirmed asks one person's tokens may have waiting at once (apart from
+/// [`ELEVATIONS_PER_PERSON`], which they never fill).
+pub const UNCONFIRMED_PER_PERSON: i64 = 2;
 /// How long a node holds its claim on telling an elevation's start or end before another retakes it.
 pub const CLAIM_MS: i64 = 5 * 60_000;
 /// Pending and active elevations one person may have at once.
@@ -102,6 +110,11 @@ pub struct ElevationAsk<'a> {
     pub length: &'a str,
     pub reason: &'a str,
     pub summary: String,
+    /// The person's token that asked for them (its name), when one did.
+    pub via: Option<&'a str>,
+    /// Filed `unconfirmed`: it waits [`UNCONFIRMED_MS`] for its person to confirm it in their
+    /// session ([`Store::confirm_elevation`]) before anyone else sees it.
+    pub unconfirmed: bool,
 }
 
 /// The session grant id an elevation's approval is filed under: the person, not one session, so
@@ -116,11 +129,13 @@ impl Store {
     pub fn ask_elevation(&self, a: &ElevationAsk<'_>) -> Result<(Approval, bool)> {
         let now = code_sql::now_ms();
         let grant = session_of(a.user);
-        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason }).to_string();
+        let args = json!({ "project": a.project, "role": a.role, "environment": a.environment, "for": a.length, "for_ms": a.for_ms, "reason": a.reason, "via": a.via }).to_string();
         let found = self.db.write(|c| {
             let same: Option<String> = c
                 .query_row(
-                    "SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1",
+                    // A session's ask never takes a token's unconfirmed draft as its own (59th review, item 5):
+                    // only a pending one; a token's ask takes either.
+                    &format!("SELECT id FROM approvals WHERE grant_id = ? AND method = ? AND state IN ({}) AND expires_at > ? AND resource = ? AND action = ? AND COALESCE(environment, '') = ? ORDER BY created_at LIMIT 1", if a.unconfirmed { "'pending', 'unconfirmed'" } else { "'pending'" }),
                     params![grant, ELEVATE, now, a.project, a.role, a.environment.unwrap_or("")],
                     |r| r.get(0),
                 )
@@ -128,15 +143,23 @@ impl Store {
             if let Some(id) = same {
                 return Ok((id, false));
             }
+            // Unconfirmed drafts don't fill the person's own limit: they have one of their own.
+            if a.unconfirmed {
+                let drafts: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'unconfirmed' AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
+                if drafts >= UNCONFIRMED_PER_PERSON {
+                    return Err(Error::Code(409, "limit", format!("your tokens have {UNCONFIRMED_PER_PERSON} elevation asks waiting for you to confirm: confirm or withdraw one first")));
+                }
+            }
             let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ?", params![grant, ELEVATE, now], |r| r.get(0))?;
             let active: i64 = c.query_row("SELECT COUNT(*) FROM elevations WHERE user_id = ? AND until > ? AND ended_at IS NULL", params![a.user, now], |r| r.get(0))?;
             if pending + active >= ELEVATIONS_PER_PERSON {
                 return Err(Error::Code(409, "limit", format!("you have {ELEVATIONS_PER_PERSON} elevations waiting or active: end one, or wait for one to be decided")));
             }
             let id = new_id("apr");
+            let (state, wait) = if a.unconfirmed { ("unconfirmed", UNCONFIRMED_MS) } else { ("pending", ELEVATION_WAIT_MS) };
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
-                params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, now, now + ELEVATION_WAIT_MS, format!("elevate:{id}"), a.environment],
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+                params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, state, now, now + wait, format!("elevate:{id}"), a.environment],
             )?;
             Ok((id, true))
         })?;
@@ -176,7 +199,7 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(|mut a| {
-                if a.state == "pending" && a.expires_at <= now {
+                if matches!(a.state.as_str(), "pending" | "unconfirmed") && a.expires_at <= now {
                     a.state = "expired".into();
                 }
                 a
@@ -270,12 +293,36 @@ impl Store {
         self.elevation_row(id)
     }
 
+    /// Confirm `user`'s own unconfirmed ask (their session's call): it's `pending` from now, and
+    /// waits [`ELEVATION_WAIT_MS`] for its approvers. `Ok(None)`: not theirs, not unconfirmed, or
+    /// past its 15 minutes.
+    pub fn confirm_elevation(&self, id: &str, user: &str) -> Result<Option<Approval>> {
+        let now = code_sql::now_ms();
+        let n = self.db.write(|c| {
+            // Confirmed, it counts toward the person's limit like any of their own asks.
+            let pending: i64 = c.query_row("SELECT COUNT(*) FROM approvals WHERE grant_id = ? AND method = ? AND state = 'pending' AND expires_at > ?", params![session_of(user), ELEVATE, now], |r| r.get(0))?;
+            let active: i64 = c.query_row("SELECT COUNT(*) FROM elevations WHERE user_id = ? AND until > ? AND ended_at IS NULL", params![user, now], |r| r.get(0))?;
+            if pending + active >= ELEVATIONS_PER_PERSON {
+                return Err(Error::Code(409, "limit", format!("you have {ELEVATIONS_PER_PERSON} elevations waiting or active: end one, or wait for one to be decided")));
+            }
+            Ok::<_, Error>(c.execute(
+                "UPDATE approvals SET state = 'pending', expires_at = ? WHERE id = ? AND method = ? AND grant_id = ? AND state = 'unconfirmed' AND expires_at > ?",
+                params![now + ELEVATION_WAIT_MS, id, ELEVATE, session_of(user), now],
+            )?)
+        })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.db.notify_after_commit(crate::APPROVALS_CHANNEL);
+        self.approval(id).map(Some)
+    }
+
     /// Withdraw a pending ask (its requester ending it before anyone decided): denied by them.
     pub fn withdraw_elevation(&self, id: &str, by: &str, why: Option<&str>) -> Result<bool> {
         let now = code_sql::now_ms();
         let n = self.db.write(|c| {
             c.execute(
-                "UPDATE approvals SET state = 'denied', decided_at = ?, decided_by = ?, reason = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ? AND method = ? AND state = 'pending' AND expires_at > ?",
+                "UPDATE approvals SET state = 'denied', decided_at = ?, decided_by = ?, reason = ?, expires_at = ?, decided_seq = (SELECT COALESCE(MAX(decided_seq), 0) + 1 FROM approvals) WHERE id = ? AND method = ? AND state IN ('pending', 'unconfirmed') AND expires_at > ?",
                 params![now, by, why.unwrap_or("withdrawn"), now + APPROVAL_TTL_MS, id, ELEVATE, now],
             )
         })?;

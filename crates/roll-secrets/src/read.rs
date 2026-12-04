@@ -39,6 +39,9 @@ pub(crate) struct Row {
     pub expires_at: Option<i64>,
     /// Why its value is easy to guess (strength.rs), if it is.
     pub weak: Option<String>,
+    /// Who wrote its link (`updated_by` for a row from before it was kept): whose rights a CA's
+    /// link issues under ([`Secrets::link_needs`]).
+    pub linked_by: String,
 }
 
 impl Row {
@@ -52,11 +55,11 @@ impl Row {
     }
 }
 
-const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, comment, tags, link, updated_at, updated_by, refs, project_id, expires_at, weak";
+const ROW_COLUMNS: &str = "id, env_id, path, key, owner, version, value, fp, comment, tags, link, updated_at, updated_by, refs, project_id, expires_at, weak, COALESCE(linked_by, updated_by)";
 /// [`ROW_COLUMNS`] as a digest reads them: what goes into its hash (key, id, version, link, the
 /// references), the tags (whether a key is sensitive, for its [`Stamps`]), and the value only of a
 /// row from before references were kept. The rest are blank.
-const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL";
+const DIGEST_COLUMNS: &str = "id, env_id, path, key, owner, version, CASE WHEN refs IS NULL THEN value END, '', '', tags, link, updated_at, '', refs, project_id, expires_at, NULL, ''";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     Ok(Row {
@@ -77,6 +80,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         project_id: r.get(14)?,
         expires_at: r.get(15)?,
         weak: r.get(16)?,
+        linked_by: r.get(17)?,
     })
 }
 
@@ -2446,8 +2450,8 @@ impl<'a> Resolver<'a> {
                 // A link that asks more than writing the key (a CA's) issues only while whoever
                 // wrote it still reaches that, as they are now.
                 let needs = self.s.link_needs(&e.row.project_id, &e.env, l).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))?;
-                if !needs.is_empty() && !self.s.maker_reaches(&e.row.updated_by, &needs).map_err(|err| err.to_string())? {
-                    return Err(format!("{} {}: {} wrote this link and may no longer link it: someone who may links it again", l.kind, l.r#ref, e.row.updated_by));
+                if !needs.is_empty() && !self.s.maker_reaches(&e.row.linked_by, &needs).map_err(|err| err.to_string())? {
+                    return Err(format!("{} {}: {} wrote this link and may no longer link it: someone who may links it again", l.kind, l.r#ref, e.row.linked_by));
                 }
                 let cred = self.s.links.credential(l).unwrap_or("default").to_string();
                 let group = (e.row.env_id.clone(), l.kind.clone(), l.r#ref.clone(), format!("{cred}:{}", json(&l.options)));

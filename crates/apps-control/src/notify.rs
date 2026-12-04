@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// What a target can ask for; a new one gets the two that need someone.
-pub const EVENTS: [&str; 45] = [
+pub const EVENTS: [&str; 47] = [
     "deploy.started",
     "deploy.failed",
     "deploy.base_updated",
@@ -49,6 +49,10 @@ pub const EVENTS: [&str; 45] = [
     "domain.tls_failed",
     "volume.backup_failed",
     "volume.full",
+    // A copy that follows its source is a day from being ended as abandoned (`data_follow`).
+    "data.copy_expiring",
+    // A followed copy's end keeps failing to drop the source's slot: what to run there by hand.
+    "data.copy_slot_left",
     "form.submitted",
     "check.down",
     "check.slow",
@@ -74,7 +78,7 @@ pub const EVENTS: [&str; 45] = [
     // Every `audit.*` entry (who changed what), for a SIEM's webhook; never an on-call page.
     "audit",
 ];
-const DEFAULT_EVENTS: [&str; 28] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"];
+const DEFAULT_EVENTS: [&str; 30] = ["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left"];
 /// Whether a target with `events` hears an event: its own kind, or for a resolution, the alert's
 /// (whoever heard an alert hears it clear; there's nothing else to ask for).
 fn wants(events: &[String], kind: &str, data: &Value, oncall: bool) -> bool {
@@ -442,7 +446,9 @@ impl Apps {
             .await?;
         let mut v = serde_json::to_value(&mine).expect("JSON");
         v["member"] = json!(role.is_some());
-        v["targets"] = serde_json::to_value(&reaching).expect("JSON");
+        // Only what says what reaches them: never which services a target follows, nor where it
+        // escalates (a member's session reads none of the targets themselves).
+        v["targets"] = reaching.iter().map(|t| json!({ "id": t.id, "to": t.to, "host": t.host, "events": t.events, "environments": t.environments, "previews": t.previews })).collect();
         v["project_environments"] = json!(names);
         Ok(v)
     }
@@ -823,10 +829,20 @@ impl Apps {
             k if k.starts_with("audit.") => {
                 let what = if e.environment.is_empty() { name.clone() } else { what };
                 let who = e.data["actor"].as_str().unwrap_or("someone");
-                let mut fields = e.data.as_object().cloned().unwrap_or_default();
-                fields.remove("actor");
-                let said = if fields.is_empty() { String::new() } else { format!(" {}", Value::Object(fields)) };
-                (format!("{what}: {}", &k[6..]), format!("{who} did {}{said}.", &k[6..]))
+                // What changed by name only, never its values: an email target can reach members
+                // the audit log itself answers 403. The log has the rest.
+                let mut named: Vec<&str> = e.data["changes"].as_array().map(|c| c.iter().filter_map(|x| x["key"].as_str()).collect()).unwrap_or_default();
+                if named.is_empty() {
+                    named = e.data.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "actor").collect()).unwrap_or_default();
+                }
+                let more = named.len().saturating_sub(20);
+                named.truncate(20);
+                let said = match (named.is_empty(), more) {
+                    (true, _) => String::new(),
+                    (false, 0) => format!(" ({})", named.join(", ")),
+                    (false, n) => format!(" ({} and {n} more)", named.join(", ")),
+                };
+                (format!("{what}: {}", &k[6..]), format!("{who} did {}{said}. What changed is in the audit log.", &k[6..]))
             }
             "deploy.failed" => (format!("{what}: deploy failed"), format!("The deploy{rev} failed: {}. The live deployment keeps serving.", e.data["error"].as_str().unwrap_or("no reason given"))),
             "deploy.active" => (format!("{what}: deployed"), format!("A new deployment{rev} is live.")),
@@ -933,6 +949,18 @@ impl Apps {
             "error.regressed" => (format!("{what}: {} is back", e.data["name"].as_str().unwrap_or("an error")), format!("An error marked resolved is in its log again{rev}. The Metrics tab's Errors shows it; resolve it again once it's fixed, or mute it.")),
             "alert.log" => (format!("{what}: its log says {}", e.data["pattern"]), format!("{} lines in five minutes matched (the alert is at {}).", e.data["count"], e.data["threshold"])),
             "volume.full" => (format!("{what}: its volume is {}% full", e.data["pct"]), format!("It holds {:.1} GB of its {} GB: give it more room (`roll apps set --volume`) or delete what it doesn't need before it fills up.", e.data["used_bytes"].as_f64().unwrap_or(0.0) / 1_073_741_824.0, e.data["size_gb"])),
+            "data.copy_expiring" => (format!("{what}: a database copy is about to stop following its source"), format!("Copy {} has followed its source into postgres {} for a long time without a cutover; roll ends it as abandoned (its subscription and the source's slot dropped) at {}. Cut over (`roll apps data copy --cutover {}`) or cancel it before then.", e.data["copy"].as_str().unwrap_or(""), e.data["database"].as_str().unwrap_or(""), e.data["ends_at"], e.data["copy"].as_str().unwrap_or(""))),
+            "data.copy_slot_left" => (
+                format!("{what}: a database copy's slot is left on its source"),
+                format!(
+                    "Copy {} into postgres {} ended, but its replication slot couldn't be dropped on the source ({} tries; {}). Until it is, the source keeps its WAL and its disk fills. roll keeps trying every 10 minutes; to do it yourself, run on the source: {}",
+                    e.data["copy"].as_str().unwrap_or(""),
+                    e.data["database"].as_str().unwrap_or(""),
+                    e.data["tries"],
+                    e.data["error"].as_str().unwrap_or(""),
+                    e.data["sql"].as_str().unwrap_or("")
+                ),
+            ),
             "alert.anomaly" => {
                 let (v, usual) = (&e.data["value"], &e.data["usual"]);
                 match e.data["kind"].as_str() {

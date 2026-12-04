@@ -273,6 +273,8 @@ export interface Run {
   /** A worker that stops: started again always (default), on failure (up to restart_tries in a row), or never. */
   restart?: "always" | "on_failure" | "never";
   restart_tries?: number;
+  /** Each instance replaced once it's this many hours old (6–168), staggered, one at a time. */
+  restart_every_h?: number;
   /** A web service keeps each visitor on one instance (a cookie) while it's up. */
   affinity?: boolean;
   /** Its port speaks TCP, not HTTP: each environment answers on a port of its own. */
@@ -1056,6 +1058,49 @@ export interface NewDeploy {
   no_traffic?: boolean;
 }
 
+/** Where a linked database was before a deployment's pre-deploy ran: what a rollback with its data rewinds it to. */
+export type RestorePoint = {
+  kind: "postgres" | "redis";
+  ref: string;
+  /** What's rewound: a Postgres branch (the main one, or the environment's own), a Redis branch's database. */
+  branch?: string;
+  /** Unix seconds. */
+  at: number;
+  lsn?: string;
+  timeline?: number;
+  /** It wasn't read when the deploy ran: it can't be rewound to that deployment. */
+  error?: string;
+};
+
+export type DataRollbackPlan = {
+  to: string;
+  from: string | null;
+  /** The deployment whose restore points it goes back to. */
+  points_of: string;
+  databases: (RestorePoint & { unrewindable?: string; allowed: boolean })[];
+  /** Every database can be rewound, and the caller may rewind each. */
+  ready: boolean;
+};
+
+export type DataRollbackState = "maintenance" | "rewinding" | "deploying" | "done" | "failed";
+
+export type DataRollback = {
+  id: string;
+  service: string;
+  environment: string;
+  to: string;
+  from: string | null;
+  points_of: string;
+  state: DataRollbackState;
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string; backup?: string; error?: string })[];
+  deployment: string | null;
+  keep_variables: boolean;
+  actor: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+};
+
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
@@ -1119,6 +1164,8 @@ export interface Deployment {
   image: string | null;
   plan: Plan | null;
   rollback_of: string | null;
+  /** Where each linked roll Postgres and Redis was before its pre-deploy ran (a single deployment's GET). */
+  restore_points?: RestorePoint[];
   error: string | null;
   created_at: number;
   started_at: number | null;
@@ -1681,8 +1728,9 @@ export interface MyNotifications {
   updated_at?: number;
   /** Whether they have a role on the project (only then does its email reach them). */
   member: boolean;
-  /** Its email targets that reach them now. */
-  targets: NotifyTarget[];
+  /** Its email targets that reach them now: what they send and where from, never which services
+   *  they follow or where they escalate. */
+  targets: Pick<NotifyTarget, "id" | "to" | "host" | "events" | "environments" | "previews">[];
   /** The names of its services' environments, previews left out: what there is to pick from. */
   project_environments: string[];
 }
@@ -1754,6 +1802,10 @@ export type NotifyEvent =
   | "domain.tls_failed"
   | "volume.backup_failed"
   | "volume.full"
+  /** A copy that follows its source is a day from being ended as abandoned. */
+  | "data.copy_expiring"
+  /** A followed copy's end keeps failing to drop the source's slot (data.sql: what to run there). */
+  | "data.copy_slot_left"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
@@ -1764,6 +1816,40 @@ export type NotifyEvent =
   | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
+
+/** A copy that follows its source (docs/apps/http-api.md, `CopyFollow`). */
+export type CopyFollow = {
+  /** The copy's job. */
+  id: string;
+  database: string;
+  state: "copying" | "following" | "cutting_over" | "ending";
+  /** The subscription's and the source's slot's name. */
+  subscription: string;
+  publication: string;
+  made_publication: boolean;
+  started_at: number;
+  following_since: number | null;
+  /** When it's ended as abandoned unless it's cut over or canceled. */
+  ends_at: number | null;
+  lag: {
+    enabled: boolean;
+    worker: boolean;
+    received_lsn: string | null;
+    applied_lsn: string | null;
+    behind_bytes: number | null;
+    last_message_at: number | null;
+    apply_errors: number;
+  } | null;
+  /** What ending it couldn't do, with the SQL to run on the source. */
+  said: string | null;
+};
+
+/** A cutover's answer: each step's outcome, in order, up to the first that failed. */
+export type CopyCutover = {
+  id: string;
+  ok: boolean;
+  steps: { step: "maintenance" | "caught_up" | "sequences" | "source_quiet" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
+};
 
 /** HTML of an environment's own the proxy puts in every page (Netlify's snippet injection). */
 export interface Snippet {
@@ -2181,6 +2267,12 @@ export const appsApi = {
   output: (id: string, e: string, d: string, path?: string) => call<{ files?: { path: string; bytes: number }[]; truncated?: boolean; path?: string; bytes?: number; text?: string }>("GET", `${dep(id, e, d)}/output${qs({ path })}`),
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
+  /** What a rollback to `d` with its data would rewind (`dry_run`): each database, the time it goes back to, whether the caller may. */
+  rollbackPlan: (id: string, e: string, d: string) => call<DataRollbackPlan>("POST", `${dep(id, e, d)}/rollback`, { data: true, dry_run: true }),
+  /** A rollback to `d` with its data: maintenance, each database rewound as the caller, the image, out of maintenance (it goes on in the background). */
+  rollbackWithData: (id: string, e: string, d: string, keepVariables = false) => call<DataRollback>("POST", `${dep(id, e, d)}/rollback`, { data: true, ...(keepVariables ? { keep_variables: true } : {}) }),
+  /** The environment's newest rollback with its data, as it goes. */
+  dataRollback: (id: string, e: string) => call<DataRollback>("GET", `${env(id, e)}/data-rollback`),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
   /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
   rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
@@ -2316,7 +2408,14 @@ export const appsApi = {
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
   /** Copy a Postgres database into the linked one, or a Redis into the linked roll Redis (the source's URL says which); the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
-  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string; follow?: boolean; publication?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  /** A copy that follows its source, and how far behind it the target is (`…/data/copy/{copy}`). */
+  dataCopyFollow: (id: string, e: string, copy: string) => call<CopyFollow>("GET", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
+  /** Move the environment onto the database the copy followed into; each step's outcome. */
+  dataCopyCutover: (id: string, e: string, copy: string, body: { timeout_s?: number } = {}) => call<CopyCutover>("POST", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}/cutover`, body),
+  /** Stop a copy that follows its source: its subscription and the source's slot dropped. */
+  dataCopyCancel: (id: string, e: string, copy: string, forget = false) =>
+    call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string; forgotten?: boolean }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}${forget ? "?forget=1" : ""}`),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

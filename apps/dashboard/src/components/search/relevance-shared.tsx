@@ -1,6 +1,5 @@
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { btn } from "../ui";
 
 /** Pieces the Relevance tab's synonym and query-rule views share. */
 
@@ -13,18 +12,6 @@ export function Empty({ title, children, action }: { title: string; children: Re
       <p className="text-[14px] font-medium">{title}</p>
       <p className="max-w-xl text-[13px] text-muted">{children}</p>
       {action && <div className="mt-2">{action}</div>}
-    </div>
-  );
-}
-
-/** A list that failed to load, with a retry. */
-export function LoadError({ error, onRetry }: { error: string; onRetry: () => void }) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-      <p className="text-[13px] text-danger">{error}</p>
-      <button onClick={onRetry} className={btn}>
-        <RefreshCw className="size-3.5" /> Retry
-      </button>
     </div>
   );
 }

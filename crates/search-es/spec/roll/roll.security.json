@@ -1,0 +1,43 @@
+{
+  "roll.security.put_realm": {
+    "documentation": {
+      "url": "https://roll.sh/docs/search/sso",
+      "description": "Create or replace an authentication realm of the cluster (Elasticsearch's xpack.security.authc.realms.<type>.<name>.* node settings): its type, order and settings by Elasticsearch's names; secrets are sealed and never returned"
+    },
+    "stability": "experimental",
+    "visibility": "public",
+    "headers": { "accept": ["application/json"], "content_type": ["application/json"] },
+    "url": {
+      "paths": [
+        { "path": "/_roll/security/realm/{name}", "methods": ["PUT"], "parts": { "name": { "type": "string", "description": "The realm's name" } } }
+      ]
+    },
+    "body": { "description": "type, order, enabled and the realm's settings", "required": true },
+    "params": {}
+  },
+  "roll.security.get_realm": {
+    "documentation": { "url": "https://roll.sh/docs/search/sso", "description": "The cluster's authentication realms, or one by name, with secrets redacted" },
+    "stability": "experimental",
+    "visibility": "public",
+    "headers": { "accept": ["application/json"] },
+    "url": {
+      "paths": [
+        { "path": "/_roll/security/realm", "methods": ["GET"] },
+        { "path": "/_roll/security/realm/{name}", "methods": ["GET"], "parts": { "name": { "type": "list", "description": "Realm names" } } }
+      ]
+    },
+    "params": {}
+  },
+  "roll.security.delete_realm": {
+    "documentation": { "url": "https://roll.sh/docs/search/sso", "description": "Delete an authentication realm" },
+    "stability": "experimental",
+    "visibility": "public",
+    "headers": { "accept": ["application/json"] },
+    "url": {
+      "paths": [
+        { "path": "/_roll/security/realm/{name}", "methods": ["DELETE"], "parts": { "name": { "type": "string", "description": "The realm's name" } } }
+      ]
+    },
+    "params": {}
+  }
+}

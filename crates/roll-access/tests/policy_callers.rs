@@ -35,7 +35,7 @@ const EXPLAINED: &[(&str, &str, &str)] = &[
     ("roll-access/src/api.rs", "apply_tighten", "a proposal only narrows the token's rules"),
     ("roll-access/src/lib.rs", "mint_decoy", "a decoy allows nothing"),
     ("roll-access/src/lib.rs", "mint_workload_via", "a workload login lasts minutes, within its identity's rule"),
-    ("roll-access/src/lib.rs", "decide", "an access request's rule lasts a day at most, no longer than any cap"),
+    ("roll-access/src/lib.rs", "decide_once", "an access request's rule lasts a day at most, no longer than any cap"),
     ("roll-access/src/oauth.rs", "authorize", "`consented` asks"),
     ("roll-access/src/oauth.rs", "device_approve", "`consented` asks"),
     ("roll-access/src/oauth.rs", "token", "codes, refresh tokens and devices are for connections their consent checked"),

@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The TLS provider (ring here; the FIPS one in a FIPS build).
+roll-tls.workspace = true
 search-codec.workspace = true
 search-embed.workspace = true
 search-es.workspace = true
@@ -40,6 +42,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+# Signs the jwt realm test's tokens (tests/http.rs).
+ring.workspace = true
 # The differential suite's HTTP client (tests/differential.rs).
 reqwest.workspace = true
 tempfile.workspace = true

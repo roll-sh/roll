@@ -1,10 +1,9 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useSession } from "@/lib/accounts-api";
-import { ApiError } from "@/lib/roll-api";
-import { appsApi, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
-import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
-import { clock, lasted, since, SureButton, type Runner } from "./shared";
+import { appsApi, isOperatorOnly, type MyNotifications, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { btn, CopyButton, input, LoadError, Panel, primary, useCopy } from "../ui";
+import { clock, lasted, message, since, SureButton, type Runner } from "./shared";
 
 const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "deploy.failed", label: "Deploy failed" },
@@ -44,6 +43,8 @@ const EVENTS: { value: NotifyEvent; label: string }[] = [
   { value: "domain.tls_failed", label: "Certificate failed" },
   { value: "volume.backup_failed", label: "Backup failed" },
   { value: "volume.full", label: "Volume 90% full" },
+  { value: "data.copy_expiring", label: "Database copy about to stop following" },
+  { value: "data.copy_slot_left", label: "Database copy's slot left on its source" },
   { value: "check.down", label: "Uptime check down" },
   { value: "check.slow", label: "Uptime check slow" },
   { value: "heartbeat.missed", label: "Heartbeat missed" },
@@ -74,22 +75,35 @@ const EMAIL_TO: { value: NotifyEmailTo; label: string; hint: string }[] = [
 ];
 
 /** A project's notification targets: where its services' failed deploys and crash loops go. */
-export function NotificationsPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
+/** `ownOnly`: the caller isn't roll's admin (`ProjectApps` asked), so only their own settings are
+ *  read: the project's targets, services and alerts would each be a 403. */
+export function NotificationsPanel({ project, projectName, runner, ownOnly = false }: { project: string; projectName: string; runner: Runner; ownOnly?: boolean }) {
   const [targets, setTargets] = useState<NotifyTarget[] | null>(null);
   const [kind, setKind] = useState<NotifyTarget["kind"]>("slack");
   const [url, setUrl] = useState("");
   const [region, setRegion] = useState<"us" | "eu">("us");
   const [to, setTo] = useState<NotifyEmailTo>("owner");
   const oncall = kind === "pagerduty" || kind === "opsgenie";
-  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"]);
+  const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full", "data.copy_expiring", "data.copy_slot_left"]);
   const [envs, setEnvs] = useState("");
   const [previews, setPreviews] = useState(false);
   // Only some of the project's services (none chosen: every one).
   const [all, setAll] = useState<{ id: string; name: string }[]>([]);
+  // The services to pick from; a failed read says so beside the picker.
+  const [allError, setAllError] = useState<string | null>(null);
+  const loadAll = () =>
+    appsApi.services(project).then(
+      (s) => {
+        setAll(s.map((x) => ({ id: x.id, name: x.name })));
+        setAllError(null);
+      },
+      (e: unknown) => setAllError(message(e)),
+    );
   const [only, setOnly] = useState<string[]>([]);
   useEffect(() => {
-    appsApi.services(project).then((s) => setAll(s.map((x) => ({ id: x.id, name: x.name }))), () => setAll([]));
-  }, [project]);
+    if (ownOnly) return;
+    void loadAll();
+  }, [project, ownOnly]);
   const [secret, setSecret] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   // The target whose events are being changed (in place: its URL and secret stay).
@@ -99,22 +113,25 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
   const { copied, copy } = useCopy();
   // A read that failed says so (an empty list would read as "nothing set").
   const [failed, setFailed] = useState<string | null>(null);
-  // A member who isn't roll's admin reads none of the project's targets (403): only their own.
-  const [own, setOwn] = useState(false);
+  // A member who isn't roll's admin reads none of the project's targets (403 operator_only): only
+  // their own. Any other refusal is said as an error.
+  const [own, setOwn] = useState(ownOnly);
   const load = useCallback(
     () =>
-      appsApi.notifyTargets(project).then(
-        (t) => {
-          setTargets(t);
-          setFailed(null);
-          setOwn(false);
-        },
-        (e: unknown) => {
-          if (e instanceof ApiError && e.status === 403) setOwn(true);
-          else setFailed(e instanceof Error ? e.message : String(e));
-        },
-      ),
-    [project],
+      ownOnly
+        ? Promise.resolve()
+        : appsApi.notifyTargets(project).then(
+            (t) => {
+              setTargets(t);
+              setFailed(null);
+              setOwn(false);
+            },
+            (e: unknown) => {
+              if (isOperatorOnly(e)) setOwn(true);
+              else setFailed(e instanceof Error ? e.message : String(e));
+            },
+          ),
+    [project, ownOnly],
   );
   useEffect(() => {
     void load();
@@ -263,6 +280,7 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
         )}
         <EventChecks events={events} onChange={setEvents} />
         <input value={envs} onChange={(e) => setEnvs(e.target.value)} placeholder="every environment" aria-label="Only these environments (comma-separated)" title="Only these environments' events (comma-separated); empty: every environment" spellCheck={false} autoComplete="off" className={`${input} w-44 font-mono text-[12px]`} />
+        {allError && <LoadError what="its services" error={allError} onRetry={() => void loadAll()} className="" />}
         {all.length > 1 && (
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-muted" role="group" aria-label="Only these services (none: every one)">
             {all.map((s) => (
@@ -304,10 +322,20 @@ function YourNotifications({ project, reload, runner }: { project: string; reloa
     setEnvironments(m.environments);
   }, []);
   // Read again when the targets change: which of them reach the person may have.
+  const [mineError, setMineError] = useState<string | null>(null);
+  const [retries, setRetries] = useState(0);
   useEffect(() => {
     if (!signedIn) return;
-    appsApi.myNotifications(project).then(take, () => setMine(null));
-  }, [project, signedIn, take, reload]);
+    appsApi.myNotifications(project).then(
+      (m) => {
+        take(m);
+        setMineError(null);
+      },
+      (e: unknown) => setMineError(message(e)),
+    );
+  }, [project, signedIn, take, reload, retries]);
+  if (signedIn && !mine && mineError)
+    return <LoadError what="your notifications" error={mineError} onRetry={() => setRetries((n) => n + 1)} className="border-b border-line px-5 py-4 last:border-b-0" />;
   if (!signedIn || !mine) return null;
   // What there is to narrow: the events of the targets that reach them.
   const offered = EVENTS.filter((e) => mine.targets.some((t) => t.events.includes(e.value)));
@@ -388,9 +416,19 @@ function YourNotifications({ project, reload, runner }: { project: string; reloa
 function Deliveries({ project, target }: { project: string; target: string }) {
   const [list, setList] = useState<NotifyDelivery[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = () =>
+    appsApi.notifyDeliveries(project, target).then(
+      (l) => {
+        setList(l);
+        setFailed(null);
+      },
+      (e: unknown) => setFailed(message(e)),
+    );
   useEffect(() => {
-    appsApi.notifyDeliveries(project, target).then(setList, () => setList([]));
+    void load();
   }, [project, target]);
+  if (!list && failed) return <LoadError what="what was sent" error={failed} onRetry={() => void load()} className="mt-2" />;
   if (!list) return null;
   if (!list.length) return <p className="mt-2 text-[12px] text-subtle">Nothing sent yet.</p>;
   const redeliver = (id: string) => {
@@ -474,10 +512,22 @@ function EditEscalation({ target, others, busy, onSave }: { target: NotifyTarget
 /** The project's open alerts, newest first, each acknowledged here (it stops escalating). */
 function OpenAlerts({ project, runner }: { project: string; runner: Runner }) {
   const [alerts, setAlerts] = useState<OpenAlert[] | null>(null);
-  const load = useCallback(() => appsApi.alerts(project).then(setAlerts, () => setAlerts(null)), [project]);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(
+    () =>
+      appsApi.alerts(project).then(
+        (a) => {
+          setAlerts(a);
+          setError(null);
+        },
+        (e: unknown) => setError(message(e)),
+      ),
+    [project],
+  );
   useEffect(() => {
     void load();
   }, [load]);
+  if (!alerts && error) return <LoadError what="its open alerts" error={error} onRetry={() => void load()} className="border-b border-line px-5 py-3" />;
   if (!alerts?.length) return null;
   return (
     <div className="border-b border-line px-5 py-3">
@@ -521,6 +571,7 @@ function AlertHistory({ project }: { project: string }) {
   useEffect(() => {
     void load();
   }, [load]);
+  if (!alerts.length && failed) return <LoadError what="its alert history" error={failed} onRetry={() => void load()} className="border-b border-line px-5 py-3" />;
   if (!alerts.length) return null;
   return (
     <div className="border-b border-line px-5 py-3">

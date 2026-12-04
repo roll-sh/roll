@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 /// A person's session as the evaluator decides it: the grant (standing rules and live
 /// elevations'), the standing rules alone, and each elevation's rules with its approval and end.
+#[derive(Clone)]
 pub struct Session {
     pub grant: roll_auth::Grant,
     pub standing: Arc<Scope>,
@@ -67,6 +68,43 @@ impl Access {
         let reach = self.store.get(grant).is_ok_and(|g| reaches(&g));
         let s = self.session(user, None)?;
         Ok(if reach { s.grant } else { s.standing_grant() })
+    }
+
+    /// What person `user`, refused `action` on `target` of `product`, could ask for instead
+    /// (docs/members-v1-1.md, "Asking"): `{project, role, action, environments, url}`, the weakest
+    /// role their project's policy lets them ask for whose rules allow it. `None`: no policy, or it's
+    /// off, they aren't a member, or no elevation would allow it (the project itself, which an
+    /// elevation never manages). Read on each refusal, never cached.
+    pub fn elevation_offer(&self, user: &str, target: &roll_auth::scope::Target, action: roll_auth::scope::Action, product: &str) -> Option<Value> {
+        use roll_auth::scope::{Outcome, Target};
+        if product == "workspace" {
+            return None;
+        }
+        let r = match target {
+            Target::One(r) => r,
+            _ => return None,
+        };
+        let project = r.project.clone().or_else(|| r.id.clone().filter(|_| product == "secrets"))?;
+        let ws = self.workspace.get()?;
+        if !ws.reaches(&project, user).ok()? {
+            return None;
+        }
+        let policy = ws.elevation_policy(roll_workspace::Scope::All, &project).ok()?;
+        if !policy.enabled {
+            return None;
+        }
+        let env = r.environment.as_deref();
+        let role = [Role::Developer, Role::Admin]
+            .into_iter()
+            .filter(|role| policy.roles.contains(role))
+            .find(|role| Scope(roles::elevation_rules(&project, *role, env)).outcome(target, action) == Outcome::Allow)?;
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        q.append_pair("elevate", role.as_str());
+        if let Some(e) = env {
+            q.append_pair("env", e);
+        }
+        let url = format!("{}/dashboard/projects/{project}/members?{}", self.web_url(), q.finish());
+        Some(json!({ "project": project, "role": role, "action": action, "environments": env.map(|e| vec![e]), "url": url }))
     }
 
     /// `user`'s session now: their memberships' rules (their own and their groups': the standing
@@ -169,13 +207,7 @@ impl Access {
     pub(crate) fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
         // Counted and started in one write over the approvals as they were read: another one
         // landing in between has the count taken again, never short.
-        for _ in 0..5 {
-            match self.decide_elevation_once(id, approve, by, reason) {
-                Err(Error::Code(_, "moved", _)) => continue,
-                r => return r,
-            }
-        }
-        Err(Error::Conflict("the elevation's approvals kept changing: try again".into()))
+        crate::counted_again(|| self.decide_elevation_once(id, approve, by, reason))
     }
 
     fn decide_elevation_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
@@ -304,8 +336,9 @@ impl Access {
         let name = ws.get(roll_workspace::Scope::All, project).map(|p| p.name).unwrap_or_else(|_| project.to_string());
         let at = a.environment.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
         let subject = format!("{} asks for {} on {name}{at}", a.grant_name, a.action);
+        let through = a.args["via"].as_str().map(|v| format!(" It was asked through their token \"{}\", not from their session.", v.chars().filter(|c| !c.is_control()).take(80).collect::<String>())).unwrap_or_default();
         let text = format!(
-            "{} asks for {} on {name}{at} for {}. See why, and approve or deny it, at {}/dashboard/access/approvals?id={}. It waits 24 hours.\n\nOnly their sessions and roll login use an elevation; their other tokens don't.\n",
+            "{} asks for {} on {name}{at} for {}.{through} See why, and approve or deny it, at {}/dashboard/access/approvals?id={}. It waits 24 hours.\n\nOnly their sessions and roll login use an elevation; their other tokens don't.\n",
             a.grant_name,
             a.action,
             a.args["for"].as_str().unwrap_or("a while"),
@@ -361,6 +394,7 @@ impl Access {
         let now = code_sql::now_ms();
         let state = match (a.state.as_str(), row) {
             ("pending", _) => "pending",
+            ("unconfirmed", _) => "unconfirmed",
             ("expired", None) => "expired",
             ("denied", _) => "denied",
             (_, Some(r)) if r.live(now) => "active",
@@ -379,6 +413,9 @@ impl Access {
             "for": a.args["for"],
             "reason": a.args["reason"],
             "summary": a.summary,
+            // A token's ask waits for its person: where they confirm it, signed in.
+            "confirm_url": (state == "unconfirmed").then(|| format!("{}/dashboard/projects/{}/members?confirm={}", self.web_url(), a.resource.as_deref().unwrap_or_default(), a.id)),
+            "via": a.args["via"],
             "state": state,
             "gates": gates,
             "approved_by": row.map_or_else(|| a.approved_by.clone(), |r| r.approved_by.clone()),
@@ -398,6 +435,10 @@ impl Access {
     /// admin of its project.
     fn sees_elevation(&self, a: &Approval, user: &str) -> bool {
         let requester = a.grant_id.strip_prefix("session:").unwrap_or(&a.grant_id);
+        // Unconfirmed, it's its person's alone until they confirm it (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`).
+        if a.state == "unconfirmed" {
+            return user == requester;
+        }
         user == requester || a.approved_by.iter().any(|b| b == user) || self.may_approve_elevation(a, user) || self.standing_admin_of(a, user)
     }
 
@@ -423,7 +464,8 @@ type S = State<Arc<Access>>;
 enum Asker {
     Operator(String),
     Session(String, String),
-    Token(String),
+    /// A person's token: the person, and the token's name.
+    Token(String, String),
 }
 
 fn asker(a: &Access, ext: &Extensions) -> Result<Asker> {
@@ -431,7 +473,7 @@ fn asker(a: &Access, ext: &Extensions) -> Result<Asker> {
         crate::api::Who::Operator => Ok(Asker::Operator(crate::api::actor(ext))),
         crate::api::Who::User(u) => Ok(Asker::Session(u.user, u.handle)),
         crate::api::Who::Grant(g) => match g.user.as_deref() {
-            Some(u) => Ok(Asker::Token(u.to_string())),
+            Some(u) => Ok(Asker::Token(u.to_string(), g.name.to_string())),
             None => Err(Error::Forbidden("elevations are people's: the operator's tokens neither ask for nor end them".into())),
         },
     }
@@ -456,9 +498,13 @@ struct AskBody {
 /// `POST /v1/access/elevations`: a member asks, with their session (a token never asks for its
 /// person: an agent asks with a token access request, which its person decides).
 pub(crate) async fn ask(State(a): S, ext: Extensions, body: axum::body::Bytes) -> Result<(StatusCode, Json<Value>)> {
-    let (user, handle) = match asker(&a, &ext)? {
-        Asker::Session(u, h) => (u, h),
-        Asker::Token(_) => return Err(Error::Forbidden("asking for an elevation takes the person's session (the dashboard), never a token".into())),
+    let (user, handle, via) = match asker(&a, &ext)? {
+        Asker::Session(u, h) => (u, h, None),
+        Asker::Token(u, name) if decisions::TOKENS_ASK_FOR_ELEVATION => {
+            let handle = a.people.get().and_then(|p| p.person_now(&u).ok().flatten()).map(|p| p.handle).ok_or_else(|| Error::Unauthorized("the token's person can't sign in".into()))?;
+            (u, handle, Some(name))
+        }
+        Asker::Token(..) => return Err(Error::Forbidden("asking for an elevation takes the person's session (the dashboard), never a token".into())),
         Asker::Operator(_) => return Err(Error::BadRequest("the operator, and roll's admin accounts, have every project's rules: there's nothing to elevate".into())),
     };
     let b: AskBody = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
@@ -488,11 +534,17 @@ pub(crate) async fn ask(State(a): S, ext: Extensions, body: axum::body::Bytes) -
         }
         let name = ws.get(roll_workspace::Scope::All, &b.project).map(|p| p.name).unwrap_or_else(|_| b.project.clone());
         let at = b.environment.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
-        let summary = format!("{handle} asks for {} on {name}{at} for {}: {reason}", role.as_str(), b.length);
-        let (found, new) = a.store.ask_elevation(&ElevationAsk { user: &user, handle: &handle, project: &b.project, role: role.as_str(), environment: b.environment.as_deref(), for_ms, length: &b.length, reason, summary })?;
+        let through = via.as_deref().map(|v| format!(" (asked through their token {v})")).unwrap_or_default();
+        let summary = format!("{handle} asks for {} on {name}{at} for {}{through}: {reason}", role.as_str(), b.length);
+        // A token's ask waits for its person to confirm it in their session: nobody else sees it,
+        // nor is mailed, until then (D19's reach makes a prompt-injected agent's ask worth a check).
+        let unconfirmed = via.is_some() && decisions::TOKEN_ELEVATION_ASKS_NEED_THE_PERSON;
+        let (found, new) = a.store.ask_elevation(&ElevationAsk { user: &user, handle: &handle, project: &b.project, role: role.as_str(), environment: b.environment.as_deref(), for_ms, length: &b.length, reason, summary, via: via.as_deref(), unconfirmed })?;
         if new {
             a.elevation_audit("elevation.ask", &found, None, &user, None);
-            a.mail_approvers(&found);
+            if found.state == "pending" {
+                a.mail_approvers(&found);
+            }
         }
         Ok(a.elevation_view(&found, None))
     })
@@ -515,11 +567,14 @@ pub(crate) async fn list(State(a): S, ext: Extensions, Query(q): Query<ListQuery
     let asker = asker(&a, &ext)?;
     let mine = q.mine.as_deref().is_some_and(|m| matches!(m, "1" | "true"));
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    if let Some(s) = q.state.as_deref().filter(|s| !crate::store::ELEVATION_STATES.contains(s)) {
+        return Err(Error::BadRequest(format!("state is one of {}, not {s}", crate::store::ELEVATION_STATES.join(", "))));
+    }
     let list = blocking(a, move |a| {
         let mut found = match &asker {
             Asker::Operator(_) if !mine => a.store.elevation_approvals(None, limit)?,
             Asker::Operator(by) => a.store.elevation_approvals(Some(by), limit)?,
-            Asker::Session(u, _) | Asker::Token(u) => a.store.elevation_approvals(Some(u), limit)?,
+            Asker::Session(u, _) | Asker::Token(u, _) => a.store.elevation_approvals(Some(u), limit)?,
         };
         if let Asker::Session(u, _) = &asker
             && !mine
@@ -552,7 +607,7 @@ fn visible(a: &Access, asker: &Asker, id: &str) -> Result<Approval> {
     let ok = match asker {
         Asker::Operator(_) => true,
         Asker::Session(u, _) => a.sees_elevation(&found, u),
-        Asker::Token(u) => found.grant_id == session_of(u),
+        Asker::Token(u, _) => found.grant_id == session_of(u),
     };
     if ok { Ok(found) } else { Err(gone()) }
 }
@@ -586,10 +641,10 @@ pub(crate) async fn end(State(a): S, ext: Extensions, Path(id): Path<String>, bo
         let found = visible(a, &asker, &id)?;
         let by = match &asker {
             Asker::Operator(by) => by.clone(),
-            Asker::Session(u, _) | Asker::Token(u) => u.clone(),
+            Asker::Session(u, _) | Asker::Token(u, _) => u.clone(),
         };
         let mine = found.grant_id == session_of(&by) || matches!(asker, Asker::Operator(_));
-        if found.state == "pending" {
+        if matches!(found.state.as_str(), "pending" | "unconfirmed") {
             // Withdrawn by its requester, the operator, or someone who may decide it.
             if !mine && !a.may_approve_elevation(&found, &by) {
                 return Err(Error::NotFound(format!("no elevation {id}")));
@@ -613,4 +668,29 @@ pub(crate) async fn end(State(a): S, ext: Extensions, Path(id): Path<String>, bo
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/access/elevations/{id}/confirm`: the person confirms their token's ask, in their own
+/// session (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): it's `pending` from now, and its approvers are
+/// mailed. A token (theirs or the operator's) is refused at the gate; the operator here.
+pub(crate) async fn confirm(State(a): S, ext: Extensions, Path(id): Path<String>) -> Result<Json<Value>> {
+    let user = match asker(&a, &ext)? {
+        Asker::Session(u, _) => u,
+        _ => return Err(Error::Forbidden("confirming an elevation your token asked for takes your own session (the dashboard), never a token".into())),
+    };
+    Ok(Json(
+        blocking(a, move |a| {
+            let Some(found) = a.store.confirm_elevation(&id, &user)? else {
+                // Not theirs (as a missing one), or past its 15 minutes, or confirmed already.
+                return match a.store.approval(&id) {
+                    Ok(x) if x.method == ELEVATE && x.grant_id == session_of(&user) => Err(Error::Code(409, "not_unconfirmed", format!("elevation {id} is {}: only an unconfirmed ask is confirmed", x.state))),
+                    _ => Err(Error::NotFound(format!("no elevation {id}"))),
+                };
+            };
+            a.elevation_audit("elevation.confirm", &found, None, &user, None);
+            a.mail_approvers(&found);
+            Ok(a.elevation_view(&found, None))
+        })
+        .await?,
+    ))
 }

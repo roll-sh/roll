@@ -44,7 +44,10 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+mod cycle;
 pub mod data_copy;
+pub mod data_rollback;
+pub mod data_follow;
 pub mod redis_copy;
 pub mod ci_hosts;
 pub mod deploy;
@@ -375,6 +378,10 @@ pub struct AppsConfig {
     /// registries whose names resolve to one (local development and tests only:
     /// `ROLL_APPS_ALLOW_PRIVATE`).
     pub allow_private: bool,
+    /// How long a copy may follow its source (`data_follow`) before the minute's pass ends it
+    /// as abandoned: a slot left on the source keeps its WAL. A warning event goes out a day
+    /// before (a seventh of it, when it's shorter than a week). Seven days.
+    pub copy_follow_max: Duration,
     /// An open daemon (no admin token: rolld's gate puts no `Operator` on a request): a request
     /// that's neither a user's token nor a signed-in person's is the operator's, as roll-mcp reads it.
     pub open: bool,
@@ -427,6 +434,7 @@ impl AppsConfig {
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
+            copy_follow_max: Duration::from_secs(7 * 86_400),
             open: false,
             oncall_apis: OncallApis::default(),
             dns_apis: dns::DnsApis::default(),
@@ -470,6 +478,12 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
+    data_rollbacks: Mutex<std::collections::HashSet<String>>,
+    /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
+    /// minute's pass leaves them alone. And when it next tries to end one whose end failed.
+    pub(crate) follows_busy: Mutex<std::collections::HashSet<String>>,
+    pub(crate) follow_retry_at: Mutex<HashMap<String, i64>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -618,6 +632,9 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
+    /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
+    pub(crate) cycling: Mutex<HashMap<String, i64>>,
     /// Each environment's `needs_deploy` as last worked out (it decrypts every variable and asks
     /// each linked product for its own): when, the settings generation and active deployment it
     /// was for, and the answer. Good for a minute, or until either moves.
@@ -957,6 +974,9 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            data_rollbacks: Mutex::default(),
+            follows_busy: Mutex::default(),
+            follow_retry_at: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
@@ -1024,6 +1044,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
             changes: tokio::sync::broadcast::channel(256).0,
@@ -1919,6 +1940,9 @@ impl Apps {
         if deleted.is_some() {
             return self.purge_service(id).await;
         }
+        // Not while a copy follows a source into it: only its environment reaches the source to
+        // drop the slot there.
+        self.refuse_followed(id, None).await?;
         // Nothing it queued builds or goes live behind the delete.
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
@@ -2540,6 +2564,14 @@ impl Apps {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("paused is a boolean".into())),
         };
+        // A rollback with its data stops what writes to the databases until it's done: nothing
+        // starts it again before then.
+        if paused == Some(false) {
+            self.refuse_data_rollback(service, env, "resuming it").await?;
+        }
+        if o.get("scheduled") == Some(&Value::Bool(true)) {
+            self.refuse_data_rollback(service, env, "turning its schedules on").await?;
+        }
         // CORS preflights to these paths reach the app past its gate (Vercel's OPTIONS Allowlist);
         // on its own, so setting it never resends the access's secrets.
         let preflight: Option<Vec<String>> = match o.get("preflight") {
@@ -3536,6 +3568,7 @@ impl Apps {
     pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        self.refuse_followed(service, Some(env)).await?;
         // A preview's `run.teardown` first, while its deployment and variables are still there.
         if row.ephemeral {
             self.teardown_command(service, env).await;
@@ -5409,7 +5442,7 @@ impl Apps {
                     }
                     return false;
                 }
-                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims)
             })
         })
         .await

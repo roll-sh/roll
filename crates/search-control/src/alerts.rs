@@ -109,10 +109,18 @@ pub enum Metric {
     RequestRate,
     /// This UTC month's cost so far, in US dollars (`GET …/usage`'s pricing); no window.
     MonthCostUsd,
+    /// This UTC month's cost so far as a percentage of the cluster's spend cap (`crate::spend`;
+    /// no value without a cap): rules at 50, 80 and 100 warn before and when it stops; no window.
+    SpendCapPct,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 6] = [Metric::P99Ms, Metric::P95Ms, Metric::ErrorRate, Metric::ThrottleRate, Metric::RequestRate, Metric::MonthCostUsd];
+    pub const ALL: [Metric; 7] = [Metric::P99Ms, Metric::P95Ms, Metric::ErrorRate, Metric::ThrottleRate, Metric::RequestRate, Metric::MonthCostUsd, Metric::SpendCapPct];
+
+    /// Whether it's the month so far, which takes no window.
+    fn monthly(self) -> bool {
+        matches!(self, Metric::MonthCostUsd | Metric::SpendCapPct)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -122,6 +130,7 @@ impl Metric {
             Metric::ThrottleRate => "throttle_rate",
             Metric::RequestRate => "request_rate",
             Metric::MonthCostUsd => "month_cost_usd",
+            Metric::SpendCapPct => "spend_cap_pct",
         }
     }
 
@@ -144,7 +153,7 @@ impl Metric {
             Metric::ErrorRate => share(k.server_errors),
             Metric::ThrottleRate => share(k.rejected),
             Metric::RequestRate => Some(n as f64 / seconds.max(1) as f64),
-            Metric::MonthCostUsd => None,
+            Metric::MonthCostUsd | Metric::SpendCapPct => None,
         }
     }
 }
@@ -473,8 +482,8 @@ impl Control {
             return Err(invalid("[threshold] must be a number"));
         }
         let window_s = match (metric, b.window.as_deref()) {
-            (Metric::MonthCostUsd, None) => 0,
-            (Metric::MonthCostUsd, Some(_)) => return Err(invalid("[month_cost_usd] is the month so far: it takes no [window]")),
+            (m, None) if m.monthly() => 0,
+            (m, Some(_)) if m.monthly() => return Err(invalid(format!("[{}] is the month so far: it takes no [window]", m.name()))),
             (_, None) => return Err(invalid("[window] is required, e.g. 5m (whole minutes, 1m to 24h)")),
             (_, Some(w)) => parse_window(w).ok_or_else(|| invalid("[window] is whole minutes from 1m to 24h, e.g. 5m or 2h"))?,
         };
@@ -698,7 +707,11 @@ impl Control {
                     continue;
                 }
                 let value = match r.metric {
-                    Metric::MonthCostUsd => Some(self.month_cost(&c, now_s).await?),
+                    Metric::MonthCostUsd => Some(self.month_cost(&c.id, now_s).await?),
+                    Metric::SpendCapPct => match c.spend_cap_usd {
+                        Some(cap) => Some(self.month_cost(&c.id, now_s).await? * 100.0 / cap),
+                        None => None,
+                    },
                     m => {
                         // Its whole minutes and the current one so far (a rate is over the seconds
                         // they cover), or on a fleet its whole minutes before the last, as many of
@@ -761,11 +774,13 @@ impl Control {
     }
 
     /// This UTC month's cost of `c` so far, as `GET …/usage` prices it.
-    async fn month_cost(&self, c: &SearchCluster, now_s: i64) -> anyhow::Result<f64> {
-        let start = month_start(now_s);
-        let totals = self.store.usage_since(&c.id, start, now_s).await?;
-        let hours = (now_s - start.max(c.created_at)).max(0) as f64 / 3600.0;
-        Ok(self.cfg.pricing.cost(&totals, hours, c.stored_bytes).total_usd)
+    /// From the monthly rollup ([`crate::store::Store::month_totals`]): one row and the storage
+    /// changes, however busy the month was.
+    pub(crate) async fn month_cost(&self, id: &str, now_s: i64) -> anyhow::Result<f64> {
+        let start = crate::store::month_start(now_s);
+        let totals = self.store.month_totals(id, start, now_s).await?;
+        // The comparisons' hours and size don't enter roll's own cost.
+        Ok(self.cfg.pricing.cost(&totals, 0.0, 0).total_usd)
     }
 
     /// Starts this node's worker unless it runs already (after a metering pass, a test send):
@@ -941,20 +956,6 @@ fn wait_ms(base: Duration, tries: i64) -> i64 {
         w = w.saturating_mul(3).min(MAX_WAIT_MS);
     }
     w
-}
-
-/// The first second of `now_s`'s UTC month.
-fn month_start(now_s: i64) -> i64 {
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
-    let days = now_s.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5;
-    (days - day) * 86_400
 }
 
 /// What a delivery carries. `seq` is the rule's state version (its changes count up): a
@@ -1148,8 +1149,8 @@ mod tests {
     fn windows_months_and_waits() {
         assert_eq!((parse_window("5m"), parse_window("2h"), parse_window("24h"), parse_window("0m"), parse_window("25h"), parse_window("5s")), (Some(300), Some(7200), Some(86_400), None, None, None));
         // 2026-11-27T04:00:00Z is in the month that began 2026-11-01T00:00:00Z.
-        assert_eq!(month_start(1_795_752_000), 1_793_491_200);
-        assert_eq!(month_start(1_793_491_200), 1_793_491_200);
+        assert_eq!(crate::store::month_start(1_795_752_000), 1_793_491_200);
+        assert_eq!(crate::store::month_start(1_793_491_200), 1_793_491_200);
         let base = Duration::from_secs(30);
         assert_eq!((wait_ms(base, 1), wait_ms(base, 2), wait_ms(base, 20)), (30_000, 90_000, MAX_WAIT_MS));
         // The format roll code's receivers check.

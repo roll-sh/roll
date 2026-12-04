@@ -352,19 +352,100 @@ and a protected environment's type-the-name delete.
 
 ## The project page
 
-- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
-  "What can we help with?"):
-  - search;
-  - "Deploy your code": a service, or a template;
-  - "Databases and storage";
-  - "Secrets and variables", with its three environments.
-
-  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
-  which also offers resources that are in no project yet.
-- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
-  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
-  so secrets are always one click away. Below `md` they're one native select, so the header's
-  buttons stay in reach on a phone.
+- **An empty project is still the canvas.** It sketches a start on it (`project-page.tsx`,
+  `GhostCard`): a repository, the service that runs it, a database and the project's secrets, as
+  dashed cards joined the way they would be, on the grid's own cells. A click on one makes it (or
+  opens its sheet) where the sketch was, and the sketch is gone once anything real is there.
+  Everything else is the dock's (below), which the sketch's line points at, and a folder dropped
+  under the sketch deploys. The question and that foot are drawn on the canvas, so they pan and
+  zoom with the cards. On a phone, where the canvas is a list, the empty project is that list
+  instead.
+- **Adding is on the canvas, and always in sight** (2026-12-03). An established canvas showed no
+  way to add: the button was in the header among the tabs, and right-click had to be known.
+  Three ways now, each one step:
+  - **The dock** (`workspace/dock.tsx`), a bar at the canvas's foot. "Add" (or the `A` key)
+    opens the whole list over it (`workspace/add-list.tsx`: search, templates, every database,
+    what's in no project yet); beside it Service, Postgres, Redis, Bucket and Secret are one
+    click each. The header has no Add. What's added lands in the middle of what's in view, in
+    the nearest clear cell of the grid the cards keep (`spotNear`), never under the dock.
+  - **A card's "+"** (`workspace/connect-list.tsx`), on its right edge on hover, focus or when
+    it's open. A service's offers the project's databases and buckets it doesn't use yet (one
+    click links it) and a new one of each kind, made beside it and linked as soon as it exists
+    (`Staged.link`), joined by a dashed line until then. A database's or bucket's offers the
+    services that don't use it, and a new service that starts with it linked. A repository's
+    opens New service on its second step, the repository picked.
+  - **Right-click or double-click** on open canvas still opens the list there.
+  A card that isn't made yet says so and carries its own **Create**; its sheet is a name and
+  Create (Enter). The header's button reads Create too ("Review and deploy" only when services'
+  changes are in it). A line between two cards in one column runs from the upper's foot to the
+  lower's head (`board-field.ts`), not around their sides.
+- **New service is two steps, not one form** (2026-12-03; `apps/new-service.tsx`,
+  `new-service-source.tsx`). It was four tabs over one long column that asked for everything at
+  once (type, port, health path, root, variables, the build plan) in a 340px sheet, with a red
+  "roll code didn't answer" on top when there were no repositories to list. Now, as Railway's
+  and Vercel's imports do:
+  1. **Where is the code?** One searched list: roll code's repositories (the project's first),
+     GitHub's that roll's App can see (imported on the way in), then the other ways (an image, a
+     folder from this computer, a starter, a template or a file). A Git URL or an image pasted
+     into the search is offered as what it is. Nothing is picked for the person, and roll code
+     not answering is one quiet line, since a URL, an image and a folder still deploy.
+  2. **Check it over, then deploy.** What rolld read from the tree in one line (framework,
+     start command, port), the whole plan and the Dockerfile a click away; the name and branch;
+     a monorepo's folders; the databases the code uses, ticked. Everything roll has a default
+     for is folded under a line that says the default ("Settings: Web · port 3000 · checks
+     /api/health", "Variables: none yet"). Back keeps what was filled in for the same source; a
+     different source starts clean (a login typed for one host never follows to another).
+  The sheet is 460px for it (`Inspector`'s `roomy`). **Deploy stays on the canvas**: the new
+  card is there, open, following its first build, and its sheet leads to the log ("Follow the
+  build"); it used to throw the page over to the service's own. A folder dropped on the canvas
+  does the same. An empty project's sketch fades its words while a sheet is open over them.
+- **No Secrets row under a project in the sidebar** (2026-12-03). Secrets are the card on the
+  canvas, opened and edited there; the sidebar lists projects and nothing inside them.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Previews,
+  Logs, Metrics and Members. Secrets aren't a tab: they're a card on the canvas (below). Below
+  `xl` the tabs are one native select, so the header's buttons stay in reach on a phone.
+- **The canvas** (`workspace/board.tsx`, `cards.tsx`) pans (drag the background, or scroll) and
+  zooms (pinch, ⌘/ctrl and scroll, or the buttons in its corner; one of them shows every card).
+  A right-click or a double-click on empty canvas opens the Add list there, and what's picked
+  lands on that spot. A card says what a glance should answer: the resource's address, three
+  figures of its kind (`ResourceView.stats`), its state, and this month's spend so far.
+  A card that's opened slides out from under the panel that opens beside it.
+- **The canvas's ground** (`workspace/board-field.ts`) is the agents canvas's dot field, drawn on
+  one canvas under the cards and in their world: the dots swell, glow and lean away around the
+  pointer (the answer trails it a beat), a click on open canvas and a card arriving send a ripple,
+  and the field sweeps while something is being made. It draws the lines between joined cards
+  too: lit for the card under the pointer, carrying a dot for the one that's open or busy, and
+  following a card while it's dragged. Nothing is drawn again while nothing moves (the resting
+  field is one pattern fill); it pauses offscreen and holds a still frame under reduced motion.
+  A button's zoom and a fit move the cards and the field on one clock, in script: a CSS
+  transition on the cards left the dots behind.
+- **Secrets on the canvas.** The project's secrets are a card (`SecretsCard`): each environment
+  with its count, what Health has open, and Add. It shows once the project holds a secret, has
+  anything else on its canvas, or was asked for from the Add list ("Secret or variable", "Paste
+  a .env"). Opening it (or one of its environments) slides the editor in over the canvas
+  (`secrets/canvas-panel.tsx`): the same `EnvView` the Secrets page has, where it is kept in the
+  panel instead of the URL (`useSecretsScope`). Health, compare, access and the rest stay on the
+  page, behind the panel's "Everything". The card's spot is kept in this browser
+  (`lib/workspace-secrets-card.ts`): the workspace stores a spot per product resource, and a
+  project's secrets aren't one.
+  The panel is the editor in its `compact` mode (2026-12-03), not the page squeezed into a
+  sheet. The page's five stacked bars (the panel's head, the environments, "Staging staging"
+  with six buttons, Secrets/Requests/Activity with the folder tools, the filter) are two: one
+  row with the environments beside "Secrets", and one bar with the filter, Paste .env, Link a
+  resource and New secret. History, activity, change requests, export, folders and imports,
+  request a value and decoys are under More; the folders' line shows by itself where there are
+  folders, imports or unread keys, and a protected environment says so in one line. The add
+  form is a key and a value ("Comment, tags" opens the rest; the personal override isn't
+  offered where nobody is signed in). A row's checkbox shows when the row is pointed at. The
+  panel is 760px wide, so the cards beside it stay in view.
+- **A resource's sheet** (`ResourceSheet`, 2026-12-03) was a column of boxes: three figures each
+  in its own, a table repeating them, two more boxes and a paragraph for the month, a footer for
+  one rare button, and half the canvas's height left empty under it. Now its address, then one
+  strip of figures, the month in one line (so far, the projection, a meter of how far the month
+  is), the facts the figures don't already say as a plain list, and what it's joined to on the
+  canvas ("Uses" for a service, "Used by" for a database: a click opens that card). Remove from
+  project is under More in its head. A summary's sheet ends where its content does
+  (`Inspector`'s `hug`) instead of running to the canvas's foot.
 - **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
   settings gear. It no longer has a separate Secrets button or a second "Previews" button.
 - **No footer strip.** Its counts and spend repeated the sidebar.
@@ -451,7 +532,13 @@ Ranked by what a person notices first. The top item is in progress.
    the files it edits: search's cluster list's id line, cut on a phone like storage's was (#1689),
    and the cluster page's `<pre>` that scrolls sideways but takes no focus (axe
    `scrollable-region-focusable`).
-2. **What else every page carries**, now that motion is gone: by source over Home's first load,
+2. **A full Content-Security-Policy for the dashboard.** Framing is refused now (#1752); the rest
+   of a CSP is defence in depth against a script that gets in: `script-src` with a nonce for the
+   server-rendered pages' inline scripts (TanStack Start's hydration), `connect-src` naming the API
+   origins (`VITE_ROLL_API`, rolld's product endpoints), `img-src` for avatars and previews' shots,
+   `object-src 'none'`, `base-uri 'self'`. Start with `Content-Security-Policy-Report-Only` and the
+   pages' own reports (`dashboard/client-errors.ts` takes reports) before enforcing.
+3. **What else every page carries**, now that motion is gone: by source over Home's first load,
    React's DOM (202 KiB minified), Base UI (79), the router (58) and seroval (23, hydration) are the
    framework. What's ours: `access-api` (24), `agents-api` (21) and `apps-api` (21) whole for a
    call or two each, the agents client's automations, Linear and integrations clients (12), and
@@ -582,6 +669,12 @@ Looked at and fixed on 2026-12-02:
   run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
   uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
   and an event no group lists yet shows under Other (#1747).
+- What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
+  refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
+  reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
+  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
+  a page's path from the sites it links to (#1752).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

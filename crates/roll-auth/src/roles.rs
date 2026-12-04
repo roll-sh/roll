@@ -63,6 +63,17 @@ pub mod decisions {
     /// within their standing rules: an approver approves a person doing a job, not every
     /// credential that person handed out. An agent that needs more asks with its own token.
     pub const ELEVATION_REACHES_OTHER_TOKENS: bool = false;
+    /// A person's own token (an agent's over MCP, `access_request`) may ask for an elevation for
+    /// them, named on the ask ("asked through token …") so its approvers see it. Since D19 the
+    /// elevation never reaches that token, so asking gains it nothing; their session and `roll
+    /// login` get it once someone else approves. `false`: asking takes their session only.
+    pub const TOKENS_ASK_FOR_ELEVATION: bool = true;
+    /// A token's ask waits, `unconfirmed`, for its person to confirm it in their own session (one
+    /// click in the dashboard; a token is refused) before any approver sees it or is mailed; it
+    /// lapses after 15 minutes. Why: D19 lets an elevation reach `roll login`'s connection, which
+    /// agents often run on, so a prompt-injected agent could otherwise ask, get a busy approver's
+    /// yes, and use it. A session's ask doesn't wait.
+    pub const TOKEN_ELEVATION_ASKS_NEED_THE_PERSON: bool = true;
 
     // A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"),
     // each the safest option (decided 2026-12-03).
@@ -147,12 +158,13 @@ impl Role {
     /// What the role may do to the project's upstream MCP servers (docs/mcp.md, "Gateway"): a call
     /// of a tool is the action it was pinned with, so a viewer calls read-only tools, a developer
     /// also the ones that write, and an admin or owner every one, and registers, reviews, curates
-    /// and removes them. An upstream has no environments and holds no value a role reveals.
+    /// and removes them. An upstream has no environments; what an admin or owner reveals is what
+    /// its recorded calls held (docs/mcp.md, "Recording an upstream's calls"), which they turn on.
     fn mcp(self) -> &'static [Action] {
         match self {
             Role::Viewer => &[Action::Read],
             Role::Developer => &[Action::Read, Action::Write],
-            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin],
+            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin, Action::Reveal],
         }
     }
 }
@@ -324,7 +336,7 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Read), Some(Role::Viewer));
             assert_eq!(weakest_allowed("mcp", Action::Write), Some(Role::Developer));
             assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
-            assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
+            assert_eq!(weakest_allowed("mcp", Action::Reveal), Some(Role::Admin), "an upstream's recorded calls are its admins' to read");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
         }
         {

@@ -202,6 +202,19 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(shown.contains("hook: http://127.0.0.1:9 (before each call") && !shown.contains(&secret), "{shown}");
     assert!(out(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--off"], None)).contains("tracker: no hook"));
 
+    // Its calls are recorded once it's on: the list says who called what and how it went, and
+    // --show prints what was sent and what came back, escaped (the upstream's words are outside
+    // roll's). Off records nothing more.
+    assert!(out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--on", "--retention-days", "7"], None)).contains("recorded from the next one, kept 7 days"));
+    let called = reqwest::Client::new().post(format!("{api}/v1/mcp/upstreams/tracker/tools/search/call")).bearer_auth(OPERATOR).header("content-type", "application/json").body(json!({ "arguments": { "q": "bugs\u{1b}[2J" } }).to_string()).send().await.unwrap();
+    assert!(called.status().is_success(), "{}", called.status());
+    let listed_now = out(&roll(&api, &["mcp", "upstream", "recordings", "tracker"], None));
+    assert!(listed_now.contains("tracker: recording, kept 7 days") && listed_now.contains("tool search  operator  tool_error"), "{listed_now}");
+    let rec = listed(&["--json", "mcp", "upstream", "recordings", "tracker"])["records"][0]["id"].as_str().unwrap().to_string();
+    let shown = out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--show", &rec], None));
+    assert!(shown.contains("tools/call: tool_error (HTTP 200)") && shown.contains(r#""q": "bugs\u001b[2J""#) && !shown.contains('\u{1b}'), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--off"], None)).contains("tracker: its calls aren't recorded"));
+
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).
     out(&roll(&api, &["mcp", "upstream", "add", "linear", &upstream, "--auth", "oauth", "--scopes", "read"], None));
