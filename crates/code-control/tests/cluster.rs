@@ -21,14 +21,13 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{ClusterBackend, Code, Config, DatabaseConfig, Databases, Runner};
+use code_control::{ClusterBackend, Code, Config, DatabaseConfig, Databases, Ran, Runner, Tree};
 use roll_cluster::{ClusterConfig, DynamoDbConfig};
 use common::{git, git_raw, write};
 use parking_lot::Mutex;
 use pg_storage::{Objects, StorageConfig};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -556,8 +555,8 @@ struct GateRunner {
 
 #[async_trait]
 impl Runner for GateRunner {
-    async fn plan(&self, _repo: &RepoRow, dir: &Path) -> anyhow::Result<Vec<Check>> {
-        let text = std::fs::read_to_string(dir.join("roll.toml")).unwrap_or_default();
+    async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
+        let text = String::from_utf8_lossy(&tree.read("roll.toml").await?.unwrap_or_default()).into_owned();
         Ok(text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
@@ -565,12 +564,12 @@ impl Runner for GateRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, _dir: &Path, check: &Check) -> anyhow::Result<Check> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, _tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
         self.started.fetch_add(1, Ordering::SeqCst);
         if self.hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() })
+        Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into())
     }
 }
 

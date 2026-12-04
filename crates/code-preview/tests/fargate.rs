@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use code_control::Runner;
 use code_control::agents::sandbox::{BackendState, SandboxBackend, SandboxSpec, default_sizes};
-use code_control::model::{CheckStatus, LandPolicy, RepoRow, Visibility};
+use code_control::model::CheckStatus;
 use code_preview::fargate::{Credentials, RUN_SCRIPT};
 use code_preview::sandbox::FargateSandboxes;
 use code_preview::{CheckRunner, Fargate, FargateConfig, PreviewConfig, Previews, route};
@@ -446,26 +446,6 @@ async fn until<T>(what: &str, secs: u64, mut f: impl AsyncFnMut() -> Option<T>) 
     }
 }
 
-fn repo() -> RepoRow {
-    RepoRow {
-        id: "repo_t".into(),
-        owner_id: "own_t".into(),
-        owner: "acme".into(),
-        name: "web".into(),
-        description: None,
-        visibility: Visibility::Public,
-        source: "native".into(),
-        default_branch: "main".into(),
-        land_policy: LandPolicy::PostMerge,
-        required_checks: Vec::new(),
-        github: None,
-        import: None,
-        created_at: 0,
-        updated_at: 0,
-        preview_rules: Default::default(),
-    }
-}
-
 /// What every `RunTask` must look like: the isolated network without a public IP, on-demand
 /// capacity, and nothing secret anywhere in the request.
 fn assert_isolated(run: &Value, secrets: &[&str]) {
@@ -485,28 +465,27 @@ fn assert_isolated(run: &Value, secrets: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
+    use code_control::{Caller, Code, Config, Tree};
     let e = env().await;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("README.md"), "# hi\n").unwrap();
-    std::fs::write(
-        dir.path().join("roll.toml"),
-        format!(
-            "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo \\\"fine $API_TOKEN\\\"\"\nenv = {{ API_TOKEN = \"tok-s3cr3t\" }}\n\
-             [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
-             [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
-        ),
-    )
-    .unwrap();
-    let runner = CheckRunner::new(e.fargate.clone(), 3);
-    let repo = repo();
-    let plan = runner.plan(&repo, dir.path()).await.unwrap();
-    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);
-    let (bad, ok, slow) = tokio::join!(
-        runner.run(&repo, None, dir.path(), &plan[0]),
-        runner.run(&repo, None, dir.path(), &plan[1]),
-        runner.run(&repo, None, dir.path(), &plan[2]),
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = Code::open(Config::local(dir.path().to_path_buf()), objects).unwrap();
+    code.create_owner(&Caller::Admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let toml = format!(
+        "[checks.ok]\nimage = \"{IMAGE}\"\nrun = \"test -f README.md && echo \\\"fine $API_TOKEN\\\"\"\nenv = {{ API_TOKEN = \"tok-s3cr3t\" }}\n\
+         [checks.bad]\nimage = \"{IMAGE}\"\nrun = \"echo boom >&2; exit 3\"\n\
+         [checks.slow]\nimage = \"{IMAGE}\"\nrun = \"sleep 30\"\ntimeout = 2\n"
     );
-    let (bad, ok, slow) = (bad.unwrap(), ok.unwrap(), slow.unwrap());
+    let files = json!({ "message": "init", "files": { "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } } });
+    let l = code.land_api(&repo, &Caller::Admin, &serde_json::from_value(files).unwrap(), None, false).await.unwrap();
+    let cs = code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap();
+    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let runner = CheckRunner::new(e.fargate.clone(), 3);
+    let plan = runner.plan(&repo, &tree).await.unwrap();
+    assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);
+    let (bad, ok, slow) = tokio::join!(runner.run(&repo, None, &tree, &plan[0]), runner.run(&repo, None, &tree, &plan[1]), runner.run(&repo, None, &tree, &plan[2]),);
+    let (bad, ok, slow) = (bad.unwrap().check, ok.unwrap().check, slow.unwrap().check);
     // The env reached the check through the bundle.
     assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
     assert!(ok.summary.as_deref().unwrap().contains("fine tok-s3cr3t"), "{:?}", ok.summary);

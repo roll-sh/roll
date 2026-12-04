@@ -107,6 +107,9 @@ pub struct CheckSpec {
     /// A roll secrets environment (`development`, `staging:/api`) of the repo's workspace project
     /// whose values the check gets (docs/secrets.md); never a protected one.
     pub secrets: Option<String>,
+    /// A container of its own for every run (`fresh = true`), instead of a slot in the repo's
+    /// warm runners (docs/code/ci.md).
+    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +241,7 @@ struct RawCheck {
     #[serde(default)]
     env: BTreeMap<String, String>,
     secrets: Option<String>,
+    fresh: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -282,6 +286,22 @@ impl RollToml {
         Self::parse(&text).map(Some)
     }
 
+    /// The same from a tree in the store, before anything is checked out.
+    pub async fn load_at(tree: &code_control::Tree<'_>) -> Result<Option<RollToml>, String> {
+        let entry = tree.code.store.entry(tree.repo, &tree.cs, FILE).map_err(|e| format!("{FILE}: {e}"))?;
+        match entry.map(|e| e.file_mode()) {
+            None => return Ok(None),
+            Some(Some(code_store::Mode::Regular | code_store::Mode::Executable)) => {}
+            Some(_) => return Err(format!("{FILE} must be a regular file")),
+        }
+        let data = tree.read(FILE).await.map_err(|e| format!("{FILE}: {e}"))?.unwrap_or_default();
+        if data.len() > MAX_BYTES {
+            return Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10));
+        }
+        let text = String::from_utf8(data.to_vec()).map_err(|_| format!("{FILE}: stream did not contain valid UTF-8"))?;
+        Self::parse(&text).map(Some)
+    }
+
     pub fn parse(text: &str) -> Result<RollToml, String> {
         if text.len() > MAX_BYTES {
             return Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10));
@@ -310,6 +330,7 @@ impl RollToml {
                     cpus: cpus(&at, c.cpus)?,
                     env: env(&at, c.env)?,
                     secrets: secrets(&at, c.secrets)?,
+                    fresh: c.fresh.unwrap_or(false),
                 },
             );
         }

@@ -963,20 +963,20 @@ impl Code {
         if self.store.entry(&r.id, cs, FILE)?.is_none() && required.as_ref().is_none_or(|r| r.is_empty()) {
             return Ok(TestResult::default());
         }
-        let tree = self.checkout(&r.id, cs).await?;
-        self.run_planned(r, settings, tree.path(), required.as_ref(), progress, &*runner).await
+        let tree = crate::Tree { code: self, repo: &r.id, cs: *cs };
+        self.run_planned(r, settings, &tree, required.as_ref(), progress, &*runner).await
     }
 
     async fn run_planned(
         &self,
         r: &RepoRow,
         settings: &Settings,
-        dir: &std::path::Path,
+        tree: &crate::Tree<'_>,
         required: Option<&BTreeSet<String>>,
         progress: Option<&Worker>,
         runner: &dyn crate::Runner,
     ) -> anyhow::Result<TestResult> {
-        let plan = runner.plan(r, dir).await?;
+        let plan = runner.plan(r, tree).await?;
         // A broken roll.toml shows up as an already failed check: it always counts.
         let mut checks: Vec<Check> =
             plan.into_iter().filter(|k| k.status != CheckStatus::Queued || required.is_none_or(|r| r.contains(&k.name))).collect();
@@ -1007,8 +1007,8 @@ impl Code {
         let runs = checks.iter().filter(|k| k.status == CheckStatus::Queued).cloned().map(|k| {
             let running = running.clone();
             async move {
-                let done = match runner.run(r, None, dir, &k).await {
-                    Ok(done) => done,
+                let done = match runner.run(r, None, tree, &k).await {
+                    Ok(done) => done.check,
                     Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k.clone() },
                 };
                 let mut all = running.lock();

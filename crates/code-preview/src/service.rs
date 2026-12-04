@@ -85,8 +85,13 @@ impl Service {
                         Err(RecvError::Closed) => return,
                     },
                     Some(o) = ownership.recv() => {
-                        if let RepoOwnership::Acquired(repo) = o {
-                            this.resume_repo(&repo);
+                        match o {
+                            RepoOwnership::Acquired(repo) => this.resume_repo(&repo),
+                            // A repo's runners live only on its owner.
+                            RepoOwnership::Lost(repo) => {
+                                let runner = this.runner.clone();
+                                tokio::spawn(async move { runner.drop_repo(&repo).await });
+                            }
                         }
                     }
                 }
@@ -206,16 +211,12 @@ impl Service {
         let Some(c) = self.current(id, head) else { return Ok(()) };
         let r = self.code.repo_by_id(&c.repo_id)?;
         let cs = self.code.store.resolve_or_404(&r.id, head)?;
-        // Most trees have no roll.toml: don't materialize them.
+        // Most trees have no roll.toml.
         if self.code.store.entry(&r.id, &cs, FILE)?.is_none() {
             return Ok(());
         }
-        let tree = self.code.checkout(&r.id, &cs).await?;
-        self.check_change_in(&r, &c, head, tree.path()).await
-    }
-
-    async fn check_change_in(self: &Arc<Self>, r: &RepoRow, c: &Change, head: &str, dir: &std::path::Path) -> anyhow::Result<()> {
-        if let Ok(Some(RollToml { preview: Some(p), .. })) = RollToml::load(dir)
+        let tree = code_control::Tree { code: &self.code, repo: &r.id, cs };
+        if let Ok(Some(RollToml { preview: Some(p), .. })) = RollToml::load_at(&tree).await
             && p.auto
             && self.code.previews.read().is_some()
         {
@@ -227,14 +228,14 @@ impl Service {
                 }
             });
         }
-        let plan = self.runner.plan(r, dir).await?;
+        let plan = self.runner.plan(&r, &tree).await?;
         for k in &plan {
             self.report(&c.id, head, k);
         }
-        // The runner's slots bound how many actually run at once.
+        // The runner's capacity bounds how many actually run at once.
         let runs = plan.into_iter().filter(|k| k.status == CheckStatus::Queued).map(|k| {
             let this = self.clone();
-            let (r, c, dir, head) = (r.clone(), c.clone(), dir.to_path_buf(), head.to_string());
+            let (r, c, head) = (r.clone(), c.clone(), head.to_string());
             async move {
                 // Revised or landed while queued: this head doesn't matter any more.
                 if this.current(&c.id, &head).is_none() {
@@ -242,8 +243,9 @@ impl Service {
                 }
                 let running = Check { status: CheckStatus::Running, ..k.clone() };
                 this.report(&c.id, &head, &running);
-                let done = match this.runner.run(&r, Some(&c), &dir, &k).await {
-                    Ok(done) => done,
+                let tree = code_control::Tree { code: &this.code, repo: &r.id, cs };
+                let done = match this.runner.run(&r, Some(&c), &tree, &k).await {
+                    Ok(done) => done.check,
                     Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
                 };
                 this.report(&c.id, &head, &done);
@@ -300,19 +302,18 @@ impl Service {
             return Ok(());
         }
         let r = self.code.repo_by_id(repo_id)?;
-        let tree = self.code.checkout(repo_id, &cs).await?;
-        let dir = tree.path().to_path_buf();
-        let plan = self.runner.plan(&r, &dir).await;
+        let tree = code_control::Tree { code: &self.code, repo: repo_id, cs };
+        let plan = self.runner.plan(&r, &tree).await;
         let results = match plan {
             Ok(plan) => {
                 let runs = plan.into_iter().map(|k| {
-                    let (r, dir) = (&r, &dir);
+                    let (r, tree) = (&r, &tree);
                     async move {
                         if k.status != CheckStatus::Queued {
                             return k;
                         }
-                        match self.runner.run(r, None, dir, &k).await {
-                            Ok(done) => done,
+                        match self.runner.run(r, None, tree, &k).await {
+                            Ok(done) => done.check,
                             Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
                         }
                     }
@@ -329,7 +330,6 @@ impl Service {
                 finished_at: None,
             }],
         };
-        drop(tree);
         self.after_main(&r, &cs, &results).await
     }
 

@@ -5,6 +5,7 @@
 //! ([`crate::Code::set_secret_env`]).
 
 use crate::model::{Change, Check, Preview, RepoRow};
+use code_store::ChangesetId;
 use async_trait::async_trait;
 use std::path::Path;
 
@@ -36,13 +37,62 @@ pub trait PreviewBackend: Send + Sync {
     }
 }
 
-/// Runs the checks a repo's `roll.toml` declares against a materialized tree.
+/// The tree a check plans or runs on: a changeset of a repo. A runner reads files from the store
+/// ([`Tree::read`]) and takes a work tree ([`Tree::checkout`]) only for as long as it copies it:
+/// the work trees are few and shared, so a lease is never held while customer code runs.
+pub struct Tree<'a> {
+    pub code: &'a crate::Code,
+    pub repo: &'a str,
+    pub cs: ChangesetId,
+}
+
+impl Tree<'_> {
+    /// A file of the tree (`None` when it isn't one).
+    pub async fn read(&self, path: &str) -> anyhow::Result<Option<bytes::Bytes>> {
+        Ok(self.code.store.read_file(self.repo, &self.cs, path).await?.map(|f| f.data))
+    }
+
+    /// A leased work tree of it: drop it once its files are copied.
+    pub async fn checkout(&self) -> anyhow::Result<crate::checkout::Checkout> {
+        self.code.checkout(self.repo, &self.cs).await
+    }
+}
+
+/// How long a run took, by part, and how it got its sandbox: what metering bills.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timings {
+    /// Waiting for room (a slot in a runner, or capacity on the node).
+    pub queued: std::time::Duration,
+    /// Getting the tree into the sandbox.
+    pub sync: std::time::Duration,
+    /// The check's own command.
+    pub run: std::time::Duration,
+    /// From asking for the run to the check's first output, when it printed any.
+    pub first_output: Option<std::time::Duration>,
+    pub cpus: f64,
+    pub memory_mb: u32,
+}
+
+/// A finished run: the check as it ended, and its [`Timings`] when it ran at all.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    pub check: Check,
+    pub timings: Option<Timings>,
+}
+
+impl From<Check> for Ran {
+    fn from(check: Check) -> Ran {
+        Ran { check, timings: None }
+    }
+}
+
+/// Runs the checks a repo's `roll.toml` declares against a tree.
 #[async_trait]
 pub trait Runner: Send + Sync {
     /// The checks to run for this tree, as queued [`Check`]s.
-    async fn plan(&self, repo: &RepoRow, dir: &Path) -> anyhow::Result<Vec<Check>>;
+    async fn plan(&self, repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>>;
     /// Run one check to completion.
-    async fn run(&self, repo: &RepoRow, change: Option<&Change>, dir: &Path, check: &Check) -> anyhow::Result<Check>;
+    async fn run(&self, repo: &RepoRow, change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran>;
     /// Why the runner can't use this `roll.toml` text (its `[checks.*]` tables), if it can't.
     /// The landing settings only read `[queue]` and `[main]`, so without this a broken check
     /// table would look healthy in the queue's settings until a run failed.
@@ -51,6 +101,8 @@ pub trait Runner: Send + Sync {
     }
     /// Remove what a previous process of this node left running; called before checks resume.
     async fn remove_leftovers(&self) {}
+    /// The repo was deleted, or this node no longer owns it: remove what is kept for it here.
+    async fn drop_repo(&self, _repo: &str) {}
 }
 
 /// Whether the grant rolld's gate put on a request (and a person's session grant beside it) may

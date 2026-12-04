@@ -9,7 +9,7 @@ mod common;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{Caller, Runner};
+use code_control::{Caller, Ran, Runner, Tree};
 use common::{App, app, git, git_raw, open_in, write};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -44,12 +44,12 @@ impl QueueRunner {
 
 #[async_trait]
 impl Runner for QueueRunner {
-    async fn plan(&self, _repo: &RepoRow, dir: &Path) -> anyhow::Result<Vec<Check>> {
+    async fn plan(&self, _repo: &RepoRow, tree: &Tree<'_>) -> anyhow::Result<Vec<Check>> {
         self.plans.fetch_add(1, Ordering::SeqCst);
         if self.fail_plans.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
             anyhow::bail!("the runner is down");
         }
-        let text = std::fs::read_to_string(dir.join("roll.toml")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&tree.read("roll.toml").await?.unwrap_or_default()).into_owned();
         Ok(text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("[checks.").and_then(|r| r.strip_suffix(']')))
@@ -65,17 +65,19 @@ impl Runner for QueueRunner {
             .collect())
     }
 
-    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, dir: &Path, check: &Check) -> anyhow::Result<Check> {
+    async fn run(&self, _repo: &RepoRow, _change: Option<&Change>, tree: &Tree<'_>, check: &Check) -> anyhow::Result<Ran> {
         if let Some(g) = &self.gate {
             g.acquire().await?.forget();
         }
         self.runs.fetch_add(1, Ordering::SeqCst);
-        let bad = dir.join("bad").is_dir() || dir.join(format!("bad-{}", check.name)).exists();
+        let store = &tree.code.store;
+        let bad = store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree()) || store.entry(tree.repo, &tree.cs, &format!("bad-{}", check.name))?.is_some();
         Ok(Check {
             status: if bad { CheckStatus::Failure } else { CheckStatus::Success },
             summary: Some(if bad { format!("{}: 1 test failed", check.name) } else { "ok".into() }),
             ..check.clone()
-        })
+        }
+        .into())
     }
 
     fn validate(&self, text: &str) -> Option<String> {
