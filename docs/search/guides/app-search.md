@@ -35,7 +35,7 @@ This makes two things:
   price first sent as `10` keeps the decimals that come later), and a number, boolean or date
   gets a `keyword` subfield too, so it facets the same way. Every value, numbers, dates and
   booleans included, is also copied into one catch-all field, `_app.text` (with a
-  search-as-you-type subfield for prefixes), which is what `q` searches;
+  its prefixes indexed, for search as you type), which is what `q` searches;
 - the search application `products-search` over it: the one call a page makes.
 
 Run on an index made any other way, the command is a 409: create a new index with the preset and
@@ -160,11 +160,11 @@ budget): the README's ["Search from the browser"](../README.md).
 - **Fields.** An index holds 1,000 mapped fields. Every field takes 2 (its value and `keyword`), so
   about 500 fields. Fields past that are kept in `_source` and returned with the hit, but aren't
   searchable, facetable or sortable.
-- **Size and indexing.** Prefixes as you type are indexed ahead (shingles and edge n-grams of the
-  catch-all), which costs space and indexing time. Measured on Elasticsearch 9.5.5 with 10,000
-  records of 40 short text fields (25 MB of JSON), against an index with no mapping written: 5.4×
-  the size (333 MB against 61 MB) and 7 to 10× the indexing CPU; roll measures the same (5.7× the
-  size, 9.8× the CPU at 2,000 such records). Searching stays fast whatever the width.
+- **Size and indexing.** The catch-all and its prefixes (up to 10 letters) are indexed ahead,
+  which costs some space and indexing time. Measured on Elasticsearch 9.5.5 with 10,000 records of
+  40 short text fields (25 MB of JSON), against an index with no mapping written: 1.8× the size
+  (109 MB against 61 MB) and 1.6 to 2.3× the indexing CPU; ROLL_LINE. Searching stays fast
+  whatever the width.
 - **`_app` is reserved.** It holds the catch-all field: a document with `"_app": "x"` is a 400.
   Because every value is in `_app.text`, a key whose filter or field security hides a field still
   finds that field's words through `q` (Elasticsearch's `copy_to` works the same way).

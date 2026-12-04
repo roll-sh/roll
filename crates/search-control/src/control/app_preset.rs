@@ -8,14 +8,15 @@
 //! - the index's dynamic templates: a string is `text` with a `keyword` subfield (facets, filters
 //!   and sorting); every number is a `double` (a price first sent as `10` keeps later decimals),
 //!   and a number, a boolean or a date gets a `keyword` too, so every field facets the same way.
-//!   Every value is also copied into one catch-all field ([`CATCH_ALL`]) with a
-//!   `search_as_you_type` subfield (prefixes as you type, from the index): `q` reads only it, so
-//!   a search's clauses and cost follow its words, never the record's width. Past the index's
+//!   Every value is also copied into one catch-all field ([`CATCH_ALL`]), whose `index_prefixes`
+//!   serve prefixes as you type from the index: `q` reads only it, so a search's clauses and cost
+//!   follow its words, never the record's width. Past the index's
 //!   field limit, new fields stay in `_source` unmapped (`ignore_dynamic_beyond_limit`) rather
 //!   than failing the document;
 //! - the application's template: every word typo-tolerant (`fuzziness: AUTO:4,8`, Algolia's 4 and
 //!   8 letters for one and two typos, the first letter exact), the last word also a prefix
-//!   (`bool_prefix` on the catch-all's `prefix` subfield), and up to [`MAX_FACETS`] facets as `terms`
+//!   (`match_bool_prefix`), the words near each other ranked higher (`match_phrase`, `slop` 2), and
+//!   up to [`MAX_FACETS`] facets as `terms`
 //!   aggregations on `<field>.keyword`, named after the field. Highlights mark every field the
 //!   words match exactly or the last word prefixes, or, with typos too, up to [`MAX_HIGHLIGHT`]
 //!   fields the caller names (`highlight`): a fuzzy query highlighted over every field costs the
@@ -61,14 +62,14 @@ pub fn index_body() -> Value {
     })
 }
 
-/// The preset's mappings: the catch-all ([`CATCH_ALL`], with the one `prefix` subfield search
-/// reads) and the dynamic templates, every one copying into the catch-all (so `q` finds years,
-/// numeric codes and `true` too). Fields have no prefix subfield of their own: nothing reads one,
-/// and they made the index 1.7× its size.
+/// The preset's mappings: the catch-all ([`CATCH_ALL`], its prefixes up to 10 letters indexed) and
+/// the dynamic templates, every one copying into the catch-all (so `q` finds years, numeric codes
+/// and `true` too). Not `search_as_you_type`: its shingles and edge n-grams of all the text made
+/// an index 5.5× the size of a plain one and its indexing 7–10× the CPU (`index_prefixes`: 1.8×),
+/// and a `match_phrase` with some slop ranks adjacent words as its shingles did.
 pub fn mappings() -> Value {
     let keyword = json!({ "keyword": { "type": "keyword", "ignore_above": 256 } });
     let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "copy_to": CATCH_ALL, "fields": { "keyword": { "type": "keyword" } } } });
-    let prefix = json!({ "prefix": { "type": "search_as_you_type" } });
     json!({
         "_meta": { "roll_preset": "app" },
         "dynamic_templates": [
@@ -78,7 +79,7 @@ pub fn mappings() -> Value {
             { "booleans": typed("boolean", "boolean") },
             { "dates": typed("date", "date") },
         ],
-        "properties": { "_app": { "properties": { "text": { "type": "text", "fields": prefix } } } },
+        "properties": { "_app": { "properties": { "text": { "type": "text", "index_prefixes": { "min_chars": 1, "max_chars": 10 } } } } },
     })
 }
 
@@ -91,9 +92,11 @@ fn by_position(list: &str, n: usize, item: &str) -> String {
 /// The template's source: a Mustache string (its lists and optional parts aren't JSON until
 /// rendered).
 pub fn template_source() -> String {
-    // The catch-all only: a fuzzy word and a prefix per word, however many fields records have.
+    // The catch-all only, however many fields records have: every word with typos, the last also
+    // a prefix (from the field's `index_prefixes`), and the words near each other ranked higher.
     let words = json!({ "match": { CATCH_ALL: { "query": "{{q}}", "fuzziness": "AUTO:4,8", "prefix_length": 1 } } });
-    let prefix = json!({ "multi_match": { "query": "{{q}}", "type": "bool_prefix", "fields": [format!("{CATCH_ALL}.prefix"), format!("{CATCH_ALL}.prefix._2gram"), format!("{CATCH_ALL}.prefix._3gram")] } });
+    let prefix = json!({ "match_bool_prefix": { CATCH_ALL: { "query": "{{q}}" } } });
+    let near = json!({ "match_phrase": { CATCH_ALL: { "query": "{{q}}", "slop": 2, "boost": 2 } } });
     let facets = by_position("facets", MAX_FACETS, &format!("\"{{{{.}}}}\":{}", json!({ "terms": { "field": "{{.}}.keyword", "size": FACET_SIZE } })));
     // Named fields: marked by the words (typos too) and the last word as a prefix, on those
     // fields only (a match in a field's `prefix` subfield marks the field itself).
@@ -104,7 +107,7 @@ pub fn template_source() -> String {
     );
     format!(
         concat!(
-            r#"{{"query":{{"bool":{{"must":[{{{{#q}}}}{{"bool":{{"should":[{words},{prefix}]}}}}{{{{/q}}}}{{{{^q}}}}{{"match_all":{{}}}}{{{{/q}}}}]"#,
+            r#"{{"query":{{"bool":{{"must":[{{{{#q}}}}{{"bool":{{"should":[{words},{prefix},{near}]}}}}{{{{/q}}}}{{{{^q}}}}{{"match_all":{{}}}}{{{{/q}}}}]"#,
             r#"{{{{#filters}}}},"filter":[{{{{#toJson}}}}filters{{{{/toJson}}}}]{{{{/filters}}}}}}}},"#,
             r#""highlight":{{"require_field_match":true,"#,
             r#"{{{{#highlight.0}}}}"fields":{{ {named}}}{{{{#q}}}},"highlight_query":{marks}{{{{/q}}}}{{{{/highlight.0}}}}"#,
@@ -119,6 +122,7 @@ pub fn template_source() -> String {
         ),
         words = words,
         prefix = prefix,
+        near = near,
         named = named,
         marks = marks,
         facets = facets,

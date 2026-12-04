@@ -307,11 +307,12 @@ new-index editor's **Start from: app search**, or `POST …/indices/{index}/pres
 `<index>-search` over it:
 - *the index*: dynamic templates (a string is `text` with a `keyword` subfield; every number a
   `double`, so a price first sent as `10` keeps later decimals; a number, boolean or date gets a
-  `keyword` subfield too; every value is copied into the catch-all `_app.text`, whose
-  `search_as_you_type` subfield `prefix` serves prefixes, and which `q` searches; fields have no
-  prefix subfield of their own, which made the index 1.7× larger for nothing), and
-  `index.mapping.total_fields.ignore_dynamic_beyond_limit`, so fields past the 1,000-field limit
-  (about 330 string fields) stay unmapped in `_source` instead of failing the document;
+  `keyword` subfield too; every value is copied into the catch-all `_app.text`, which `q` searches
+  and whose `index_prefixes` (1 to 10 letters) serve prefixes; no `search_as_you_type`, whose
+  shingles and edge n-grams made an index 5.4× the size of a plain one and its indexing 7–10× the
+  CPU, against 1.8× and 1.6–2.3× now), and `index.mapping.total_fields.ignore_dynamic_beyond_limit`,
+  so fields past the 1,000-field limit (about 500 fields) stay unmapped in `_source` instead of
+  failing the document;
 - *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
   checked by its dictionary. `q` reads only the catch-all field, so a search's clauses and cost
   follow its words, never the record's width (150 string fields answer as 5 do). Its dictionary
@@ -319,8 +320,11 @@ new-index editor's **Start from: app search**, or `POST …/indices/{index}/pres
   `highlight` fields, a `highlight` field with `*` or `?`, an empty `filters` (a 400
   `validation_exception`; `["*"]` would highlight every field with the fuzzy query, 32 s at 40
   string fields on Elasticsearch 9.5.5). Every word is
-  typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix (`bool_prefix` on
-  the catch-all's `prefix` subfield); no `q` matches every document; `filters` is one query; facets are
+  typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix
+  (`match_bool_prefix`), and the words near each other ranked higher (`match_phrase`, `slop` 2,
+  boost 2: on 2,000 products and 18 queries, Elasticsearch 9.5.5 gives every query the same first
+  hit as `search_as_you_type`'s shingles did, and 98% of the same top 10); no `q` matches every
+  document; `filters` is one query; facets are
   `terms` aggregations on `<field>.keyword` named after the field. Highlights mark the fields
   `highlight` names, typos included; without it, every field the words match exactly or the last
   word prefixes (a fuzzy query highlighted over every field took 14 s at 40 string fields on
