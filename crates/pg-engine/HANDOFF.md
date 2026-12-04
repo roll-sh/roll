@@ -26471,6 +26471,60 @@ rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_poi
 count's walk is ~144 instructions a row in `run_rows_to` (n36, Intel PT) for an 8-byte value: varint decodes of shared / unshared /
 value length, the visibility test, the batch push (32 key bytes and a 16-byte entry a row).
 
+## Analytic CPU, round 27: a seek's walk reads an entry's head from one word; a refused partial run not tried again (agent 360)
+
+BENCH "Analytic CPU, round 27" has the tables. The re-measure after round 24 left q20 at 1.23x PostgreSQL and q02 and
+q11 behind on PostgreSQL's plan, with the lookups' multi-get (`Lookup::multi_get`) about a quarter of each. Measured on
+origin's `1b1f65b0f6`; handed in as `cand/a360-8` on `802e070bce` (between: agent 351's round 36, `SstWriter` and
+the merge's `zip_n`; agent 356's format 5 multi-get, column blocks alone: neither format 4's seek nor `agg.rs`).
+
+**Where the multi-get's seeks go** (q20 profile, plain dist with line tables, 8c8db0165f). The two things the
+multi-get was to stop doing it already didn't: `PointReader::get_sorted_in` takes each block from the cache once for
+a run of keys in it, and a key in the same block as the one before is found from that key's entry (`Block::seek_on`,
+a few steps on), not from a restart. The cost is the keys that start a block: in these queries nearly every key
+does (the index entries of a SubPlan run, or of an outer row, are spread over lineitem and partsupp). Of q20:
+`seek_from` from the restart 6.9% and `restart_for` 1.7% (inlined: by source line), `find_block` 2.5%,
+`Block::read` 3.2%, the cache's `block_with` 1.3%, the same-block `seek_on` 0.5%. The walk from the restart decodes up to 16 entries' heads, each
+three varints read a byte at a time.
+
+**What changed.**
+
+- **`storage/sst.rs`: an entry's head from one word** (`head_word`, used by `Block::seek_from`'s walk alone). An
+  entry starts `shared | unshared << 2 | flags | value field`, each a varint. When the next four bytes are there and
+  the first two are below 0x80, the three come from one little-endian `u32` (the value field one byte, or two when
+  its first has the high bit); otherwise `head` reads them as before. The same values, the same position after.
+  Format 5's paths, the scan's run loop and `head`'s other callers are as they were.
+- **`exec/agg.rs`: a refused partial run not tried again** (lines 2860-2861 the field `AggNode::no_parts`, 2883 its
+  initial `false`, 3116-3126 `partial_run` as a wrapper that returns `false` once it has refused, the body before as
+  `partial_run_once` from 3128). A correlated SubPlan's aggregate is the same node run after run (q20's 8,332 runs):
+  each run compiled its keys and aggregates for a parallel scan in parts and asked the input again, and the input
+  refused again (1.2% of q20). A refusal only leaves the serial path, the same rows; EXPLAIN ANALYZE refuses in any
+  case.
+
+**Measured** (BENCH has the tables; plain dist b13 = origin's `1b1f65b0f6` against n13). The 22, two passes each:
+q20 0.5943 -> 0.5825 G (-1.98%), q02 1.6404 -> 1.6274 (-0.79%), q11 0.5886 -> 0.5842 (-0.74%), the
+others within -0.96 / +0.28% (q07 -0.96%, q08 -0.83%, q09 -0.77%: their lookups' seeks; q13 +0.28%, +0.02% and
+-0.97% in lsm-states' runs of the 22), the 22 68.280 -> 68.131 G (-0.22%), hashes equal. pg_stat and pg_statio rows and EXPLAIN ANALYZE of all 22 as the base's at the default work_mem, and of
+q02, q11, q20 at 256 kB and 64 kB. Point select and the 100- and 1,000-row range reads level (`oltp.sh`); `l0probe.sh`
+and `lsm-states.sh` states a and b level (the `none` phase's point read moves 3-8% between runs of either build; lsm-states' keyed batch -1.35%,
+the 22 -0.25% in state a and -0.31% in b, hashes equal). `crash-binary.py` ok; `quick-check.sh` with
+`QC_CHECKED=1` on this head: all ok.
+
+**Two costs for others** (not this change's; per row, from the same q20 profile, 0.593 G a run).
+
+- **The filter of q20's SubPlan over lineitem's stored rows** (`StoredCmps::passes_with`, 11.4% of q20 with what it
+  calls, 7.7% itself): about 1.1 k instructions for each lineitem row the SubPlan's lookups read, most of it the walk
+  over the stored row's columns before `l_shipdate`, the eleventh (`storage/cols.rs`'s skip of each value); the date
+  compare itself (`How::peek`, `cmp_got`) about 0.35 k.
+- **q20's sequential scan of part** (the `IN` over `p_name LIKE 'forest%'`, a parallel scan's workers,
+  `parscan::Reader::next_row_with` 18.8% of q20): about 560 instructions a row of part's 200,000. `Pre::decode`
+  9.6% (190 a row the column split of the batch's blocks, `storage/cols.rs`; 90 the LIKE, `LikeSegs::matches`),
+  `DisplacedFill::fill` 8.1% (240 a row: `Scan::fill_batch_rows` putting the rows into the batch).
+
+**Left.** The walk from a restart is still up to 16 entries for each key that starts a block; a block format with
+restarts every 8 entries, or keys found by their own words (format 5's key columns), would shorten it: neither is a
+small edit in format 4. The merged-profile pair.
+
 ## Analytic CPU, round 26: q10's groups in key order by their bytes; q14 on format 4 ranked by owner (`cand/a362-7`, agent 362)
 
 `cand/a362-7`: one code commit on origin's `f069a3817c` and this section; BENCH "Analytic CPU, round

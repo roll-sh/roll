@@ -3513,6 +3513,137 @@ The first point cell is the noisy one in every run (round 22, round 3 of the ran
 | range100 | 275,040 | 277,332 | 273,390 (-0.6%) | 275,911 (-0.5%) |
 | range1k | 1,730,742 | 1,733,947 | 1,723,776 (-0.4%) | 1,726,997 (-0.4%) |
 
+## Analytic CPU, round 27: a seek's walk reads an entry's head from one word; a refused partial run not tried again (2026-12-04, agent 360)
+
+HANDOFF "Analytic CPU, round 27" has what it means. Plain dist builds: **b13** = origin's `1b1f65b0f6`, **n13** = this
+change on it. Harness `~/.cache/a360/bench` (`run22.sh`, `qp.sh`, `st.sh`, `oltp.sh`); `tools/bench/l0probe.sh` and
+`tools/bench/lsm-states.sh` as they are on origin. 2 GB cache, `max_parallel_workers_per_gather = 2`,
+`max_parallel_workers = 8`.
+
+### The first form (plain dist on `8c8db0165f`: b12 against n12, the same two changes; lane C, 5 runs a window, both orders)
+
+| | b12 -> n12, G user instructions | b12 -> n12, the other order |
+|---|---|---|
+| q02 | 1.6413 -> 1.6290 (-0.75%) | 1.6469 -> 1.6294 (-1.06%) |
+| q11 | 0.6389 -> 0.6346 (-0.67%) | 0.6391 -> 0.6347 (-0.70%) |
+| q20 | 0.5930 -> 0.5810 (-2.02%) | 0.5929 -> 0.5810 (-2.02%) |
+
+### TPC-H SF1, the 22 (lane C, two passes each, b13 / n13 / n13 / b13; hashes equal in every pass)
+
+| | b13 -> n13, G user instructions | passes |
+|---|---|---|
+| q01 | 6.1459 -> 6.1459 (-0.00%) | 2 / 2 |
+| q02 | 1.6404 -> 1.6274 (-0.79%) | 2 / 2 |
+| q03 | 3.4875 -> 3.4718 (-0.45%) | 2 / 2 |
+| q04 | 0.9598 -> 0.9543 (-0.57%) | 2 / 2 |
+| q05 | 1.8416 -> 1.8346 (-0.38%) | 2 / 2 |
+| q06 | 2.7631 -> 2.7628 (-0.01%) | 2 / 2 |
+| q07 | 2.2911 -> 2.2692 (-0.96%) | 2 / 2 |
+| q08 | 1.0686 -> 1.0598 (-0.83%) | 2 / 2 |
+| q09 | 7.2074 -> 7.1519 (-0.77%) | 2 / 2 |
+| q10 | 4.4302 -> 4.4335 (+0.07%) | 2 / 2 |
+| q11 | 0.5886 -> 0.5842 (-0.74%) | 2 / 2 |
+| q12 | 5.7602 -> 5.7595 (-0.01%) | 2 / 2 |
+| q13 | 3.7999 -> 3.8105 (+0.28%) | 2 / 2 |
+| q14 | 1.3255 -> 1.3265 (+0.07%) | 2 / 2 |
+| q15 | 1.0768 -> 1.0755 (-0.12%) | 2 / 2 |
+| q16 | 1.9825 -> 1.9834 (+0.05%) | 2 / 2 |
+| q17 | 1.3696 -> 1.3696 (+0.00%) | 2 / 2 |
+| q18 | 14.2090 -> 14.2092 (+0.00%) | 2 / 2 |
+| q19 | 0.3752 -> 0.3741 (-0.30%) | 2 / 2 |
+| q20 | 0.5943 -> 0.5825 (-1.98%) | 2 / 2 |
+| q21 | 4.8958 -> 4.8796 (-0.33%) | 2 / 2 |
+| q22 | 0.4668 -> 0.4652 (-0.35%) | 2 / 2 |
+| sum | 68.280 -> 68.131 (-0.22%) | |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b13 against n13)
+
+All 22 at the default work_mem, and q02, q11 and q20 at 256 kB and 64 kB: the results, every pg_stat and pg_statio
+row and the EXPLAIN ANALYZE output the same, line for line.
+
+### Point select and range reads (`oltp.sh`, user instructions a read; lane A for the point select, B for the ranges; b13 / n13 / n13 / b13)
+
+| | b13 | n13 | n13 | b13 |
+|---|---|---|---|---|
+| point select (8 clients) | 35,795 | 35,147 | 37,293 | 33,742 |
+| 100-row range | 296,236 | 288,755 | 285,458 | 290,592 |
+| 1,000-row range | 1,806,354 | 1,872,837 | 1,820,305 | 1,851,037 |
+
+### `l0probe.sh` (lane B; user instructions a read; rows read equal between arms)
+
+| phase | read | b13 | n13 |
+|---|---|---:|---:|
+| none | point | 36,400 | 39,406 (+8.26%) |
+| none | range100 | 273,791 | 274,046 (+0.09%) |
+| none | range1k | 1,736,055 | 1,736,245 (+0.01%) |
+| l0_30 | point | 34,902 | 34,740 (-0.46%) |
+| l0_30 | range100 | 287,085 | 281,069 (-2.10%) |
+| l0_30 | range1k | 1,777,115 | 1,777,296 (+0.01%) |
+| l0mem | point | 34,938 | 34,855 (-0.24%) |
+| l0mem | range100 | 286,912 | 287,011 (+0.03%) |
+| l0mem | range1k | 1,821,707 | 1,821,440 (-0.01%) |
+
+The point reads again in the other order (n13 then b13, `L0P_READS=point`): none 36,207 / 37,348, l0_30 34,730 / 34,813, l0mem 34,861 / 34,938. The `none` phase's point read moves 3-8% between runs of either build (n13 +8.26% in one order, -3.05% in the other); the two phases with L0 within 0.5% in both.
+
+### `lsm-states.sh`, states a and b (user instructions a read; hashes equal between arms in every cell)
+
+| read | a: b13 -> n13 | b: b13 -> n13 |
+|---|---|---|
+| q01 | 6.1458 G -> 6.1458 G (+0.00%) | 6.1465 G -> 6.1464 G (-0.00%) |
+| q02 | 1.6328 G -> 1.6198 G (-0.80%) | 1.6348 G -> 1.6215 G (-0.81%) |
+| q03 | 3.4869 G -> 3.4724 G (-0.42%) | 3.4985 G -> 3.4837 G (-0.42%) |
+| q04 | 0.9596 G -> 0.9544 G (-0.54%) | 0.9703 G -> 0.9648 G (-0.56%) |
+| q05 | 1.8491 G -> 1.8422 G (-0.37%) | 1.8530 G -> 1.8459 G (-0.38%) |
+| q06 | 2.7633 G -> 2.7631 G (-0.01%) | 2.7634 G -> 2.7629 G (-0.02%) |
+| q07 | 2.3039 G -> 2.2822 G (-0.94%) | 2.3142 G -> 2.2942 G (-0.87%) |
+| q08 | 1.0686 G -> 1.0588 G (-0.92%) | 1.0750 G -> 1.0652 G (-0.91%) |
+| q09 | 7.2228 G -> 7.1642 G (-0.81%) | 7.2731 G -> 7.2134 G (-0.82%) |
+| q10 | 4.4289 G -> 4.4267 G (-0.05%) | 4.4336 G -> 4.4250 G (-0.19%) |
+| q11 | 0.5887 G -> 0.5834 G (-0.90%) | 0.5884 G -> 0.5877 G (-0.13%) |
+| q12 | 5.7597 G -> 5.7585 G (-0.02%) | 5.7595 G -> 5.7601 G (+0.01%) |
+| q13 | 3.7972 G -> 3.7980 G (+0.02%) | 3.8367 G -> 3.7995 G (-0.97%) |
+| q14 | 1.3290 G -> 1.3261 G (-0.22%) | 1.3340 G -> 1.3319 G (-0.16%) |
+| q15 | 1.0767 G -> 1.0755 G (-0.11%) | 1.0768 G -> 1.0754 G (-0.12%) |
+| q16 | 1.9801 G -> 1.9823 G (+0.11%) | 1.9831 G -> 1.9813 G (-0.09%) |
+| q17 | 1.3709 G -> 1.3706 G (-0.02%) | 1.3714 G -> 1.3707 G (-0.05%) |
+| q18 | 14.2047 G -> 14.2033 G (-0.01%) | 14.2096 G -> 14.2079 G (-0.01%) |
+| q19 | 0.3755 G -> 0.3742 G (-0.34%) | 0.3754 G -> 0.3744 G (-0.26%) |
+| q20 | 0.5946 G -> 0.5826 G (-2.03%) | 0.5964 G -> 0.5846 G (-1.97%) |
+| q21 | 4.8940 G -> 4.8786 G (-0.32%) | 4.9257 G -> 4.9115 G (-0.29%) |
+| q22 | 0.4669 G -> 0.4654 G (-0.33%) | 0.4694 G -> 0.4681 G (-0.29%) |
+| the 22 | 68.300 G -> 68.128 G (-0.25%) | 68.489 G -> 68.276 G (-0.31%) |
+| keyed_batch | 0.2078 G -> 0.2050 G (-1.35%) | 0.2079 G -> 0.2051 G (-1.35%) |
+| keyed_batch_io | 0.1911 G -> 0.1883 G (-1.46%) | 0.1913 G -> 0.1884 G (-1.47%) |
+| keyed_single | 0.9985 G -> 0.9951 G (-0.34%) | 1.0067 G -> 1.0032 G (-0.35%) |
+| keyed_single_io | 0.4668 G -> 0.4627 G (-0.89%) | 0.4720 G -> 0.4678 G (-0.88%) |
+| point_simple | 39.3 k -> 39.0 k (-0.73%) | 39.4 k -> 39.6 k (+0.40%) |
+| point | 34.4 k -> 34.3 k (-0.18%) | 34.6 k -> 34.3 k (-0.79%) |
+| range100 | 275.0 k -> 274.9 k (-0.02%) | 277.3 k -> 277.4 k (+0.05%) |
+| range1k | 1,730.7 k -> 1,730.8 k (+0.00%) | 1,734.1 k -> 1,734.4 k (+0.02%) |
+
+(`tpch` on lane C, `oltp` at scale 10 on lane A; one run of each arm a state.)
+
+### `crash-binary.py` on n13 (seed 1, 7 rounds): ok in 86 s.
+
+### Where q20's instructions go (b12g: plain dist of `8c8db0165f` with line tables; `perf record` of instructions:upp, LBR call graphs, 5 runs)
+
+| what | of q20 | a row |
+|---|---|---|
+| `Lookup::multi_get` (the SubPlan's and the semi join's lookups) | 29.0% | |
+| `Block::seek_from` from a restart (a key that starts a block; by source line) | 6.9% | |
+| `SstReader::find_block` | 2.5% | |
+| `Block::read` | 3.2% | |
+| `restart_for` (by source line) | 1.7% | |
+| `SstReader::block_with` | 1.3% | |
+| `Block::seek_on` (a key in the block of the key before) | 0.5% | |
+| `StoredCmps::passes_with` (the SubPlan's filter over lineitem's stored rows), with what it calls | 11.4% | about 1.1 k |
+| its own (the walk over the row's columns to `l_shipdate`) | 7.7% | |
+| part's parallel scan (`parscan::Reader::next_row_with`) | 18.8% | about 560 (200,000 rows) |
+| `Pre::decode` itself (the column split) | 6.4% | about 190 |
+| the LIKE under it (`V::eval`) | 3.1% | about 90 |
+| `DisplacedFill::fill` (`Scan::fill_batch_rows`) | 8.1% | about 240 |
+| `AggNode::partial_run` (each SubPlan run's refused try; gone in n12) | 1.2% | |
+
 ## Analytic CPU, round 26: q10's groups in key order by their bytes (2026-12-04, agent 362)
 
 HANDOFF "Analytic CPU, round 26" has what changed and why, and q14's profile on format 4 by owner.
