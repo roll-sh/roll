@@ -207,6 +207,9 @@ fn check_resource(a: &Access, f: &HashMap<String, String>) -> Result<String, Err
     Ok(api)
 }
 
+/// An identity's issuer, audience and pinned keys: what one signature check covers.
+type Checked = (String, String, Option<String>);
+
 /// The token for a trusted machine client's `jwt-bearer` grant: its CI's OIDC token checked
 /// against the identity it trusts (or, after a rotation that kept it, the one before).
 ///
@@ -236,7 +239,7 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
         let now_s = code_sql::now_ms() / 1000;
         let fetch = a.oidc_fetch.get().map(|f| f.as_ref() as &dyn roll_oidc::Fetch);
         // Clients sharing an issuer, audience and keys share one signature check.
-        let mut checked: Vec<((String, String, Option<String>), Result<(), String>)> = Vec::new();
+        let mut checked: Vec<(Checked, Result<(), String>)> = Vec::new();
         let mut why = String::from("no machine client trusts this token");
         let mut matched: Vec<(String, crate::store::MachineClient, crate::store::TrustedIdentity)> = Vec::new();
         for (client_id, client) in candidates {
