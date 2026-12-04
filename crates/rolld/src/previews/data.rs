@@ -41,6 +41,28 @@ impl Su {
             Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": sql })).await,
         }
     }
+
+    /// [`Su::run`] for SQL that carries a secret (the masks' salt): [`quiet_first`] runs as a
+    /// batch of its own on the same session first, so neither the server's log nor
+    /// `pg_stat_activity` holds `sql`, whatever the server's admin set. A `SET` in `sql`'s own
+    /// batch can't do it: a simple query is logged and shown whole before any of it runs.
+    pub async fn run_quiet(&self, #[cfg_attr(not(test), allow(unused_variables))] api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+        match self {
+            Su::Internal(c) => {
+                let results = c.query_internal_after(ep, &quiet_first(), sql).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(json!({ "results": results }))
+            }
+            // In pg-control's order: the session as the superuser (at connect there), then the rest.
+            #[cfg(test)]
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": format!("{NO_TRIGGERS}{} {sql}", quiet_first()) })).await,
+        }
+    }
+}
+
+/// What [`Su::run_quiet`] runs first: [`pg_control::roles::QUIET`], and half an hour at most for
+/// what follows (a masked table's rewrite).
+fn quiet_first() -> String {
+    format!("{} SET statement_timeout = '30min';", pg_control::roles::QUIET)
 }
 
 /// The last result's rows of an answer of [`Su::run`] or the query route.
@@ -298,8 +320,9 @@ impl Brancher for Postgres {
         // Each statement as the superuser ([`Su`], [`NO_TRIGGERS`]), but for `VACUUM`, which can't
         // follow another statement in one query (its session is pinned at connect). The plan keeps
         // its own guard, and switches `session_replication_role` for its transaction (`SET LOCAL`,
-        // over this session's).
-        self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
+        // over this session's). The rewrite holds the salt: quiet ([`Su::run_quiet`]), so no log
+        // line or `pg_stat_activity` row holds it; nothing after it does.
+        self.1.run_quiet(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
         for v in &plan.after {
             let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
             self.1.run(&self.0, &ep, &sql).await?;
@@ -3256,7 +3279,8 @@ mod tests {
     /// connection strings name no login, the proxy refuses the superuser, and the operator's SQL
     /// runs as the branch's own role. A subset signs in as roles of its own, and it and masking
     /// run roll's superuser SQL in process ([`super::Su::Internal`]): the branch holds the rule's
-    /// rows with their foreign key, the masked column is masked, and no subset role is left.
+    /// rows with their foreign key, the masked column is masked, and no subset role is left. On a
+    /// compute set to log every statement, the masks' salt is in no line of its log.
     /// (Docker: `cargo test -p rolld --bin rolld fleets_path -- --ignored`.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "needs Docker"]
@@ -3297,12 +3321,36 @@ mod tests {
 
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.orders": "where id % 10 = 0", "public.customers": "0%" } })).unwrap();
         let branch = pg.subset(&project.id, "pv-fleet", &rules).await.unwrap().r#ref;
-        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
-        pg.mask(&project.id, &branch, None, &masks, &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
-
         let p = pg.0.get(&format!("/v1/projects/{}", project.id)).await.unwrap();
         let of = |id: &str| p["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
         let branch_ep = of(&branch)["endpoint"]["id"].as_str().unwrap().to_string();
+        // A server whose admin logs every statement as it arrives, and how long each took: the
+        // salt reaches neither its log nor anything else masking leaves behind.
+        for sql in ["ALTER SYSTEM SET log_statement = 'all'", "ALTER SYSTEM SET log_min_duration_statement = 0", "SELECT pg_reload_conf()"] {
+            pg.1.run(&pg.0, &branch_ep, sql).await.unwrap();
+        }
+        let computes_log = || {
+            let home = format!("label=roll.home={}", home.path().display());
+            let ids = std::process::Command::new("docker").args(["ps", "-q", "--filter", &home, "--filter", "label=roll.endpoint"]).output().unwrap();
+            String::from_utf8_lossy(&ids.stdout).split_whitespace().map(|id| {
+                let out = std::process::Command::new("docker").args(["logs", id]).output().unwrap();
+                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            }).collect::<String>()
+        };
+        let started = std::time::Instant::now();
+        for n in 0.. {
+            pg.1.run(&pg.0, &branch_ep, &format!("SELECT 'rpv-logged-{n}'")).await.unwrap();
+            if computes_log().contains(&format!("rpv-logged-{n}")) {
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the compute's log never showed a statement");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
+        pg.mask(&project.id, &branch, None, &masks, &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
+        let logged = computes_log();
+        assert!(logged.contains("VACUUM (FULL, ANALYZE)"), "masking logged nothing at all: {logged}");
+        assert!(!logged.contains("rpv-fleet-salt"), "the salt is in the server's log: {logged}");
         assert!(!of(&main.id)["connection_uri"].as_str().unwrap().contains('@'), "a connection string names a login: {p}");
         let one = async |ep: &str, sql: &str| -> String {
             let results = control.query(ep, sql, pg_control::SqlAs::Internal).await.unwrap();

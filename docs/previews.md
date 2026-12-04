@@ -1517,8 +1517,12 @@ thirty-fourth review found them in the clear.
         one, no project's says anything of another's, and nothing more is stored. It's in no
         answer, log line, error or `Debug`: it goes to the branch once, inside the masking
         statement, into a temporary table of that transaction's (`roll_salt`, dropped at its end
-        and never in the write-ahead log), and the statement turns off the server's logging of
-        itself on failure and of its duration. Not a setting: any code that runs in the session
+        and never in the write-ahead log). Before it, on the same session and as a batch of its
+        own, pg-control's `QUIET` turns off activity tracking, the statement, error and duration
+        logs and `pg_stat_statements` for it (`Su::run_quiet`), so no line of the server's log and
+        no `pg_stat_activity` row holds the statement, whatever the server's admin set
+        (`log_statement = all` too: a `SET` inside the statement can't, it's logged whole before it
+        runs; `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`). Not a setting: any code that runs in the session
         reads those whoever it runs as, and could keep the salt in a table that stays in the
         masked base, where only the superuser reads the table. None of the database's code should run
         during the rewrite (above); this holds if something still does. The masking runs as the
@@ -1633,11 +1637,6 @@ thirty-fourth review found them in the clear.
           fits;
         - a unique index over a JSON column that roll doesn't follow to a path (a cast, another
           function) gives its paths one pass: on values that dense the mask fails, naming it;
-        - the salt is in the statement's text while it runs. Postgres shows the first 1,024
-          bytes of a running statement (`track_activity_query_size`) to roles holding
-          `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
-          every statement as it arrives (`log_statement`) logs this one too. Both readers hold
-          the parent's real data already; the preview's role is neither.
       - **What it costs** (measured on `postgres:18-alpine`, 100,000 rows, one column, the
         rewrite's transaction alone): `hash` 1.9 to 2.5 s; `name` 1.9 s and
         `address` 1.9 s (what `hash` costs); `postcode` on 5 digits 5.0 s; `phone` 8.8 s and
@@ -4753,7 +4752,10 @@ visitor sees": deleted told apart from waiting for approval, the waking page's s
 time, what didn't start, linked to the sheet for a signed-in member) (#1755); and the hosted
 fleet's path tested for real, a subset with a foreign key and a mask through a real
 `pg_control::Control` with `tenant_superuser` off (`Su::Internal`, the proxy refusing the
-superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762).
+superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762); and
+the masks' salt kept out of a server's log and `pg_stat_activity` whatever its admin set, the
+rewrite run after pg-control's `QUIET` as a batch of its own on the same session
+(`query_internal_after`), checked on a compute set to `log_statement = all`.
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4777,7 +4779,7 @@ Ranked again on 2026-12-03, morning, after a twenty-first review: everything sin
 twentieth, with #1704, #1710 and #1668, and the product against Vercel, Netlify, Neon, Render,
 Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its findings that are
 roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
-apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below).
+apps' `leader_of` waiting on pushes only; the masks' salt, landed above).
 
 1. **roll search called in process** (#1668, after roll search's #1656).
 2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
@@ -4786,21 +4788,16 @@ apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below)
 3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
     without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
     virtual foreign keys).
+
 Blocked on other threads or unowned:
 
-1. **The masks' salt kept out of a server that logs every statement or shows it** (after roll
-   apps' #1671): with `log_statement = all` the masking statement is logged with its salt, and a
-   running one shows in `pg_stat_activity`. It's to run through pg-control's
-   `query_internal_after(ep, QUIET, sql)`, QUIET (no activity tracking, no statement or error log,
-   no `pg_stat_statements` for it) a batch of its own on the same session before it, since a
-   `SET` inside the statement is logged with it, salt and all.
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+4. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4818,7 +4815,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
