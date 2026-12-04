@@ -24,6 +24,9 @@ const V: u8 = 2;
 /// The columns a restore writes as checked, over the archive's ([`Secrets::admit`]).
 type Checked = Vec<(&'static str, Cell)>;
 
+/// A restore's last step, in the write that restores identities and syncs (given their counts).
+type Finish<'a> = dyn Fn(&code_sql::Conn<'_>, (usize, usize)) -> Result<()> + 'a;
+
 /// Why a restored identity or sync waits: it acts as its maker, and a backup carries none.
 const RESTORED: &str = "restored from a backup: an admin resumes it, and acts as its maker from then on";
 
@@ -747,7 +750,7 @@ impl Secrets {
         dek: &crate::crypto::Dek,
         caller: &Caller,
         warnings: &mut Vec<String>,
-        finish: &dyn Fn(&code_sql::Conn<'_>, (usize, usize)) -> Result<()>,
+        finish: &Finish,
     ) -> Result<(usize, usize)> {
         let complete = |r: &Row, columns: &[&str]| columns.iter().all(|c| r.columns.get(*c).is_some_and(|v| v.is_string() || v.is_number()));
         // Outside the write: an issuer's URL is checked through the guarded client.
