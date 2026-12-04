@@ -1,7 +1,7 @@
 import { Eye, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type FormSubmission, type SiteForm } from "@/lib/apps-api";
-import { btn, Panel } from "../ui";
+import { btn, LoadError, Panel } from "../ui";
 import { message, since, SureButton, type Runner } from "./shared";
 
 /**
@@ -13,8 +13,17 @@ export function FormsPanel({ service, env, runner }: { service: string; env: str
   const [open, setOpen] = useState<string | null>(null);
   const [subs, setSubs] = useState<FormSubmission[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = () =>
+    appsApi.forms(service, env).then(
+      (f) => {
+        setForms(f);
+        setFailed(null);
+      },
+      (e: unknown) => setFailed(message(e)),
+    );
   useEffect(() => {
-    appsApi.forms(service, env).then(setForms, () => setForms([]));
+    void load();
   }, [service, env]);
   const show = (form: string) => {
     setOpen(form);
@@ -22,6 +31,12 @@ export function FormsPanel({ service, env, runner }: { service: string; env: str
     setError(null);
     appsApi.formSubmissions(service, env, form).then(setSubs, (e) => setError(message(e)));
   };
+  if (forms.length === 0 && failed)
+    return (
+      <Panel title="Forms">
+        <LoadError what="its forms" error={failed} onRetry={() => void load()} />
+      </Panel>
+    );
   if (forms.length === 0) return null;
   return (
     <Panel title="Forms" aside={<span className="text-[12px] text-muted">submissions to the site's marked forms, the newest 1,000 each</span>}>

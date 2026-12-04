@@ -44,6 +44,7 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+mod cycle;
 pub mod data_copy;
 pub mod data_rollback;
 pub mod data_follow;
@@ -631,6 +632,9 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
+    /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
+    pub(crate) cycling: Mutex<HashMap<String, i64>>,
     /// Each environment's `needs_deploy` as last worked out (it decrypts every variable and asks
     /// each linked product for its own): when, the settings generation and active deployment it
     /// was for, and the answer. Good for a minute, or until either moves.
@@ -1040,6 +1044,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
             changes: tokio::sync::broadcast::channel(256).0,

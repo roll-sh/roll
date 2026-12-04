@@ -2,10 +2,10 @@ import { HorizonMark } from "@roll/brand";
 import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, readProvenance, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type Provenance as BuildProvenance, type ProvenanceEnvelope, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
-import { btn, Connecting, CopyButton, panel, pressable, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, LoadError, panel, pressable, useCopy } from "../ui";
 import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
-import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
+import { clock, DeployBadge, LogView, message, since, SureButton, type Runner } from "./shared";
 import { FolderDeploy } from "./folder-deploy";
 import { RollbackConfirm } from "./rollback-confirm";
 
@@ -96,15 +96,18 @@ export function Deployments({
     const all = [...deploys, ...older.filter((d) => !fresh.has(d.id))];
     return all.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
   }, [deploys, older]);
+  const [olderError, setOlderError] = useState<string | null>(null);
   const loadOlder = async () => {
     const last = list?.at(-1);
     if (!last) return;
     setMore("loading");
+    setOlderError(null);
     try {
       const page = await appsApi.deploys(service, env.name, last.created_at);
       setOlder((o) => [...o, ...page]);
       setMore(page.length < PAGE ? "done" : "idle");
-    } catch {
+    } catch (e) {
+      setOlderError(message(e));
       setMore("idle");
     }
   };
@@ -113,20 +116,28 @@ export function Deployments({
   const [status, setStatus] = useState<DeployStatus | "">("");
   const [q, setQ] = useState("");
   const [filtered, setFiltered] = useState<Deployment[] | null>(null);
+  // A search that failed says so, never "no matches".
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const [filterTry, setFilterTry] = useState(0);
   useEffect(() => {
+    setFilterError(null);
     if (!status && !q.trim()) return setFiltered(null);
     let live = true;
     const t = setTimeout(() => {
       appsApi.deploys(service, env.name, undefined, { ...(status ? { status } : {}), ...(q.trim() ? { q: q.trim() } : {}) }).then(
         (d) => live && setFiltered(d),
-        () => live && setFiltered([]),
+        (e: unknown) => {
+          if (!live) return;
+          setFiltered([]);
+          setFilterError(message(e));
+        },
       );
     }, 250);
     return () => {
       live = false;
       clearTimeout(t);
     };
-  }, [service, env.name, status, q, deploys]);
+  }, [service, env.name, status, q, deploys, filterTry]);
   const rows = filtered ?? list;
   // The newest opens by itself, so a deploy that just started shows its build.
   const shown = rows?.find((d) => d.id === open) ?? rows?.[0] ?? null;
@@ -168,6 +179,7 @@ export function Deployments({
           <input type="checkbox" checked={keepVars} onChange={(e) => setKeepVars(e.target.checked)} />
           Rollbacks keep today's variables
         </label>
+        {filterError && <LoadError what="the matching deployments" error={filterError} onRetry={() => setFilterTry((n) => n + 1)} className="border-b border-line px-4 py-3" />}
         <ul className="divide-y divide-line">
           {rows!.map((d) => {
             const active = d.id === activeId;
@@ -289,7 +301,8 @@ export function Deployments({
             );
           })}
         </ul>
-        {!filtered && deploys.length >= PAGE && more !== "done" && (
+        {!filtered && olderError && <LoadError what="older deployments" error={olderError} onRetry={() => void loadOlder()} className="border-t border-line px-4 py-2.5" />}
+        {!filtered && !olderError && deploys.length >= PAGE && more !== "done" && (
           <div className="border-t border-line px-4 py-2.5">
             <button type="button" className={btn} disabled={more === "loading"} onClick={() => void loadOlder()}>
               {more === "loading" ? <span className="shimmer">Loading…</span> : "Older deployments"}
@@ -435,12 +448,20 @@ async function downloadSbom(service: string, env: string, dep: string) {
 function Vulnerabilities({ service, env, d }: { service: string; env: string; d: Deployment }) {
   const s = d.vulnerabilities;
   const [items, setItems] = useState<Vulnerability[] | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const read = () => {
+    setFailed(null);
+    appsApi.vulnerabilities(service, env, d.id).then(
+      (r) => setItems(r.vulnerabilities),
+      (e: unknown) => setFailed(message(e)),
+    );
+  };
   if (!s) return null;
   if (s.error) return <p className="mb-2 text-[12px] text-subtle">Its image's scan didn't finish: {s.error}</p>;
   const total = s.critical + s.high + s.medium + s.low + s.unknown;
   if (!total) return <p className="mb-2 text-[12px] text-subtle">No known vulnerabilities in its image ({s.scanner}, {since(s.scanned_at, Date.now())}).</p>;
   return (
-    <details className="mb-2 text-[12px]" onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && !items && appsApi.vulnerabilities(service, env, d.id).then((r) => setItems(r.vulnerabilities), () => setItems([]))}>
+    <details className="mb-2 text-[12px]" onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && !items && read()}>
       <summary className="cursor-pointer text-muted">
         {total} known {total === 1 ? "vulnerability" : "vulnerabilities"}
         {s.critical + s.high > 0 && <span className={s.critical ? "text-danger" : ""}> ({worst(s)})</span>}, {s.fixable} with a fix · {s.scanner}, {since(s.scanned_at, Date.now())}
@@ -450,7 +471,9 @@ function Vulnerabilities({ service, env, d }: { service: string; env: string; d:
           </button>
         )}
       </summary>
-      {items === null ? (
+      {items === null && failed ? (
+        <LoadError what="its vulnerabilities" error={failed} onRetry={read} className="mt-1.5" />
+      ) : items === null ? (
         <div className="mt-1.5  text-subtle"><Connecting shape="lines" rows={2} label="Reading…" /></div>
       ) : (
         <ul className="mt-1.5 max-h-72 space-y-1 overflow-y-auto">

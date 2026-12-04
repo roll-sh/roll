@@ -1584,6 +1584,8 @@ struct Gate {
     elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
     /// When the faked elevations end (Unix ms; 0: in a day), as `Grants::try_elevations` says.
     elevation_until: std::sync::atomic::AtomicI64,
+    /// More live elevations, for anyone `elevated` names (their own approvals and ends).
+    more_elevations: Mutex<Vec<roll_auth::Elevated>>,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1736,7 +1738,11 @@ impl roll_auth::Grants for Granted {
             0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 86_400_000,
             u => u,
         };
-        Ok(self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default())
+        let mut live: Vec<roll_auth::Elevated> = self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default();
+        if !live.is_empty() {
+            live.extend(self.gate.more_elevations.lock().unwrap().iter().cloned());
+        }
+        Ok(live)
     }
 
     fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -10989,11 +10995,36 @@ async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained
     assert!(!theirs.is_empty() && theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "a 2-hour credential ends with the 30-minute elevation: {leases}");
     let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
     assert_eq!(issued[0]["approval"]["id"], "apr_fakeelevation", "{issued}");
+    // 59th review, item 2: the request itself let through by a second, longer elevation (on
+    // development) still clamps production's credential to production's elevation, and names it.
+    let longer = until + 8 * 3_600_000;
+    let dev = roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Developer, Some("development"));
+    api.gate.more_elevations.lock().unwrap().push(roll_auth::Elevated { rules: dev.clone(), until: longer, approval: "apr_longerdev".into(), by: vec!["usr_cy".into()] });
+    api.gate.elevated.lock().unwrap().get_mut("usr_vic").unwrap().extend(dev);
+    let mut req = Request::builder().uri(format!("/v1/secrets/projects/{p}/environments/development/values")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    req.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    req.extensions_mut().insert(roll_auth::Approved { id: "apr_longerdev".into(), by: vec!["usr_cy".into()], until: Some(longer) });
+    let before = issued.as_array().unwrap().len();
+    assert!(api.router.clone().oneshot(req).await.unwrap().status().is_success());
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let theirs: Vec<&Value> = leases.as_array().unwrap().iter().filter(|l| l["key"] == "PROD_KEY").collect();
+    assert!(theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "never the development elevation's end: {leases}");
+    let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
+    assert!(issued.as_array().unwrap().len() > before && issued.as_array().unwrap().iter().all(|r| r["approval"]["id"] == "apr_fakeelevation"), "{issued}");
+    api.gate.more_elevations.lock().unwrap().clear();
     api.gate.elevated.lock().unwrap().clear();
 
     let by = vec!["usr_cy".to_string()];
+    // 59th review, item 1: another elevation whose reason quotes this one's id doesn't keep this
+    // one's start out of the chain; telling it twice writes it once.
+    let quoting = roll_secrets::ElevationChange { id: "apr_quoting", user: "usr_bob", project: &p, role: "developer", environment: Some("staging"), reason: "follow-up to (apr_fakeelevation)", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&quoting).unwrap();
     let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };
     api.secrets.elevation_changed(&e).unwrap();
+    api.secrets.elevation_changed(&e).unwrap();
+    let starts = api.ok(Method::GET, "/audit?action=elevation.start", None).await;
+    assert_eq!(starts.as_array().unwrap().iter().filter(|r| r["summary"].as_str().is_some_and(|s| s.contains("usr_bob elevated to admin in production"))).count(), 1, "{starts}");
     e.ended = Some(roll_secrets::Ended { by: Some("usr_bob"), why: Some("done") });
     api.secrets.elevation_changed(&e).unwrap();
     let audit = api.ok(Method::GET, "/audit?action=elevation", None).await;

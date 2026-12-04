@@ -3,7 +3,7 @@ import { useReducedMotion } from "@roll/brand";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { appsApi, SERVICE_NAME, type Build, type Environment, type MetricAlert, type RouteAlert, type RouteSlo, type Prices, type PushState, type Reset, type Run, type Service, type ServicePatch, type Source } from "@/lib/apps-api";
 import { Field, Segmented } from "../redis/shared";
-import { btn, Confirm, danger, input, Panel, panel, primary } from "../ui";
+import { btn, Confirm, danger, input, LoadError, Panel, panel, primary } from "../ui";
 import { Link } from "@/components/link";
 import { ActivityPanel } from "./activity";
 import { TransferOffer } from "./transfers";
@@ -11,7 +11,7 @@ import { DuplicatePanel } from "./duplicate";
 import { EnvironmentPanel, InstancesPanel } from "./environment";
 import { resourceKey } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { CPU, MEMORY, mb, since, type Runner } from "./shared";
+import { CPU, MEMORY, mb, message, since, type Runner } from "./shared";
 import { SidecarsPanel } from "./sidecars";
 import { ChecksPanel } from "./checks";
 import { HeartbeatsPanel } from "./heartbeats";
@@ -125,6 +125,8 @@ interface Form {
   public: boolean;
   restart: "always" | "on_failure" | "never";
   restartTries: string;
+  /** Hours between each instance's replacement (6–168); empty: never. */
+  restartEvery: string;
   affinity: boolean;
   tcp: boolean;
   udp: boolean;
@@ -256,6 +258,7 @@ export function formOf(s: Service): Form {
     public: s.run.public !== false,
     restart: s.run.restart ?? "always",
     restartTries: str(s.run.restart_tries),
+    restartEvery: str(s.run.restart_every_h),
     affinity: !!s.run.affinity,
     tcp: !!s.run.tcp,
     udp: !!s.run.udp,
@@ -412,6 +415,7 @@ export function patchOf(s: Service, f: Form): ServicePatch {
     run.restart = f.restart === "always" ? null : f.restart;
     run.restart_tries = f.restart === "on_failure" ? num(f.restartTries) : null;
   }
+  if (f.restartEvery !== before.restartEvery) run.restart_every_h = num(f.restartEvery);
   const scaleKeys = ["scaleStream", "scaleGroup", "scaleVhost", "scaleQueue", "scaleRedis", "scaleRedisKind", "scaleRedisName", "scaleDue", "scalePer", "scaleMetric"] as const;
   if (scaleKeys.some((k) => f[k] !== before[k])) {
     const per = f.scalePer.trim() ? { per_instance: Number(f.scalePer) } : {};
@@ -538,7 +542,7 @@ export function logMetrics(text: string): { name: string; pattern: string }[] {
     });
 }
 
-const NUMERIC: (keyof Form)[] = ["scalePer", "port", "timeout", "retries", "min", "max", "concurrency", "queue", "healthTimeout", "healthEvery", "healthFailures", "drain", "cpuTarget", "busyCpu", "latencyTarget", "memoryTarget", "suspendAfter", "sleepAfter", "volumeSize", "backupEvery", "backupKeep", "alertMemory", "alertErrors", "alertP95", "sloObjective", "sloLatency", "sloWindow", "metricsPort", "alertCapacity", "alertLogCount", "alertCpu", "rolloutStep", "rolloutErrors", "restartTries"];
+const NUMERIC: (keyof Form)[] = ["scalePer", "port", "timeout", "retries", "min", "max", "concurrency", "queue", "healthTimeout", "healthEvery", "healthFailures", "drain", "cpuTarget", "busyCpu", "latencyTarget", "memoryTarget", "suspendAfter", "sleepAfter", "volumeSize", "backupEvery", "backupKeep", "alertMemory", "alertErrors", "alertP95", "sloObjective", "sloLatency", "sloWindow", "metricsPort", "alertCapacity", "alertLogCount", "alertCpu", "rolloutStep", "rolloutErrors", "restartTries", "restartEvery"];
 
 /** A rollout's steps as typed (`10, 50`): increasing percents 1–99, at most five; null when they aren't. */
 export function rolloutSteps(v: string): number[] | null {
@@ -844,6 +848,11 @@ export function SettingsTab({
                   </Field>
                 )}
               </>
+            )}
+            {form.type !== "cron" && (
+              <Field label="Restart every (h)" hint="6–168: each instance replaced at that age, one at a time, so a slow leak never builds to a crash; empty: never">
+                {t("restartEvery", "off")}
+              </Field>
             )}
             <Field label="Volume mount" hint={form.volumeShared ? "optional; every instance mounts it" : "optional; one instance at most, unless shared"}>
               {t("volumeMount", "/data")}
@@ -1631,17 +1640,28 @@ function RegistryLogin({ service, runner }: { service: Service; runner: Runner }
 /** Each push rule as it stands on the service's owner: how far behind, delivered, failing. */
 function PushStatus({ service, envs }: { service: string; envs: string[] }) {
   const [states, setStates] = useState<PushState[] | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [retries, setRetries] = useState(0);
   const key = envs.join(",");
   useEffect(() => {
     let live = true;
-    const load = () => Promise.all(envs.map((e) => appsApi.pushStates(service, e).catch(() => [] as PushState[]))).then((all) => live && setStates(all.flat()));
+    const load = () =>
+      Promise.all(envs.map((e) => appsApi.pushStates(service, e))).then(
+        (all) => {
+          if (!live) return;
+          setStates(all.flat());
+          setFailed(null);
+        },
+        (e: unknown) => live && setFailed(message(e)),
+      );
     void load();
     const t = setInterval(load, 15000);
     return () => {
       live = false;
       clearInterval(t);
     };
-  }, [service, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [service, key, retries]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (failed) return <LoadError what="how its pushes stand" error={failed} onRetry={() => setRetries((n) => n + 1)} className="col-span-full" />;
   if (!states?.length) return null;
   const now = Date.now();
   return (
