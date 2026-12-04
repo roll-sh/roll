@@ -19808,8 +19808,23 @@ impl Render<'_> {
                     }
                     if executed {
                         // (What the executor counted as nodeAgg does, `exec::hashspill`.)
-                        let (batches, kb, disk) =
-                            self.stats(n.key).and_then(|s| s.hashagg).unwrap_or((1, self.memory_kb(n, 32), 0));
+                        // (With its HAVING folded into it the node is counted under the
+                        // filter: the aggregation's own figures are its input's, the one its
+                        // removed rows are counted from.)
+                        let below = || {
+                            n.details.iter().find_map(|d| match d {
+                                Detail::Removed(_, list) => list.iter().find_map(|r| match r {
+                                    Removed::Diff(k) => self.instr.and_then(|i| i.get(*k)).and_then(|s| s.hashagg),
+                                    Removed::Scan(_) => None,
+                                }),
+                                _ => None,
+                            })
+                        };
+                        let (batches, kb, disk) = self
+                            .stats(n.key)
+                            .and_then(|s| s.hashagg)
+                            .or_else(below)
+                            .unwrap_or((1, self.memory_kb(n, 32), 0));
                         let disk_text = if batches > 1 { format!("  Disk Usage: {disk}kB") } else { String::new() };
                         if shown {
                             self.w.prop(

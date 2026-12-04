@@ -40,7 +40,7 @@ pub(crate) fn row_data(bytes: &[u8]) -> Result<&[u8]> {
 
 /// `row_data` stepping over the header's numbers without reading them (None: not a row
 /// with a header, or a truncated one).
-fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn row_data_fast(bytes: &[u8]) -> Option<&[u8]> {
     let n = match *bytes.first()? {
         ROW_HEADER | ROW_HEADER_EXT => 1,
         ROW_HEADER_TID | ROW_HEADER_TID_EXT => 3,
@@ -4539,17 +4539,21 @@ impl ScanNode {
             self.rb.advance();
         }
         loop {
-            let Some((k, v)) = self.rb.peek() else {
+            if self.rb.remaining() == 0 {
                 if !self.refill(ctx)? {
                     return Ok(false);
                 }
                 continue;
-            };
-            let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
-                || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
-            if skip {
-                self.rb.advance();
-                continue;
+            }
+            // (The row looked at only for a key asked for or a sample: the caller peeks at it.)
+            if self.only.is_some() || self.sample.is_some() {
+                let (k, v) = self.rb.peek().expect("a row");
+                let skip = self.only.as_ref().is_some_and(|o| o.as_slice() != k)
+                    || self.sample.as_mut().is_some_and(|s| !s.keep(k, v));
+                if skip {
+                    self.rb.advance();
+                    continue;
+                }
             }
             self.held = true;
             return Ok(true);
@@ -4603,7 +4607,10 @@ impl ScanNode {
                 return self.next_plain(ctx);
             }
             if self.tid_order {
-                self.heap_mode(ctx);
+                // (Decided once: a streamed scan's mode doesn't change.)
+                if !self.streamed {
+                    self.heap_mode(ctx);
+                }
                 if self.streamed {
                     return self.next_plain(ctx);
                 }
@@ -5289,6 +5296,18 @@ impl ScanNode {
             row.push(t.columns[c as usize].missing.clone().unwrap_or(Value::Null));
         }
         Ok(row)
+    }
+
+    /// Debug builds' re-checks of a filter the key range applies: the row of the columns `f`
+    /// reads alone, so a check reads no value the scan doesn't (an out-of-line value of a
+    /// column only the projection reads, fetched again, was counted twice: `toast_storage`).
+    #[cfg(debug_assertions)]
+    fn filter_row(&self, key: &[u8], bytes: &[u8], f: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Result<Row> {
+        let Some(need) = super::need::of([f]) else { return self.full_row(key, bytes, ctx) };
+        if self.toast.is_some() && crate::storage::toast::has_external(bytes) {
+            return self.row_ext(key, bytes, Some(&need), None, ctx);
+        }
+        scan_row_need(&self.plan, key, bytes, &need, ctx)
     }
 
     fn full_row(&self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Row> {
@@ -7621,7 +7640,7 @@ impl ScanNode {
         if self.implied
             && let Some(f) = &self.plan.filter
         {
-            let whole = if self.proj.is_some() { self.full_row(key, bytes, ctx)? } else { row.clone() };
+            let whole = if self.proj.is_some() { self.filter_row(key, bytes, f, ctx)? } else { row.clone() };
             assert!(eval_bool(f, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
         if !prefiltered
@@ -7642,7 +7661,7 @@ impl ScanNode {
             && let Some(f) = &self.plan.filter
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
-            let whole = self.full_row(key, bytes, ctx)?;
+            let whole = self.filter_row(key, bytes, f, ctx)?;
             for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(_, i)| i) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }

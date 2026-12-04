@@ -8178,6 +8178,58 @@ mod tests {
         }
     }
 
+    /// Two sources whose blocks interleave, an UPDATE's L0 file over a table's L1 file
+    /// (`sst::zip_rows`' two sides, their user keys compared once), read every way as the model
+    /// has them: keys of one length taking turns side by side, a key on both sides (the newer
+    /// version wins, the older passed), keys on one side alone, deletions, keys a byte longer
+    /// among them (the general comparison), a third source over both, and a snapshot from
+    /// before the update.
+    #[test]
+    fn interleaved_sources_read_as_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, memtable_bytes: 64 << 20, ..opts() }).unwrap();
+        let mut model = Model::new();
+        let write = |s: &Arc<Store>, model: &mut Model, w: Vec<(Vec<u8>, Option<Bytes>)>| {
+            let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
+            for (k, v) in w {
+                model.entry(k).or_default().push((ts, v));
+            }
+        };
+        // (A row key's 17 bytes; one in 37 a byte longer.)
+        let key = |i: u32| {
+            let mut k = format!("tbl00001{i:09}").into_bytes();
+            if i % 37 == 5 {
+                k.push(b'x');
+            }
+            k
+        };
+        let n = 4_000u32;
+        write(&s, &mut model, (0..n).filter(|i| i % 10 != 3).map(|i| (key(i), Some(Bytes::from(format!("row {i} {}", "a".repeat(30)))))).collect());
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let t0 = s.visible_ts();
+        let _pin = s.pin(t0);
+        // The UPDATE's file: every other row a new version, rows only it has, rows deleted.
+        write(
+            &s,
+            &mut model,
+            (0..n)
+                .filter(|i| i % 2 == 0 || i % 10 == 3 || i % 17 == 1)
+                .map(|i| (key(i), (i % 17 != 1).then(|| Bytes::from(format!("new {i}")))))
+                .collect(),
+        );
+        s.flush_memtables().unwrap();
+        assert_eq!((s.view().l0.len(), s.view().l1.len()), (1, 1));
+        let t1 = s.visible_ts();
+        check_at(&s, &model, t0, "two sources, the snapshot before");
+        check_at(&s, &model, t1, "two sources");
+        // A third source over both: the general merge of more sides.
+        write(&s, &mut model, (0..n).filter(|i| i % 3 == 0).map(|i| (key(i), (i % 9 != 0).then(|| Bytes::from(format!("third {i}"))))).collect());
+        s.flush_memtables().unwrap();
+        check_at(&s, &model, t1, "three sources, the snapshot before");
+        check_at(&s, &model, s.visible_ts(), "three sources");
+    }
+
     /// Every version written: key -> [(ts, value)].
     type Model = BTreeMap<Vec<u8>, Vec<(u64, Option<Bytes>)>>;
 

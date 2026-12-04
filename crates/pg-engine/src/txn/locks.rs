@@ -1692,6 +1692,25 @@ impl LockManager {
         }
     }
 
+    /// `mark_rows_modified`, each row with whether `lock_rows_compact` took it (`true`): its
+    /// hold is then the compact set's of `holder`, looked at first. (The main table held
+    /// nothing for such a row when it was taken, and nothing can be added there while this
+    /// transaction holds it for an update or delete, which conflicts with every hold:
+    /// `mark_modified`'s look into the main table finds nothing for it.)
+    pub fn mark_rows_modified_compact<'k>(&self, rows: impl IntoIterator<Item = (&'k [u8], bool)>, owner: u64, holder: u64) {
+        let mut s = self.state.lock();
+        let modified = |t: u8| row_tag(untag(t).0, true);
+        for (row, compact) in rows {
+            if compact
+                && let Some(g) = s.bulk.get_mut(&owner).and_then(|b| b.segs.iter_mut().find(|g| g.holder == holder))
+                && g.rows.update(row, modified)
+            {
+                continue;
+            }
+            Self::mark_modified(&mut s, row, owner, holder);
+        }
+    }
+
     /// GetLockConflicts: the transactions (owners) of other backends than `proc` holding
     /// heavyweight lock `key` in a mode conflicting with `mode`.
     pub fn conflicting_owners(&self, key: &[u8], mode: LockMode, proc: u64) -> Vec<u64> {

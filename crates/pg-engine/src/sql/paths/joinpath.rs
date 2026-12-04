@@ -6120,7 +6120,9 @@ impl Search<'_, '_, '_> {
         } {
             return;
         }
+        // (`hidden` is of a semi or anti join's right side: without one, nothing to look for.)
         if ip.req & op.set != 0
+            && self.sjs.iter().any(|s| matches!(s.kind, JoinKind::Semi | JoinKind::Anti))
             && self
                 .outer_params(ip)
                 .iter()
@@ -6156,8 +6158,9 @@ impl Search<'_, '_, '_> {
         {
             return;
         }
-        let mut enforced = Ids::from_slice(enforced_of(ip.memoized()));
-        enforced.extend_from_slice(enforced_of(op));
+        // (The clauses the two inputs' scans enforce: read where they are, one list made of
+        // them only for a parameterized join's own clauses.)
+        let (ei, eo) = (enforced_of(ip.memoized()), enforced_of(op));
         // (An equivalence class's clause with a member this join first makes whole, one
         // reading both sides (a PlaceHolderVar evaluated over relations of each): its
         // instance here is generate_join_implied_equalities' new_members clause, not marked
@@ -6183,15 +6186,17 @@ impl Search<'_, '_, '_> {
             .restrict
             .iter()
             .copied()
-            .filter(|&c| !enforced.contains(&c) || split(c))
+            .filter(|&c| !(ei.contains(&c) || eo.contains(&c)) || split(c))
             .collect();
         if param_join {
+            let mut enforced = Ids::from_slice(ei);
+            enforced.extend_from_slice(eo);
             self.param_clauses(ex.set, req_all, op, ip, star, &enforced, &mut quals);
         }
         let full = (1u32 << self.leaves.len()) - 1;
         let post = if ex.set == full { self.post } else { 0.0 };
         let qc: f64 = quals.iter().map(|&c| self.clauses[c].cost).sum::<f64>() + post;
-        let indexed = ip.req != 0 && quals.is_empty() && !enforced.is_empty() && index_takes_joins(ip);
+        let indexed = ip.req != 0 && quals.is_empty() && !(ei.is_empty() && eo.is_empty()) && index_takes_joins(ip);
         let mut inner = ip.input();
         if indexed {
             inner.kind = InKind::IndexedJoin;
@@ -10903,7 +10908,11 @@ impl Planner<'_, '_> {
                 return Some(false);
             }
         }
+        // (Nothing the plan's nodes ask of the group changes while they are made either: the
+        // classes' members and the clauses' reads asked once, as while the search ran.)
+        s.memo.set(true);
         let (mut plan, layout) = s.build(&best);
+        s.memo.set(false);
         if let Plan::Join { meta, .. } = &mut plan {
             meta.fdw_alt = crate::sql::plan::FdwAlt(s.fdw_alt(&layout).map(Arc::new));
             if let Some((alt, cost)) = s.par_alt(&best, &layout) {

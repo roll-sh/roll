@@ -350,6 +350,7 @@ pub struct StoredCmps {
 }
 
 /// One comparison of `StoredCmps`.
+#[derive(Clone)]
 struct StoredCmp {
     col: usize,
     /// The integer operator the column goes through first (`id % 4 = 1`): the operator, its
@@ -442,6 +443,7 @@ enum How {
 }
 
 /// What a stored value is compared with.
+#[derive(Clone)]
 enum Other {
     Const(Against),
     /// The outer row's column.
@@ -451,6 +453,7 @@ enum Other {
 }
 
 /// The constant a stored value is compared with.
+#[derive(Clone)]
 enum Against {
     Num((i128, u32)),
     /// A string's bytes; bpchar's (trailing spaces not compared) when true, the constant's
@@ -653,6 +656,35 @@ impl StoredCmps {
         let exact = cmps.iter().all(|c| c.op.is_none());
         let ints = cmps.iter().all(|c| c.int.is_some());
         Some((StoredCmps { cmps, upto, pairs, exact, ints }, used))
+    }
+
+    /// The same comparisons over a row of the columns they read alone, in the stored row's
+    /// order, and those columns (a column block's row, storage format 5: `ColDir::
+    /// cmp_cols_into` writes them alone, nothing walked past for the others).
+    pub fn compact(&self) -> (StoredCmps, Vec<usize>) {
+        let mut cols: Vec<usize> = Vec::new();
+        for c in &self.cmps {
+            cols.push(c.col);
+            if let Other::Col(x) = c.other {
+                cols.push(x);
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        let at = |x: usize| cols.binary_search(&x).expect("a column read");
+        let cmps = self
+            .cmps
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.col = at(c.col);
+                if let Other::Col(x) = c.other {
+                    c.other = Other::Col(at(x));
+                }
+                c
+            })
+            .collect();
+        (StoredCmps { cmps, upto: cols.len(), pairs: self.pairs, ints: self.ints, exact: self.exact }, cols)
     }
 
     /// Whether none of its comparisons can raise an error (no integer operator in one): a
