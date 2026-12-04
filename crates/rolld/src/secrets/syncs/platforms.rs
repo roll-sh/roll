@@ -2966,12 +2966,13 @@ mod tests {
         let missing = push(Arc::new(Vercel(http(&base))), t.clone(), &[]).await.unwrap_err().to_string();
         assert!(missing.contains("VERCEL_TOKEN"), "{missing}");
         push(Arc::new(Vercel(http(&base))), t, &[("VERCEL_TOKEN", "vtok")]).await.unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
-        assert_eq!(seen[0].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
-        let deleted: Vec<&str> = seen.iter().filter(|s| s.0 == "DELETE").map(|s| s.1.as_str()).collect();
-        assert_eq!(deleted, ["/v9/projects/shop-web/env/env_old?teamId=team_1"]);
-        drop(seen);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
+            assert_eq!(seen[0].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
+            let deleted: Vec<&str> = seen.iter().filter(|s| s.0 == "DELETE").map(|s| s.1.as_str()).collect();
+            assert_eq!(deleted, ["/v9/projects/shop-web/env/env_old?teamId=team_1"]);
+        }
         // Vercel's `sensitive` type, which nobody reads back: for every name when asked (production
         // and preview only), and by default for a name that says it's a credential.
         let (base, seen) = mock().await;
