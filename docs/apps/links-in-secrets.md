@@ -1,0 +1,107 @@
+# Links in roll secrets
+
+This is the design for the last part of "roll secrets as the env store" (docs/apps/README.md). It
+covers how a service's links (`DATABASE_URL`, `REDIS_URL`, a bucket's keys…) become
+per-environment keys in the service's folder, `/services/<service id>`. #1805 moved plain
+variables there. Links are harder for two reasons. They carry credentials that roll issues and
+revokes. And a preview's environment inherits from a base whose links name production's
+resources.
+
+## Where links are today
+
+- A link is a row in roll apps: kind, ref, prefix and options. Postgres, Redis and NoSQL links are
+  read again at every deploy. A link to a bucket, a stream, a search cluster, a queue or a tasks
+  tenant has a credential of its own, minted once through roll secrets' providers
+  (`RollResources::link`). apps keeps that credential sealed (`links_minted`), revokes it on
+  unlink, and rotates it with `link_revocations`: the old credential is revoked only when no
+  deployment can still hold it.
+- A preview (`pv-…`, ephemeral) gets none of a resource's variables from apps. roll previews
+  writes its branches' URLs as the preview environment's own keys at `/`. roll secrets leaves out
+  the base's links to a branched parent (`followed`), and previews sets each of them from the
+  branch.
+- A `data: "branch"` environment gets its branches' credentials from `env_branches`. Any roll
+  secrets key linked to a resource the service links itself is dropped there.
+
+## Decisions
+
+1. **A link becomes roll secrets' own linked keys, one set per environment.** roll apps writes
+   the link's keys into `/services/<id>` of each standard environment the service has, with
+   `link: {kind, ref, field, mode, options}` and the existing providers. These are:
+   - Postgres `url` (the owner role, `live`), Redis and NoSQL `live`;
+   - bucket, stream, search, queue and tasks `managed` (issued per key, so per environment).
+   Parts such as `PGHOST` become linked keys of their own fields. A link with a prefix writes
+   prefixed names. apps keeps its link row as the declaration: the canvas draws it, previews
+   branches from it, and `data: "branch"` branches from it. apps stops minting and sealing
+   credentials for a link that has moved.
+   - **Not written there:** an ephemeral environment (previews fills a preview's), and a
+     `data: "branch"` environment's branchable kinds (they keep coming from `env_branches`, as
+     today). `service` links stay apps' own. Their values are apps' internal addresses, not
+     credentials.
+
+2. **Link keys are never inherited from a base.** Today roll secrets can't express this.
+   `followed` covers only parents that the preview branched. A link to a parent that wasn't
+   branched resolves from the base: production's bucket key for a trusted preview, staging's for
+   an untrusted one. apps gives a preview neither today. Two things are needed:
+   - **roll secrets:** a reserved tag, `no-inherit`, on a key. An environment based on the key's
+     environment doesn't inherit the key. Nothing is read, issued or decrypted for it, and it is
+     left out of the base's entries in `view_in`, so values, resolves, reveals, digests, listings
+     and syncs all agree. Like `sensitive`, the tag can't be taken off: only deleting the key
+     removes it, so no admin can hand a preview production's link by editing tags. apps sets it
+     on every link key it writes.
+   - **Nothing new for previews.** A preview's folder simply has no link keys. Its root has
+     previews' branch values, so the folder no longer shadows them (rolld's `over_root`). A
+     followed key in the folder would drop the root's value of the same name, which is why
+     `followed` alone isn't enough.
+
+   The alternative is a path rule: "a linked key under `/services/` is never inherited". It needs
+   no tag, but it hard-codes apps' path into roll secrets. We recommend the tag.
+
+3. **roll secrets issues, rotates and revokes. apps decides when.**
+   - **Unlinking** deletes the keys in every environment's folder as the caller. roll secrets
+     revokes what it issued when a key goes.
+   - **Deleting a service** deletes its link keys, but not the folder (#1805's sync concern is
+     about the folder's other keys, and a link's credential must go anyway).
+   - **Postgres's rotation** is `live`: roll secrets' rotate already calls apps' rotation, which
+     redeploys first, so nothing changes there.
+   - **A managed key's rotation:** apps' "revoke only when nothing that may hold it runs" is
+     stronger than roll secrets' `grace_minutes`. We propose that apps' rotate calls roll secrets'
+     key rotate with a hold: the previous version isn't revoked until apps releases it. apps'
+     `revoke_pass` releases it instead of revoking it, and a hold that is never released ends at
+     the version's purge. This is open point B.
+
+4. **The move happens as the caller, like #1805's variables.** `POST …/variables/move` and a
+   deploy's on-the-way move also write the environment's link keys. The write is one change with
+   the variables, made by the caller's grant: a change request where approval is needed, and the
+   link stays apps' when the move is refused. roll secrets checks the link itself, as it checks
+   any link (the caller may reveal the resource). A moved minted link gets a new credential per
+   environment from roll secrets. apps' old shared credential goes into `link_revocations` once
+   every environment that uses it has moved, and the existing pass revokes it when no deployment
+   holds it.
+
+5. **Deploys.** A link whose keys are in the environment's folder isn't resolved by apps. The
+   folder's keys already win over a link's. A `data: "branch"` environment keeps dropping roll
+   secrets keys linked to its own resources (`parents`).
+
+## What changes
+
+- **roll-secrets:** the `no-inherit` tag (`names.rs`, the base step of `view_in`, sticky like
+  `sensitive`) and the rotation hold (point B). Nothing else changes: links, providers, `followed`
+  and the move's change requests already exist.
+- **rolld:** `ForApps::write_folder` takes link ops (`FolderVar` with `link`). Unlinking and
+  deleting a service delete link keys through it.
+- **apps-control:** link keys are written on link, on the move and for new environments. A moved
+  link is skipped in `resolve_vars`, and the minted credential is retired through
+  `link_revocations`. The listing shows a moved link's keys with `path` and `source: "link"`.
+- **Tests:** one flow in `rolld/tests/secrets.rs`. A linked Postgres's URL is in production's
+  folder, and a preview based on production gets its branch's URL, never production's.
+
+## What roll secrets' owner must agree to
+
+- **A.** The `no-inherit` tag: its name, its stickiness, and that it is filtered at the base step
+  only (imports keep their own rules). Or the path rule instead.
+- **B.** A rotation hold for managed keys, or confirmation that apps should pass a long
+  `grace_minutes` and revoke the previous version itself (is there a "revoke previous now"?).
+- **C.** apps writes linked keys into `/services/<id>` as the caller, under the same folder
+  ownership #1805 documented.
+- **Build order:** A first, with the flow test for Postgres and Redis (live, nothing minted).
+  Managed kinds and B follow in a second PR.
