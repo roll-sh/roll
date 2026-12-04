@@ -4950,33 +4950,43 @@ twenty-first, with #1773. Three of its four bugs are in #1737's holds; one is in
 mentions. Its finding that is the dashboard's (session replays under its enforced CSP) is taken
 here at the dashboard thread's choice: replays carry their styles inline.
 
-1. **Required rules that hold from a change's first head, at its head, and let go when previews
-   are off** (security, twenty-second review), in progress: `visual` and `notes` aren't required
-   until the preview has computed them, so a change whose preview is still comparing lands; an
-   acceptance at one head counts at the next; a change made before previews' first pass has no
-   hold; turning previews off or deleting the project leaves every held change held for good (only
-   the operator's admin token lands past); a repo on two projects' canvases flips its hold each pass.
-2. **Mentions only of the project's members, and previews mail with an off switch** (twenty-second
-   review), in progress: a mention reaches roll's instance admins from any project and says which
-   handles are admins; there's no per-person setting and no one-click unsubscribe (Vercel's and
-   Netlify's comments have both).
-3. **A session replay that carries its styles inline** (for the dashboard's enforced CSP, which
-   waits on it), in progress: the replay frame loads the preview origin's stylesheets and fonts by
-   URL, which the policy refuses; inlined at record time (fonts as `data:`), it also replays a
-   preview that's asleep or gone.
+Landed from it: required rules held per project on the repo row, from a change's first head,
+a visual acceptance counted at its head only, and let go when previews are off or the project
+goes (#1809); mentions only of the project's members, a person's own previews mail setting and a
+signed one-click unsubscribe (#1798); session replays carrying their styles and fonts inline
+(#1797) and making no `<base>` (#1812), so they play under the dashboard's enforced CSP (#1810).
+
+Ranked again on 2026-12-04, midday, after a twenty-third review: everything since the
+twenty-second, and the product against the same competitors. It found no way past the replay CSS
+cleaner, the unsubscribe link or a relation's equality; it found two landing-rule escapes and a
+hold that never ended. Landed from it: a required `browser` rule held until the head's checks are
+read, a renamed repo keeping its projects' rules, and a change the project's own filters leave out
+(`ignore_paths`, `paths`, `skip_authors`) no longer held while an author's own skip still is
+(#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
+and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
+only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
+all (#1825, replacing #1668).
+
+1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
+   back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
+   `@import`, a URL it doesn't allow or a script vector.
+2. **A canvas that follows a repo's rename**: the workspace's resources and homes, and roll
+   secrets' repo bindings, are keyed by `owner/name`, so after a rename previews follows the old
+   name to the repo (#1830) but an event under the new name finds its project only at the next
+   sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
+   Netlify link a project to the repo's id.
+3. **Shadow roots in replays**: a web component's shadow DOM and its styles aren't recorded, and a
+   declaration changed on a rule in place (`rule.style.x = …`) isn't either (rrweb records both).
 
 Blocked on other threads or unowned:
 
-1. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
-   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
-   loopback rule, with roll apps' one line in `apps.rs`.
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+4. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4994,7 +5004,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

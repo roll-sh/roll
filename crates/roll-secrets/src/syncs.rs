@@ -20,7 +20,7 @@ use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS syncs (
@@ -100,6 +100,59 @@ pub struct Push<'a> {
     pub aws: Option<&'a crate::aws::Session>,
     /// An access token from the cloud [`SyncTarget::federation`] named, for this push only.
     pub cloud_token: Option<&'a Value>,
+    /// The names this sync made at the target, for kinds that touch only those.
+    pub owned: &'a Owned,
+}
+
+/// The names a sync made at its target, for kinds that write and delete only those (GitHub's
+/// secrets: never one roll didn't create). Read before each push and kept whatever the push's
+/// outcome, so a name made before a failure stays the sync's. A sync from before this record
+/// counts the names it had pushed (its stamps).
+#[derive(Debug, Default)]
+pub struct Owned {
+    before: BTreeSet<String>,
+    added: Mutex<BTreeSet<String>>,
+    deleted: Mutex<BTreeSet<String>>,
+    refused: Mutex<BTreeMap<String, String>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Owned {
+    pub fn new(names: impl IntoIterator<Item = String>) -> Owned {
+        Owned { before: names.into_iter().collect(), ..Owned::default() }
+    }
+    /// Whether this sync made `name` at its target.
+    pub fn owns(&self, name: &str) -> bool {
+        !locked(&self.deleted).contains(name) && (self.before.contains(name) || locked(&self.added).contains(name))
+    }
+    /// This push made (or wrote) `name` at the target.
+    pub fn made(&self, name: &str) {
+        locked(&self.deleted).remove(name);
+        locked(&self.added).insert(name.to_string());
+    }
+    /// This push deleted `name` at the target.
+    pub fn deleted(&self, name: &str) {
+        locked(&self.added).remove(name);
+        locked(&self.deleted).insert(name.to_string());
+    }
+    /// The target has a `name` this sync didn't make: left alone, and named under "not synced"
+    /// with `why` (never a value) until it's gone there.
+    pub fn refuse(&self, name: &str, why: impl Into<String>) {
+        locked(&self.refused).insert(name.to_string(), why.into());
+    }
+    fn refused(&self) -> BTreeMap<String, String> {
+        locked(&self.refused).clone()
+    }
+    /// `names` with this push's changes; `false`: it made none.
+    fn apply(&self, names: &mut BTreeSet<String>) -> bool {
+        let (added, deleted) = (locked(&self.added), locked(&self.deleted));
+        names.extend(added.iter().cloned());
+        names.retain(|n| !deleted.contains(n));
+        !added.is_empty() || !deleted.is_empty()
+    }
 }
 
 /// What a certificate kind pushes: a managed `pki` key's current credential, PEM. Its `Debug`
@@ -717,8 +770,8 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("a project has at most {PER_PROJECT} syncs")));
             }
             c.execute(
-                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?)",
+                "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed, made)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]')",
                 params![id, project, env.id, path, n.kind, json(&stored), keys.as_ref().map(json), prefix, sealed, now, by, urls, template, i64::from(n.keep_removed)],
             )?;
             audit::record(c, self.keys()?, project, caller, "sync.create", Some(&n.environment), Some(&path), keys.as_deref().unwrap_or_default(), &format!("created {} sync {id}", n.kind), now)
@@ -863,6 +916,7 @@ impl Secrets {
             credentials: &credentials,
             aws: session.as_ref(),
             cloud_token: cloud_token.as_ref(),
+            owned: &Owned::default(),
         };
         target.remove_certificate(&r.info.target, &push, remote)
     }
@@ -1063,7 +1117,17 @@ impl Secrets {
         if let Err(Error::Forbidden(why)) = &caller {
             self.note_unreachable(&r.project, &r.info.environment, &r.info.path, &r.info.created_by, &format!("sync:{}", r.info.id), why);
         }
-        let outcome = caller.and_then(|caller| self.push_once(&r, &caller, digest, force, claim.full));
+        // What the sync made at its target (its stamps' names for one from before the record).
+        let stored = self.db.read(|c| c.query_row("SELECT made FROM syncs WHERE id = ?", [&r.info.id], |x| x.get::<_, Option<String>>(0)).optional());
+        let made = |m: Option<String>| m.map_or_else(|| r.state.keys().cloned().collect(), |j| from_json::<BTreeSet<String>>(&j));
+        let owned = match stored {
+            Ok(m) => Owned::new(made(m.flatten())),
+            Err(e) => {
+                tracing::warn!(project = %r.project, sync = %r.info.id, "a sync's names couldn't be read: {e}");
+                return false;
+            }
+        };
+        let outcome = caller.and_then(|caller| self.push_once(&r, &caller, digest, force, claim.full, &owned));
         let now = self.db.now_ms().unwrap_or_default();
         let (project, id, env, path) = (r.project.as_str(), r.info.id.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let actor = Caller::acting(format!("sync:{id}"), Arc::new(Everything));
@@ -1074,6 +1138,14 @@ impl Secrets {
             // exists there either way, and the next push replaces that one.
             if let Ok(Outcome { remote: Some(remote), .. }) = &outcome {
                 c.execute("UPDATE syncs SET remote_id = ? WHERE id = ?", params![remote, id])?;
+            }
+            // The names it made or deleted there, the same way, whatever the outcome: applied to
+            // the record as it is now (a newer push may have changed it).
+            if let Some(m) = c.query_row("SELECT made FROM syncs WHERE id = ?", [id], |x| x.get::<_, Option<String>>(0)).optional()? {
+                let mut names = made(m);
+                if owned.apply(&mut names) {
+                    c.execute("UPDATE syncs SET made = ? WHERE id = ?", params![json(&names), id])?;
+                }
             }
             let ours = match &outcome {
                 Ok(o) => c.execute(
@@ -1113,7 +1185,7 @@ impl Secrets {
         ok
     }
 
-    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool) -> Result<Outcome> {
+    fn push_once(&self, r: &Row, caller: &Caller, digest: Option<String>, force: bool, full: bool, owned: &Owned) -> Result<Outcome> {
         let (project, env, path) = (r.project.as_str(), r.info.environment.as_str(), r.info.path.as_str());
         let target = self.syncs.get(&r.info.kind)?.clone();
         caller.need(Action::Reveal, &Scope::at(project, env, path))?;
@@ -1173,14 +1245,14 @@ impl Secrets {
         // Gone from roll: deleted at the target, unless the sync keeps removed names (they leave
         // its stamps either way, so a key that comes back is pushed again).
         let removed: Vec<String> = if r.info.keep_removed { vec![] } else { r.state.keys().filter(|n| !stamps.contains_key(*n)).cloned().collect() };
-        let state = stamps;
-        let problems = (!problems.is_empty()).then(|| clip(format!("not synced: {}", problems.join("; "))));
+        let mut state = stamps;
+        let not_synced = |problems: &[String]| (!problems.is_empty()).then(|| clip(format!("not synced: {}", problems.join("; "))));
         // A certificate's key the resolver refused (a sensitive one) is never pushed, a forced
         // `…/run` included: its private key would leave roll past the refusal.
         let refused = target.certificate() && r.info.keys.as_ref().and_then(|k| k.first()).is_some_and(|k| skipped.contains(&name(k)));
         if (changed.is_empty() && removed.is_empty() && !force) || refused {
             resolver.finish(env)?;
-            return Ok(Outcome { digest, state, keys: vec![], summary: String::new(), problems, remote: None });
+            return Ok(Outcome { digest, state, keys: vec![], summary: String::new(), problems: not_synced(&problems), remote: None });
         }
         let credentials = sync_credentials(&mut resolver, &all, &creds, r)?;
         // Dynamic links are refused, so nothing is issued; record anything that was.
@@ -1209,6 +1281,7 @@ impl Secrets {
             credentials: &credentials,
             aws: session.as_ref(),
             cloud_token: cloud_token.as_ref(),
+            owned,
         };
         let remote = match &cert {
             Some(cert) => Some(target.push_certificate(&r.info.target, &push, cert, r.info.remote_id.as_deref())?),
@@ -1217,17 +1290,28 @@ impl Secrets {
                 None
             }
         };
+        // The audit log names roll's keys, not the target's names.
+        // A removed name's key is gone from the folder: the name stands for it.
+        let by_name: BTreeMap<String, &str> = entries.iter().map(|e| (name(&e.row.key), e.row.key.as_str())).collect();
+        let key_of = |n: &String| by_name.get(n).map_or_else(|| n.clone(), |k| k.to_string());
+        // Names the target has that the sync didn't make: not pushed, like an unresolved key.
+        let refused = owned.refused();
+        for (n, why) in &refused {
+            problems.push(format!("{}: {why}", key_of(n)));
+            match r.state.get(n) {
+                Some(old) => state.insert(n.clone(), old.clone()),
+                None => state.remove(n),
+            };
+        }
+        let changed: Vec<String> = changed.into_iter().filter(|n| !refused.contains_key(n)).collect();
         let summary = match (&remote, target.values()) {
             (Some(remote), _) => format!("pushed {}'s certificate to {} ({remote})", cert.as_ref().map(|c| c.key.as_str()).unwrap_or_default(), r.info.kind),
             (None, true) => format!("pushed {} to {}", crate::write::plural(changed.len(), "value"), r.info.kind),
             (None, false) => format!("told {} about {}", r.info.kind, crate::write::plural(changed.len(), "changed key")),
         };
         let summary = if removed.is_empty() { summary } else { format!("{summary}, removed {}", removed.len()) };
-        // The audit log names roll's keys, not the target's names.
-        // A removed name's key is gone from the folder: the name stands for it.
-        let by_name: BTreeMap<String, &str> = entries.iter().map(|e| (name(&e.row.key), e.row.key.as_str())).collect();
-        let keys = changed.iter().chain(&removed).map(|n| by_name.get(n).map_or_else(|| n.clone(), |k| k.to_string())).collect();
-        Ok(Outcome { digest, state, keys, summary, problems, remote })
+        let keys = changed.iter().chain(&removed).map(key_of).collect();
+        Ok(Outcome { digest, state, keys, summary, problems: not_synced(&problems), remote })
     }
 
     /// A sync as the API shows it: a federated one's subject.
