@@ -2234,6 +2234,75 @@ fn app_links(links: Vec<roll_secrets::Linked>) -> std::collections::HashMap<Stri
     links.into_iter().map(|l| (l.name, (l.kind, l.r#ref))).collect()
 }
 
+/// [`ForApps::digest_for`]: the digest, and (when the service's folder holds keys) each folder's
+/// own, root then folder, to long-poll. None: no such project or environment.
+type ServiceDigest = Option<(String, Option<(String, String)>)>;
+
+fn service_digest(secrets: &Secrets, project: &str, env: &str, service: &str) -> anyhow::Result<ServiceDigest> {
+    let caller = roll_secrets::Caller::consumer("roll:apps");
+    let [root, folder] = service_paths(service);
+    let r = match secrets.digest(project, env, &root, &caller) {
+        Ok(d) => d,
+        Err(roll_secrets::Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if secrets.secrets(project, env, &folder, &caller)?.is_empty() {
+        return Ok(Some((r, None)));
+    }
+    let f = secrets.digest(project, env, &folder, &caller)?;
+    use sha2::Digest;
+    let both = format!("svc:{:x}", sha2::Sha256::digest(format!("{r}|{f}")));
+    Ok(Some((both, Some((r, f)))))
+}
+
+/// The folders a service's deploy reads, in order: the environment's root, then the service's own
+/// (`/services/<id>`, apps' `service_folder`), which wins on a clash. Exactly these two: never
+/// `/services` itself or a sibling's folder (a folder read is that path's keys alone, nothing
+/// under it), so one service's variables never reach another's resolve.
+fn service_paths(service: &str) -> [String; 2] {
+    ["/".to_string(), apps_control::model::service_folder(service)]
+}
+
+/// The service's two folders ([`service_paths`]) read by `read` as one answer, and the names its
+/// own folder gave. A name the folder has, whatever came of it there (a value, a problem, a key
+/// withheld, dynamic or bound to hosts), is the folder's: the root's of that name is dropped.
+fn read_service<F: Fn(&str) -> roll_secrets::Result<roll_secrets::Values>>(service: &str, read: F) -> roll_secrets::Result<(roll_secrets::Values, std::collections::HashSet<String>)> {
+    let [root, own] = service_paths(service);
+    Ok(over_root(read(&root)?, read(&own)?))
+}
+
+fn over_root(mut root: roll_secrets::Values, own: roll_secrets::Values) -> (roll_secrets::Values, std::collections::HashSet<String>) {
+    let mut names: std::collections::HashSet<String> = own.values.keys().cloned().collect();
+    names.extend(own.problems.iter().map(|p| p.key.clone()));
+    names.extend(own.dynamic.iter().chain(&own.withheld).cloned());
+    names.extend(own.followed.iter().map(|f| f.name.clone()));
+    names.extend(own.placeholders.iter().map(|p| p.key.clone()));
+    let mine: std::collections::HashSet<String> = own.values.keys().cloned().collect();
+    let theirs = |k: &String| !names.contains(k);
+    root.values.retain(|k, _| theirs(k));
+    root.problems.retain(|p| theirs(&p.key));
+    root.dynamic.retain(theirs);
+    root.withheld.retain(theirs);
+    root.sensitive.retain(theirs);
+    root.linked.retain(theirs);
+    root.links.retain(|l| theirs(&l.name));
+    root.plain.retain(theirs);
+    root.followed.retain(|f| theirs(&f.name));
+    root.placeholders.retain(|p| theirs(&p.key));
+    root.values.extend(own.values);
+    root.problems.extend(own.problems);
+    root.leases.extend(own.leases);
+    root.dynamic.extend(own.dynamic);
+    root.withheld.extend(own.withheld);
+    root.sensitive.extend(own.sensitive);
+    root.linked.extend(own.linked);
+    root.links.extend(own.links);
+    root.plain.extend(own.plain);
+    root.followed.extend(own.followed);
+    root.placeholders.extend(own.placeholders);
+    (root, mine)
+}
+
 /// A CA kept no closer than this to its end: a newer one is asked for, and apps redeploys to it.
 const CA_RENEW_MS: i64 = 3 * 3_600_000;
 
@@ -2274,7 +2343,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             };
             // roll secrets narrows an untrusted environment's reader itself (no protected
             // environment, no sensitive key); dynamic keys are left out here.
-            let v = secrets.values_for(&project, &env, "/", true, Some(&consumer), !untrusted, &caller)?;
+            let (v, own) = read_service(&service, |path| secrets.values_for(&project, &env, path, true, Some(&consumer), !untrusted, &caller))?;
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: an untrusted preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2293,7 +2362,7 @@ impl apps_control::integrations::SecretSource for ForApps {
             let sensitive: std::collections::HashSet<String> = v.sensitive.into_iter().collect();
             // Link fields that aren't credentials (a host, a port): apps' logs may show these.
             let plain: std::collections::HashSet<String> = v.plain.into_iter().collect();
-            Ok(v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), value: value.expose().to_string(), name }).collect())
+            Ok(v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), folder: own.contains(&name), value: value.expose().to_string(), name }).collect())
         })
         .await?
     }
@@ -2317,9 +2386,10 @@ impl apps_control::integrations::SecretSource for ForApps {
             // keys bound to hosts are withheld before anything of them is decrypted
             // (`values_without_bound`), and so is a key whose value references one.
             if asked.as_deref() == Some("") {
-                let v = secrets.values_without_bound(&project, &env, "/", &format!("app:{service}"), false, &roll_secrets::Caller::consumer(&format!("app:{service}")))?;
+                let consumer = roll_secrets::Caller::consumer(&format!("app:{service}"));
+                let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &consumer))?;
                 let (sensitive, links): (std::collections::HashSet<String>, _) = (v.sensitive.into_iter().collect(), app_links(v.links));
-                let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, value: value.expose().to_string(), name }).collect();
+                let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, folder: own.contains(&name), value: value.expose().to_string(), name }).collect();
                 return Ok(apps_control::integrations::ClosedSecrets { vars, notice: Some(format!("keys bound to hosts withheld: no one who may reveal {env} closed it")) });
             }
             let maker = match asked {
@@ -2339,44 +2409,52 @@ impl apps_control::integrations::SecretSource for ForApps {
             // A listing or a staleness check: no placeholder made (each is a record, an audit row
             // and a new random text), a key bound to hosts a marker with its binding.
             if !mint {
-                let bound: std::collections::HashMap<String, String> = secrets
-                    .secrets(&project, &env, "/", &caller)?
-                    .into_iter()
-                    .filter_map(|s| {
-                        // The hosts as its placeholder's record names them (what a deploy's binding is).
-                        let mut h = s.hosts?.hosts;
-                        h.sort();
-                        Some((s.key, h.join(",")))
-                    })
-                    .collect();
+                // Each folder's keys, the service's own over the root's of the same name; of them,
+                // those bound to hosts, with the hosts as its placeholder's record names them
+                // (what a deploy's binding is).
+                let [root, folder] = service_paths(&service);
+                let mut listed: std::collections::HashMap<String, (Option<String>, bool)> = std::collections::HashMap::new();
+                for (path, mine) in [(&root, false), (&folder, true)] {
+                    for s in secrets.secrets(&project, &env, path, &caller)? {
+                        let hosts = s.hosts.map(|h| {
+                            let mut h = h.hosts;
+                            h.sort();
+                            h.join(",")
+                        });
+                        listed.insert(s.key, (hosts, mine));
+                    }
+                }
                 // The rest without decrypting a bound key, or resolving a reference to one.
-                let v = secrets.values_without_bound(&project, &env, "/", &format!("app:{service}"), false, &caller)?;
+                let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &caller))?;
                 let (links, sensitive, plain): (_, std::collections::HashSet<String>, std::collections::HashSet<String>) = (app_links(v.links), v.sensitive.into_iter().collect(), v.plain.into_iter().collect());
+                let bound: Vec<(String, String, bool)> = listed.into_iter().filter_map(|(k, (h, mine))| Some((k, h?, mine))).collect();
                 let mut vars: Vec<apps_control::integrations::SecretVar> = v
                     .values
                     .into_iter()
-                    .map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), value: value.expose().to_string(), name })
+                    .filter(|(name, _)| !bound.iter().any(|(k, _, _)| k == name))
+                    .map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), folder: own.contains(&name), value: value.expose().to_string(), name })
                     .collect();
-                vars.extend(bound.into_iter().map(|(name, hosts)| apps_control::integrations::SecretVar { binding: Some(hosts), link: None, sensitive: false, plain: false, value: "rlph_(made at deploy)".into(), name }));
+                vars.extend(bound.into_iter().map(|(name, hosts, mine)| apps_control::integrations::SecretVar { binding: Some(hosts), link: None, sensitive: false, plain: false, folder: mine, value: "rlph_(made at deploy)".into(), name }));
                 return Ok(apps_control::integrations::ClosedSecrets { vars, notice: None });
             }
             // Two days: past one CA renewal (they're made again with each), so an environment
             // asleep across one wakes with live ones; each swap still checks everything.
             let ask = roll_secrets::placeholders::Ask { minutes: Some(48 * 60), maker: Some(&maker) };
-            let v = match secrets.values_with_placeholders(&project, &env, "/", &closed_consumer(&project, &env), false, ask, &caller) {
+            let v = match read_service(&service, |path| secrets.values_with_placeholders(&project, &env, path, &closed_consumer(&project, &env), false, ask, &caller)) {
                 Ok(v) => v,
                 // Its maker can't reveal here now (`maker_unreachable`: demoted, removed, a token
                 // revoked or narrowed): the keys bound to hosts are withheld (never their values
                 // instead), the rest read as they would be, and said. Any other refusal surfaces.
                 Err(roll_secrets::Error::MakerUnreachable(why)) => {
-                    let v = secrets.values_without_bound(&project, &env, "/", &format!("app:{service}"), false, &caller)?;
+                    let (v, own) = read_service(&service, |path| secrets.values_without_bound(&project, &env, path, &format!("app:{service}"), false, &caller))?;
                     let (sensitive, links): (std::collections::HashSet<String>, _) = (v.sensitive.into_iter().collect(), app_links(v.links));
-                    let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, value: value.expose().to_string(), name }).collect();
+                    let vars = v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: None, link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: false, folder: own.contains(&name), value: value.expose().to_string(), name }).collect();
                     let notice = format!("keys bound to hosts withheld: {maker}, who closed {env}, can no longer reveal it ({why}); whoever may sets its egress again to turn them back on");
                     return Ok(apps_control::integrations::ClosedSecrets { vars, notice: Some(notice) });
                 }
                 Err(e) => return Err(e.into()),
             };
+            let (v, own) = v;
             if untrusted {
                 for p in &v.problems {
                     tracing::info!(%project, %env, key = %p.key, "apps: a closed preview's secret didn't resolve, so it's left out: {}", p.problem);
@@ -2401,7 +2479,7 @@ impl apps_control::integrations::SecretSource for ForApps {
                     (p.key.clone(), h.join(","))
                 })
                 .collect();
-            Ok(apps_control::integrations::ClosedSecrets { vars: v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: bindings.get(&name).cloned(), link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), value: value.expose().to_string(), name }).collect(), notice: None })
+            Ok(apps_control::integrations::ClosedSecrets { vars: v.values.into_iter().map(|(name, value)| apps_control::integrations::SecretVar { binding: bindings.get(&name).cloned(), link: links.get(&name).cloned(), sensitive: sensitive.contains(&name), plain: plain.contains(&name), folder: own.contains(&name), value: value.expose().to_string(), name }).collect(), notice: None })
         })
         .await?
     }
@@ -2487,6 +2565,104 @@ impl apps_control::integrations::SecretSource for ForApps {
             Err(roll_secrets::Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The root's digest while the service's folder holds nothing (what every deployment from
+    /// before folders went live with), else one over both folders.
+    async fn digest_for(&self, project: &str, env: &str, service: &str) -> anyhow::Result<Option<String>> {
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(None) };
+        let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || service_digest(&secrets, &project, &env, &service).map(|d| d.map(|d| d.0))).await?
+    }
+
+    /// Either folder moving wakes it (roll secrets' long poll on each), then the digest over both.
+    async fn wait_digest_for(&self, project: &str, env: &str, service: &str, since: &str, wait: std::time::Duration) -> anyhow::Result<Option<String>> {
+        let Some((secrets, _)) = self.0.get().cloned() else { return Ok(None) };
+        let (p, e, svc) = (project.to_string(), env.to_string(), service.to_string());
+        let s2 = secrets.clone();
+        let Some((now, parts)) = tokio::task::spawn_blocking(move || service_digest(&s2, &p, &e, &svc)).await?? else { return Ok(None) };
+        if now != since {
+            return Ok(Some(now));
+        }
+        let caller = roll_secrets::Caller::consumer(&format!("roll:apps:{project}/{env}"));
+        let [root, folder] = service_paths(service);
+        let watch = |path: String, at: String| roll_secrets::api::wait_digest(secrets.clone(), project.into(), env.into(), path, Some(at), wait.as_secs(), caller.clone());
+        match parts {
+            // Nothing in the folder: its digest is the root's alone, and its first key wakes no
+            // one before the wait ends (then it's looked at again).
+            None => drop(watch(root, now).await),
+            Some((r, f)) => {
+                tokio::select! {
+                    _ = watch(root, r) => {}
+                    _ = watch(folder, f) => {}
+                }
+            }
+        }
+        self.digest_for(project, env, service).await
+    }
+
+    /// The project's `env` in roll secrets, not a preview's, and a project that stands for the
+    /// service: where its variables can go.
+    async fn folder_available(&self, project: &str, env: &str, service: &str) -> bool {
+        let Some((secrets, ws)) = self.0.get().cloned() else { return false };
+        let (project, env, service) = (project.to_string(), env.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let Ok(p) = ws.get(roll_workspace::Scope::All, &project) else { return false };
+            ws.trusts(&p, roll_workspace::Kind::Service, &service) && matches!(secrets.environment(&project, &env, &roll_secrets::Caller::consumer("roll:apps")), Ok(e) if e.kind != roll_secrets::EnvironmentKind::Ephemeral)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// One change in the service's folder, as the person or token asking (`caller_of`: their
+    /// grant, never the operator for them): written where they may write; a change request opened
+    /// as them where the environment or a folder policy needs approval; else refused, in roll
+    /// secrets' words (a value is never in them: `Op`'s `Debug` redacts it).
+    async fn write_folder(&self, who: apps_control::integrations::Asker<'_>, project: &str, env: &str, service: &str, set: Vec<apps_control::integrations::FolderVar>, unset: Vec<String>, message: &str) -> anyhow::Result<apps_control::integrations::FolderWrite> {
+        use apps_control::integrations::FolderWrite;
+        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting: try again in a moment"))?;
+        let caller = secrets.caller_of(who.operator, who.user, who.grant).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (project, env, service, message) = (project.to_string(), env.to_string(), service.to_string(), message.to_string());
+        tokio::task::spawn_blocking(move || {
+            let p = ws.get(roll_workspace::Scope::All, &project).map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(ws.trusts(&p, roll_workspace::Kind::Service, &service), "project {project} doesn't stand for {service}, so its secrets hold none of its variables");
+            let batch = || roll_secrets::Batch {
+                path: Some(apps_control::model::service_folder(&service)),
+                message: Some(message.clone()),
+                ops: set
+                    .iter()
+                    .map(|v| roll_secrets::Op::Set { key: v.name.clone(), value: Some(v.value.clone()), comment: None, tags: v.sensitive.then(|| vec![roll_secrets::names::SENSITIVE.to_string()]), kind: None, link: None, path: None, expires_at: None, if_version: None })
+                    .chain(unset.iter().map(|k| roll_secrets::Op::Delete { key: k.clone(), kind: None, path: None, if_version: None }))
+                    .collect(),
+                if_seq: None,
+                confirm: None,
+            };
+            match secrets.batch(&project, &env, batch(), &caller) {
+                Ok(a) => match (a.change, a.request) {
+                    (_, Some(r)) => Ok(FolderWrite::Requested { id: r.id }),
+                    (Some(c), None) => Ok(FolderWrite::Applied { seq: c.seq }),
+                    (None, None) => Ok(FolderWrite::Applied { seq: 0 }),
+                },
+                Err(roll_secrets::Error::Conflict("approval_required", _)) => Ok(FolderWrite::Requested { id: secrets.open_request(&project, &env, batch(), &caller).map_err(|e| anyhow::anyhow!("{e}"))?.id }),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await?
+    }
+
+    async fn folder_request(&self, project: &str, env: &str, id: &str) -> anyhow::Result<apps_control::integrations::RequestState> {
+        use apps_control::integrations::RequestState;
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (project, env, id) = (project.to_string(), env.to_string(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let r = secrets.request(&project, &env, &id, &roll_secrets::Caller::consumer("roll:apps")).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(match r.state.as_str() {
+                "applied" => RequestState::Applied,
+                "open" | "approved" => RequestState::Open,
+                _ => RequestState::Ended,
+            })
+        })
+        .await?
     }
 
     /// A new apps environment's own in roll secrets (`qa`), made as roll apps: a standard
@@ -2640,8 +2816,12 @@ impl apps_control::integrations::SecretSource for ForApps {
         let Some((secrets, _)) = self.0.get().cloned() else { return false };
         let Ok(caller) = secrets.caller_of(who.operator, who.user, who.grant) else { return false };
         let mut folders: Vec<(String, String, Vec<String>)> = Vec::new();
+        let [root, own] = service_paths(service);
         if !ask.keys.is_empty() {
-            folders.push((env.to_string(), "/".to_string(), ask.keys.to_vec()));
+            folders.push((env.to_string(), root, ask.keys.to_vec()));
+        }
+        if !ask.folder_keys.is_empty() {
+            folders.push((env.to_string(), own, ask.folder_keys.to_vec()));
         }
         for r in ask.refs {
             match roll_secrets::Reference::parse(r) {
@@ -3927,7 +4107,7 @@ mod tests {
         // token for another project may not.
         let operator = apps_control::integrations::Asker { operator: true, user: None, grant: None };
         let keys = ["DB_URL".to_string()];
-        let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
+        let ask = apps_control::integrations::Reveal { keys: &keys, folder_keys: &[], refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
         let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };

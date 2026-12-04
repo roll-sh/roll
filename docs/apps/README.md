@@ -1765,9 +1765,51 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   and roll secrets' workload logins) come from roll secrets' issuer through
   `SecretSource::issue(project, service, env, aud, ttl)`: docs/secrets.md, "roll's tokens for
   other products".
-- Service variables per environment (Railway's service variables), sealed at rest, are roll
-  apps' own: a service's config (`PORT`, `NODE_ENV`) belongs to the service; project secrets
-  come from roll secrets and service variables win on a clash.
+- Service variables per environment (Railway's service variables), sealed at rest, were roll
+  apps' own; they move into roll secrets, below. Project secrets come from roll secrets, and a
+  service's own win on a clash.
+- **roll secrets as the env store** (Vercel's and Railway's shared variables). Each service has a
+  folder of its own in every environment of its project's roll secrets: `/services/<service id>`
+  (`model::service_folder`). It's keyed by id, never the name (the UI shows the name): access
+  rules, folder policies and remembered approvals narrow by path, so a rename never moves it and a
+  new service with an old name inherits nothing granted for the old one. roll apps owns that path
+  in every environment (docs/secrets.md, "Folders").
+  - **What a deploy reads**: the environment's root (`/`) and the service's folder, nothing else
+    under `/services` (`ForApps`'s `service_paths`: two folder reads, each that path's keys
+    alone, so a sibling's folder never reaches another service's resolve). The folder wins over
+    the root on a clash; whatever stays roll apps' own wins over both. The digest that says
+    "needs a deploy" covers both folders, and stays the root's alone while the folder is empty,
+    so a service that never used one keeps the digest its deployments went live with. A reveal
+    asks roll secrets about each key in the folder it came from; the listing says which (`path`).
+    Reading a folder's listing needs the environment's `read` (a rule's `paths` narrows it).
+  - **The move**: one change per environment, made as whoever deploys (their grant, never the
+    operator's for them), so roll secrets audits it as theirs and asks for approval wherever a
+    protected environment or a folder policy does (then a change request opened as them, and the
+    variables stay roll apps' until it's applied; a request that ends unapplied isn't asked again
+    by deploys). A deploy started by a person or a token does it on the way (`variables_move` in
+    its answer, a line in the environment's log), and so does `POST …/variables/move` (the
+    variables panel's "Move to roll secrets", `roll apps vars --move`, `apps_move_variables`). A
+    deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder),
+    the deploy says so and goes on with roll apps' sealed copies, untouched. Sealed variables
+    become `sensitive` keys. What stays roll apps' own, with why: `${{ … }}` references (roll apps
+    fills them), `roll://` ones (they read roll secrets already), files, runtime-only ones, and one
+    another service's `${{ <this>.NAME }}` reads (it never reads this folder). No value goes
+    through a log, an error or an audit row: names only.
+  - **After it**: the moved variables are read from the folder at once; roll apps' sealed copies
+    stay (read by nothing) until an instance's variables next resolve from the folder, then
+    they're deleted (`Store::confirm_move`). From then a plain variable set through roll apps (a
+    new one, or one only the folder has) is written into the folder as the setter, and an unset
+    deletes it there; references, files and runtime-only ones stay roll apps'. A rollback to a
+    deployment from before the move brings its variables back as roll apps' own (they win over
+    the folder until unset); the folder has roll secrets' own history and rollback. A service
+    moved to another project leaves its folders in the old one (named with the old project's
+    secrets it was using). Deleting a service leaves its folder in every environment as it is:
+    nothing in roll apps deletes a `/services/<id>` folder, because deleting a folder a sync
+    pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
+    Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
+    target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
+  - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
+    per-environment keys in the service's folder, as roll secrets' links are.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
   (another service of the project in the same environment: its own variables, `PORT`,
@@ -1886,7 +1928,8 @@ copy would read them, and that can take less than deploying where they are). A s
   tree had local changes (never its remote, which can carry a credential); and in each container
   `ROLL_INSTANCE`, its name as roll's log lines give it: Railway's `RAILWAY_GIT_COMMIT_SHA` and
   `RAILWAY_REPLICA_ID`, Heroku's `DYNO`, for an error tracker's release and a log's source),
-  links, the environment's project secrets, the service's variables. The commit and branch never
+  links, the environment's project secrets (`/`), the service's folder (`/services/<id>`), the
+  service's variables roll apps still holds. The commit and branch never
   mark an environment "needs deploy", and the commit stays out of the build's steps and their
   hash (or no build would keep the cache past a push); a tree's own Dockerfile gets it as an
   `ARG ROLL_GIT_COMMIT` it declares, which Docker caches by its value.
