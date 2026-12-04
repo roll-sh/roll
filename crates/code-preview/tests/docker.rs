@@ -172,6 +172,22 @@ async fn land(code: &Arc<Code>, repo: &RepoRow, base: &ChangesetId, files: Value
     code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap()
 }
 
+/// Removes a repo's runners and cache when a test ends, passed or not.
+struct Gone(String);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        use std::process::Command;
+        let filter = format!("label=sh.roll.code.repo={}", self.0);
+        if let Ok(o) = Command::new("docker").args(["ps", "-aq", "--filter", &filter]).output() {
+            for id in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            }
+        }
+        let _ = Command::new("docker").args(["volume", "rm", "-f", &format!("roll-code-cache-{}", self.0)]).output();
+    }
+}
+
 /// A pool of runners of 2 CPUs and 2 GiB (two default checks), on a node bound of 4 CPUs.
 fn test_pool() -> Arc<Pool> {
     let config = PoolConfig {
@@ -202,6 +218,7 @@ async fn two_checks_share_one_warm_runner() {
     let (code, _dir) = bare();
     let host = |n: &str| format!("[checks.{n}]\nimage = \"{IMAGE}\"\nrun = \"sleep 1; echo host=$(hostname)\"\n");
     let (repo, cs) = landed(&code, "share", json!({ "roll.toml": { "content": format!("{}{}", host("a"), host("b")) } })).await;
+    let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let tree = Tree { code: &code, repo: &repo.id, cs };
@@ -237,6 +254,7 @@ async fn a_delta_leaves_the_changesets_tree_and_keeps_ignored_outputs() {
         }),
     )
     .await;
+    let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let k = run(&runner, &repo, &Tree { code: &code, repo: &repo.id, cs: cs1 }, "t").await;
@@ -270,6 +288,7 @@ async fn a_timeout_ends_only_its_own_job() {
          [checks.count]\nimage = \"{IMAGE}\"\nrun = \"echo left=$(ps -o args | grep -c '[s]leep 1000')\"\n"
     );
     let (repo, cs) = landed(&code, "stop", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let tree = Tree { code: &code, repo: &repo.id, cs };
@@ -294,6 +313,7 @@ async fn an_untrusted_head_never_gets_a_runner() {
     let (code, _dir) = bare();
     let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"echo in $(hostname)\"\n");
     let (repo, _) = landed(&code, "fork", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
     let mut c = code.create_change(&repo, &Caller::Admin, &json!({ "title": "t", "message": "t", "files": { "x": { "content": "1" } } }), None).await.unwrap();
     c.trusted = false;
     let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
@@ -317,6 +337,7 @@ async fn a_lost_runner_fails_its_job_and_the_retry_runs_alone() {
     let (code, _dir) = bare();
     let toml = format!("[checks.t]\nimage = \"{IMAGE}\"\nrun = \"sleep 3; echo done in $(hostname)\"\n");
     let (repo, cs) = landed(&code, "lost", json!({ "roll.toml": { "content": toml } })).await;
+    let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let tree = Tree { code: &code, repo: &repo.id, cs };
@@ -471,6 +492,7 @@ async fn measure_cold_and_warm() {
         files.insert(format!("src/m{}/f{i}.txt", i % 10), json!({ "content": format!("file {i}\n").repeat(20) }));
     }
     let (repo, mut cs) = landed(&code, "measure", Value::Object(files)).await;
+    let _gone = Gone(repo.id.clone());
     let pool = test_pool();
     let runner = CheckRunner::pooled(Arc::new(docker::Docker), pool.clone());
     let one = async |cs: ChangesetId, name: &str| {
