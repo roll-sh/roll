@@ -2683,6 +2683,8 @@ impl Block {
                 i += 1;
                 continue;
             }
+            // (Not `move_key`: in this walk its words cost more than the `memcpy` call they save,
+            // `run_wanted` +9% in q06's profile: q06 +2.9%, q15 +3.1%, q04 / q05 +1.6%.)
             match b.get(p..p + 16) {
                 Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
                 _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
@@ -2853,10 +2855,7 @@ impl Block {
                 i += 1;
                 continue;
             }
-            match b.get(p..p + 16) {
-                Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
-            }
+            move_key(&mut kb, shared, b, p, ukn);
             pend = false;
             kts0 = !u64::from_be_bytes(ever);
             kvis = if fts { own } else { kts0 <= ts };
@@ -3059,10 +3058,7 @@ impl Block {
                 break;
             }
             if short && nk <= KEY {
-                match b.get(p..p + 16) {
-                    Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
-                    _ => kb[shared..nk].copy_from_slice(suffix),
-                }
+                move_key(&mut kb, shared, b, p, ukn);
                 // (Sharing up to `d` exactly, the key's byte there decides, unless equal.)
                 let mut hit = false;
                 if STOP
@@ -3999,6 +3995,33 @@ impl Overlay {
 /// with room for a 16-byte move past them.
 const ZK: usize = KEY + 8 + 16;
 
+/// Puts an entry's `n` key bytes of its own, `b[p..p + n]`, in `k` after the `shared` it shares.
+/// Up to 32 go as one or two 16-byte words, with the block's bytes after them where it has them
+/// (past the key's end, they are written over or never read). Words, not a fixed-length
+/// `copy_from_slice`: LLVM merged those with the copy of `n` bytes into one `memcpy` call with
+/// the length in a register, a libc call for every entry a run walked (0.97 a row in the bulk
+/// script's count after its DELETE, ~10 instructions in libc). The words' bounds are taken as
+/// `first_chunk`s of the tails, one compare each: ranges `p..p + 16` add a test for overflow.
+#[inline(always)]
+fn move_key(k: &mut [u8; ZK], shared: usize, b: &[u8], p: usize, n: usize) {
+    let src = b.get(p..).unwrap_or_default();
+    let dst = &mut k[shared..];
+    if n <= 16
+        && let (Some(s), Some(d)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>())
+    {
+        d.copy_from_slice(&u128::from_ne_bytes(*s).to_ne_bytes());
+    } else if n <= 32
+        && let (Some(s), Some(d)) = (src.first_chunk::<32>(), dst.first_chunk_mut::<32>())
+    {
+        let (lo, hi) = s.split_at(16);
+        let (w0, w1) = (u128::from_ne_bytes(lo.try_into().unwrap()), u128::from_ne_bytes(hi.try_into().unwrap()));
+        d[..16].copy_from_slice(&w0.to_ne_bytes());
+        d[16..].copy_from_slice(&w1.to_ne_bytes());
+    } else {
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
 /// One block's side of `zip_rows`: the entry it is on, decoded, its whole key in `k`.
 struct ZipSide<'a> {
     blk: &'a Block,
@@ -4069,10 +4092,7 @@ impl<'a> ZipSide<'a> {
             self.stuck = true;
             return false;
         }
-        match b.get(p..p + 16) {
-            Some(w) if unshared <= 16 => self.k[shared..shared + 16].copy_from_slice(w),
-            _ => self.k[shared..shared + unshared].copy_from_slice(&b[p..p + unshared]),
-        }
+        move_key(&mut self.k, shared, b, p, unshared);
         if us & F_TS != 0 {
             self.k[klen - 8..klen].copy_from_slice(&self.blk.ts);
         }
