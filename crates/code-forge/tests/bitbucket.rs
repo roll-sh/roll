@@ -415,6 +415,7 @@ async fn bodies_pages_and_links_are_bounded() {
     let c = m.client(access_token());
     m.reply("GET", "/repositories/acme/widgets", Reply { status: 200, headers: vec![], body: vec![b' '; MAX_BODY + 1] });
     assert!(matches!(c.repository(&repo()).await, Err(ForgeError::Invalid(_))));
+    m.take();
 
     // More rows than a page holds: the first MAX_PAGE. A next link to another host isn't followed.
     let rows: Vec<Value> = (0..150).map(|i| repository(&format!("acme/r{i}"), &format!("{{{i}}}"))).collect();
