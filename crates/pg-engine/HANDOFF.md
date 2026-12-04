@@ -25970,6 +25970,80 @@ and range reads level. `crash-binary.py` ok. `quick-check.sh` with `QC_CHECKED=1
 (`Lookup::decode_into`) and the aggregate's states fed from them; an aggregate over a lookup could take its
 arguments from the stored values. The merged-profile pair.
 
+## Analytic CPU, round 25: the count after the DELETE; a batch aggregation without keys, the selection lists; where the scan's instructions go against pgrust's (`cand/a362-5`, agent 362)
+
+`cand/a362-5`: one code commit on origin's `64d598436d` and this section; BENCH "Analytic CPU, round
+25" has the tables. The row:
+"bulk `count(*), sum(c)` after the DELETE", 1.68x pgrust in "Standing, 2026-12-01", nobody's.
+
+**What the row is.** At the count the table is one compacted keyspace: no file above the last
+level, 7 files in it (`lsm=` read from the manifest before the statement), no deletion left to
+step over: the DELETE's rewrite and the VACUUM before the count leave 750,000 live rows in clean
+blocks. It is a sequential scan of a four-column table (int, int, text, float8) that reads the
+last column. A connection costs 0.0005 G of the step.
+
+**The three servers, the statement taken apart** (plain dist `81ea4461b1`, before `cand/a362`
+landed; the bulk script's state,
+one statement a perf stat window after a first count, G user instructions; BENCH has the table):
+`count(*)` alone roll 0.166 / pgrust 0.089 / PostgreSQL 0.285; `count(*), sum(c)` 0.347 / 0.200 /
+0.491; `count(*), sum(id)` (the first column) 0.299 / 0.139 / 0.414; `count(b)` 0.338 / 0.136 /
+0.417. So roll is 1.9x pgrust before it reads a column, and a column costs it 0.13 to 0.18 G where
+it costs pgrust 0.05 to 0.11.
+
+**Where roll's 463 instructions a row go** (`perf record -e instructions:upp -c 4000003`, 40 counts
+in one session): the typed column decode 197 (`Pre::decode` with `cols::decode_cols` inlined: the
+row's place in the batch 33, its header's numbers 21, the three steps to the float 105, the rest
+per batch), the block walk 127 (`Block::run_rows_to`: an entry's three lengths, its version, its key
+put together from the shared bytes and pushed with the value's place) with 20 of `memmove` under
+it, `Partials::batch_run` 59, `partial_chunk` 25, the float values' serial sum 8.
+
+**What changed** (`exec/partial.rs`, `exec/parscan.rs`):
+- A batch aggregation without group keys has one group, slot 0: `run_sums` makes the rows' slots
+  and the slot's count without a pass over the rows (`assign_slots`, `count_slots` are the grouped
+  case's), and `run_commit` copies a float column's values in one piece where the batch is every
+  row and none is NULL (they were pushed a value at a time through the NULL test).
+- `Pre::decode` makes the selection `0..n` at once where no row is odd, and `fill_live` copies it
+  where no filter ran (each was a test a row).
+
+**Measured** (plain dist on `64d598436d`, lane C, user instructions): the count step 0.341 -> 0.284 G
+(-16.7%; both of the script's counts, to three digits); the statement's parts: `count(*)` alone 0.166
+-> 0.139, `sum(c)` 0.347 -> 0.283, `count(*), sum(id)` 0.299 -> 0.250, `count(b)` 0.338 -> 0.290 (the
+first of each pair on `81ea4461b1`). TPC-H SF1's 22, two pairs in both orders: -0.96 / -0.89% (q12
+-3.0%, q01 -2.0%, q22 -1.7%, q18 -1.3 / -1.4%, q19 -1.4 / -1.3%, q06 -0.8%; q13 -1.9 / -0.3%, its
+own spread; none up past +0.08%), hashes equal: the selection lists are every batch scan's, 6
+million rows of lineitem a query. Point select and the 100-row range level. Against pgrust's 0.200
+to 0.210 G on this harness today the row is 1.37x, from 1.68x: still behind. The shipped (PGO)
+pair was not built: the change adds no function and moves none (BENCH says what a pair would
+take).
+
+**Dropped: the typed walk a step at a time over the batch's rows.** The decode walks a row at a
+time through a list of steps (`cols::walk_row`: skip two integers, skip a string, read a float),
+looking the step's kind up for every value. Rewritten as one loop a step over all the rows'
+positions (`walk_cols`, each row's cursor in an array; then with the header's numbers stepped over
+in one word and one or two fixed skips without a loop), it cost the same: the count 0.348 -> 0.343 G
+with the selection change in the same build (the walk itself 201 instructions a row against 197),
+and in-process (`cols::tests::decode_cost` under perf stat, the verify profile, 2,048
+lineitem-shaped rows) 424 and 425 instructions a row against the base's 431 over q06's and q01's
+masks. A profile of that test says why: a numeric read is 45 instructions in either form (two
+bounds checks, the tag, scale and length tests, the word's sign extension to an i128, a 32-byte
+slot's three stores, the cursor's load and store), a skipped integer 13: the values' own work, not
+the dispatch between them. `~/.cache/a362/patches/typed-walk-a-step-at-a-time-dropped.patch`.
+
+**What would turn the row, and whose it is.**
+1. **The block walk without keys** (`storage/sst.rs`, agent 352's run loop; not touched here, as
+   the coordinator asked): a scan that only aggregates (no row path, no probe, no lock) reads no
+   row's key, and its cursor needs the run's last key alone. By the loop's text (not measured)
+   about 50 of the walk's 127 instructions a row are the key's (the 16-byte move into the key
+   buffer, the stop compare's bookkeeping, `push_key`'s 32 bytes), and 20 more are the `memmove`
+   under it: `count(*)` alone would go from 0.139 to about 0.09 G, pgrust's, and the row from 0.284
+   to about 0.23.
+2. **Format 5** (agent 356's; switched on, `ROLL_COLBLOCKS=1`, the same build reads the row at 0.278
+   G against 0.348, before this change): the float column read from its column block, no row
+   decoded. Its walk still makes every key.
+3. In the row form the decode's 197 are bounds-checked byte tests a value: a column's values of a
+   block read through one check a row (the row's length against the widest the steps can take)
+   would need the walk written on raw pointers; not tried.
+
 ## Analytic CPU, round 24: a batch's partial aggregation in loops of their own over slices; q01 (`cand/a362`, agent 362)
 
 `cand/a362`: one code commit on origin's `994a7bb2b5` and this section; BENCH "Analytic CPU, round
