@@ -224,23 +224,35 @@ Not done yet:
 
 ## Measured
 
-On ai-server (36 cores shared with other tenants; load 70–80 during the runs). Docker 29.9 with
-runc (no gVisor). Image `busybox:1.37`. A repo of 200 small files. Debug build.
+On ai-server, 2026-12-04: 36 cores shared with other tenants, load 50–62 during the run. Docker
+29.9 with runc (no gVisor), image `busybox:1.37`, a repo of 200 small files, debug build.
 
-Method: `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored
---nocapture`. Each round runs one check both ways, one after the other:
+Method: `cargo test -p code-preview --test docker measure_cold_and_warm -- --ignored --nocapture`
+(`MEASURE_ROUNDS=10`). It runs one check (`echo hi`) two ways:
 
-- **cold**: `fresh = true`, a container of its own: create, copy the tree, start, remove.
-- **warm**: in a runner. The first warm run of the measurement makes the runner and isn't
-  counted.
+- **cold**: `fresh = true`, a container of its own: create, copy the tree, start, remove. This is
+  how every check ran before runners.
+- **warm**: in a runner. The first warm run makes the runner and isn't counted.
 
-The rounds alternate which arm goes first. Each round lands a new changeset that changes one
-file, so every warm run syncs a delta. Two numbers per arm:
+Every run is on a new changeset that changes one file, so each warm run syncs a delta. The two
+arms take turns:
 
-- **first output**: from asking for the run to the check's first output line (`echo hi`).
-- **20 checks**: total time for 20 such checks on 20 successive changesets, one after another.
+- **first output**: from asking for the run to the check's first output line. 10 rounds, the arm
+  that goes first alternating.
+- **20 checks**: total time for 20 checks on 20 successive changesets, one after another. Blocks
+  of 20 alternate cold, warm, warm, cold, cold, warm. Each total includes landing its 20
+  changesets, the same in both arms.
 
-| | cold (median, min–max) | warm (median, min–max) |
+| | cold: median (min–max) | warm: median (min–max) |
 |---|---|---|
-| first output | _see below_ | _see below_ |
-| 20 checks | _see below_ | _see below_ |
+| first output (n = 10 each) | 874 ms (572–1833) | 314 ms (120–1237) |
+| 20 checks (n = 3 each) | 34.9 s (26.3–36.9) | 10.4 s (5.9–11.8) |
+
+The 70 warm runs synced 71 files in all: one changed file each, plus the first run's copy of the
+200-file tree.
+
+On a loaded host, most of a warm start is the `docker` CLI: about 150–250 ms per call at this
+load against about 70 ms for the same exec through the Engine API socket. A warm run makes one
+call to sync and start, and one more to scan after it. Moving the exec onto the socket (as roll
+apps' `runtime/engine.rs` does) is the next step down. Spread is wide on this machine: the
+foreign load moved run times by 3–4× between neighbouring runs of the same arm.
