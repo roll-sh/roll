@@ -1518,7 +1518,14 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         }
         for hq in qs {
             let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
-            qctx.to_query(&parsed)?;
+            match qctx.to_query(&parsed) {
+                // A browser key's highlight query past the clause cap: its highlights are
+                // dropped when the hits are fetched (`highlight_skipped`), not the search.
+                Err(e) if e.kind == "too_many_nested_clauses" && qctx.browser().is_some() => {}
+                r => {
+                    r?;
+                }
+            }
         }
     }
     if let Some(e) = window {
