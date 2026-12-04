@@ -184,3 +184,22 @@ it("draws a field over the whole query and range, with its statistics, from the 
   await user.click(within(chart).getByRole("button", { name: /Console/ }));
   expect(onOpenConsole.mock.calls[0][0]).toMatch(/^POST \/logs-web\/_search\n[\s\S]*"cardinality"/);
 });
+
+it("follows a view live from the URL: new documents arrive at the top, read with an overlap and no histogram", async () => {
+  // The first poll finds web-1; every later one (from 10 s behind it) web-2 too, and web-1 again.
+  fakeCluster((body) => (JSON.stringify(body).includes(`"gte":${T - 10_000}`) ? [doc("2", T + 1000, "web-2"), doc("1", T, "web-1")] : [doc("1", T, "web-1")]));
+  window.location.hash = "#discover?view=logs-web&tf=%40timestamp&range=15m&col=host&live=1";
+  render(<DiscoverTab cluster={cluster} onOpenConsole={vi.fn()} />);
+
+  expect(await screen.findByText("web-1")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Live/ })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByText("web-2", {}, { timeout: 4000 })).toBeInTheDocument();
+  const rows = screen.getAllByRole("row").slice(1);
+  expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining("web-2"), expect.stringContaining("web-1")]);
+  expect(rows[0]).toHaveClass("rise");
+  // Polls only: no page of the range with its histogram, and each later one reads back from 10 s behind the newest.
+  const bodies = esRaw.mock.calls.map((c) => c[3] as Record<string, unknown>);
+  expect(bodies.every((b) => !("aggs" in b))).toBe(true);
+  expect(JSON.stringify(bodies.at(-1))).toContain(`{"range":{"@timestamp":{"gte":${T - 10_000},"format":"epoch_millis"}}}`);
+  expect(window.location.hash).toContain("live=1");
+});

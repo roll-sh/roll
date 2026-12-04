@@ -91,13 +91,19 @@ export async function* exportPages(s: View, search: (body: Record<string, unknow
   }
 }
 
-/** A CSV field (RFC 4180): quoted when it holds a comma, quote or line break. One that starts as
- * a formula would (`=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`, so a
- * spreadsheet shows it rather than runs it (OWASP's CSV injection advice). */
-export function csvField(v: string): string {
-  const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+/** What starts a formula in a spreadsheet (OWASP's CSV injection list). */
+const FORMULA = /^[=+\-@\t\r]/;
+
+/** A CSV field (RFC 4180): quoted when it holds a comma, quote or line break. Text that starts
+ * as a formula would gets a leading `'`, so a spreadsheet shows it rather than runs it; a number
+ * (`guard` null) is written as it is, and a header may start with `@` (ECS's `@timestamp`). */
+export function csvField(v: string, guard: RegExp | null = FORMULA): string {
+  const safe = guard?.test(v) ? `'${v}` : v;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
+
+/** A leaf's JSON text as a CSV field: a string decoded (and guarded), anything else as written. */
+const csvLeaf = (raw: string | undefined) => (raw === undefined ? "" : raw.startsWith('"') ? csvField(JSON.parse(raw) as string) : csvField(raw, null));
 
 /** A hit's time as ISO 8601 in UTC, or empty. */
 function isoTime(h: ExportHit, tf: string): string {
@@ -107,7 +113,7 @@ function isoTime(h: ExportHit, tf: string): string {
 
 /** The file's first line: a CSV header (NDJSON has none). */
 export function exportHeader(format: ExportFormat, columns: string[]): string {
-  return format === "csv" ? `${columns.map(csvField).join(",")}\r\n` : "";
+  return format === "csv" ? `${columns.map((c) => csvField(c, /^[=+\-\t\r]/)).join(",")}\r\n` : "";
 }
 
 /**
@@ -118,13 +124,12 @@ export function exportHeader(format: ExportFormat, columns: string[]): string {
 export function exportLine(format: ExportFormat, h: ExportHit, s: Pick<View, "timeField" | "columns">): string {
   const tf = s.timeField;
   const doc = h.source === undefined ? "{}" : formatJson(h.source, 0);
+  const raw = s.columns.length ? sourceCells(h.source, true) : null;
   if (format === "csv") {
-    const cells = s.columns.length ? sourceCells(h.source) : null;
-    const values = [...(tf ? [isoTime(h, tf)] : []), ...(cells ? s.columns.map((c) => cells.get(c) ?? "") : [doc])];
-    return `${values.map(csvField).join(",")}\r\n`;
+    const values = [...(tf ? [csvField(isoTime(h, tf))] : []), ...(raw ? s.columns.map((c) => csvLeaf(raw.get(c))) : [csvField(doc)])];
+    return `${values.join(",")}\r\n`;
   }
-  if (!s.columns.length) return `${doc}\n`;
-  const raw = sourceCells(h.source, true);
+  if (!raw) return `${doc}\n`;
   const parts = [...(tf ? [`${JSON.stringify(tf)}:${JSON.stringify(isoTime(h, tf))}`] : [])];
   for (const c of s.columns) if (c !== tf && raw.has(c)) parts.push(`${JSON.stringify(c)}:${raw.get(c)}`);
   return `{${parts.join(",")}}\n`;
