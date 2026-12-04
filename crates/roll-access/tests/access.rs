@@ -5350,7 +5350,11 @@ async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
         let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
         let decide = async {
             let approval = pending().await;
-            assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/{stop}"), None).await.0, StatusCode::OK);
+            let stopped = match stop {
+                "suspend" => d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/suspend"), None).await,
+                _ => d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await,
+            };
+            assert_eq!(stopped.0, StatusCode::OK, "{stop}: {}", stopped.1);
             // An approver clicks afterwards: nothing runs.
             let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
             (approval, approved)
