@@ -28,8 +28,15 @@ pub struct JoinGucs {
 }
 
 impl JoinGucs {
+    /// The settings as the session has them: read once per change of the settings
+    /// (`Settings::join_gucs`), every join EXPLAIN builds asks for them.
     pub fn read(ctx: &crate::exec::ExecCtx) -> JoinGucs {
-        let s = ctx.sess.settings.borrow();
+        let g = ctx.sess.settings.borrow().join_gucs(Self::read_from);
+        super::costs::set_work_mem(g.work_mem);
+        g
+    }
+
+    fn read_from(s: &crate::session::settings::Settings) -> JoinGucs {
         let on = |n: &str| s.get_raw(n).is_none_or(|v| v != "off" && v != "false");
         let num = |n: &str, d: f64| {
             s.get_raw(n)
@@ -45,11 +52,7 @@ impl JoinGucs {
             sort: on("enable_sort"),
             memoize: on("enable_memoize"),
             seq_page_cost: num("seq_page_cost", 1.0),
-            work_mem: {
-                let w = num("work_mem", 4096.0);
-                super::costs::set_work_mem(w);
-                w
-            },
+            work_mem: num("work_mem", 4096.0),
             hash_mem_multiplier: num("hash_mem_multiplier", 2.0),
         }
     }
