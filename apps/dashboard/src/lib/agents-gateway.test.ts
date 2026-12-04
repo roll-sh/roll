@@ -51,7 +51,7 @@ describe("settings, checked as the daemon checks them", () => {
 
 describe("reaching the gateway", () => {
   const plan = { host: "mch_h", urls: [{ label: "Tailscale", url: "http://h.ts.net:8790" }] };
-  const m = (id: string, sandbox?: string) => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { backend: sandbox, size: "s", status: "running" as const, hourly_cents: 0 } : null, appearance: {}, created_at: 0, last_seen: 0 });
+  const m = (id: string, sandbox?: string) => ({ id, name: id, online: true, info: null, sandbox: sandbox ? { backend: sandbox, size: "s", status: "running" as const } : null, appearance: {}, created_at: 0, last_seen: 0 });
 
   it("offers loopback on the host itself, and the owner's addresses", () => {
     expect(urlChoices(plan, 8790, "mch_h").map((u) => u.label)).toEqual(["This computer", "Tailscale"]);

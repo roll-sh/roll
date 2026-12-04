@@ -10,7 +10,8 @@ import { BoardField } from "./board-field";
  * (`ghost`) the sketch of one an empty canvas offers: clicked, never dragged or opened.
  */
 export type Card =
-  | { type: "placed"; key: string; x: number; y: number; view: ResourceView }
+  /** `addedAt`: when it was put on this canvas (a card placed just now ripples as it lands). */
+  | { type: "placed"; key: string; x: number; y: number; view: ResourceView; addedAt?: number }
   | { type: "staged"; key: string; x: number; y: number; staged: Staged }
   | { type: "secrets"; key: string; x: number; y: number }
   | { type: "ghost"; key: string; x: number; y: number; label: string };
@@ -175,14 +176,17 @@ export function Board({
     });
   }, [cards, edges, busy, hovered, selected, narrow]);
 
-  // A card that just arrived (made, staged, attached) sends a ripple out from where it landed.
+  // A card that just arrived (made, staged, attached) sends a ripple out from where it landed. A card
+  // that only appears as the page loads (its data, the secrets card once the project's secrets are
+  // read) didn't arrive: a ripple there drew the whole field dot by dot for its 2.5 s, as it loaded.
   const known = useRef<Set<string> | null>(null);
   useEffect(() => {
     const now = new Set(cards.filter((c) => c.type !== "ghost").map((c) => c.key));
     const before = known.current;
     known.current = now;
     if (!before) return;
-    const arrived = cards.filter((c) => now.has(c.key) && !before.has(c.key));
+    const fresh = (c: Card) => c.type === "staged" || (c.type === "placed" && !!c.addedAt && Date.now() - c.addedAt < 10_000);
+    const arrived = cards.filter((c) => now.has(c.key) && !before.has(c.key) && fresh(c));
     // One or two at a time: a project's cards loading in together aren't an arrival.
     if (arrived.length <= 2) for (const c of arrived) field.current?.ripple({ x: c.x + CARD_W / 2, y: c.y + CARD_H / 2 });
   }, [cards]);

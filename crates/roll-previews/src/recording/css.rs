@@ -2,11 +2,16 @@
 //! recorder inlines a page's stylesheets and fonts so a replay loads nothing (docs/previews.md,
 //! "Feedback on the preview page"); what it sent is still the page's own words. Kept: rules
 //! as they are, images by `https:` or as `data:` images, fonts only as `data:` fonts. Left out:
-//! `@import`, any other URL (`javascript:`, `http:`, a font from anywhere), `expression()`, and
-//! the properties that once ran code (`behavior`, `-moz-binding`).
+//! `@import`, any other URL (`javascript:`, `http:`, a font from anywhere), `expression()`, a
+//! `var()` or another function a browser fills in inside an `image-set()` (its strings are URLs),
+//! and the properties that once ran code (`behavior`, `-moz-binding`).
 //!
 //! It reads the text as a browser does (CSS Syntax's tokens: comments, strings, escapes, `url()`),
 //! so `@\69mport` or `u\72l(…)` is what it says, and writes back everything it keeps as it was.
+//! `differential.rs` reads what it keeps with a browser's tokenizer (`cssparser`).
+
+#[cfg(test)]
+mod differential;
 
 /// The longest `<style>` text kept: a stylesheet's 256 KiB of CSS with fonts as `data:` URLs
 /// (the recorder's budgets). A longer one is kept empty.
@@ -19,6 +24,9 @@ const URL_MAX: usize = 4 << 10;
 const FONTS: &[&str] = &["woff2", "woff", "ttf", "otf", "sfnt", "collection"];
 /// Image types a `data:` image may say it is.
 const IMAGES: &[&str] = &["png", "jpeg", "gif", "webp", "avif", "svg+xml"];
+/// What a dropped URL or function is written as: with a space, so it never joins what follows
+/// (`if(…)type(` as `nonetype(`).
+const NONE: &str = "none ";
 /// Properties that ran code in some browser: renamed to one nobody knows.
 const VECTORS: &[&str] = &["behavior", "-ms-behavior", "-moz-binding", "binding", "-o-link", "-o-link-source"];
 
@@ -276,6 +284,11 @@ impl Lex<'_> {
             self.i += 1;
             return Some(Tok::Str(self.string(c)));
         }
+        if c == '<' && self.at(1) == Some('!') && self.at(2) == Some('-') && self.at(3) == Some('-') {
+            // `<!--` is one token: never `<`, `!` and a name starting `--` (`<!--url(…)`).
+            self.i += 4;
+            return Some(Tok::Other);
+        }
         if self.number_at() {
             self.number();
             return Some(Tok::Other);
@@ -426,28 +439,41 @@ fn url(value: Option<&str>, font: bool) -> String {
             s.push_str("\")");
             s
         }
-        None => "none".to_string(),
+        None => NONE.to_string(),
     }
 }
 
 enum Frame {
     /// A `{}` block, and whether it's a `@font-face`'s.
     Block(bool),
-    /// A function whose strings are URLs (`image-set("a.png" 1x)`).
+    /// A function whose strings are URLs however deep (`image-set("a.png" 1x)`).
     Images,
+    /// `image-set()`'s `type("image/png")`: its string is a type.
+    Type,
     Other(char),
 }
+
+/// Functions a browser replaces with other tokens (a string, perhaps): in an `image-set()`, a URL
+/// nobody read.
+const SUBSTITUTIONS: &[&str] = &["var", "env", "attr", "if", "inherit"];
 
 fn clean(text: &str) -> String {
     let chars = preprocess(text);
     let toks = lex(&chars);
     let mut out = String::with_capacity(text.len());
     let mut stack: Vec<Frame> = Vec::new();
-    // An `@font-face` was read: its block is next.
-    let mut face = false;
+    // An `@font-face` was read at this depth: the next `{}` at this depth is its block.
+    let mut face: Option<usize> = None;
     let mut i = 0;
     while i < toks.len() {
         let font = stack.iter().rev().find_map(|f| if let Frame::Block(face) = f { Some(*face) } else { None }).unwrap_or(false);
+        // In an `image-set()` (not in its `type()`), however deep: strings are URLs.
+        let images = stack.iter().rev().find_map(|f| match f {
+            Frame::Images => Some(true),
+            Frame::Type | Frame::Block(_) => Some(false),
+            _ => None,
+        });
+        let images = images.unwrap_or(false);
         let t = &toks[i];
         match &t.tok {
             Tok::At(name) => {
@@ -457,7 +483,11 @@ fn clean(text: &str) -> String {
                     out.push(' ');
                     continue;
                 }
-                face = name == "font-face";
+                if name == "font-face" {
+                    face = Some(stack.len());
+                } else if face == Some(stack.len()) {
+                    face = None;
+                }
                 out.push_str(&t.raw);
             }
             Tok::Func(name) => {
@@ -465,7 +495,7 @@ fn clean(text: &str) -> String {
                 match name.as_str() {
                     "expression" => {
                         i = skip_block(&toks, i + 1, ')');
-                        out.push_str("none");
+                        out.push_str(NONE);
                         continue;
                     }
                     "url" | "src" => {
@@ -475,32 +505,40 @@ fn clean(text: &str) -> String {
                         i = end;
                         continue;
                     }
+                    n if images && SUBSTITUTIONS.contains(&n) => {
+                        i = skip_block(&toks, i + 1, ')');
+                        out.push_str(NONE);
+                        continue;
+                    }
                     "image-set" | "-webkit-image-set" | "image" => stack.push(Frame::Images),
+                    "type" => stack.push(Frame::Type),
                     _ => stack.push(Frame::Other(')')),
                 }
                 out.push_str(&t.raw);
             }
             Tok::Url(value) => out.push_str(&url(value.as_deref(), font)),
-            Tok::Str(value) if matches!(stack.last(), Some(Frame::Images)) => out.push_str(&url(Some(value), font)),
+            Tok::Str(value) if images => out.push_str(&url(Some(value), font)),
             Tok::Ident(name) if VECTORS.iter().any(|v| name.eq_ignore_ascii_case(v)) => out.push_str("-roll-dropped"),
             Tok::Open(c) => {
-                stack.push(if *c == '{' { Frame::Block(std::mem::take(&mut face)) } else { Frame::Other(closer(*c)) });
+                let frame = if *c == '{' { Frame::Block(face.take_if(|d| *d == stack.len()).is_some()) } else { Frame::Other(closer(*c)) };
+                stack.push(frame);
                 out.push(*c);
             }
             Tok::Close(c) => {
                 let top = match stack.last() {
                     Some(Frame::Block(_)) => '}',
-                    Some(Frame::Images) => ')',
+                    Some(Frame::Images | Frame::Type) => ')',
                     Some(Frame::Other(c)) => *c,
                     None => '\0',
                 };
                 if top == *c {
                     stack.pop();
+                    face = face.filter(|d| *d <= stack.len());
                 }
                 out.push(*c);
             }
             Tok::Semi => {
-                face = false;
+                face = face.filter(|d| *d != stack.len());
                 out.push(';');
             }
             _ => out.push_str(&t.raw),

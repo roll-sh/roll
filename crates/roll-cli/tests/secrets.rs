@@ -732,9 +732,12 @@ async fn an_exported_audit_log_verifies_offline_with_saved_keys_for_its_own_proj
     std::fs::write(&log, &export).unwrap();
     // Nothing but the file, the keys and the project's id: the API isn't there.
     let offline = "http://127.0.0.1:9";
-    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", keys.to_str().unwrap()];
+    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", keys.to_str().unwrap(), "--allow-unsigned-tail"];
+    // The row after the last digest is chained but unsigned: named, and a failure unless allowed.
+    let o = roll(offline, &[], &verify[..9], None).await;
+    assert!(o.code != Some(0) && o.stdout.contains("signed through #") && o.stderr.contains("aren't signed by a digest yet"), "{}{}", o.stdout, o.stderr);
     let out = ok(offline, &[], &verify, None).await;
-    assert!(out.contains("signed through #"), "{out}");
+    assert!(out.contains("signed through #") && out.contains("aren't signed by a digest yet"), "{out}");
     // Keys fetched from the server being checked would vouch for themselves: saved ones only.
     let o = roll(offline, &[], &verify[..7], None).await;
     assert!(o.code != Some(0) && o.stderr.contains("--jwks"), "{}", o.stderr);
