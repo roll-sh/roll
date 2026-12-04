@@ -336,10 +336,14 @@ impl Forge for Client {
         let mut items = Vec::with_capacity(p.items.len());
         for mr in &p.items {
             let source = if mr.is_fork() {
-                if !forks.contains_key(&mr.source_project_id) {
-                    forks.insert(mr.source_project_id, self.source(mr.source_project_id).await?);
+                match forks.get(&mr.source_project_id) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let found = self.source(mr.source_project_id).await?;
+                        forks.insert(mr.source_project_id, found.clone());
+                        found
+                    }
                 }
-                forks[&mr.source_project_id].clone()
             } else {
                 None
             };
