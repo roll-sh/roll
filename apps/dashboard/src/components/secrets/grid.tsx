@@ -291,7 +291,7 @@ function SetAcross({ keyName, path, cols, names, initial, seen, onDone, onCancel
           {cols.map((c) => (
             <Chip key={c} on={picked.has(c)} onClick={() => !done.includes(c) && setPicked((p) => { const n = new Set(p); if (n.has(c)) n.delete(c); else n.add(c); return n; })}>
               {names.get(c) ?? c}
-              {done.includes(c) && <Check className="ml-0.5 inline size-3" aria-label="set" />}
+              {done.includes(c) && <Check className="ml-0.5 inline size-3.5" aria-label="set" />}
             </Chip>
           ))}
         </div>
