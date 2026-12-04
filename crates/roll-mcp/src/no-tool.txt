@@ -266,6 +266,9 @@ GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            r
 GET /v1/apps/services/{id}/environments/{env}/checks/{check}/trace             a Playwright trace archive, not JSON: for `npx playwright show-trace`
 PUT /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              an image archive, not JSON: for `docker load` on a person's own machine
+GET /v1/mcp/registry/{api}/servers                                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
+GET /v1/mcp/registry/{api}/servers/{name}/versions                             the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
+GET /v1/mcp/registry/{api}/servers/{name}/versions/{version}                   the private MCP registry, for clients' settings (Copilot's and VS Code's registry URL), not an agent's step: mcp_list_upstreams is the tool
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
 PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets, and what's masked in its answers, is the operator's to say)

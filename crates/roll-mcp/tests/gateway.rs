@@ -250,6 +250,7 @@ impl Daemon {
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/resources/{resource}/read", access: user },
+            roll_auth::Rule { route: "/v1/mcp/registry", access: user },
         ];
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));

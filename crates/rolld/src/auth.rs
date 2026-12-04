@@ -50,6 +50,7 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", access: Access::User("the MCP gateway: an upstream's prompt, read as the person it acts for") },
     Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: Access::User("the MCP gateway: completing an upstream's prompt's argument, as the person it acts for") },
     Rule { route: "/v1/mcp/upstreams/{id}/resources/{resource}/read", access: Access::User("the MCP gateway: an upstream's resource, read as the person it acts for") },
+    Rule { route: "/v1/mcp/registry", access: Access::User("the MCP gateway's private registry: the upstreams a person reaches, for their clients' settings") },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },
