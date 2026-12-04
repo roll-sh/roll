@@ -38,6 +38,7 @@ pub mod skew;
 pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
+pub mod template;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -1134,15 +1135,33 @@ impl Apps {
 
     pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"])?;
+        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "template", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
-        let source: Source = serde_json::from_value(o.get("source").cloned().ok_or_else(|| Error::BadRequest("source is required".into()))?).map_err(|e| Error::BadRequest(format!("source: {e}")))?;
+        // A template (MySQL) fills in the image, run settings and variables the request leaves out.
+        let template = match o.get("template") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(template::Template::parse(t)?),
+            Some(_) => return Err(Error::BadRequest("template is a template's name (mysql)".into())),
+        };
+        let source: Source = match (o.get("source").filter(|s| !s.is_null()), template) {
+            (None, Some(t)) => Source::Image { image: t.image().into() },
+            (s, _) => serde_json::from_value(s.cloned().ok_or_else(|| Error::BadRequest("source is required".into()))?).map_err(|e| Error::BadRequest(format!("source: {e}")))?,
+        };
+        if template.is_some() && !matches!(source, Source::Image { .. }) {
+            return Err(Error::BadRequest("a template's service runs an image: its source is an image or left out".into()));
+        }
         self.check_source(&source)?;
         let build: Build = merge(&Build::default(), o.get("build"), "build")?;
         build.check()?;
-        let run = Run::default().merged(o.get("run"))?;
+        let run = match template {
+            Some(t) => Run::default().merged(Some(&t.run()))?.merged(o.get("run"))?,
+            None => Run::default().merged(o.get("run"))?,
+        };
+        if let Some(t) = template {
+            t.check_run(&name, &run)?;
+        }
         self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
@@ -1159,12 +1178,29 @@ impl Apps {
             }
             Some(_) => return Err(Error::BadRequest("variables is an object of names to values".into())),
         };
+        // A template's generated ones, under any the request gives, all sealed.
+        let made = template.map(|t| t.variables()).unwrap_or_default();
+        let variables = match made.is_empty() {
+            true => variables,
+            false => {
+                let mut m = variables.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                for (k, v) in &made {
+                    m.entry(*k).or_insert(json!(v));
+                }
+                Some(Value::Object(m))
+            }
+        };
         // Which of them are sealed from the start (a template's generated secrets).
-        let sealed: Vec<Value> = match o.get("sealed") {
+        let mut sealed: Vec<Value> = match o.get("sealed") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) if a.iter().all(|n| n.as_str().is_some_and(|n| variables.as_ref().is_some_and(|v| v.get(n).is_some()))) => a.clone(),
             Some(_) => return Err(Error::BadRequest("sealed is an array of names in variables".into())),
         };
+        for (k, _) in &made {
+            if !sealed.contains(&json!(k)) {
+                sealed.push(json!(k));
+            }
+        }
         // The project's databases (and other resources) to link before the first deploy:
         // `[{kind, ref, prefix?}]`, `PUT …/links/{kind}/{ref}`'s.
         let links: Vec<(String, String, Value)> = match o.get("links") {
@@ -1246,7 +1282,7 @@ impl Apps {
             }
             _ => None,
         };
-        let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()? };
+        let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()?, template: template.map(|t| t.name().to_string()) };
         let r = row.clone();
         self.db(move |s| s.create_service(&r)).await?;
         if let Some(ws) = self.deps.workspace.clone() {
@@ -1408,7 +1444,7 @@ impl Apps {
             }
             let (registry, git_login, github) = (parts.registry.remove(&r.id), parts.git_login.remove(&r.id), parts.github.remove(&r.id));
             let links = parts.links.remove(&r.id).unwrap_or_default();
-            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
+            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, template: r.template, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
         }
         Ok(out)
     }
@@ -1873,6 +1909,9 @@ impl Apps {
         row.build.check()?;
         let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
+        if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
+            t.check_run(&row.name, &row.run)?;
+        }
         if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
             self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
         }
@@ -4557,9 +4596,14 @@ impl Apps {
                 Ok::<String, Error>(format!("{p}_"))
             }
         };
+        // A database made from a template gives `DATABASE_URL`, as a database's link does.
+        let database = kind == LinkKind::Service && {
+            let rr = r#ref.to_string();
+            self.db(move |s| s.service(&rr)).await.is_ok_and(|t| t.template.is_some())
+        };
         let prefix = match body.get("prefix") {
-            None | Some(Value::Null) if kind == LinkKind::Service => named().await?,
-            Some(Value::String(p)) if p.is_empty() && kind == LinkKind::Service => named().await?,
+            None | Some(Value::Null) if kind == LinkKind::Service && !database => named().await?,
+            Some(Value::String(p)) if p.is_empty() && kind == LinkKind::Service && !database => named().await?,
             None | Some(Value::Null) => String::new(),
             Some(Value::String(p)) if p.is_empty() => String::new(),
             Some(Value::String(p)) => {
@@ -4657,6 +4701,14 @@ impl Apps {
         // Checked at each read: a service moved to another project stops being reachable.
         anyhow::ensure!(target.project == service.project && target.id != service.id, "no service {ref} in this project");
         anyhow::ensure!(target.run.kind == RunType::Web, "{} isn't a web service: only a web service has URLs", target.name);
+        // A database made from a template (MySQL): its credentials in this environment, read now.
+        if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
+            let (tid, e) = (target.id.clone(), env.to_string());
+            let own = self.db(move |s| s.variables(&tid, &e)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);
+            let port = target.run.port.unwrap_or(3306);
+            return t.link_vars(&format!("{}.{env}.internal", target.name), port, &own).map_err(|e| anyhow::anyhow!("{}: {e}", target.name));
+        }
         // The port its live deployment listens on (a Dockerfile's EXPOSE, an environment's own).
         let active = row.as_ref().and_then(|r| r.active.clone());
         let port = match active {

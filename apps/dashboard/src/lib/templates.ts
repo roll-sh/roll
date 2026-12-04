@@ -8,6 +8,7 @@ import directus from "./templates/directus.toml?raw";
 import listmonk from "./templates/listmonk.toml?raw";
 import mattermost from "./templates/mattermost.toml?raw";
 import metabase from "./templates/metabase.toml?raw";
+import mysql from "./templates/mysql.toml?raw";
 import n8n from "./templates/n8n.toml?raw";
 import umami from "./templates/umami.toml?raw";
 import uptimeKuma from "./templates/uptime-kuma.toml?raw";
@@ -30,6 +31,7 @@ export const TEMPLATES: Template[] = [
   { id: "metabase", name: "Metabase", blurb: "Dashboards over your data", with: "Postgres", rollToml: metabase },
   { id: "mattermost", name: "Mattermost", blurb: "Team chat", with: "Postgres and a volume", rollToml: mattermost },
   { id: "listmonk", name: "Listmonk", blurb: "Newsletters and mailing lists", with: "Postgres", rollToml: listmonk },
+  { id: "mysql", name: "MySQL", blurb: "MySQL 8.4, private to the project", with: "a volume, backed up daily", rollToml: mysql },
 ];
 
 export const template = (id: string | undefined): Template | undefined => TEMPLATES.find((t) => t.id === id);

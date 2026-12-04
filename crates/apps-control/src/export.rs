@@ -36,7 +36,8 @@ impl Apps {
         let mut file = ProjectFile::default();
         let mut notes = Vec::new();
         for svc in &services {
-            let mut a = AppEntry { root: None, image: None, repo: None, git: None, branch: None, kind: None, start: svc.run.start.clone(), schedule: svc.run.schedule.clone(), run: None, build: None, links: Vec::new(), port: svc.run.port, variables: BTreeMap::new(), environments: BTreeMap::new() };
+            let template = svc.template.as_deref().and_then(|t| crate::template::Template::parse(t).ok());
+            let mut a = AppEntry { root: None, image: None, repo: None, git: None, template: template.map(|t| t.name().to_string()), branch: None, kind: None, start: svc.run.start.clone(), schedule: svc.run.schedule.clone(), run: None, build: None, links: Vec::new(), port: svc.run.port, variables: BTreeMap::new(), environments: BTreeMap::new() };
             // Its build settings a file can say, as `[apps.<name>.build]`.
             let b = &svc.build;
             let mut build = toml::Table::new();
@@ -59,6 +60,9 @@ impl Apps {
                     let (sid, e) = (svc.id.clone(), PRODUCTION.to_string());
                     a.branch = self.db(move |s| s.environment(&sid, &e)).await.ok().and_then(|e| e.branch);
                 }
+                // A template's own image is the template's: the file names the template only.
+                Source::Image { image } if template.is_some_and(|t| t.image() == image) => {}
+                Source::Image { image } if template.is_some() => notes.push(format!("{}: made from the {} template, now on {image}: `roll up --all` makes it on the template's image", svc.name, template.map(|t| t.name()).unwrap_or_default())),
                 Source::Image { image } => a.image = Some(image.clone()),
                 Source::Upload => {
                     a.root = Some(".".into());
@@ -68,8 +72,16 @@ impl Apps {
             if svc.run.kind != RunType::Web {
                 a.kind = serde_json::to_value(svc.run.kind).ok().and_then(|v| v.as_str().map(str::to_string));
             }
-            // The run settings that differ from a new service's, as `[apps.<name>.run]`.
+            // The run settings that differ from a new service's (one from a template: its
+            // template's), as `[apps.<name>.run]`.
             let run = serde_json::to_value(&svc.run).expect("JSON");
+            let defaults = match template {
+                Some(t) => Run::default().merged(Some(&t.run())).ok().map(|r| serde_json::to_value(r).expect("JSON")).unwrap_or_else(|| defaults.clone()),
+                None => defaults.clone(),
+            };
+            if template.is_some() && defaults.get("port") == run.get("port") {
+                a.port = None;
+            }
             let mut table = toml::Table::new();
             for (k, v) in run.as_object().into_iter().flatten() {
                 if TOP_LEVEL.contains(&k.as_str()) || v.is_null() || defaults.get(k) == Some(v) {
