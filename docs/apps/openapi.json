@@ -1684,6 +1684,35 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/traffic": {
+      "get": {
+        "description": "Answers `{ counted, since, until, edges: { from, to, environment, conns, bytes_in, bytes_out, resets }[] }`: the calls between the project's services on its private network since `since` (unix ms; default an hour ago; kept as the metrics are), one edge per caller (`from`), service called (`to`) and environment: the connections `from` opened, the bytes it sent (`bytes_in`) and got back (`bytes_out`, IP packets' bytes), and resets either way (a refused or broken-off connection). Only the project's own services, at both ends. `counted` false: the runtime doesn't count them (Fargate, Docker without network sandboxes), and there are none (README \"Traffic between services\").",
+        "operationId": "getProjectsProjectTraffic",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ counted, since, until, edges: { from, to, environment, conns, bytes_in, bytes_out, resets }[] }`: the calls between the project's services on its private network since `since` (unix ms; default an hour ago; kept as the metrics are), one edge per caller (`from`), service called (`to`) and environment: the connections `from` opened, the bytes it sent (`bytes_in`) and got back (`bytes_out`, IP packets' bytes), and resets either way (a refused or broken-off connection). Only the project's own services, at both ends. `counted` false: the runtime doesn't count them (Fargate, Docker without network sandboxes), and there are none (README \"Traffic between services\")"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get traffic",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/transfers": {
       "get": {
         "description": "Answers `Transfer[]` offered to the project and from it, newest first.",
@@ -2729,7 +2758,7 @@
         "x-roll-action": "read"
       },
       "post": {
-        "description": "Answers 202 `Deployment`.",
+        "description": "Answers 202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again).",
         "operationId": "postServicesIdEnvironmentsEnvDeploys",
         "parameters": [
           {
@@ -2761,7 +2790,7 @@
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`"
+            "description": "202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4952,7 +4981,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/redeploy": {
       "post": {
-        "description": "Answers 202 `Deployment` (trigger `settings`).",
+        "description": "Answers 202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's.",
         "operationId": "postServicesIdEnvironmentsEnvRedeploy",
         "parameters": [
           {
@@ -4984,7 +5013,7 @@
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment` (trigger `settings`)"
+            "description": "202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6385,6 +6414,43 @@
           }
         },
         "summary": "Update variables",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/variables/move": {
+      "post": {
+        "description": "Answers `VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value).",
+        "operationId": "postServicesIdEnvironmentsEnvVariablesMove",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Move environment",
         "tags": [
           "services"
         ],

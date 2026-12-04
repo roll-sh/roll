@@ -3,7 +3,7 @@ import { Check, Copy, X } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
-import { useMarkBusy, useMarkState } from "../mark-state";
+import { useMarkActions, useMarkBusy } from "../mark-state";
 
 // Same control styles as databases.tsx.
 export const btn =
@@ -34,7 +34,7 @@ interface ActionsContext {
 const Actions = createContext<ActionsContext | null>(null);
 
 export function ActionsProvider({ children }: { children: ReactNode }) {
-  const { play, setState } = useMarkState();
+  const { play, setState } = useMarkActions();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 

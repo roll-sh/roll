@@ -140,8 +140,14 @@ impl SyncTarget for FakeSync {
         name.starts_with("FAKE_").then(|| format!("{name}: FAKE_ is the platform's"))
     }
     fn push(&self, _: &Value, p: &Push<'_>) -> roll_secrets::Result<()> {
+        // The platform's owner made `NPM_TOKEN` there: a sync that didn't make it leaves it alone,
+        // as GitHub's does.
+        let theirs = |n: &str| n == "NPM_TOKEN" && !p.owned.owns(n);
+        for n in p.changed.iter().filter(|n| theirs(n)) {
+            p.owned.refuse(n, "a secret of that name exists and roll didn't make it");
+        }
         let credentials = p.credentials.iter().map(|(k, v)| (format!("credential:{k}"), v.expose().to_string()));
-        let values = p.values.iter().map(|(k, v)| (k.clone(), v.expose().to_string())).chain(credentials).collect();
+        let values = p.values.iter().filter(|(k, _)| !theirs(k)).map(|(k, v)| (k.clone(), v.expose().to_string())).chain(credentials).collect();
         self.pushes.lock().unwrap().push((values, p.changed.to_vec(), p.removed.to_vec()));
         Ok(())
     }
@@ -3467,13 +3473,37 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert_eq!(audit.as_array().unwrap().len(), 2);
     assert!(!audit.to_string().contains("sk_live_123") && !audit.to_string().contains("postgres://"));
 
+    // Names by a template beyond `prefix` (checked when it's made, the platform's own names too),
+    // and a key removed in roll kept at the target.
+    let templated = |template: &str| json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" }, "keys": ["DB_URL", "GONE"], "template": template, "keep_removed": true });
+    for bad in ["{{key}}{{key}}", "{{env}}_{{key}}", "{{prefix}} {{key}}", "FAKE_{{key}}"] {
+        assert_eq!(api.call(Method::POST, "/syncs", Some(templated(bad))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    api.set("staging", "GONE", "fake-gone").await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!(p["names"], json!(["STAGING__DB_URL", "STAGING__GONE"]));
+    let kept = api.ok(Method::POST, "/syncs", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!((&kept["template"], &kept["keep_removed"]), (&json!("{{ENVIRONMENT}}__{{key}}"), &json!(true)));
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let mine = |from: usize| api.sync.pushes.lock().unwrap()[from..].iter().find(|(v, ..)| v.keys().any(|k| k.starts_with("STAGING__"))).cloned().unwrap();
+    assert_eq!(mine(before).1, vec!["STAGING__DB_URL".to_string(), "STAGING__GONE".into()]);
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.ok(Method::DELETE, "/environments/staging/secrets/GONE", None).await;
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.iter().any(|r| r == "STAGING__GONE")), "kept at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let shown = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == kept["id"]).unwrap().clone();
+    assert_eq!(shown["synced"], 1, "its stamps forget it, so it's pushed again if it comes back: {shown}");
+    api.ok(Method::DELETE, &format!("/syncs/{}", kept["id"].as_str().unwrap()), None).await;
+
     // A change that only comes through a reference is pushed too.
     api.set("production", "HOST", "db.one").await;
     api.set("staging", "REF", "${production.HOST}/x").await;
     api.secrets.sweep().unwrap();
     api.set("production", "HOST", "db.two").await;
     api.secrets.sweep().unwrap();
-    let (values, changed, _) = pushes(3);
+    let (values, changed, _) = api.sync.pushes.lock().unwrap().last().cloned().unwrap();
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
 
     // Deleting a sync's folder stops the sync: what it pushed stays at the target (an empty folder
@@ -7150,6 +7180,9 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
 
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
+    // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
@@ -7538,14 +7571,42 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     let mut archive = archive;
     let shared = json!({ "name": "any-repo", "issuer": "https://token.actions.githubusercontent.com", "audience": "roll", "subject": "repo:*", "claims": "{}", "actions": "[\"read\"]", "ttl_minutes": 15 });
     archive["identities"].as_array_mut().unwrap().push(json!({ "kind": "identity", "id": "idn_shared", "columns": shared }));
+    // A sync in an archive claiming it made the platform owner's NPM_TOKEN (and pushed it): a
+    // restored sync makes no such claim, so the token stays theirs once it's resumed.
+    archive["syncs"][0]["columns"]["made"] = json!("[\"NPM_TOKEN\"]");
+    archive["syncs"][0]["columns"]["state"] = json!("{\"NPM_TOKEN\":\"fake-stamp\"}");
+    // And a certificate sync naming a certificate to replace (another team's, say): it isn't kept.
+    let mut cert_sync = archive["syncs"][0].clone();
+    cert_sync["id"] = json!("syn_fakecert");
+    for (column, v) in [("kind", json!("fake-cert")), ("keys", json!("[\"TLS_CERT\"]")), ("prefix", json!("")), ("remote_id", json!("arn:fake:other-team"))] {
+        cert_sync["columns"][column] = v;
+    }
+    archive["syncs"].as_array_mut().unwrap().push(cert_sync);
 
     let (_, other) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "restored" }))).await;
     let to = |p: &str| format!("/v1/secrets/projects/{}{p}", other["id"].as_str().unwrap());
     let r = api.ok(Method::POST, &to("/restore"), Some(archive.clone())).await;
-    assert_eq!((r["secrets"].as_u64(), r["registrations"].as_u64(), r["identities"].as_u64(), r["syncs"].as_u64()), (Some(3), Some(1), Some(1), Some(1)), "{r}");
+    assert_eq!((r["secrets"].as_u64(), r["registrations"].as_u64(), r["identities"].as_u64(), r["syncs"].as_u64()), (Some(3), Some(1), Some(1), Some(2)), "{r}");
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.len() == 2 && warnings.iter().any(|w| w.contains("any-repo") && w.contains("signs for everyone")), "{r}");
+    let restored_sync = |kind: &'static str| {
+        let to = &to;
+        let api = &api;
+        async move { api.ok(Method::GET, &to("/syncs"), None).await["syncs"].as_array().unwrap().iter().find(|s| s["kind"] == kind).unwrap().clone() }
+    };
+    assert_eq!(restored_sync("fake-cert").await["remote_id"], Value::Null, "no certificate to replace");
     assert!(warnings.iter().any(|w| w.contains("racks: its machines don't come back") && w.contains("new bootstrap token (1 was live at the backup)")), "{r}");
+    let sid = restored_sync("fake").await["id"].as_str().unwrap().to_string();
+    for (key, value) in [("PLATFORM_TOKEN", "fake-platform-token"), ("NPM_TOKEN", "fake-npm-token")] {
+        api.ok(Method::PUT, &to(&format!("/environments/staging/secrets/{key}")), Some(json!({ "value": value }))).await;
+    }
+    api.ok(Method::PATCH, &to(&format!("/syncs/{sid}")), Some(json!({ "paused": false }))).await;
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let pushed: Vec<Pushed> = api.sync.pushes.lock().unwrap()[before..].to_vec();
+    assert!(!pushed.is_empty() && pushed.iter().all(|p| !p.0.contains_key("NPM_TOKEN")), "resumed, and never the owner's: {pushed:?}");
+    let s = restored_sync("fake").await;
+    assert!(s["error"].as_str().unwrap().contains("NPM_TOKEN: a secret of that name exists and roll didn't make it"), "{s}");
     // The CA came back with its key, under the restorer: a certificate issued after the restore
     // chains to the same CA certificate.
     let restored = api.ok(Method::GET, &to("/cas"), None).await[0].clone();
@@ -7569,6 +7630,21 @@ async fn a_project_backs_up_sealed_to_a_key_and_restores_into_another() {
     assert!(restored["paused_why"].as_str().unwrap().contains("without its credential"), "{restored}");
     let (s, _) = api.call(Method::PATCH, &at(&format!("/syncs/{}", restored["id"].as_str().unwrap())), Some(json!({ "paused": false }))).await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // A backup over 2 MiB (axum's default body limit) verifies and restores: the routes take what
+    // the writer makes.
+    let (_, big) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "big" }))).await;
+    let big = |p: &str| format!("/v1/secrets/projects/{}{p}", big["id"].as_str().unwrap());
+    let ops: Vec<Value> = (0..40).map(|i| json!({ "op": "set", "key": format!("FAKE_{i}"), "value": format!("fake-{i}-{}", "v".repeat(60_000)) })).collect();
+    for chunk in ops.chunks(10) {
+        api.ok(Method::POST, &big("/environments/staging/changes"), Some(json!({ "ops": chunk }))).await;
+    }
+    let archive = open(&api.ok(Method::POST, &big("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&secret) }))).await);
+    assert!(archive.to_string().len() > 2 << 20);
+    assert_eq!(api.ok(Method::POST, &big("/backup/verify"), Some(archive.clone())).await["keys"]["archive"], 40);
+    let (_, into) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "big-restored" }))).await;
+    let r = api.ok(Method::POST, &format!("/v1/secrets/projects/{}/restore", into["id"].as_str().unwrap()), Some(archive)).await;
+    assert_eq!((r["secrets"].as_u64(), r["resumed"].as_bool()), (Some(40), Some(false)), "{r}");
 }
 
 /// The 41st review's item 5: an identity's cap counts the machines whose credentials haven't ended,

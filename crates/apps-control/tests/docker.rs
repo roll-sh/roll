@@ -727,6 +727,67 @@ async fn a_volume_restores_from_its_tar_and_a_broken_one_changes_nothing() {
     rt.remove_volume(&vol).await;
 }
 
+/// MySQL from its template on real Docker (README, "MySQL"): it initializes on its volume and
+/// listens on the project's network only; a worker that links it runs a query with the link's
+/// variables; and a volume backup dumps the database beside its files first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_template_answers_a_linked_service_on_docker() {
+    use apps_control::runtime::docker::{docker, docker_within};
+    let Some(w) = docker_world().await else { return };
+    let image = apps_build::templates::MYSQL_IMAGE;
+    // Pulled first: what's timed is its start, not the download.
+    docker_within(&["pull", "-q", image], Some(Duration::from_secs(900))).await.unwrap();
+    let t = Instant::now();
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let dep = db["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+    let logs = |path: String| {
+        let api = w.api.clone();
+        async move { call(&api, "GET", &format!("{path}/logs?tail=200"), None, "application/json", None).await.1.as_array().into_iter().flatten().map(|l| l["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n") }
+    };
+    for _ in 0..3000 {
+        let (_, x) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+        if x["status"] == "active" {
+            break;
+        }
+        assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}\n{}", logs(env.clone()).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let started = t.elapsed();
+    // A worker of the same image (it has the client) that links it: the query over the network.
+    let start = r#"until MYSQL_PWD="$MYSQL_PASSWORD" mysql -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" -N -e "CREATE TABLE IF NOT EXISTS t (v INT); INSERT INTO t VALUES (42); SELECT CONCAT('answer=', SUM(v)) FROM t" "$MYSQL_DATABASE"; do sleep 1; done; echo "scheme=${DATABASE_URL%%://*}"; exec sleep 3600"#;
+    let (st, client) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "client", "source": {"kind": "image", "image": image}, "run": {"type": "worker", "start": start, "memory_mb": 256, "cpu": 0.5}, "links": [{"kind": "service", "ref": id}] })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{client}");
+    let cid = client["id"].as_str().unwrap().to_string();
+    let cenv = format!("/v1/apps/services/{cid}/environments/production");
+    let mut out = String::new();
+    for _ in 0..1200 {
+        out = logs(cenv.clone()).await;
+        if out.contains("scheme=") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(out.contains("answer=42") && out.contains("scheme=mysql"), "the query went through the link: {out}");
+    let queried = t.elapsed();
+    // Never on the host's public side: no port of its own, only its private name.
+    let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
+    assert!(e["url"].is_null() && e["tcp"].is_null(), "{e}");
+    // A backup dumps it first.
+    let (st, b) = call(&w.api, "POST", &format!("{env}/volume/backups"), Some(json!({})), "application/json", None).await;
+    assert!(st.is_success(), "{b}");
+    let said = logs(env.clone()).await;
+    assert!(said.contains("database dumped beside its files"), "{said}");
+    eprintln!("MEASURED the MySQL template: live {} ms after it was made (first start, data directory initialized), a linked worker's query answered at {} ms", started.as_millis(), queried.as_millis());
+    for s in [&cid, &id] {
+        assert_eq!(delete_for_good(&w.api, s).await.0, StatusCode::NO_CONTENT);
+    }
+    let _ = docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
+}
+
 /// A small busybox site run as a container (a start command keeps it from being served as files): its id and host.
 async fn deploy_container(w: &World, name: &str) -> (String, String) {
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "upload"}, "build": {"start": "httpd -f -p $PORT -h /site"}, "run": {"memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
@@ -2506,6 +2567,67 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     outlives_nothing(&user, "nohup sleep 998 & sleep 601", "99[8]|60[1]", "2").await;
     outlives_nothing(&user, "setsid sleep 304 & sleep 604", "30[4]|60[4]", "2").await;
     delete_for_good(&w.api, &id).await;
+}
+
+/// Traffic between services on real Docker: a worker calls a web service by name over the
+/// project's network, and the counter in the web instance's sandbox (nftables in its network
+/// namespace) shows that edge's connections and bytes each way; nothing else is counted. The
+/// counter goes with its instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_between_two_services_are_counted_on_their_edge() {
+    use apps_control::runtime::docker::docker;
+    let Some(w) = docker_world_netns(Some(true)).await else { return };
+    let make = |name: &str, run: Value| {
+        let api = w.api.clone();
+        let body = json!({ "project": w.project, "name": name, "source": {"kind": "image", "image": "busybox:1.37"}, "run": run });
+        async move {
+            let (st, svc) = call(&api, "POST", "/v1/apps/services", Some(body), "application/json", None).await;
+            assert_eq!(st, StatusCode::CREATED, "{svc}");
+            let id = svc["id"].as_str().unwrap().to_string();
+            let dep = svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string();
+            for _ in 0..1200 {
+                let (_, x) = call(&api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await;
+                if x["status"] == "active" {
+                    break;
+                }
+                assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            id
+        }
+    };
+    let api = make("api", json!({"port": 8080, "min_instances": 1, "start": "mkdir -p /s && echo hello > /s/index.html && exec httpd -f -p 8080 -h /s", "memory_mb": 256, "cpu": 0.25})).await;
+    let web = make("web", json!({"type": "worker", "start": "while :; do wget -q -O /dev/null http://api:8080/ || true; sleep 1; done", "memory_mb": 256, "cpu": 0.25})).await;
+    let counters = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={api}"), "--filter", "label=sh.roll.apps.role=flows"]).await.unwrap();
+    assert!(!counters.is_empty(), "the web instance's sandbox has its counter");
+    let traffic = format!("/v1/apps/projects/{}/traffic", w.project);
+    let mut t = Value::Null;
+    for _ in 0..60 {
+        w.apps.sample_flows().await;
+        w.apps.flush_meters(true).await;
+        t = call(&w.api, "GET", &traffic, None, "application/json", None).await.1;
+        if t["edges"][0]["conns"].as_u64().is_some_and(|n| n >= 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let edges = t["edges"].as_array().cloned().unwrap_or_default();
+    assert_eq!(edges.len(), 1, "one edge, web to api, and nothing of rolld's own: {t}");
+    let e = &edges[0];
+    assert_eq!((e["from"].as_str(), e["to"].as_str(), e["environment"].as_str(), e["resets"].as_u64()), (Some(web.as_str()), Some(api.as_str()), Some("production"), Some(0)), "{t}");
+    // Each call: its request (some 80 bytes of HTTP in a few packets' headers) and the answer
+    // (a page of six bytes and its headers).
+    let (conns, sent, got) = (e["conns"].as_u64().unwrap(), e["bytes_in"].as_u64().unwrap(), e["bytes_out"].as_u64().unwrap());
+    assert!(conns >= 3 && sent >= conns * 200 && got >= conns * 200, "{t}");
+    eprintln!("MEASURED web → api: {conns} connections, {sent} bytes sent, {got} bytes back");
+    let net = apps_control::network_name(&w.project, "production");
+    for id in [&web, &api] {
+        assert_eq!(delete_for_good(&w.api, id).await.0, StatusCode::NO_CONTENT);
+    }
+    let left = docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.apps={api}")]).await.unwrap();
+    assert!(left.is_empty(), "the instance, its sandbox and its counter are gone: {left}");
+    let _ = docker(&["network", "rm", &net]).await;
+    w.apps.shutdown().await;
 }
 
 /// A project's layers in roll storage reach a builder that never built it (another node's, or one

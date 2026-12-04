@@ -1156,7 +1156,7 @@ impl GitHub {
             .ok_or_else(|| Error::Decode(format!("{field}: no thread in the response")))
     }
 
-    // ── Actions secrets (roll secrets' syncs, docs/secrets.md "Syncs") ──
+    // ── Actions and Dependabot secrets (roll secrets' syncs, docs/secrets.md "Syncs") ──
 
     /// The key a repo's Actions secrets (or one of its environments' secrets) are sealed to.
     pub async fn actions_public_key(
@@ -1166,11 +1166,8 @@ impl GitHub {
         repo: &str,
         environment: Option<&str>,
     ) -> Result<ActionsKey> {
-        self.get(
-            Who::Installation(installation),
-            &actions_path(owner, repo, environment, "/public-key"),
-        )
-        .await
+        let at = SecretsAt::Repo { owner, repo, environment };
+        self.secrets_public_key(installation, &at).await
     }
 
     /// Create or update an Actions secret, sealed to `key` ([`seal_secret`]).
@@ -1185,11 +1182,8 @@ impl GitHub {
         name: &str,
         value: &str,
     ) -> Result<()> {
-        let body = json!({"encrypted_value": seal_secret(&key.key, value)?, "key_id": key.key_id});
-        let path = actions_path(owner, repo, environment, &format!("/{}", percent_encode(name)));
-        self.execute(Who::Installation(installation), Method::PUT, &path, Some(&body))
-            .await?;
-        Ok(())
+        let at = SecretsAt::Repo { owner, repo, environment };
+        self.put_secret(installation, &at, key, name, value, None).await
     }
 
     /// Delete an Actions secret; one that doesn't exist is already deleted.
@@ -1201,7 +1195,61 @@ impl GitHub {
         environment: Option<&str>,
         name: &str,
     ) -> Result<()> {
-        let path = actions_path(owner, repo, environment, &format!("/{}", percent_encode(name)));
+        let at = SecretsAt::Repo { owner, repo, environment };
+        self.delete_secret(installation, &at, name).await
+    }
+
+    /// The key secrets `at` are sealed to: a repo's, an environment's or an organization's own.
+    pub async fn secrets_public_key(&self, installation: u64, at: &SecretsAt<'_>) -> Result<ActionsKey> {
+        self.get(Who::Installation(installation), &at.path("/public-key")).await
+    }
+
+    /// Create or update a secret `at`, sealed to `key` ([`seal_secret`]). An organization's takes
+    /// which of its repositories may use it (`visibility`).
+    pub async fn put_secret(
+        &self,
+        installation: u64,
+        at: &SecretsAt<'_>,
+        key: &ActionsKey,
+        name: &str,
+        value: &str,
+        visibility: Option<OrgVisibility<'_>>,
+    ) -> Result<()> {
+        let mut body = json!({"encrypted_value": seal_secret(&key.key, value)?, "key_id": key.key_id});
+        if let Some(v) = visibility {
+            body["visibility"] = json!(v.visibility);
+            if v.visibility == "selected" {
+                body["selected_repository_ids"] = json!(v.repository_ids);
+            }
+        }
+        let path = at.path(&format!("/{}", percent_encode(name)));
+        self.execute(Who::Installation(installation), Method::PUT, &path, Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Set which repositories may use an organization's secret `name` (`at` an organization's),
+    /// without sending its value again: `PUT …/secrets/{name}/repositories`.
+    pub async fn set_secret_repositories(&self, installation: u64, at: &SecretsAt<'_>, name: &str, repository_ids: &[u64]) -> Result<()> {
+        let path = at.path(&format!("/{}/repositories", percent_encode(name)));
+        let body = json!({"selected_repository_ids": repository_ids});
+        self.execute(Who::Installation(installation), Method::PUT, &path, Some(&body)).await?;
+        Ok(())
+    }
+
+    /// Whether a secret `name` exists `at` (its metadata only: GitHub never returns a value).
+    pub async fn secret_exists(&self, installation: u64, at: &SecretsAt<'_>, name: &str) -> Result<bool> {
+        let path = at.path(&format!("/{}", percent_encode(name)));
+        match self.execute(Who::Installation(installation), Method::GET, &path, None).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete a secret `at`; one that doesn't exist is already deleted.
+    pub async fn delete_secret(&self, installation: u64, at: &SecretsAt<'_>, name: &str) -> Result<()> {
+        let path = at.path(&format!("/{}", percent_encode(name)));
         match self
             .execute(Who::Installation(installation), Method::DELETE, &path, None)
             .await
@@ -1461,15 +1509,36 @@ pub fn seal_secret(key: &str, value: &str) -> Result<String> {
     Ok(STANDARD.encode(sealed))
 }
 
-fn actions_path(owner: &str, repo: &str, environment: Option<&str>, rest: &str) -> String {
-    match environment {
-        None => repo_path(owner, repo, &format!("/actions/secrets{rest}")),
-        Some(env) => repo_path(
-            owner,
-            repo,
-            &format!("/environments/{}/secrets{rest}", percent_encode(env)),
-        ),
+/// Where a set of secrets lives: a repo's Actions secrets (or one of its environments'), its
+/// Dependabot secrets, or an organization's Actions or Dependabot secrets.
+#[derive(Clone, Copy, Debug)]
+pub enum SecretsAt<'a> {
+    Repo { owner: &'a str, repo: &'a str, environment: Option<&'a str> },
+    RepoDependabot { owner: &'a str, repo: &'a str },
+    Org { org: &'a str, dependabot: bool },
+}
+
+impl SecretsAt<'_> {
+    fn path(&self, rest: &str) -> String {
+        match *self {
+            SecretsAt::Repo { owner, repo, environment: None } => repo_path(owner, repo, &format!("/actions/secrets{rest}")),
+            SecretsAt::Repo { owner, repo, environment: Some(env) } => {
+                repo_path(owner, repo, &format!("/environments/{}/secrets{rest}", percent_encode(env)))
+            }
+            SecretsAt::RepoDependabot { owner, repo } => repo_path(owner, repo, &format!("/dependabot/secrets{rest}")),
+            SecretsAt::Org { org, dependabot } => {
+                format!("/orgs/{}/{}/secrets{rest}", percent_encode(org), if dependabot { "dependabot" } else { "actions" })
+            }
+        }
     }
+}
+
+/// Which of an organization's repositories may use one of its secrets: `all`, `private`, or
+/// `selected` with the repositories' ids.
+#[derive(Clone, Copy, Debug)]
+pub struct OrgVisibility<'a> {
+    pub visibility: &'a str,
+    pub repository_ids: &'a [u64],
 }
 
 fn repo_path(owner: &str, repo: &str, rest: &str) -> String {

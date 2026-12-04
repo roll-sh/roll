@@ -2101,39 +2101,52 @@ const UNSUBSCRIBE_SCOPE: &str = "previews-note-mail";
 pub const UNSUBSCRIBE_MAX: usize = 1024;
 
 /// Person `user`'s (`usr_…`) one-click unsubscribe link (RFC 8058) under rolld's public API
-/// `api`: who, what it stops and until when, signed with the store's key, so it works without a
-/// session on any node.
+/// `api`: who, what it stops, until when and when their setting last changed, signed with the
+/// store's key, so it works without a session on any node and stops at their next change (a
+/// forwarded mail can't turn their mail off again once they've turned it back on).
 fn unsubscribe_url(store: &crate::Store, api: &str, user: &str) -> Result<String> {
     use base64::Engine as _;
     let until = (store.now_ms()? + UNSUBSCRIBE_DAYS * 86_400_000).to_string();
-    let parts = [user, UNSUBSCRIBE_SCOPE, until.as_str()];
+    let changed = store.note_mail_changed(user)?.to_string();
+    let parts = [user, UNSUBSCRIBE_SCOPE, until.as_str(), changed.as_str()];
     let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(parts.join("\n"));
     Ok(format!("{}/v1/previews/unsubscribe?t={body}.{}", api.trim_end_matches('/'), store.unsubscribe_mac(&parts)?))
 }
 
 impl Engine {
-    /// The person (`usr_…`) an unsubscribe link is for, if roll signed it and it hasn't expired.
-    /// Nothing is looked up first: a bad link says no more than that it's bad.
-    pub fn unsubscribe_person(&self, token: &str) -> Option<String> {
+    /// The person (`usr_…`) an unsubscribe link is for and the moment of their setting it signs,
+    /// if roll signed it and it hasn't expired. Nothing is looked up before the signature checks:
+    /// a bad link says no more than that it's bad.
+    fn unsubscribe_token(&self, token: &str) -> Option<(String, i64)> {
         use base64::Engine as _;
         if token.len() > UNSUBSCRIBE_MAX {
             return None;
         }
         let (body, mac) = token.split_once('.')?;
         let text = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
-        let [user, scope, until] = text.split('\n').collect::<Vec<_>>()[..] else { return None };
-        if scope != UNSUBSCRIBE_SCOPE || !crate::runtime::same(&self.store.unsubscribe_mac(&[user, scope, until]).ok()?, mac) {
+        let [user, scope, until, changed] = text.split('\n').collect::<Vec<_>>()[..] else { return None };
+        if scope != UNSUBSCRIBE_SCOPE || !crate::runtime::same(&self.store.unsubscribe_mac(&[user, scope, until, changed]).ok()?, mac) {
             return None;
         }
         let now = self.store.now_ms().ok()?;
-        until.parse::<i64>().is_ok_and(|u| u >= now).then(|| user.to_string())
+        let changed = changed.parse::<i64>().ok()?;
+        until.parse::<i64>().is_ok_and(|u| u >= now).then(|| (user.to_string(), changed))
+    }
+
+    /// The person (`usr_…`) an unsubscribe link is for, if roll signed it, it hasn't expired, and
+    /// their setting hasn't changed since it was made (or is off).
+    pub fn unsubscribe_person(&self, token: &str) -> Option<String> {
+        let (user, changed) = self.unsubscribe_token(token)?;
+        self.store.unsubscribe_works(&user, changed).ok()?.then_some(user)
     }
 
     /// `POST /v1/previews/unsubscribe?t=…` (`List-Unsubscribe=One-Click`): the link's person gets
-    /// none of previews' mail about notes from now on (their own settings turn it back on).
+    /// none of previews' mail about notes from now on (their own settings turn it back on, and
+    /// end the link).
     pub fn unsubscribe(&self, token: &str) -> Result<()> {
-        let user = self.unsubscribe_person(token).ok_or_else(|| Error::BadRequest("this unsubscribe link isn't one roll made, or it expired".into()))?;
-        self.store.set_note_mail(&user, crate::notes::NoteMail::Off)
+        let bad = || Error::BadRequest("this unsubscribe link isn't one roll made, it expired, or the setting changed since".into());
+        let (user, changed) = self.unsubscribe_token(token).ok_or_else(bad)?;
+        if self.store.unsubscribe_note_mail(&user, changed)? { Ok(()) } else { Err(bad()) }
     }
 }
 

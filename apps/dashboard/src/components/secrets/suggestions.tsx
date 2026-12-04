@@ -49,7 +49,11 @@ export function Suggestions({ onLinked }: { onLinked: () => void }) {
     <div className="mx-3 mt-3">
       <ErrorNote error={error} onDismiss={() => setError(null)} className="mb-2" />
       {note && <p className="fade-in mb-2 text-[12px] text-muted" role="status">{note}</p>}
-      <div className={`${card} divide-y divide-line`}>
+      <section aria-labelledby="secrets-suggest" className={`${card} divide-y divide-line`}>
+        {/* What these rows are, before the page's own (an empty project's "No secrets yet" follows). */}
+        <h2 id="secrets-suggest" className="px-3 py-2 text-[12px] font-medium text-muted">
+          Link what's on the canvas <span className="font-mono tabular-nums text-subtle">{rows.length}</span>
+        </h2>
         {rows.map((s) => {
           const id = `${s.kind}:${s.ref}`;
           return (
@@ -81,7 +85,7 @@ export function Suggestions({ onLinked }: { onLinked: () => void }) {
             </div>
           );
         })}
-      </div>
+      </section>
     </div>
   );
 }

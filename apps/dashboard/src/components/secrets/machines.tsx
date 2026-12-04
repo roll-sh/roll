@@ -1,4 +1,5 @@
 import { Check, Copy, Plus } from "lucide-react";
+import { copySecret } from "@/lib/clipboard";
 import { useState } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import type { Identity, MachineChain, MadeBootstrap } from "@/lib/secrets-api";
@@ -42,7 +43,7 @@ export function BootstrapMaker({ identity, env, onMade, open: initiallyOpen = fa
           <button
             className={button}
             onClick={() => {
-              void navigator.clipboard?.writeText(made.secret);
+              void copySecret(made.secret).catch(() => {});
               setCopied(true);
               setTimeout(() => setCopied(false), 1200);
             }}

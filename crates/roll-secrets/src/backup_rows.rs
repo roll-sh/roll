@@ -142,7 +142,7 @@ pub(crate) const SYNCS: Table = Table {
     what: "sync",
     prefix: "syn",
     len: 16,
-    plain: &["env_id", "path", "kind", "target", "keys", "prefix", "state", "remote_id"],
+    plain: &["env_id", "path", "kind", "target", "keys", "prefix", "state", "remote_id", "template", "keep_removed", "made"],
     sealed: &[("secret", |p, id, _| crate::syncs::secret_aad(p, id)), ("urls", |p, id, _| crate::syncs::urls_aad(p, id))],
 };
 

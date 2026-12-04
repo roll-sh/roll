@@ -179,6 +179,10 @@ pub struct Fake {
     pub scans: std::sync::atomic::AtomicUsize,
     /// Links reached as Docker's are ([`Fake::use_links`]); none: URLs as they are.
     links: Mutex<Option<Arc<super::links::Links>>>,
+    /// What each instance's network counted from its peers ([`Fake::set_flows`]), and who holds
+    /// each address on each network ([`Fake::set_address`]).
+    flows: Mutex<HashMap<String, Vec<super::flows::PeerFlow>>>,
+    addresses: Mutex<HashMap<String, super::AddressMap>>,
 }
 
 impl Fake {
@@ -223,6 +227,17 @@ impl Fake {
     /// `n` connections from other services are open to `name` now.
     pub fn set_private(&self, name: &str, n: u32) {
         self.accepted.lock().entry(name.to_string()).or_default().1 = n;
+    }
+
+    /// What `name`'s network has counted from each peer so far (cumulative, as a sandbox's
+    /// counter says it).
+    pub fn set_flows(&self, name: &str, flows: Vec<super::flows::PeerFlow>) {
+        self.flows.lock().insert(name.to_string(), flows);
+    }
+
+    /// `ip` on `network` is an instance of `service`'s environment `env`.
+    pub fn set_address(&self, network: &str, ip: std::net::IpAddr, service: &str, env: &str) {
+        self.addresses.lock().entry(network.to_string()).or_default().insert(ip, (service.to_string(), env.to_string()));
     }
 
     pub fn state(&self, name: &str) -> Option<FakeState> {
@@ -526,6 +541,18 @@ impl Runtime for Fake {
 
     async fn private_peers(&self, name: &str) -> Option<u32> {
         Some(self.accepted.lock().get(name).map_or(0, |a| a.1))
+    }
+
+    fn counts_flows(&self) -> bool {
+        true
+    }
+
+    async fn flows(&self, name: &str) -> Option<Vec<super::flows::PeerFlow>> {
+        self.flows.lock().get(name).cloned()
+    }
+
+    async fn addresses(&self, network: &str) -> super::AddressMap {
+        self.addresses.lock().get(network).cloned().unwrap_or_default()
     }
 
     fn can_suspend(&self) -> bool {

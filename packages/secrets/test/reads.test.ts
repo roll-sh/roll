@@ -71,3 +71,32 @@ test("a Values logged, inspected or stringified names its keys, never a value; e
     assert.equal(await client.export("staging", "dotenv"), 'FAKE_TOKEN="fake-value-1"\n');
   }
 });
+
+test("no answer is a SecretsError (status 0, io); a read is tried again on 5xx, a write and a 4xx never", async () => {
+  const down = (async () => {
+    throw new TypeError("fetch failed");
+  }) as typeof globalThis.fetch;
+  const offline = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch: down, retries: 0 });
+  const err = await offline.values("staging").catch((e: unknown) => e);
+  assert.ok(err instanceof SecretsError && err.status === 0 && err.code === "io" && err.cause instanceof TypeError, String(err));
+  assert.ok(!String(err).includes("rlt_fake"), "never the token");
+
+  const seen: string[] = [];
+  const flaky = (async (url: string | URL | Request, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    seen.push(method);
+    const n = seen.filter((m) => m === method).length;
+    if (method === "PUT") return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+    if (new URL(String(url)).pathname.endsWith("/totp")) return new Response(JSON.stringify({ error: "no such key" }), { status: 404 });
+    if (n < 3) return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+    return new Response(JSON.stringify({ values: { FAKE: "fake-value" }, problems: [], leases: [], dynamic: [], linked: [] }), { status: 200 });
+  }) as typeof globalThis.fetch;
+  const client = createClient({ api: "http://rolld.test", token: "rlt_fake", project: "prj_a", fetch: flaky });
+  assert.equal((await client.values("staging")).values.FAKE, "fake-value", "two 503s, then the answer");
+  assert.equal(seen.length, 3);
+  await assert.rejects(client.set("staging", "FAKE", "fake-value-2"), (e: unknown) => e instanceof SecretsError && e.status === 503);
+  assert.equal(seen.filter((m) => m === "PUT").length, 1, "a write isn't tried again");
+  const before = seen.length;
+  await assert.rejects(client.totp("staging", "FAKE"), (e: unknown) => e instanceof SecretsError && e.status === 404);
+  assert.equal(seen.length - before, 1, "a 4xx isn't tried again");
+});

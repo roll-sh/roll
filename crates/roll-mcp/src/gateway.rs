@@ -61,6 +61,7 @@ mod health;
 mod hook;
 mod oauth;
 mod recording;
+mod registry;
 mod scan;
 mod sensitive;
 pub mod stdio;
@@ -535,6 +536,7 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", put(curate_prompt))
         .route("/v1/mcp/upstreams/{id}/resources/{resource}/curation", put(curate_resource))
         .merge(connect::routes())
+        .merge(registry::routes())
         .with_state(gateway)
 }
 
@@ -550,11 +552,7 @@ type G = State<Arc<Gateway>>;
 /// answered only the tools it reaches ([`reaches_tool`]): the gate keeps the upstreams its rules
 /// read, whole or in some tools.
 async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, Error> {
-    let (a, operator) = (g.access.clone(), g.operator(&ext));
-    let grant = roll_auth::Grant::on(&ext).cloned();
-    // A person's token lists only what their session reaches too (the gate holds lists to the
-    // token's rules alone).
-    let session = roll_auth::SessionGrant::on(&ext).cloned();
+    let (a, reach) = (g.access.clone(), Reach::of(&g, &ext));
     let who = connect::person(&ext).map(|p| p.user.clone());
     let project = q.get("project").cloned();
     let rows = blocking(move || {
@@ -563,19 +561,15 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
             None => Vec::new(),
         };
         let mut out = Vec::new();
-        // Anyone else than the operator: the deployment's upstreams that take their own sign-in,
-        // and those of projects (the gate keeps the ones their roles reach).
-        let shown = |u: &Upstream| operator || u.project.is_some() || (u.auth == Auth::Oauth && u.deployment_wide());
-        let in_session = |u: &Upstream| session.as_ref().is_none_or(|s| s.allows(&roll_auth::scope::Resource { filters_index: true, ..resource(&u.id, u.project.as_deref()) }, Action::Read) != roll_auth::scope::Outcome::Deny);
-        for up in a.upstreams()?.into_iter().filter(|u| shown(u) && in_session(u) && project.as_ref().is_none_or(|p| u.project.as_ref() == Some(p))) {
+        for up in a.upstreams()?.into_iter().filter(|u| reach.shows(u) && project.as_ref().is_none_or(|p| u.project.as_ref() == Some(p))) {
             let mut v = json!(up);
             if up.auth == Auth::Oauth && who.is_some() {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
             let pins = a.pinned(&up.id)?;
-            let reaches = |g: &roll_auth::Grant, p: &Pinned| reaches_tool(g, &up.id, up.project.as_deref(), &p.name, p.action(), p.curation.resource_arg.is_some());
-            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches(g, p)) && session.as_ref().is_none_or(|s| reaches(s, p)));
-            v["tools"] = reached
+            v["tools"] = pins
+                .iter()
+                .filter(|p| reach.tool(&up, p))
                 .map(|p| {
                     let mut t = json!({ "name": p.name, "listed_as": listed_as(&up, p), "action": p.action() });
                     // Whoever writes a rule for it may name values of this argument.
@@ -587,10 +581,8 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
                 .collect();
             // Its prompts and resources the same way, each a read of it by its own name.
             let items = a.pinned_items(&up.id)?;
-            let reaches_item = |g: &roll_auth::Grant, i: &PinnedItem| reaches_tool(g, &up.id, up.project.as_deref(), &i.name, Action::Read, false);
             for (kind, field) in [(ItemKind::Prompt, "prompts"), (ItemKind::Resource, "resources")] {
-                let reached = items.iter().filter(|i| i.kind == kind && !i.curation.hidden && grant.as_ref().is_none_or(|g| reaches_item(g, i)) && session.as_ref().is_none_or(|s| reaches_item(s, i)));
-                v[field] = reached.map(|i| json!({ "name": i.name, "listed_as": item_listed_as(&up, i) })).collect();
+                v[field] = items.iter().filter(|i| i.kind == kind && reach.item(&up, i)).map(|i| json!({ "name": i.name, "listed_as": item_listed_as(&up, i) })).collect();
             }
             out.push(v);
         }
@@ -598,6 +590,43 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
     })
     .await?;
     Ok(Json(json!(rows)))
+}
+
+/// Who a request is, as the gateway's lists see it (`GET /v1/mcp/upstreams` and the
+/// [`registry`]): the operator, or the grant the gate decided it by and, for a person's token,
+/// their session too (the gate holds lists to the token's rules alone).
+struct Reach {
+    operator: bool,
+    grant: Option<roll_auth::Grant>,
+    session: Option<roll_auth::Grant>,
+}
+
+impl Reach {
+    fn of(g: &Gateway, ext: &Extensions) -> Reach {
+        Reach { operator: g.operator(ext), grant: roll_auth::Grant::on(ext).cloned(), session: roll_auth::SessionGrant::on(ext).cloned() }
+    }
+
+    /// Whether the upstream is listed at all. Anyone else than the operator: the deployment's
+    /// upstreams that take their own sign-in, and those of projects (the gate keeps the ones their
+    /// roles reach), and for a person's token only what their session reaches of them too.
+    fn shows(&self, u: &Upstream) -> bool {
+        let shown = self.operator || u.project.is_some() || (u.auth == Auth::Oauth && u.deployment_wide());
+        let r = roll_auth::scope::Resource { filters_index: true, ..resource(&u.id, u.project.as_deref()) };
+        shown && self.session.as_ref().is_none_or(|s| s.allows(&r, Action::Read) != roll_auth::scope::Outcome::Deny)
+    }
+
+    /// Whether a pinned tool is offered to it: not hidden, and [`reaches_tool`] for its grant and
+    /// its session.
+    fn tool(&self, up: &Upstream, p: &Pinned) -> bool {
+        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &p.name, p.action(), p.curation.resource_arg.is_some());
+        !p.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
+    }
+
+    /// Whether a pinned prompt or resource is: a read of its upstream by its own name.
+    fn item(&self, up: &Upstream, i: &PinnedItem) -> bool {
+        let reaches = |g: &roll_auth::Grant| reaches_tool(g, &up.id, up.project.as_deref(), &i.name, Action::Read, false);
+        !i.curation.hidden && self.grant.as_ref().is_none_or(reaches) && self.session.as_ref().is_none_or(reaches)
+    }
 }
 
 /// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`, or, for one that

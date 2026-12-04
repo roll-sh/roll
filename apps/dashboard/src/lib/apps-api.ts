@@ -407,6 +407,8 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
+  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
   /** A private Git repository's login, bound to the source URL's host (the password is never returned). */
@@ -429,6 +431,8 @@ export interface ProjectImport {
     string,
     {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
+      /** `[apps.<name>] template`: made with it (its image is `source`). */
+      template?: ServiceTemplate | null;
       branch: string | null;
       run: Partial<Run>;
       /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
@@ -448,10 +452,15 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
+/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
+export type ServiceTemplate = "mysql";
+
 export interface NewService {
   project: string;
   name: string;
   source: Source;
+  /** Its image, run settings and generated, sealed variables filled in (what the request gives wins). */
+  template?: ServiceTemplate;
   build?: Partial<Build>;
   run?: Partial<Run>;
   /** Production's variables, set before its first deploy. */
@@ -530,6 +539,28 @@ export interface BoardPanel {
   environment?: string;
   /** One of [`BOARD_METRICS`], or `app:<name>`: one of the app's own series. */
   metric: (typeof BOARD_METRICS)[number] | `app:${string}`;
+}
+
+/** One caller, service called and environment of `GET …/projects/{project}/traffic` (`flows.rs`): calls over the private network. */
+export interface TrafficEdge {
+  from: string;
+  to: string;
+  environment: string;
+  /** Connections `from` opened. */
+  conns: number;
+  /** Bytes `from` sent, and got back (IP packets' bytes). */
+  bytes_in: number;
+  bytes_out: number;
+  /** Refused or broken-off connections, either way. */
+  resets: number;
+}
+
+/** `counted` false: the runtime doesn't count these (the fleet), so none are shown. */
+export interface ProjectTraffic {
+  counted: boolean;
+  since: number;
+  until: number;
+  edges: TrafficEdge[];
 }
 
 export interface ServicePatch {
@@ -1350,7 +1381,47 @@ export interface Variables {
    * reference: a reference variable's template (names, never a value). sealed: run with, never
    * shown again (not by `reveal` either); a reference that reads a sealed value is sealed too.
    */
-  vars: { name: string; masked: string; source: VariableSource; reference?: string; sealed?: boolean; /** Kept as a file at this path in its instances (not in their environment). */ file?: string; /** Only its instances get it, never a build's steps. */ runtime_only?: boolean }[];
+  vars: {
+    name: string;
+    masked: string;
+    source: VariableSource;
+    reference?: string;
+    sealed?: boolean;
+    /** Kept as a file at this path in its instances (not in their environment). */
+    file?: string;
+    /** Only its instances get it, never a build's steps. */
+    runtime_only?: boolean;
+    /** From roll secrets: `/` (the environment's) or `/services/<service id>` (the service's own, which wins). */
+    path?: string;
+  }[];
+  /** Where its variables live: roll apps' own until they move into the service's roll secrets folder (absent from a node older than the env store). */
+  store?: VariablesStore;
+  /** A change's: the change request roll secrets opened for what went to the folder. */
+  request?: string;
+}
+
+/**
+ * apps: roll apps' own (`available`: they can move). requested: a change request is open. moved:
+ * read from the folder, roll apps' copies kept until a deploy resolves from it. folder: done; plain
+ * variables set here are written into the folder.
+ */
+export interface VariablesStore {
+  folder: string;
+  state: "apps" | "requested" | "moved" | "folder";
+  available: boolean;
+  request: string | null;
+}
+
+/** What moving the variables into roll secrets did (`…/variables/move`, a deploy's `variables_move`). */
+export interface VariablesMove {
+  state: VariablesStore["state"] | "declined";
+  folder: string;
+  moved?: string[];
+  kept?: { name: string; why: string }[];
+  seq?: number;
+  request?: string;
+  refused?: string;
+  message?: string;
 }
 
 export interface LogLine {
@@ -2115,6 +2186,7 @@ export const appsApi = {
   addSilence: (id: string, e: string, body: { until?: number; reason: string; alerts?: string[]; every?: Silence["every"] }) => call<Silence>("POST", `${env(id, e)}/silences`, body),
   endSilence: (id: string, e: string, sid: string) => call<null>("DELETE", `${env(id, e)}/silences/${enc(sid)}`),
   board: (project: string) => call<{ panels: BoardPanel[] }>("GET", `/v1/apps/projects/${enc(project)}/board`),
+  traffic: (project: string, since: number) => call<ProjectTraffic>("GET", `/v1/apps/projects/${enc(project)}/traffic?since=${since}`),
   putBoard: (project: string, panels: BoardPanel[]) => call<{ panels: BoardPanel[] }>("PUT", `/v1/apps/projects/${enc(project)}/board`, { panels }),
   statusDomain: (project: string) => call<Domain>("GET", `/v1/apps/projects/${enc(project)}/status-page/domain`),
   setStatusDomain: (project: string, hostname: string) => call<Domain>("POST", `/v1/apps/projects/${enc(project)}/status-page/domain`, { hostname }),
@@ -2293,6 +2365,8 @@ export const appsApi = {
     e: string,
     change: { set?: Record<string, string>; unset?: string[]; seal?: string[]; files?: Record<string, string | null>; runtime_only?: Record<string, boolean>; copy_from?: string; copy?: string[] },
   ) => call<Variables>("PATCH", `${env(id, e)}/variables`, change),
+  /** Its plain variables into the service's own roll secrets folder, as you (a change request where approval is needed). */
+  moveVariables: (id: string, e: string) => call<VariablesMove>("POST", `${env(id, e)}/variables/move`),
   diff: (id: string, e: string, from: string) => call<EnvironmentDiff>("GET", `${env(id, e)}/diff${qs({ from })}`),
 
   logs: (id: string, e: string, q: LogQuery = {}) => call<LogLine[]>("GET", `${env(id, e)}/logs${qs({ tail: q.tail, since: q.since })}`),

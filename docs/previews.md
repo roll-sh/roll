@@ -101,14 +101,41 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     "wait for its preview", until its preview reports and passes them. While the change has a
     preview they read it, as below, and a rule whose result isn't in yet holds it (a visual
     review not compared with main's at its head, notes not counted yet). Without one (never
-    made: skipped from the start, outside `branches` or `paths`, `manual`; or skipped later,
-    past its TTL, deleted), each rule holds the change unless the preview it last had passed it
-    at the change's current head: what that preview said when it went is kept on the change
-    (`preview_hold`, off the API; its open notes, visual review, rehearsal, browser checks and
-    regressions). The blocker says what to do: wait for the preview, take `[skip preview]` out of
-    the title or the `no-preview` label off, put `[preview]` in the title, push again after a
-    deletion, or have an admin land it over the rule (`bypass`, audited as `preview_bypass`; on a
-    queue repo the queue's own bypass). A visual review counts only with `github.screenshot` on,
+    made: skipped from the start, outside `branches`, `manual`; or skipped later, past its TTL,
+    deleted), each rule holds the change unless the preview it last had passed it at the change's
+    current head: what that preview said when it went is kept on the change (`preview_hold`, off
+    the API; its open notes, visual review, rehearsal, browser checks and regressions). The
+    blocker says what to do: wait for the preview, take `[skip preview]` out of the title or the
+    `no-preview` label off, put `[preview]` in the title (also on a branch outside `branches`),
+    push again after a deletion, or have an admin land it over the rule (`bypass`, audited as
+    `preview_bypass`; on a queue repo the queue's own bypass).
+  - **What the project's own filters leave out isn't held.** A change the project's filters
+    leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
+    it changes since its merge base taken by `paths` and `ignore_paths` (a README). For the
+    rules, an author counts only when the host checked it: a GitHub pull request's `user.login`
+    as roll code's GitHub sync records it (`github_author`, never roll's own App). A change's
+    own `author` is its word (an API body's `author`, which any writer's or agent's token sets;
+    a pushed commit's author name), so `skip_authors` still skips its preview but its rules hold
+    it, as for `[skip preview]`. Holding it
+    would hold every such change forever, so roll previews tells roll code, at the change's head,
+    that the project left it out and why (`Code::report_left_out`, kept by project in
+    `preview_hold.left_out`), and that project's rules don't hold it at that head; another
+    project's still do. As Vercel's Ignored Build Step and Netlify's "no content change" count
+    as passing. Only the project's filters count: what the author chooses (`[skip preview]`, the
+    `no-preview` label, the branch's name against `branches`, a draft, a project that previews
+    only on request) still holds, and a push holds the change again until roll previews reads
+    the new head (a few seconds; it's nudged by the push).
+  - **A renamed repo stays held.** A canvas keeps the name a repo was put on it by (`acme/web`),
+    and a repo's rename keeps a redirect from its old name. roll previews and
+    `Code::report_preview_rules` follow it (`Code::find_repo_following`) to the repo it names
+    now, so renaming a repo, which anyone who manages it may do, doesn't free its changes from a
+    project's rules or take its previews away. The canvas isn't rewritten on a rename: the
+    workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
+    rewriting them belongs to a workspace-wide rename, not to roll previews. Until then, what
+    looks a repo up by its new name finds no project: an event about it discovers its project
+    at the next sweep (`discover_every`) rather than at once, and `POST
+    /v1/code/changes/{id}/preview` makes roll code's own preview. A new repo made at the old name
+    takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
     a release check only with a `release`. Turning a rule off, turning previews off for the
     project, deleting the project, or taking the repo off its canvas lets go of its rules on the
     next pass (before its previews go). What's kept is roll code's, so this survives a restart
@@ -161,7 +188,9 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   `report` (the default) shows them; `check` also posts `roll/browser-checks` on the head (pending
   while one runs, failing while one failed: for GitHub's branch protection); `required` also keeps
   the change from landing in roll (a `browser` blocker in `Code::blockers`, from the project's rule,
-  never the change's) until they pass at its head. Live: `scripts/preview-apps.sh` gives production two
+  never the change's) until they pass at its head. It waits until they were read at its head
+  (`browser_checks_read`): a new head has none until its preview is up and roll apps is asked, a
+  few minutes, and that isn't production having none. Read and empty is a pass. Live: `scripts/preview-apps.sh` gives production two
   browser checks, one the preview's page passes and one whose script throws, and the preview
   reads `home` passed and `cart` failed with its error.
 - **Earlier pushes** (Vercel's per-push URLs): when a change's own service is redeployed at a new
@@ -579,7 +608,13 @@ Branch names are `pv-<preview id>` (a bucket's is `<parent>-pv-<preview id>`, si
 are global). Branch adapters live in `crates/rolld/src/previews.rs` and implement
 `roll_previews::ports::Brancher`. They call this node's own API over loopback with the operator
 token, like `roll` does, so each request runs where the product keeps the resource (a Redis
-database's or a stream's lease, storage's metadata owner) wherever the reconciler runs.
+database's or a stream's lease, storage's metadata owner) wherever the reconciler runs. roll
+search's routes are called in process instead, through rolld's product routes, as roll's own
+work (the operator, marked `search_control::audit::InProcess`, which no request from the wire
+carries): search audits them as `roll`, and no cluster's IP allowlist has to let loopback
+through for them (`data.rs::search_is_called_in_process_as_roll`). They never fall back to
+loopback: one made while rolld is still building its routes waits for them (up to 30 s, then
+fails saying so).
 
 | Kind | Branch | Reset | Sleeping cost | Notes |
 | --- | --- | --- | --- | --- |
@@ -3176,6 +3211,40 @@ service's: "Notes on every preview", below).
     `data-roll-skipped="too big"`); fonts 96 KiB each and 256 KiB in all (about a third more
     as base64). The first snapshot waits for the fonts, 3 s at most; a stylesheet added later
     is sent once it and its fonts have loaded.
+  - **Rules added through the CSS object model** (a styled-components or Emotion app in
+    production adds its rules with `insertRule`, which no DOM mutation shows; rrweb's,
+    PostHog's and LogRocket's recorders hear them too): the recorder wraps `CSSStyleSheet`'s
+    `insertRule`, `deleteRule`, `addRule`, `removeRule`, `replace` and `replaceSync` and
+    `CSSGroupingRule`'s `insertRule` and `deleteRule` (each calls the page's own and marks its
+    sheet changed, the top one for an import's; put back when the recorder stops), and sends a
+    changed sheet again, whole, as its `<style>`'s text, half a second after at most and at once
+    when a note takes the recording. The player swaps it in at that moment, so a route a
+    reviewer opened plays styled. Within the same budgets: a sheet past them keeps the text it
+    had and says so (`data-roll-skipped`). `document.adoptedStyleSheets` are recorded as
+    `<style data-roll-adopted>`s last under `<html>` (they cascade after every other sheet), made
+    again when the document gets a new list (a sheet pushed to the list in place is seen at the
+    next mutation or note). A declaration changed on a rule in place through
+    `CSSStyleDeclaration`'s `setProperty`, `removeProperty` or `cssText` (wrapped the same way; an
+    element's own `style` has no rule and isn't one) sends its sheet again too. Checked by hand in
+    headless Chromium against a page that inserts rules (into a sheet and an `@media` in it) and
+    adopts sheets after the snapshot; `preview-recording.test.ts` plays a sheet sent again from
+    its moment on.
+  - **Shadow roots** (a web component's: Lit, Stencil, Shoelace; rrweb records them too): an
+    open shadow root is a node of its own under its host (`{i, p, r: 1}`), its DOM under it and
+    heard by the same `MutationObserver`, its `<style>`s inline as the document's are and its
+    `adoptedStyleSheets` as `<style data-roll-adopted>`s last in it, in the same budgets (a sheet
+    many roots adopt is a copy in each, each counted). One attached after the snapshot is heard
+    through `Element.prototype.attachShadow` (wrapped as `CSSStyleSheet` is, put back when the
+    recorder stops) and sent whole at the next flush; `ShadowRoot`'s `adoptedStyleSheets` setter
+    is wrapped as the document's. Scrolls, typing and a stylesheet's load in one are heard on
+    the root itself (`scroll`, `change` and `load` don't leave it). Masking crosses into it: a
+    masked host's words are masked in its shadow root, a node slotted into a masked region is
+    masked by its slot, and a field in it is dots as any other. **A closed shadow root isn't
+    recorded:** the recorder shares the page's realm, so keeping one would mean holding it in a
+    `WeakMap` or `Map` whose methods the page may have replaced before the recorder ran, handing
+    the root to whatever script did; and a closed root is the component's say that nothing
+    outside it looks in (roll's own toolbar is one). Its host plays with its light DOM only.
+    Roots nested 16 deep at most, the rest cut.
   - **Sent only with the note.** The recording is taken when the note's form opens (time spent
     writing isn't in it) and stays in the page. On Send it goes to the preview's own host
     (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
@@ -3208,7 +3277,10 @@ service's: "Notes on every preview", below).
     one, a `data:` image or a place in the document (`url(#id)`); in a `@font-face`, only a
     `data:` font (`font/woff2`, `woff`, `ttf`, `otf`, `sfnt`, `collection`) of 128 KiB at most.
     A `<style>`'s text past 640 KiB is kept empty, and no `<link>` is kept
-    (`recording::css`).
+    (`recording::css`). A shadow root's nodes are read the same way, masked as its host; roots
+    nested past 16 and past 2,000 from a snapshot on (with its mutations) are left out with
+    everything in them, and a shadow root is an element's only (never a `<style>`'s or a
+    field's) and carries nothing of its own.
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by
@@ -3225,16 +3297,19 @@ service's: "Notes on every preview", below).
     policy allows no script, nothing loaded but images from the preview's own origin (`origin`
     is roll's word for the service, never the recording's), so the viewer's address reaches no
     other host, styles only inline and fonts only as `data:`. The player trusts neither the recorder nor roll's
-    cleaning: it makes each node through the DOM (never from markup), never makes a script, a
+    cleaning: it makes each node through the DOM (never from markup), a shadow root as an open
+    one of the frame's (`attachShadow`) with its styles inside it, never makes a script, a
     `meta`, a `base`, a `link` or a frame (a frame, a video and a canvas are boxes of their size), drops
     every handler, form target and URL that isn't the preview's own origin's, and takes no
     pointer and no focus. Play and pause, a scrubber, and the pointer and clicks drawn over it;
     it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
     the scrubber to step through. A private preview answers the frame nothing (its cookie is
     the visitor's, not roll's), so pictures there are boxes of their size.
-  - **Not recorded:** shadow roots, canvases' pixels, frames' documents, rules added through
-    the CSSOM between two snapshots, `document.adoptedStyleSheets`, and a font a page first
-    loads after a snapshot (the next snapshot has it). Not on roll apps' hosts (their proxy
+  - **Not recorded:** closed shadow roots, canvases' pixels, frames' documents, a declaration
+    changed on a rule by its named property (`rule.style.color =`: Chromium makes those named
+    properties of each declaration, with no setter on a prototype to wrap; the sheet's next
+    change or the next snapshot has it), and a font a page first loads after a snapshot (the
+    next snapshot has it). Not on roll apps' hosts (their proxy
     keeps no recordings). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
@@ -3343,11 +3418,17 @@ service's: "Notes on every preview", below).
   goes, so changing it holds back what's queued. Every mail carries its person's one-click
   unsubscribe link (RFC 8058, as Gmail's and Yahoo's sender rules ask): `List-Unsubscribe:
   <…/v1/previews/unsubscribe?t=…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`,
-  and the link in the text. Its token is the person's account, the one thing it does
-  (`previews-note-mail`) and an end 90 days on, signed with HMAC-SHA256 under the store's key
-  (sealed with the deployment key, the same on every node): no session, nothing looked up before
-  the signature checks, and it only turns that person's previews mail `off`. A GET shows a page
-  with a button and never acts (mail scanners open links); the POST acts. Its route is public at
+  and the link in the text. One click is HTTPS only (those rules again): without
+  `code_public_url` the link is rolld's `http://` address, sent as `List-Unsubscribe` alone, a
+  link to the page that asks. Its token is the person's account, the one thing it does
+  (`previews-note-mail`), an end 90 days on and when the person's setting last changed, signed
+  with HMAC-SHA256 under the store's key (sealed with the deployment key, the same on every
+  node): no session, nothing looked up before the signature checks, and it only turns that
+  person's previews mail `off`. A link made before their last change does nothing while their
+  mail is on, so a forwarded mail can't turn it off again once they've turned it back on (the
+  next mail carries a new link); while it's off, a second click answers as the first. A GET
+  shows a page with a button and never acts (mail scanners open links); the POST acts. Both
+  link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
@@ -3469,8 +3550,8 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
 | `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
-| `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign or that expired. Public: the token is the credential |
-| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad or expired link |
+| `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad, expired or superseded link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -3498,7 +3579,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}`, `{i, p, b?, x}` or `{i, p, r: 1}`, its parent's open shadow root). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
 | `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
@@ -3566,6 +3647,7 @@ type Preview = {
   gone: {service: string; revision: string; at: number; startable: boolean}[]; // earlier pushes it no longer keeps (the latest 30, newest first; at: when it went): their links answer 410; startable (a trusted preview's, a service it still runs on roll's runtime): POST …/pushes/{revision}/start
   copies: {count: number; bytes: number; usd_month: number}; // the earlier pushes' own copies of its data, said apart (counted in cost)
   browser_checks: {service: string; name: string; state: "pending" | "passed" | "failed"; error: string | null; files: {service_id: string; environment: string} | null}[]; // production's browser checks on this head (roll apps); files: where a failure's screenshot and trace are kept
+  browser_checks_read: boolean; // whether they were read at this head: a new head has none until its preview is up and they're read, which isn't production having none (a `required` rule waits for it)
   browser_checks_rule: "check" | "required" | null; // the project's rule for them, when it's more than showing them
   goes_at: number | null;             // when it goes (TTL, keep or expiry running out), once a day away (or a quarter of a shorter TTL)
   reported_by: string | null;         // the project that reports a Git URL branch's pull request, when another one does (one voice per pull request)
@@ -4899,33 +4981,46 @@ twenty-first, with #1773. Three of its four bugs are in #1737's holds; one is in
 mentions. Its finding that is the dashboard's (session replays under its enforced CSP) is taken
 here at the dashboard thread's choice: replays carry their styles inline.
 
-1. **Required rules that hold from a change's first head, at its head, and let go when previews
-   are off** (security, twenty-second review), in progress: `visual` and `notes` aren't required
-   until the preview has computed them, so a change whose preview is still comparing lands; an
-   acceptance at one head counts at the next; a change made before previews' first pass has no
-   hold; turning previews off or deleting the project leaves every held change held for good (only
-   the operator's admin token lands past); a repo on two projects' canvases flips its hold each pass.
-2. **Mentions only of the project's members, and previews mail with an off switch** (twenty-second
-   review), in progress: a mention reaches roll's instance admins from any project and says which
-   handles are admins; there's no per-person setting and no one-click unsubscribe (Vercel's and
-   Netlify's comments have both).
-3. **A session replay that carries its styles inline** (for the dashboard's enforced CSP, which
-   waits on it), in progress: the replay frame loads the preview origin's stylesheets and fonts by
-   URL, which the policy refuses; inlined at record time (fonts as `data:`), it also replays a
-   preview that's asleep or gone.
+Landed from it: required rules held per project on the repo row, from a change's first head,
+a visual acceptance counted at its head only, and let go when previews are off or the project
+goes (#1809); mentions only of the project's members, a person's own previews mail setting and a
+signed one-click unsubscribe (#1798); session replays carrying their styles and fonts inline
+(#1797) and making no `<base>` (#1812), so they play under the dashboard's enforced CSP (#1810).
+
+Ranked again on 2026-12-04, midday, after a twenty-third review: everything since the
+twenty-second, and the product against the same competitors. It found no way past the replay CSS
+cleaner, the unsubscribe link or a relation's equality; it found two landing-rule escapes and a
+hold that never ended. Landed from it: a required `browser` rule held until the head's checks are
+read, a renamed repo keeping its projects' rules, and a change the project's own filters leave out
+(`ignore_paths`, `paths`, `skip_authors`) no longer held while an author's own skip still is
+(#1830; a twenty-fourth review found `skip_authors` matching an author the change names itself,
+which any writer sets, and a renamed repo's old name free to take, which moved its rules to the
+new repo: since then only a login GitHub checked releases the rules, and the old name can't be
+taken while they stand); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
+and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
+only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
+all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
+DOM, styles and adopted sheets, masked as the page) and a rule's declarations changed in place
+through `setProperty` or `cssText` (#1844).
+
+1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
+   back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
+   `@import`, a URL it doesn't allow or a script vector.
+2. **A canvas that follows a repo's rename**: the workspace's resources and homes, and roll
+   secrets' repo bindings, are keyed by `owner/name`, so after a rename previews follows the old
+   name to the repo (#1830) but an event under the new name finds its project only at the next
+   sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
+   Netlify link a project to the repo's id.
 
 Blocked on other threads or unowned:
 
-1. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
-   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
-   loopback rule, with roll apps' one line in `apps.rs`.
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+4. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4943,7 +5038,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

@@ -21,7 +21,8 @@ const headers = createMiddleware().server(async ({ next }) => {
   const result = await next();
   try {
     result.response.headers.set("x-frame-options", "DENY");
-    result.response.headers.set("content-security-policy", "frame-ancestors 'none'");
+    // A page's full policy (below) refuses framing itself; anything else gets this one.
+    if (!result.response.headers.has("content-security-policy")) result.response.headers.set("content-security-policy", "frame-ancestors 'none'");
     result.response.headers.set("x-content-type-options", "nosniff");
     result.response.headers.set("referrer-policy", "strict-origin-when-cross-origin");
   } catch {
@@ -43,9 +44,10 @@ function connectSources(api: string): string {
 }
 
 /**
- * The policy roll's pages are meant to keep, reported but not enforced yet: scripts only with this
- * response's nonce (TanStack puts it on its own inline scripts through `getRouter`'s `ssr.nonce`,
- * and what they load inherits it through 'strict-dynamic'). React's `style=` needs inline styles.
+ * The policy every page keeps: scripts only with this response's nonce (TanStack puts it on its own
+ * inline scripts through `getRouter`'s `ssr.nonce`, and what they load inherits it through
+ * 'strict-dynamic'). React's `style=` needs inline styles. Enforced; `ROLL_DASHBOARD_CSP=report-only`
+ * (read per request) only reports it, should a page turn out to need something it doesn't allow.
  */
 const contentSecurityPolicy = createMiddleware().server(async ({ next, handlerType }) => {
   if (handlerType !== "router") return next();
@@ -63,9 +65,11 @@ const contentSecurityPolicy = createMiddleware().server(async ({ next, handlerTy
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
+    "frame-ancestors 'none'",
   ].join("; ");
+  const header = process.env.ROLL_DASHBOARD_CSP === "report-only" ? "content-security-policy-report-only" : "content-security-policy";
   try {
-    result.response.headers.set("content-security-policy-report-only", policy);
+    result.response.headers.set(header, policy);
   } catch {
     // An immutable response (a redirect made elsewhere): no page to hold to a policy.
   }

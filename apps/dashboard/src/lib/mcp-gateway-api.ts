@@ -4,10 +4,17 @@
  * and reviews. Change both together.
  */
 
+import { mcpUrl } from "./access-api";
 import { upstreamsApi } from "./mcp-upstreams";
 import { call } from "./roll-api";
 
 export { upstreamsApi } from "./mcp-upstreams";
+
+/**
+ * The upstreams a caller reaches as a private MCP Registry (docs/mcp.md, "Private registry"):
+ * the base URL Copilot's and VS Code's registry settings take (they add `/v0.1/servers`).
+ */
+export const registryUrl = (api?: string) => `${mcpUrl(api)}/registry`;
 
 export type UpstreamAuth = "shared" | "oauth";
 /**

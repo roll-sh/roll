@@ -235,7 +235,7 @@ function PromoteReview(p: { from: string; to: string; fromName: string; toName: 
             <li key={`${r.path}:${r.key}`} className="py-1.5">
               <ItemWhat item={r} />
               {r.per_environment && <p className="mt-0.5 text-[11px] text-danger">Probably meant to differ: {r.per_environment}.</p>}
-              {(r.from_fp || r.to_fp) && <MaskedCompare load={sides(r)} labels={[r.what.includes("added") ? `${p.to}: not set` : `${p.to} now`, `from ${p.from}`]} />}
+              {(r.from_fp || r.to_fp) && <MaskedCompare load={sides(r)} labels={[r.what.includes("added") ? p.to : `${p.to} now`, `from ${p.from}`]} held={[!r.what.includes("added"), true]} />}
             </li>
           ))}
         </ul>

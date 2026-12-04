@@ -1,16 +1,18 @@
 import { Maximize, Minus, Plus } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { CARD_H, CARD_W, type ResourceView } from "@/lib/workspace-resources";
+import { formatBytes } from "@/lib/roll-api";
+import { CARD_H, CARD_W, trafficWidth, type ResourceView, type TrafficLine } from "@/lib/workspace-resources";
 import type { Staged } from "@/lib/workspace-store";
-import { BoardField } from "./board-field";
+import { BoardField, curveAt, edgeCurve } from "./board-field";
 
 /**
  * A card on the board: a placed resource (with its view), a staged one, the project's secrets, or
  * (`ghost`) the sketch of one an empty canvas offers: clicked, never dragged or opened.
  */
 export type Card =
-  | { type: "placed"; key: string; x: number; y: number; view: ResourceView }
+  /** `addedAt`: when it was put on this canvas (a card placed just now ripples as it lands). */
+  | { type: "placed"; key: string; x: number; y: number; view: ResourceView; addedAt?: number }
   | { type: "staged"; key: string; x: number; y: number; staged: Staged }
   | { type: "secrets"; key: string; x: number; y: number }
   | { type: "ghost"; key: string; x: number; y: number; label: string };
@@ -55,6 +57,7 @@ const TAKEN = "[data-card], a, button, input, textarea, select";
 export function Board({
   cards,
   edges = [],
+  traffic = [],
   busy,
   extent,
   shift = 0,
@@ -71,6 +74,8 @@ export function Board({
   cards: Card[];
   /** Cards joined by a line (a service and what it links), by key. */
   edges?: [string, string][];
+  /** What services sent each other lately (`trafficLines`): a linked pair's line carries it, any other pair gets a dashed one; each with its numbers at its middle. */
+  traffic?: TrafficLine[];
   /** Cards being made or started, by key: their lines carry a dot and the field sweeps. */
   busy?: ReadonlySet<string>;
   /** More of the canvas a fit keeps in view than the cards themselves (what's drawn around a sketch). */
@@ -164,25 +169,36 @@ export function Board({
   useEffect(() => {
     // Not made yet, at either end: the line is a sketch of one.
     const ghost = new Set(cards.filter((c) => c.type === "ghost" || c.type === "staged").map((c) => c.key));
+    const carried = new Map(traffic.map((t) => [pairKey(t.from, t.to), t]));
+    // A line carrying calls is as wide as they're busy, red when some were refused or broken
+    // off, and carries a dot while they flow.
+    const load = (t: TrafficLine | undefined) => (t ? { width: trafficWidth(t.rate), danger: t.resets > 0, moving: t.rate > 0 } : { moving: false });
     field.current?.setScene({
       boxes: new Map(cards.map((c) => [c.key, { x: c.x, y: c.y, w: CARD_W, h: CARD_H }])),
-      edges: edges.map(([from, to]) => {
+      edges: [
+        ...edges.map(([from, to]) => [from, to, carried.get(pairKey(from, to)), ghost.has(from) || ghost.has(to)] as const),
+        ...traffic.filter((t) => !t.declared).map((t) => [t.from, t.to, t, true] as const),
+      ].map(([from, to, t, dashed]) => {
         const on = (k: string | null) => k === from || k === to;
         const working = !!busy && (busy.has(from) || busy.has(to));
-        return { from, to, lit: on(hovered) || on(selected) || working, flow: on(selected) || working, dashed: ghost.has(from) || ghost.has(to) };
+        const { moving, ...stroke } = load(t);
+        return { from, to, lit: on(hovered) || on(selected) || working, flow: on(selected) || working || moving, dashed, ...stroke };
       }),
       busy: !!busy?.size,
     });
-  }, [cards, edges, busy, hovered, selected, narrow]);
+  }, [cards, edges, traffic, busy, hovered, selected, narrow]);
 
-  // A card that just arrived (made, staged, attached) sends a ripple out from where it landed.
+  // A card that just arrived (made, staged, attached) sends a ripple out from where it landed. A card
+  // that only appears as the page loads (its data, the secrets card once the project's secrets are
+  // read) didn't arrive: a ripple there drew the whole field dot by dot for its 2.5 s, as it loaded.
   const known = useRef<Set<string> | null>(null);
   useEffect(() => {
     const now = new Set(cards.filter((c) => c.type !== "ghost").map((c) => c.key));
     const before = known.current;
     known.current = now;
     if (!before) return;
-    const arrived = cards.filter((c) => now.has(c.key) && !before.has(c.key));
+    const fresh = (c: Card) => c.type === "staged" || (c.type === "placed" && !!c.addedAt && Date.now() - c.addedAt < 10_000);
+    const arrived = cards.filter((c) => now.has(c.key) && !before.has(c.key) && fresh(c));
     // One or two at a time: a project's cards loading in together aren't an arrival.
     if (arrived.length <= 2) for (const c of arrived) field.current?.ripple({ x: c.x + CARD_W / 2, y: c.y + CARD_H / 2 });
   }, [cards]);
@@ -367,6 +383,13 @@ export function Board({
               {render(c, selected === c.key)}
             </Node>
           ))}
+          {traffic.map((t) => {
+            const a = cards.find((c) => c.key === t.from);
+            const b = cards.find((c) => c.key === t.to);
+            if (!a || !b) return null;
+            const mid = curveAt(edgeCurve({ x: a.x, y: a.y, w: CARD_W, h: CARD_H }, { x: b.x, y: b.y, w: CARD_W, h: CARD_H }), 0.5);
+            return <TrafficLabel key={`${t.from} ${t.to}`} line={t} x={mid.x} y={mid.y} />;
+          })}
           {children}
         </div>
       </div>
@@ -482,6 +505,41 @@ function Node({
       style={flow ? { minHeight: CARD_H } : { left: card.x, top: card.y, width: CARD_W, height: CARD_H }}
     >
       {children}
+    </div>
+  );
+}
+
+const pairKey = (a: string, b: string) => (a < b ? `${a} ${b}` : `${b} ${a}`);
+
+/** A traffic line's rate at its middle; hovered or focused, its numbers. */
+function TrafficLabel({ line, x, y }: { line: TrafficLine; x: number; y: number }) {
+  const rate = `${formatBytes(line.rate)}/s`;
+  const rows: [string, string, boolean?][] = [
+    ["connections", line.conns.toLocaleString("en-US")],
+    ["sent", formatBytes(line.bytesIn)],
+    ["back", formatBytes(line.bytesOut)],
+    ["resets", line.resets.toLocaleString("en-US"), line.resets > 0],
+  ];
+  return (
+    <div
+      data-card
+      tabIndex={0}
+      aria-label={`Traffic: ${rate}, ${rows.map(([k, v]) => `${v} ${k}`).join(", ")} in the last minutes`}
+      className="group absolute z-[1] -translate-x-1/2 -translate-y-1/2 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+      style={{ left: x, top: y }}
+    >
+      <span className={`block rounded-full border border-line-2 bg-sheet px-1.5 font-mono whitespace-nowrap text-[10px] leading-4 tabular-nums shadow-card ${line.resets ? "text-danger" : "text-muted"}`}>{rate}</span>
+      <div role="tooltip" className="pointer-events-none absolute top-full left-1/2 mt-1.5 w-max -translate-x-1/2 scale-95 rounded-lg border border-line-2 bg-sheet px-2.5 py-2 opacity-0 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out group-hover:scale-100 group-hover:opacity-100 group-focus-visible:scale-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
+        <p className="mb-1 text-[11px] text-muted">{line.declared ? "Last 5 minutes" : "Last 5 minutes, no link between them"}</p>
+        <dl className="grid grid-cols-[auto_auto] gap-x-4 gap-y-0.5 text-[12px]">
+          {rows.map(([k, v, bad]) => (
+            <div key={k} className="contents">
+              <dt className="text-muted">{k}</dt>
+              <dd className={`text-right font-mono tabular-nums ${bad ? "text-danger" : "text-fg"}`}>{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
     </div>
   );
 }

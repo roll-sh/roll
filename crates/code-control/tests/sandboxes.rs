@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::agents::sandbox::agent37::Agent37Config;
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
-use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, SandboxBackend, SandboxConfig, SandboxSpec, Tagged, default_sizes};
+use code_control::agents::sandbox::{BackendConfig, BackendError, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tagged, default_sizes};
 use common::daemon::Daemon;
 use common::{App, app_with};
 use parking_lot::Mutex;
@@ -314,7 +314,15 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let w = world(|_| {}).await;
     let (s, list) = w.req("GET", "/v1/code/agents/acme/sandboxes", None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!((list["backend"].as_str(), list["max"].as_u64(), list["sizes"][0]["name"].as_str(), list["sizes"][0]["hourly_cents"].as_u64()), (Some("agent37"), Some(5), Some("standard"), Some(3)));
+    assert_eq!((list["backend"].as_str(), list["max"].as_u64(), list["sizes"][0]["name"].as_str(), list["markup_percent"].as_u64()), (Some("agent37"), Some(5), Some("standard"), Some(20)));
+    // A size's hour: what agent37 charges for 2 vCPU, 4 GB and 8 GB of disk ($5.12 a 730-hour
+    // month; its disk alone, $0.72, asleep), plus roll's 20%.
+    let standard = json!({
+        "markup_percent": 20,
+        "running": { "cost_usd": 0.007014, "price_usd": 0.008416 },
+        "stopped": { "cost_usd": 0.000986, "price_usd": 0.001184 },
+    });
+    assert_eq!(list["sizes"][0]["hourly"], standard);
 
     let made = w.create(json!({ "name": "box", "size": "standard", "env": { "ANTHROPIC_API_KEY": "sk-ant-owner-key" } })).await;
     let text = made.to_string();
@@ -322,7 +330,7 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
     let id = made["sandbox"]["id"].as_str().unwrap().to_string();
     let machine = made["machine"]["id"].as_str().unwrap().to_string();
     assert_eq!((made["sandbox"]["status"].as_str(), made["sandbox"]["machine"].as_str()), (Some("creating"), Some(machine.as_str())));
-    assert_eq!(made["machine"]["sandbox"], json!({ "backend": "agent37", "size": "standard", "status": "creating", "hourly_cents": 3 }));
+    assert_eq!(made["machine"]["sandbox"], json!({ "backend": "agent37", "size": "standard", "status": "creating", "hourly": standard }));
 
     // The reconciler creates the instance from roll's template, with the machine's token.
     let running = w.until(&id, "running", status_is("running")).await;
@@ -368,8 +376,10 @@ async fn a_sandbox_runs_on_agent37_from_create_to_delete() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let row = &usage["sandboxes"][0];
-    assert_eq!((row["sandbox"].as_str(), row["size"].as_str(), row["hourly_cents"].as_u64()), (Some(id.as_str()), Some("standard"), Some(3)), "{usage}");
+    assert_eq!((row["sandbox"].as_str(), row["size"].as_str()), (Some(id.as_str()), Some("standard")), "{usage}");
     assert_eq!(usage["totals"]["running_ms"], row["running_ms"]);
+    let (cost, markup, price) = (row["cost_usd"].as_f64().unwrap(), row["markup_usd"].as_f64().unwrap(), row["price_usd"].as_f64().unwrap());
+    assert!(price > 0.0 && (cost + markup - price).abs() < 2e-6, "{usage}");
     let (s, _) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage?month=1999-01", None).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = w.req("GET", "/v1/code/agents/acme/sandboxes/usage?month=January", None).await;
@@ -635,7 +645,7 @@ async fn the_agent37_client_is_bounded_and_keeps_its_key() {
     let (url, _m) = agent37().await;
     let mut cfg = Agent37Config::new("sk_live_wrong_key".into());
     cfg.url = url;
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg).unwrap();
+    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
     let e = b.status("inst000001").await.unwrap_err().to_string();
     assert!(e.contains("ROLL_AGENT37_API_KEY") && !e.contains("sk_live"), "{e}");
 
@@ -646,13 +656,13 @@ async fn the_agent37_client_is_bounded_and_keeps_its_key() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut cfg = Agent37Config::new(KEY.into());
     cfg.url = big;
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg).unwrap();
+    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
     let e = b.find("sbx_x").await.unwrap_err().to_string();
     assert!(e.contains("more than"), "{e}");
     // Nothing listening: worth retrying.
     let mut cfg = Agent37Config::new(KEY.into());
     cfg.url = "http://127.0.0.1:1".into();
-    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg).unwrap();
+    let b = code_control::agents::sandbox::agent37::Agent37::new(cfg, code_control::agents::sandbox::ResourceRates::AGENT37).unwrap();
     assert!(matches!(b.status("inst000001").await, Err(code_control::agents::sandbox::BackendError::Transient(_))));
 }
 
@@ -861,7 +871,7 @@ async fn the_docker_backend_runs_hardened_containers() {
         command: vec!["sleep".into(), "3600".into()],
         dedicated_network: net.clone(),
         ..Default::default()
-    });
+    }, None);
     let id = format!("sbx_test{}", std::process::id());
     let spec = SandboxSpec {
         id: id.clone(),
@@ -965,17 +975,27 @@ async fn the_sandbox_image_comes_online_with_its_token() {
     }
 }
 
-/// A control.db from before prices were per running hour (`monthly_cents`) opens: the column is
-/// renamed and its prices become hourly, so the sandbox list and usage read it (every sandbox
-/// query answered 500 on such a database).
+/// A control.db from before prices followed the provider opens with what was charged kept: a
+/// month's running time at roll's old price (from before that, a price a month: 2000¢ is 3¢ a
+/// running hour) becomes the amount charged, its provider's cost unknown, and the sandbox takes
+/// the new rates at its next look (every sandbox query answered 500 on a database the schema had
+/// moved past).
 #[test]
-fn a_database_with_monthly_prices_opens_with_hourly_ones() {
+fn a_database_with_roll_prices_opens_with_what_was_charged() {
     use code_control::agents::sandbox::store;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("control.db");
     {
         let sql = code_sql::Db::open_sqlite(&path, code_sql::SqliteOptions::default()).unwrap();
-        sql.ensure_schema(&store::SCHEMA.replace("hourly_cents", "monthly_cents")).unwrap();
+        sql.ensure_schema(
+            "CREATE TABLE agent_sandboxes (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, machine_id TEXT NOT NULL, name TEXT NOT NULL, backend TEXT NOT NULL, \
+             backend_id TEXT, size TEXT NOT NULL, cpu INTEGER NOT NULL, memory_gb INTEGER NOT NULL, disk_gb INTEGER NOT NULL, monthly_cents INTEGER NOT NULL, \
+             status TEXT NOT NULL, desired TEXT NOT NULL, sealed TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, metered_at INTEGER, \
+             deleted_at INTEGER); \
+             CREATE TABLE agent_sandbox_usage (sandbox_id TEXT NOT NULL, month TEXT NOT NULL, owner_id TEXT NOT NULL, size TEXT NOT NULL, \
+             monthly_cents INTEGER NOT NULL, running_ms INTEGER NOT NULL, PRIMARY KEY (sandbox_id, month));",
+        )
+        .unwrap();
         sql.execute(
             "INSERT INTO agent_sandboxes (id, owner_id, machine_id, name, backend, size, cpu, memory_gb, disk_gb, monthly_cents, status, desired, created_at, updated_at) \
              VALUES ('sbx_old', 'own_1', 'mch_1', 'box', 'docker', 'standard', 2, 4, 20, 2000, 'running', 'running', 1, 1)",
@@ -989,15 +1009,54 @@ fn a_database_with_monthly_prices_opens_with_hourly_ones() {
         )
         .unwrap();
     }
-    // Twice: the second open must leave the converted prices alone.
+    // Twice: the second open must leave the converted amounts alone.
     for _ in 0..2 {
         let sql = code_sql::Db::open_sqlite(&path, code_sql::SqliteOptions::default()).unwrap();
         let db = code_control::db::Db::open(sql).unwrap();
         let live = store::live(db.sql(), "own_1").unwrap();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].size.hourly_cents, 3, "2000¢ a month is 3¢ a running hour");
-        assert_eq!(store::usage(db.sql(), "own_1", "2026-11").unwrap()[0].hourly_cents, 3);
+        assert_eq!((live.len(), live[0].rates), (1, None));
+        let u = &store::usage(db.sql(), "own_1", "2026-11").unwrap()[0];
+        assert_eq!((u.running_ms, u.price_nanos, u.cost_nanos), (3_600_000, 30_000_000, None), "an hour at 3¢");
+        assert!(!db.sql().has_column("agent_sandbox_usage", "hourly_cents").unwrap());
     }
+}
+
+/// Each look's time is charged at the rate of the look before: what the provider charges, plus
+/// roll's markup, exactly (fractions of a cent included), running or asleep. A rate that changes
+/// mid-month (the operator's, or the provider's) counts from the look that first sees it; the
+/// hours before keep theirs.
+#[test]
+fn each_look_is_charged_at_its_rate_plus_the_markup() {
+    use code_control::agents::sandbox::store::{self, NewSandbox, Observed};
+    use code_control::agents::sandbox::SandboxRates;
+    use code_control::pricing::Markup;
+    use agent_proto::SandboxStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let db = code_control::db::Db::open(code_sql::Db::open_sqlite(&dir.path().join("control.db"), code_sql::SqliteOptions::default()).unwrap()).unwrap();
+    let rates = |running, stopped| SandboxRates { cost: HourlyCost { running, stopped }, markup: Markup(20) };
+    // 0.36¢ an hour, then 1.8¢ (0.1¢ asleep).
+    let (before, after) = (rates(3_600_000, 0), rates(18_000_000, 1_000_000));
+    let size = Size::new("standard", 2, 4, 8);
+    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None };
+    assert!(matches!(store::create(db.sql(), &new).unwrap(), store::Created::Ok(..)));
+    db.sql().execute("UPDATE agent_machines SET last_seen = 1 WHERE id = 'mch_1'", ()).unwrap();
+    let hour = 3_600_000;
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap().timestamp_millis();
+    let look = |status, rates, at| {
+        let o = Observed { status, error: None, backend_id: None, unseal: false };
+        store::observe(db.sql(), "sbx_1", &o, rates, t0 + at).unwrap().unwrap()
+    };
+    look(SandboxStatus::Running, before, 0);
+    // An hour at the old rate; the rate changes here.
+    let (s, _) = look(SandboxStatus::Running, after, hour);
+    assert_eq!(s.info().hourly.unwrap().running.price_usd, 0.0216, "the canvas shows the new rate");
+    // Two hours at the new one, then an hour asleep.
+    look(SandboxStatus::Stopped, after, 3 * hour);
+    look(SandboxStatus::Stopped, after, 4 * hour);
+    let u = &store::usage(db.sql(), "own_1", "2026-11").unwrap()[0];
+    assert_eq!((u.running_ms, u.stopped_ms), (3 * hour, hour));
+    let cost = 3_600_000 + 2 * 18_000_000 + 1_000_000;
+    assert_eq!((u.cost_nanos, u.price_nanos), (Some(cost), cost * 6 / 5));
 }
 
 /// A backend in memory that can start an instance with its env changed (as docker and fargate
@@ -1012,6 +1071,9 @@ type Instance = (BackendState, BTreeMap<String, String>);
 impl SandboxBackend for Instances {
     fn name(&self) -> &'static str {
         "docker"
+    }
+    fn hourly_cost(&self, _: &Size) -> HourlyCost {
+        HourlyCost::default()
     }
     async fn create(&self, spec: &SandboxSpec) -> Result<String, BackendError> {
         self.0.lock().entry(spec.id.clone()).or_insert((BackendState::Running, spec.env.clone()));

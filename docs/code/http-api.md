@@ -88,9 +88,10 @@ Repo = {
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
 GET    /v1/code/repos?owner= → Repo[]
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken; a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken, or the old name of a renamed repo a project's required previews rules hold (the error names it); a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
+       409 when `name` is taken, as for POST
 DELETE /v1/code/repos/{owner}/{repo} → 204
 GET    /v1/code/search?q=&kinds=&limit= → {results: [{id /* chg_… | wi_… */, title, url, kind: "change" | "work_item", repo, number, state,
                                                text /* a snippet */, outside, updated_at}
@@ -188,6 +189,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           diff_url?: string /* the same for where it differs from the default branch's, when it does */,
                           expires_at?: number /* ms: when it goes (its TTL, or a keep, running out), once a day away */,
                           browser_checks?: [{service, name, state}] /* production's browser checks on this head: pending, passed or failed */,
+                          browser_checks_read?: true /* they were read at this head (absent: not yet, which a required rule waits for; read and empty: production has none) */,
                           served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,
@@ -965,8 +967,9 @@ once for start, stop and delete; creates in the background) and every change of 
 shows is a `machine` event. Times are milliseconds.
 
 ```
-GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size] /* the first is the default */,
-       max /* per owner */, backend: "agent37" | "docker" | null /* null: sandboxes are off */}
+GET    /v1/code/agents/{owner}/sandboxes → {sandboxes: [Sandbox] /* oldest first */, sizes: [Size & {hourly: SandboxPrice}]
+       /* the first is the default; hourly: what an hour of it is charged now */, markup_percent /* roll's */,
+       max /* per owner */, backend: "agent37" | "docker" | "fargate" | null /* null: sandboxes are off */}
 POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */}}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
@@ -981,19 +984,23 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */, env?: 
        ones count until gone) or without ROLL_SECRET_KEY on the server; 503 sandboxes are off.
 POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "running" (asleep ones too: a wake now);
        409 while it's being deleted
-POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (running time stops being billed;
-       a command to it starts it again)
+POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
+       rate: what the provider charges for its disk, if anything; a command to it starts it again)
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
        sandbox the same way. 404 for an unknown or deleted sandbox.
 GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC month)
-       → {owner, month, sandboxes: [{sandbox, name, size, hourly_cents, running_ms, running_hours, price_usd}],
-          totals: {running_ms, running_hours, price_usd}}
-       Running time as the reconciler saw it (it looks every 30 s), deleted sandboxes included; price_usd is
-       hours × hourly_cents / 100, rounded to a hundredth of a cent (0.0001). 400 for a malformed month.
+       → {owner, month, markup_percent, sandboxes: [{sandbox, name, size, ...Charges}], totals: Charges}
+       Charges = {running_ms, running_hours, stopped_ms, stopped_hours /* asleep too */,
+                  cost_usd /* what the provider charged roll; null: part of the month was charged at roll's
+                  old price list, before prices followed the provider */, markup_usd /* price_usd - cost_usd */,
+                  price_usd /* what it's charged */}
+       Time as the reconciler saw it (it looks every 30 s), deleted sandboxes included, each look's time at the
+       rate of that look (docs/code/agents.md, "Metering"). Amounts are summed exactly and rounded to the
+       micro-dollar (0.000001). 400 for a malformed month.
 
-Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size,
+Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
@@ -1002,9 +1009,13 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, backend, size: Size,
            secrets_by? /* who copied secrets into its env: roll secrets' maker (usr_…, token:…, operator; an admin's session is the person) */,
            secrets_dropped? /* why the copied secrets were taken out: secrets_by may no longer reveal them */,
            secrets_unset? /* the copied variables it last started without, as they don't resolve for secrets_by, and why (names only) */}
-SandboxInfo = {backend, size /* a Size name */, status /* as Sandbox.status */, hourly_cents,
+SandboxInfo = {backend, size /* a Size name */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
-Size = {name /* "standard" */, cpu, memory_gb, disk_gb, hourly_cents /* price per running hour, US cents */}
+Size = {name /* "standard" */, cpu, memory_gb, disk_gb}
+SandboxPrice = {markup_percent /* roll's, on the provider's cost */,
+                running: {cost_usd /* what the provider charges roll an hour */, price_usd /* cost + markup */},
+                stopped: {cost_usd, price_usd} /* stopped or asleep: the provider's charge for its disk, or 0 */}
+               /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
@@ -1012,7 +1023,7 @@ its own while it should run is started again. A running one goes to sleep (desir
 "stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (5 min;
 `0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
-or start); its machine comes online once its daemon connects. Asleep, it isn't billed.
+or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
 
 Copied secrets go to its code only while `secrets_by` may reveal them. Only where they came from
 (project, environment and which variables) is kept, never the values: they're read again from roll

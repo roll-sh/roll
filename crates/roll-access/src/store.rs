@@ -1242,7 +1242,9 @@ impl Store {
     pub fn with_audit_key(db: Db, audit_key: Option<crate::audit_chain::AuditKey>) -> Result<Store> {
         db.ensure_schema(SCHEMA)?;
         db.ensure_schema(crate::sinks::SCHEMA)?;
+        crate::sinks::migrate(&db)?;
         db.ensure_schema(crate::event_subs::SCHEMA)?;
+        db.ensure_schema(crate::events_key::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(crate::recordings::SCHEMA)?;
         db.ensure_schema(elevations::SCHEMA)?;

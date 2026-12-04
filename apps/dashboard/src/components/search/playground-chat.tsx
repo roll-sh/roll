@@ -24,7 +24,7 @@ import {
   type Turn,
 } from "@/lib/search-chat";
 import { buildRequest, LANGUAGES, needsEmbedding, type Config, type Language } from "@/lib/search-playground";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { btn, input, Panel, primary, useCopy } from "../ui";
 
 /**
@@ -77,7 +77,7 @@ export function Chat({
   embed: (id: string, q: string) => Promise<number[]>;
   onOpenInference: () => void;
 }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const [model, setModel] = useState(endpoints[0] ?? "");
   const [instructions, setInstructions] = useState("");
   const [question, setQuestion] = useState("");

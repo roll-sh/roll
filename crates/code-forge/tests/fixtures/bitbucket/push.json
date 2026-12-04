@@ -1,0 +1,45 @@
+{
+  "actor": {"display_name": "Ada Lovelace", "type": "user", "uuid": "{d301aafa-d676-4ee0-88be-962be7417567}", "account_id": "557058:c0b72ad0-1cb5-4018-9cdc-0cde8492c443", "nickname": "ada"},
+  "repository": {"type": "repository", "uuid": "{673a6070-3421-46c9-9d48-90745f7bfe8e}", "full_name": "acme/widgets", "name": "widgets", "scm": "git", "is_private": true,
+    "links": {"self": {"href": "https://api.bitbucket.org/2.0/repositories/acme/widgets"}, "html": {"href": "https://bitbucket.org/acme/widgets"}}},
+  "push": {
+    "changes": [
+      {
+        "new": {"type": "branch", "name": "main",
+          "target": {"type": "commit", "hash": "709d658dc5b6d6afcd46049c2f332ee3f515a67d", "message": "new commit message\n", "date": "2015-06-09T03:34:49+00:00"},
+          "links": {"html": {"href": "https://bitbucket.org/acme/widgets/branch/main"}}},
+        "old": {"type": "branch", "name": "main",
+          "target": {"type": "commit", "hash": "1e65c05c1d5171631d92438a13901ca7dae9618c", "message": "old commit message\n", "date": "2015-06-08T21:34:56+00:00"}},
+        "links": {"html": {"href": "https://bitbucket.org/acme/widgets/branches/compare/709d658dc5b6d6afcd46049c2f332ee3f515a67d..1e65c05c1d5171631d92438a13901ca7dae9618c"}},
+        "created": false,
+        "forced": true,
+        "closed": false,
+        "commits": [
+          {"hash": "709d658dc5b6d6afcd46049c2f332ee3f515a67d", "type": "commit", "message": "new commit message\n", "date": "2015-06-09T03:34:49+00:00",
+            "author": {"type": "author", "raw": "Ada Lovelace <ada@example.com>"}}
+        ],
+        "truncated": false
+      },
+      {
+        "new": {"type": "tag", "name": "v1.0",
+          "target": {"type": "commit", "hash": "709d658dc5b6d6afcd46049c2f332ee3f515a67d"}},
+        "old": null,
+        "created": true,
+        "forced": false,
+        "closed": false,
+        "commits": [],
+        "truncated": false
+      },
+      {
+        "new": null,
+        "old": {"type": "branch", "name": "old-feature",
+          "target": {"type": "commit", "hash": "e0d0c2041e09746be5ce4b55067d5a8e3098c843"}},
+        "created": false,
+        "forced": false,
+        "closed": true,
+        "commits": [],
+        "truncated": false
+      }
+    ]
+  }
+}

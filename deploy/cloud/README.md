@@ -86,7 +86,10 @@
   update the preflight turns the fleet's zone rebalancing off (`availabilityZoneRebalancing`
   `DISABLED`, which starts no deployment), and back on once the alarm leaves those health checks
   out (#1815). The cost: zones can stay uneven (two nodes in one) until the next roll places
-  nodes by spread. `deploy.sh status` shows the setting.
+  nodes by spread. `deploy.sh status` shows the setting. f5938ce65, from before it, failed the
+  same way at 09:33 (#1818: a task stopped in us-east-1b "due to AZ Rebalancing" at 09:27). The
+  first deploy with it, 889f39428, logged `zone rebalancing of rolld: DISABLED` at 10:31 and went
+  live at 11:28 UTC, after 579ca5b3a (10:30, which closed #1818): two in a row on their own.
 - **Cancelled runs are mostly superseded ones** (2026-12-04: 11 between 03:12 and 05:27 UTC,
   while 0de5e75b5, 0994fbcd0, 582cb5f8b and d2ce1b44a deployed on their own). A build or deploy
   job waiting in its concurrency group is replaced by a newer merge's ("Canceling since a higher

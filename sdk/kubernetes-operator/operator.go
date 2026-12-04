@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -266,6 +267,28 @@ func ownedBy(s *secretObj, rs *rollSecret) bool {
 	return false
 }
 
+// updatedMeta is an existing Secret's metadata with the operator's own parts set: its label and its
+// owner reference. Everything other tools put there stays (Reloader's and Argo CD's labels and
+// annotations, another owner, finalizers): an update replaces the whole object, so what isn't
+// carried over would be dropped.
+func updatedMeta(have, ours meta) meta {
+	m := have
+	m.Labels = make(map[string]string, len(have.Labels)+len(ours.Labels))
+	for k, v := range have.Labels {
+		m.Labels[k] = v
+	}
+	for k, v := range ours.Labels {
+		m.Labels[k] = v
+	}
+	m.OwnerReferences = append([]ownerRef(nil), ours.OwnerReferences...)
+	for _, r := range have.OwnerReferences {
+		if !slices.ContainsFunc(ours.OwnerReferences, func(o ownerRef) bool { return o.UID == r.UID }) {
+			m.OwnerReferences = append(m.OwnerReferences, r)
+		}
+	}
+	return m
+}
+
 func secretPath(ns, name string) string {
 	return "/api/v1/namespaces/" + url.PathEscape(ns) + "/secrets/" + url.PathEscape(name)
 }
@@ -360,7 +383,7 @@ func (o *operator) reconcile(ctx context.Context, rs *rollSecret) rollStatus {
 		},
 	}
 	if existing != nil {
-		want.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
+		want.Metadata = updatedMeta(existing.Metadata, want.Metadata)
 		err = o.kube.call(ctx, http.MethodPut, secretPath(ns, name), "application/json", want, nil)
 	} else {
 		err = o.kube.call(ctx, http.MethodPost, "/api/v1/namespaces/"+url.PathEscape(ns)+"/secrets", "application/json", want, nil)

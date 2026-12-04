@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { AcmeBinding, Ca, NewAcmeKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, textareaField, useLoad } from "./ui";
+import { copySecret, copyText } from "@/lib/clipboard";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
 
@@ -50,7 +51,7 @@ export function Cas() {
       (e) => (setDeleting(null), setError(errorText(e))),
     );
   const copy = (c: Ca) => {
-    void navigator.clipboard?.writeText(c.certificate);
+    void copyText(c.certificate).catch(() => {});
     setCopied(c.id);
     setTimeout(() => setCopied(null), 1200);
   };
@@ -189,7 +190,7 @@ function SignCsr({ ca }: { ca: Ca }) {
             <button
               className={button}
               onClick={() => {
-                void navigator.clipboard?.writeText(signed.certificate);
+                void copyText(signed.certificate).catch(() => {});
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}
@@ -323,7 +324,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       aria-label={label}
       title={label}
       onClick={() => {
-        void navigator.clipboard?.writeText(text);
+        void copySecret(text).catch(() => {});
         setCopied(true);
         setTimeout(() => setCopied(false), 1200);
       }}

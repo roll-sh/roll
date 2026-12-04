@@ -91,6 +91,8 @@ struct Polls {
     reads: std::sync::atomic::AtomicUsize,
     values_slow: std::sync::atomic::AtomicU64,
     values_down: std::sync::atomic::AtomicBool,
+    /// How many of the next reads made with a token (`/values` or `/values/delta`) fail (503).
+    token_reads_failing: std::sync::atomic::AtomicUsize,
 }
 
 async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
@@ -108,6 +110,10 @@ async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>,
         if p.values_down.load(Ordering::SeqCst) {
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+    }
+    let read = req.uri().path().ends_with("/values") || req.uri().path().ends_with("/values/delta");
+    if read && roll_auth::bearer(req.headers()).is_some() && p.token_reads_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(req).await
 }
@@ -732,9 +738,12 @@ async fn an_exported_audit_log_verifies_offline_with_saved_keys_for_its_own_proj
     std::fs::write(&log, &export).unwrap();
     // Nothing but the file, the keys and the project's id: the API isn't there.
     let offline = "http://127.0.0.1:9";
-    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", keys.to_str().unwrap()];
+    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", keys.to_str().unwrap(), "--allow-unsigned-tail"];
+    // The row after the last digest is chained but unsigned: named, and a failure unless allowed.
+    let o = roll(offline, &[], &verify[..9], None).await;
+    assert!(o.code != Some(0) && o.stdout.contains("signed through #") && o.stderr.contains("aren't signed by a digest yet"), "{}{}", o.stdout, o.stderr);
     let out = ok(offline, &[], &verify, None).await;
-    assert!(out.contains("signed through #"), "{out}");
+    assert!(out.contains("signed through #") && out.contains("aren't signed by a digest yet"), "{out}");
     // Keys fetched from the server being checked would vouch for themselves: saved ones only.
     let o = roll(offline, &[], &verify[..7], None).await;
     assert!(o.code != Some(0) && o.stderr.contains("--jwks"), "{}", o.stderr);
@@ -810,6 +819,68 @@ async fn roll_run_watch_restarts_on_a_write_waits_out_failures_and_passes_sigter
     let status = tokio::time::timeout(Duration::from_secs(10), roll.wait()).await.expect("roll exits with its command").unwrap();
     assert_eq!(status.code(), Some(7));
     assert_eq!(seen(), "one same\nterm\ntwo same\nterm\n");
+}
+
+/// `roll run --watch` (the 63rd review): a change whose read fails is read again, backing off, until
+/// it arrives; a restart stops the command's whole process group (a server behind `sh -c` too);
+/// and once roll's token is refused (revoked), the command is stopped and roll exits non-zero.
+#[cfg(unix)]
+#[tokio::test]
+async fn roll_run_watch_retries_a_failed_read_stops_the_whole_group_and_ends_on_a_revoked_token() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let s = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=one"]].concat(), None).await;
+    let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "watch", "--for-env", "production"], None).await.trim().to_string();
+    let (seen_at, pids_at) = (s._dir.path().join("seen"), s._dir.path().join("pids"));
+    let seen = || std::fs::read_to_string(&seen_at).unwrap_or_default();
+    let pids = || std::fs::read_to_string(&pids_at).unwrap_or_default().lines().filter_map(|l| l.trim().parse::<libc::pid_t>().ok()).collect::<Vec<_>>();
+    // SAFETY: signal 0 only asks whether the process is there.
+    let alive = |pid: libc::pid_t| unsafe { libc::kill(pid, 0) } == 0;
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "waited for {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // The server is a grandchild: `sh` waits on it, as `npm` or a Procfile runner would.
+    let script = r#"echo "$GREETING" >> "$SEEN"; sleep 600 & echo $! >> "$PIDS"; wait"#;
+    let roll = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+        .args(["run", "-e", "production", "--watch", "--interval", "1", "--no-mask", "--", "sh", "-c", script])
+        .env("ROLL_API_URL", &s.api)
+        .env("ROLL_TOKEN", &token)
+        .env("SEEN", &seen_at)
+        .env("PIDS", &pids_at)
+        .env_remove("ROLL_PROJECT")
+        .env_remove("ROLL_ENV")
+        .env_remove("ROLL_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    until("the first start", || seen() == "one\n" && pids().len() == 1).await;
+
+    // The change's first two reads fail: it's read again until it arrives.
+    s.polls.token_reads_failing.store(2, Ordering::SeqCst);
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=two"]].concat(), None).await;
+    until("the change after two failed reads", || seen() == "one\ntwo\n" && pids().len() == 2).await;
+    assert_eq!(s.polls.token_reads_failing.load(Ordering::SeqCst), 0);
+    let first = pids()[0];
+    until("the first server gone with its shell", || !alive(first)).await;
+
+    // Revoked: the next read is refused, the command's group is stopped, and roll exits non-zero.
+    assert!(s.tokens.lock().unwrap().remove(&token).is_some());
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=three"]].concat(), None).await;
+    let out = tokio::time::timeout(Duration::from_secs(40), roll.wait_with_output()).await.expect("roll exits once its token is refused").unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code().is_some_and(|c| c != 0) && stderr.contains("roll's token was refused (401"), "{:?} {stderr}", out.status);
+    let second = pids()[1];
+    until("the second server stopped", || !alive(second)).await;
+    assert_eq!(seen(), "one\ntwo\n");
 }
 
 /// A token reaches what it's told to, for 90 days: no environment named is refused (or the

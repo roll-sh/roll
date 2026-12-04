@@ -242,6 +242,22 @@ struct VercelTarget {
     team: Option<String>,
     targets: Vec<String>,
     token_key: String,
+    /// Which names go as Vercel's `sensitive` type (a value no one reads back, production and
+    /// preview only): `credentials` (the default: names that say they're one), `all` or `none`.
+    sensitive: String,
+}
+
+impl VercelTarget {
+    /// The type `name` goes as: `sensitive` where Vercel takes it (no development target) and the
+    /// sync's `sensitive` says so, else `encrypted`.
+    fn kind_of(&self, name: &str) -> &'static str {
+        let takes = !self.targets.iter().any(|t| t == "development");
+        match self.sensitive.as_str() {
+            "all" if takes => "sensitive",
+            "credentials" if takes && roll_secrets::syncs::credential_name(name) => "sensitive",
+            _ => "encrypted",
+        }
+    }
 }
 
 pub(super) struct Vercel(pub(super) Http);
@@ -252,7 +268,7 @@ impl Vercel {
         // strings.
         let mut rest = t.clone();
         let targets = rest.as_object_mut().and_then(|m| m.remove("target"));
-        let [project, team, token_key] = target("vercel", &rest, [("project", true), ("team", false), ("token_key", true)])?;
+        let [project, team, token_key, sensitive] = target("vercel", &rest, [("project", true), ("team", false), ("token_key", true), ("sensitive", false)])?;
         let project = project.unwrap_or_default();
         if !ident(&project, 100, "-_.") || team.as_ref().is_some_and(|t| !ident(t, 100, "-_")) {
             return Err(bad("project is a Vercel project's id or name, team a team's id"));
@@ -267,7 +283,14 @@ impl Vercel {
         if targets.is_empty() || targets.iter().any(|t| !["development", "preview", "production"].contains(&t.as_str())) {
             return Err(bad("target lists production, preview and/or development"));
         }
-        Ok(VercelTarget { project, team, targets, token_key: key_field("vercel", "token_key", token_key)? })
+        let sensitive = sensitive.unwrap_or_else(|| "credentials".into());
+        if !["credentials", "all", "none"].contains(&sensitive.as_str()) {
+            return Err(bad("sensitive is credentials (the default: keys named like one), all or none"));
+        }
+        if sensitive == "all" && targets.iter().any(|t| t == "development") {
+            return Err(bad("Vercel keeps sensitive variables for production and preview only: leave development out of target, or set sensitive to credentials or none"));
+        }
+        Ok(VercelTarget { project, team, targets, token_key: key_field("vercel", "token_key", token_key)?, sensitive })
     }
 }
 
@@ -284,6 +307,7 @@ impl SyncTarget for Vercel {
             SyncField { name: "team", label: "Team id (optional)", required: false, placeholder: "team_…" },
             SyncField { name: "target", label: "Vercel environments", required: true, placeholder: "production, preview" },
             SyncField { name: "token_key", label: "Key holding the Vercel token", required: true, placeholder: "VERCEL_TOKEN" },
+            SyncField { name: "sensitive", label: "Sensitive type (credentials, all or none)", required: false, placeholder: "credentials" },
         ];
         F
     }
@@ -310,7 +334,7 @@ impl SyncTarget for Vercel {
             for names in p.changed.chunks(50) {
                 let body: Vec<Json> = names
                     .iter()
-                    .filter_map(|n| p.values.get(n).map(|v| json!({ "key": n, "value": v.expose(), "type": "encrypted", "target": t.targets })))
+                    .filter_map(|n| p.values.get(n).map(|v| json!({ "key": n, "value": v.expose(), "type": t.kind_of(n), "target": t.targets })))
                     .collect();
                 let req = self.0.client.post(format!("{env}{}", query(&["upsert=true"]))).bearer_auth(token).json(&body);
                 let (status, v) = self.0.send(req, &what).await?;
@@ -2763,6 +2787,7 @@ mod tests {
                 credentials: &credentials,
                 aws: aws.as_ref(),
                 cloud_token: None,
+                owned: &Default::default(),
             };
             t.push(&target, &p)
         })
@@ -2942,11 +2967,23 @@ mod tests {
         let missing = push(Arc::new(Vercel(http(&base))), t.clone(), &[]).await.unwrap_err().to_string();
         assert!(missing.contains("VERCEL_TOKEN"), "{missing}");
         push(Arc::new(Vercel(http(&base))), t, &[("VERCEL_TOKEN", "vtok")]).await.unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
-        assert_eq!(seen[0].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
-        let deleted: Vec<&str> = seen.iter().filter(|s| s.0 == "DELETE").map(|s| s.1.as_str()).collect();
-        assert_eq!(deleted, ["/v9/projects/shop-web/env/env_old?teamId=team_1"]);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), ("POST", "/v10/projects/shop-web/env?teamId=team_1&upsert=true"));
+            assert_eq!(seen[0].2, json!([{ "key": "NEW", "value": "v-123", "type": "encrypted", "target": ["production"] }]));
+            let deleted: Vec<&str> = seen.iter().filter(|s| s.0 == "DELETE").map(|s| s.1.as_str()).collect();
+            assert_eq!(deleted, ["/v9/projects/shop-web/env/env_old?teamId=team_1"]);
+        }
+        // Vercel's `sensitive` type, which nobody reads back: for every name when asked (production
+        // and preview only), and by default for a name that says it's a credential.
+        let (base, seen) = mock().await;
+        let all = json!({ "project": "shop-web", "target": ["production"], "token_key": "VERCEL_TOKEN", "sensitive": "all" });
+        push(Arc::new(Vercel(http(&base))), all, &[("VERCEL_TOKEN", "vtok")]).await.unwrap();
+        assert_eq!(seen.lock().unwrap()[0].2[0]["type"], "sensitive");
+        let t = Vercel(http(&base)).target(&json!({ "project": "shop-web", "target": ["production"], "token_key": "VERCEL_TOKEN" })).unwrap();
+        assert_eq!((t.kind_of("STRIPE_SECRET_KEY"), t.kind_of("API_URL")), ("sensitive", "encrypted"));
+        let dev = json!({ "project": "shop-web", "target": ["production", "development"], "token_key": "VERCEL_TOKEN", "sensitive": "all" });
+        assert!(Vercel(http(&base)).check("prj_1", &BTreeSet::new(), &dev).unwrap_err().to_string().contains("production and preview only"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3230,7 +3267,7 @@ mod tests {
                 let values = BTreeMap::from([("THEIRS".to_string(), Value::new("v-123".to_string()))]);
                 let creds = BTreeMap::from([("AZURE_SECRET".to_string(), Value::new("fake-client-secret".to_string()))]);
                 let changed = vec!["THEIRS".to_string()];
-                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None };
+                let p = Push { sync: "syn_1", project: "prj_1", resources: &BTreeSet::new(), environment: "production", path: "/", digest: "d", at: 0, values: &values, changed: &changed, removed: &[], secret: None, credentials: &creds, aws: None, cloud_token: None, owned: &Default::default() };
                 AzureAppConfig(guarded(&base)).push(&t, &p)
             }
         })

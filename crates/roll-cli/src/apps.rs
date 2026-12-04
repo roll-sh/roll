@@ -301,12 +301,16 @@ pub enum AppsCmd {
         target: Target,
     },
     /// Make a service from a repo (`--repo owner/name`), a Git URL (`--git
-    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin)
-    /// or an image (`--image`).
+    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin),
+    /// an image (`--image`) or a template (`--template mysql`: MySQL 8.4 on a volume, private,
+    /// its passwords generated and sealed; link it for `DATABASE_URL`).
     Create {
         name: String,
         #[arg(long, short = 'p')]
         project: String,
+        /// A database roll runs as a service: `mysql`.
+        #[arg(long, conflicts_with_all = ["repo", "git", "image", "kind", "schedule", "timezone"])]
+        template: Option<String>,
         #[arg(long, conflicts_with_all = ["image", "git"])]
         repo: Option<String>,
         /// A Git repository's URL: each new commit on its branch deploys.
@@ -1147,6 +1151,11 @@ pub enum AppsCmd {
         /// sealed ones named and left out, said when git doesn't ignore the file.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = ".env.local", conflicts_with_all = ["set", "unset", "seal", "reveal", "from_file", "deploy", "as_file", "not_file", "runtime_only", "build_too"])]
         pull: Option<PathBuf>,
+        /// Move the plain ones into the service's own roll secrets folder (`/services/<id>`) as
+        /// you: one change of yours there (a change request where approval is needed). A deploy
+        /// you start does it too. References, files and runtime-only ones stay.
+        #[arg(long = "move", conflicts_with_all = ["set", "unset", "seal", "reveal", "from_file", "deploy", "as_file", "not_file", "runtime_only", "build_too", "pull"])]
+        move_in: bool,
     },
     /// Link a roll resource (`postgres <project>`, `redis <db>`, `search <cluster>`): its
     /// connection variables go in (a search cluster's are an API key of the link's own).
@@ -3107,7 +3116,22 @@ async fn rollback_with_data(api: &Api, svc: &Value, env: &str, path: &str, keep_
     Ok(())
 }
 
+/// What moving an environment's variables into roll secrets did (`POST …/variables/move`'s answer,
+/// a deploy's `variables_move`): one line, names only.
+fn say_move(v: &Value) {
+    let names = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    match v["state"].as_str() {
+        Some("moved") if v["moved"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("variables: {} moved into roll secrets' {} as you", names("moved"), s(&v["folder"])),
+        Some("moved" | "folder") => eprintln!("variables: they live in roll secrets' {}", s(&v["folder"])),
+        Some(_) if v["message"].is_string() => eprintln!("variables: {}", s(&v["message"])),
+        _ => {}
+    }
+}
+
 async fn watch(api: &Api, svc: &Value, env: &str, dep: &Value) -> anyhow::Result<()> {
+    if !dep["variables_move"].is_null() {
+        say_move(&dep["variables_move"]);
+    }
     let base = format!("{}/deploys/{}", env_path(svc, env), enc(&s(&dep["id"])));
     follow(api, &format!("{base}/logs?follow=1&tail=1000")).await?;
     let d = api.get(&base).await?;
@@ -3320,6 +3344,7 @@ fn plan_lines(f: &ProjectFile, services: &std::collections::BTreeMap<String, Val
         let from = match (a.repo.as_ref().or(a.git.as_ref()), &a.image, &a.root) {
             (Some(r), _, root) => format!("{} {r}{}", entry_kind(a), root.as_ref().map(|d| format!(" at {d}")).unwrap_or_default()),
             (None, Some(i), _) => format!("image {i}"),
+            (None, None, _) if a.template.is_some() => format!("template {}", a.template.as_deref().unwrap_or_default()),
             (None, None, r) => format!("from {}", r.as_deref().unwrap_or(".")),
         };
         let have = services.get(n);
@@ -3569,6 +3594,10 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
                 let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
+                // A template (MySQL) fills in its run settings and generated, sealed variables.
+                if let Some(t) = &a.template {
+                    body["template"] = json!(t);
+                }
                 // Production follows it from the first deploy (not the default branch's head first).
                 if let Some(b) = &a.branch {
                     body["branch"] = json!(b);
@@ -4000,6 +4029,11 @@ fn state_word(state: &str, kind: &str) -> String {
 fn print_service(v: &Value) {
     let kind = s(&v["run"]["type"]);
     println!("{:<16} {:<7} {}", s(&v["name"]), kind, s(&v["id"]));
+    // A database made from a template: where its project reaches it, and how an app gets its URL.
+    if v["template"] == "mysql" {
+        let n = s(&v["name"]);
+        println!("  MySQL, private: {n}.<env>.internal:3306 (`roll apps link service {n} -s <app>` gives an app DATABASE_URL)");
+    }
     for e in v["environments"].as_array().into_iter().flatten() {
         let latest = match e["latest"]["status"].as_str() {
             Some(st) if st != "active" => format!("  (latest deploy {st})"),
@@ -4509,8 +4543,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Create { name, project, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
+        AppsCmd::Create { name, project, template, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
             let source = match (repo, git, image) {
+                _ if template.is_some() => Value::Null,
                 (Some(r), None, None) => json!({ "kind": "repo", "repo": r, "root": root }),
                 (None, Some(u), None) => json!({ "kind": "git", "url": u, "root": root }),
                 (None, None, Some(i)) => json!({ "kind": "image", "image": i }),
@@ -4532,6 +4567,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             let project = project_id(api, &project).await?;
             let mut body = json!({ "project": project, "name": name, "source": source, "run": run });
+            if let Some(t) = template {
+                body["template"] = json!(t);
+            }
             if let Some(user) = git_username {
                 body["git_login"] = json!({ "username": user, "password": secret_from_stdin("the token")? });
             }
@@ -5659,6 +5697,18 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             dep
         }
+        AppsCmd::Vars { target, move_in: true, .. } => {
+            let svc = service(api, &target).await?;
+            let v = api.post(&format!("{}/variables/move", env_path(&svc, &target.env)), json!({})).await?;
+            if !json_out {
+                say_move(&v);
+                for k in v["kept"].as_array().into_iter().flatten() {
+                    eprintln!("  kept in roll apps: {} ({})", s(&k["name"]), s(&k["why"]));
+                }
+                return Ok(());
+            }
+            v
+        }
         AppsCmd::Vars { target, pull: Some(file), .. } => {
             let svc = service(api, &target).await?;
             let base = env_path(&svc, &target.env);
@@ -5682,7 +5732,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "file": file, "written": vars.iter().map(|(k, _)| k).collect::<Vec<_>>(), "sealed": sealed })
         }
-        AppsCmd::Vars { target, set, unset, mut seal, reveal, from_file, deploy, plain, as_file, not_file, runtime_only, build_too, pull: None } => {
+        AppsCmd::Vars { target, set, unset, mut seal, reveal, from_file, deploy, plain, as_file, not_file, runtime_only, build_too, pull: None, move_in: false } => {
             let scopes: serde_json::Map<String, Value> = runtime_only.iter().map(|n| (n.clone(), json!(true))).chain(build_too.iter().map(|n| (n.clone(), json!(false)))).collect();
             let mut files = serde_json::Map::new();
             for f in &as_file {
@@ -5740,10 +5790,18 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                         println!("{}", env_line(k, &s(val)));
                     }
                 } else {
+                    let store = &v["store"];
+                    match store["state"].as_str() {
+                        Some("moved" | "folder") => eprintln!("its variables live in roll secrets' {} (the environment's own, `/`, beneath it)", s(&store["folder"])),
+                        Some("requested") => eprintln!("moving them into roll secrets' {} waits for change request {}", s(&store["folder"]), s(&store["request"])),
+                        _ if store["available"] == true => eprintln!("its variables are roll apps' own: `--move` (or a deploy you start) moves them into roll secrets' {}", s(&store["folder"])),
+                        _ => {}
+                    }
                     for x in v["vars"].as_array().into_iter().flatten() {
                         let sealed = if x["sealed"] == true { "  sealed" } else { "" };
                         let runtime = if x["runtime_only"] == true { "  runtime only" } else { "" };
-                        println!("{:<32} {:<10} {}{sealed}{runtime}", s(&x["name"]), s(&x["source"]), s(&x["masked"]));
+                        let from = x["path"].as_str().map(|p| format!("  from {p}")).unwrap_or_default();
+                        println!("{:<32} {:<10} {}{sealed}{runtime}{from}", s(&x["name"]), s(&x["source"]), s(&x["masked"]));
                     }
                 }
                 return Ok(());
