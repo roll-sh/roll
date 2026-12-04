@@ -3920,7 +3920,12 @@ the names with dns-01, renews them, and keys link to the result.
     given) and kept sealed.
   - A failed order is `status: "failing"` with `last_error` (the CA's problem, or the DNS
     provider's step and status, never a credential). It's tried again after an hour, or at once when
-    the certificate is changed or renewed.
+    the certificate is changed or renewed. A renewal that was asked for (`…/renew`, a linked key's
+    rotation or leak, a change of names or DNS credential) stays asked for until an order brings it:
+    tried again every hour, `failing` and in health until then.
+  - Renewals asked for are counted, and an order serves only those asked before it was claimed. One
+    asked while it ran (a change of names, say) is ordered next, and an order whose names changed
+    meanwhile isn't kept: its certificate would name the old ones.
   - What the CA signed must name exactly the domains asked for; anything else is refused.
 - **Keys link to it** as the managed link kind `public_cert` (`{kind: "public_cert", ref: "pcr_…",
   field, mode: "managed"}`, or the dashboard's Link a resource), once it's issued (before that, a
