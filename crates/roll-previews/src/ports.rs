@@ -726,6 +726,13 @@ pub trait Source: Send + Sync {
     async fn hold(&self, _project: &str, _repos: &[String], _rules: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Project `project`'s own filters (`skip_authors`, `paths`, `ignore_paths`) leave change
+    /// `change` out at a head (`left`: the head and why), or (`None`) they don't: no preview of it
+    /// is coming, so the project's `required` rules don't hold it at that head. Never for what
+    /// its author chose (`[skip preview]`, the `no-preview` label, its branch). Cheap to repeat.
+    async fn left_out(&self, _project: &str, _change: &str, _left: Option<(&str, &str)>) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// The projects whose rules [`Source::hold`] holds some repo's changes by: the sweep lets go
     /// of those whose previews are off or whose project went, whichever node told them.
     async fn held_projects(&self) -> anyhow::Result<Vec<String>> {

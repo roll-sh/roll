@@ -528,14 +528,13 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
-   third less while it loads (both below). Next is the project canvas, which re-renders whole as
-   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
-   958 → 850), but bytes are only half of it: what a person feels is the time before the first
-   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
-   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
-   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
-   commits and what each one rendered), and cut the largest.
+1. **What blocks the main thread while a page starts.** At rest it's done; Home and the project
+   canvas render less while they load (below). Left: TanStack's `HeadContent` looks re-rendered on
+   every commit (145 components) though it reads the router through a deep-equal selector; find
+   out whether it really does before anything else. Then the long tasks (`PerformanceObserver`
+   `longtask`, Chromium at 4× CPU slowdown) on a product page and the agents popup's first open.
+   `review-1204/commits.mjs` counts React's commits and what each rendered (an unminified build);
+   `WHY=<component>` names the hooks that changed.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -744,6 +743,15 @@ Looked at and fixed on 2026-12-02:
   is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
   the router's own state changes during load, and the canvas re-renders whole as its cards' data
   arrives.
+- The project canvas re-rendered whole (about 500 components) on every agents event, for the
+  Agents button's dot, and the sidebar's project list did too, for each row's "agents working";
+  both read the agents' context where only a dot and a line show it. Those are components of
+  their own now (`AgentsWorking`, `ProjectRowLine`), and `useMarkActions` lets the twenty
+  components that only drive the marks (Ask, consoles, deploys) stop re-rendering when the marks
+  change. The header's roll.toml drift listed the project's services a second time and read
+  everything again each time the canvas's inventory grew; it takes the services the page already
+  polls and reads again only when the repos, names or databases it compares change. The canvas
+  re-renders whole twice after mounting, not five times, and asks for its services once.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

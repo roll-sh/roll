@@ -101,14 +101,36 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     "wait for its preview", until its preview reports and passes them. While the change has a
     preview they read it, as below, and a rule whose result isn't in yet holds it (a visual
     review not compared with main's at its head, notes not counted yet). Without one (never
-    made: skipped from the start, outside `branches` or `paths`, `manual`; or skipped later,
-    past its TTL, deleted), each rule holds the change unless the preview it last had passed it
-    at the change's current head: what that preview said when it went is kept on the change
-    (`preview_hold`, off the API; its open notes, visual review, rehearsal, browser checks and
-    regressions). The blocker says what to do: wait for the preview, take `[skip preview]` out of
-    the title or the `no-preview` label off, put `[preview]` in the title, push again after a
-    deletion, or have an admin land it over the rule (`bypass`, audited as `preview_bypass`; on a
-    queue repo the queue's own bypass). A visual review counts only with `github.screenshot` on,
+    made: skipped from the start, outside `branches`, `manual`; or skipped later, past its TTL,
+    deleted), each rule holds the change unless the preview it last had passed it at the change's
+    current head: what that preview said when it went is kept on the change (`preview_hold`, off
+    the API; its open notes, visual review, rehearsal, browser checks and regressions). The
+    blocker says what to do: wait for the preview, take `[skip preview]` out of the title or the
+    `no-preview` label off, put `[preview]` in the title (also on a branch outside `branches`),
+    push again after a deletion, or have an admin land it over the rule (`bypass`, audited as
+    `preview_bypass`; on a queue repo the queue's own bypass).
+  - **What the project's own filters leave out isn't held.** A change the project's filters
+    leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
+    it changes since its merge base taken by `paths` and `ignore_paths` (a README). Holding it
+    would hold every such change forever, so roll previews tells roll code, at the change's head,
+    that the project left it out and why (`Code::report_left_out`, kept by project in
+    `preview_hold.left_out`), and that project's rules don't hold it at that head; another
+    project's still do. As Vercel's Ignored Build Step and Netlify's "no content change" count
+    as passing. Only the project's filters count: what the author chooses (`[skip preview]`, the
+    `no-preview` label, the branch's name against `branches`, a draft, a project that previews
+    only on request) still holds, and a push holds the change again until roll previews reads
+    the new head (a few seconds; it's nudged by the push).
+  - **A renamed repo stays held.** A canvas keeps the name a repo was put on it by (`acme/web`),
+    and a repo's rename keeps a redirect from its old name. roll previews and
+    `Code::report_preview_rules` follow it (`Code::find_repo_following`) to the repo it names
+    now, so renaming a repo, which anyone who manages it may do, doesn't free its changes from a
+    project's rules or take its previews away. The canvas isn't rewritten on a rename: the
+    workspace's refs, homes and kept homes, and roll secrets' repo bindings, all go by name, and
+    rewriting them belongs to a workspace-wide rename, not to roll previews. Until then, what
+    looks a repo up by its new name finds no project: an event about it discovers its project
+    at the next sweep (`discover_every`) rather than at once, and `POST
+    /v1/code/changes/{id}/preview` makes roll code's own preview. A new repo made at the old name
+    takes it over (the redirect goes), as it does everywhere a name is kept. A visual review counts only with `github.screenshot` on,
     a release check only with a `release`. Turning a rule off, turning previews off for the
     project, deleting the project, or taking the repo off its canvas lets go of its rules on the
     next pass (before its previews go). What's kept is roll code's, so this survives a restart
@@ -161,7 +183,9 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   `report` (the default) shows them; `check` also posts `roll/browser-checks` on the head (pending
   while one runs, failing while one failed: for GitHub's branch protection); `required` also keeps
   the change from landing in roll (a `browser` blocker in `Code::blockers`, from the project's rule,
-  never the change's) until they pass at its head. Live: `scripts/preview-apps.sh` gives production two
+  never the change's) until they pass at its head. It waits until they were read at its head
+  (`browser_checks_read`): a new head has none until its preview is up and roll apps is asked, a
+  few minutes, and that isn't production having none. Read and empty is a pass. Live: `scripts/preview-apps.sh` gives production two
   browser checks, one the preview's page passes and one whose script throws, and the preview
   reads `home` passed and `cart` failed with its error.
 - **Earlier pushes** (Vercel's per-push URLs): when a change's own service is redeployed at a new
@@ -3592,6 +3616,7 @@ type Preview = {
   gone: {service: string; revision: string; at: number; startable: boolean}[]; // earlier pushes it no longer keeps (the latest 30, newest first; at: when it went): their links answer 410; startable (a trusted preview's, a service it still runs on roll's runtime): POST …/pushes/{revision}/start
   copies: {count: number; bytes: number; usd_month: number}; // the earlier pushes' own copies of its data, said apart (counted in cost)
   browser_checks: {service: string; name: string; state: "pending" | "passed" | "failed"; error: string | null; files: {service_id: string; environment: string} | null}[]; // production's browser checks on this head (roll apps); files: where a failure's screenshot and trace are kept
+  browser_checks_read: boolean; // whether they were read at this head: a new head has none until its preview is up and they're read, which isn't production having none (a `required` rule waits for it)
   browser_checks_rule: "check" | "required" | null; // the project's rule for them, when it's more than showing them
   goes_at: number | null;             // when it goes (TTL, keep or expiry running out), once a day away (or a quarter of a shorter TTL)
   reported_by: string | null;         // the project that reports a Git URL branch's pull request, when another one does (one voice per pull request)
@@ -4925,33 +4950,43 @@ twenty-first, with #1773. Three of its four bugs are in #1737's holds; one is in
 mentions. Its finding that is the dashboard's (session replays under its enforced CSP) is taken
 here at the dashboard thread's choice: replays carry their styles inline.
 
-1. **Required rules that hold from a change's first head, at its head, and let go when previews
-   are off** (security, twenty-second review), in progress: `visual` and `notes` aren't required
-   until the preview has computed them, so a change whose preview is still comparing lands; an
-   acceptance at one head counts at the next; a change made before previews' first pass has no
-   hold; turning previews off or deleting the project leaves every held change held for good (only
-   the operator's admin token lands past); a repo on two projects' canvases flips its hold each pass.
-2. **Mentions only of the project's members, and previews mail with an off switch** (twenty-second
-   review), in progress: a mention reaches roll's instance admins from any project and says which
-   handles are admins; there's no per-person setting and no one-click unsubscribe (Vercel's and
-   Netlify's comments have both).
-3. **A session replay that carries its styles inline** (for the dashboard's enforced CSP, which
-   waits on it), in progress: the replay frame loads the preview origin's stylesheets and fonts by
-   URL, which the policy refuses; inlined at record time (fonts as `data:`), it also replays a
-   preview that's asleep or gone.
+Landed from it: required rules held per project on the repo row, from a change's first head,
+a visual acceptance counted at its head only, and let go when previews are off or the project
+goes (#1809); mentions only of the project's members, a person's own previews mail setting and a
+signed one-click unsubscribe (#1798); session replays carrying their styles and fonts inline
+(#1797) and making no `<base>` (#1812), so they play under the dashboard's enforced CSP (#1810).
+
+Ranked again on 2026-12-04, midday, after a twenty-third review: everything since the
+twenty-second, and the product against the same competitors. It found no way past the replay CSS
+cleaner, the unsubscribe link or a relation's equality; it found two landing-rule escapes and a
+hold that never ended. Landed from it: a required `browser` rule held until the head's checks are
+read, a renamed repo keeping its projects' rules, and a change the project's own filters leave out
+(`ignore_paths`, `paths`, `skip_authors`) no longer held while an author's own skip still is
+(#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
+and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
+only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
+all (#1825, replacing #1668).
+
+1. **The replay CSS cleaner checked against a browser's tokenizer**, in progress: its output read
+   back by `cssparser` (Firefox's), over tricky and generated CSS, with nothing that reads as
+   `@import`, a URL it doesn't allow or a script vector.
+2. **A canvas that follows a repo's rename**: the workspace's resources and homes, and roll
+   secrets' repo bindings, are keyed by `owner/name`, so after a rename previews follows the old
+   name to the repo (#1830) but an event under the new name finds its project only at the next
+   sweep, and `POST …/preview` makes roll code's own preview instead of the project's. Vercel and
+   Netlify link a project to the repo's id.
+3. **Shadow roots in replays**: a web component's shadow DOM and its styles aren't recorded, and a
+   declaration changed on a rule in place (`rule.style.x = …`) isn't either (rrweb records both).
 
 Blocked on other threads or unowned:
 
-1. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
-   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
-   loopback rule, with roll apps' one line in `apps.rs`.
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+2. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+3. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+4. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4969,7 +5004,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

@@ -315,7 +315,12 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
   and subject, such as `repo:acme/web:ref:refs/heads/main`), whether it was read-only, and the
   address it came from. It never holds a secret or a token.
 - **In the checkup:** a client that signs in with a secret is `secret_client`, with the fix to
-  rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. Its sign-ins count
+  rotate to a key or to CI's own identity, as GitHub nudges secrets toward OIDC. One whose CI
+  identity the shared-issuer rule refuses now (an issuer that became shared, CircleCI's or
+  Bitbucket Pipelines', since 2026-12-04, with a subject that names no one project or repository)
+  is `refused_identity`: its next sign-in fails. It's decided by `roll_oidc`'s
+  `check_identity`, the same call a sign-in makes, and fixed by rotating to a narrower identity.
+  Decided 2026-12-04 (safest): refused at sign-in and reported, never grandfathered. Its sign-ins count
   as use, so one that only holds its token for later steps isn't `unused`.
 - **Rotating one:** `POST /v1/access/clients/{id}/rotate {public_jwk? | oidc?, keep_old_for_s?}` (or
   `roll token client rotate <id> [--public-key f | --github owner/repo … | --gitlab … |

@@ -3542,6 +3542,25 @@ async fn the_checkup_names_what_needs_attention() {
     assert!(!again["events"].as_array().unwrap().iter().any(|e| e["grant"] == broad.as_str()), "not again: {again}");
 }
 
+/// A machine client trusting a CI identity that the shared-issuer rule refuses now (CircleCI became
+/// shared after it was made, and its subject names every project in the organization) is named in
+/// the checkup, with the fix to rotate it, before its next sign-in fails.
+#[tokio::test]
+async fn the_checkup_names_a_machine_client_a_shared_issuer_now_refuses() {
+    use roll_access::store::{ClientKey, Issuer, NewGrant};
+    let d = Daemon::new(50);
+    let new = |name: &str| serde_json::from_value::<NewGrant>(json!({ "name": name, "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] })).unwrap();
+    let identity = |subject: &str| ClientKey::Oidc(json!({ "issuer": "https://oidc.circleci.com/org/0f1e2d3c", "audience": "roll", "subject": subject }).to_string());
+    let by = || Issuer { created_by: "operator", user: None };
+    let broad = d.access.store.create_machine_client(&new("every project"), identity("org/0f1e2d3c/project/*"), by()).unwrap().1.id;
+    let one = d.access.store.create_machine_client(&new("one project"), identity("org/0f1e2d3c/project/9a8b7c6d/user/*"), by()).unwrap().1.id;
+    let (s, rows) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_eq!(s, StatusCode::OK, "{rows}");
+    let kinds = |id: &str| rows.as_array().unwrap().iter().find(|r| r["grant"]["id"] == id).map(|r| r["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_string(), f["fix"].as_str().unwrap().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(kinds(&broad).contains(&("refused_identity".to_string(), "rotate_client".to_string())), "{rows}");
+    assert!(!kinds(&one).iter().any(|(k, _)| k == "refused_identity"), "{rows}");
+}
+
 /// What a product asks to list the tokens made for, or that may reach, one of its resources (roll
 /// secrets' project tokens and reach).
 #[tokio::test(flavor = "multi_thread")]

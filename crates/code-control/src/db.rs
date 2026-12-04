@@ -275,8 +275,16 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
 /// change's `preview_hold`, for its project's `required` previews rules ([`PreviewHold::after`]).
 fn hold_gone_in(c: &Conn<'_>, id: &str, old: Option<&str>) -> code_sql::Result<()> {
     let Some(env) = old.and_then(|o| serde_json::from_str::<Preview>(o).ok()).and_then(|p| p.environment) else { return Ok(()) };
-    c.execute("UPDATE changes SET preview_hold = ? WHERE id = ?", params![json(&PreviewHold::after(&env)), id])?;
+    // What the projects' filters left out stays.
+    let left_out = held_in(c, id)?.unwrap_or_default().left_out;
+    c.execute("UPDATE changes SET preview_hold = ? WHERE id = ?", params![json(&PreviewHold { left_out, ..PreviewHold::after(&env) }), id])?;
     Ok(())
+}
+
+/// The change's `preview_hold` (`None`: no such change).
+fn held_in(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<PreviewHold>> {
+    let kept: Option<Option<String>> = c.query_row("SELECT preview_hold FROM changes WHERE id = ?", [id], |r| r.get(0)).optional()?;
+    Ok(kept.map(|h| h.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or_default()))
 }
 
 /// A queue entry as stored.
@@ -1032,6 +1040,23 @@ impl Db {
                 changed.push(id);
             }
             Ok(changed)
+        })
+    }
+
+    /// roll previews' word that project `project`'s own filters left change `id` out (`left`), or
+    /// (`None`) that they don't: kept on its `preview_hold`. Whether that changed anything.
+    pub fn set_preview_left_out(&self, id: &str, project: &str, left: Option<&PreviewLeftOut>) -> Result<bool> {
+        self.write(|c| {
+            let Some(mut hold) = held_in(c, id)? else { return Ok(false) };
+            if hold.left_out.get(project) == left {
+                return Ok(false);
+            }
+            match left {
+                Some(l) => hold.left_out.insert(project.to_string(), l.clone()),
+                None => hold.left_out.remove(project),
+            };
+            c.execute("UPDATE changes SET preview_hold = ? WHERE id = ?", params![json(&hold), id])?;
+            Ok(true)
         })
     }
 
