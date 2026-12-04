@@ -323,7 +323,7 @@ mod tests {
             r#"@font-face{font-family:Far;src:url(https://fonts.evil.example/far.woff2) format("woff2"),local(Far)}"#,
             r#"@font-face{font-family:Odd;src:url(data:application/x-evil;base64,AAAA)}"#,
             r#".hero{background:url("https://cdn.example/hero.png") no-repeat}.dot{background:url(data:image/png;base64,iVBORw0KGgo=)}"#,
-            r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://evil.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
+            r#".bad{background:u\72l(javascript:alert(1));width:EXPRESSION(alert(1));-moz-BINDING:url(https://cdn.example/x.xml#x);cursor:url(http://evil.example/c.cur),auto}"#,
             r#"svg{fill:url(#grad)}"#,
         );
         let rec = serde_json::json!({ "v": 1, "path": "/", "at": 10, "events": [

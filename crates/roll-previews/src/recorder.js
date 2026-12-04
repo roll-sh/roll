@@ -182,6 +182,9 @@
   // Fetches what the next snapshot inlines: other hosts' stylesheets, then the fonts of the
   // families the page has loaded a face of, Latin faces first, while the budget lasts.
   const prefetch = async () => {
+    // What the page has loaded is known once it has.
+    if (document.readyState !== "complete") await new Promise((ok) => addEventListener("load", ok, { once: true }));
+    if (document.fonts) await document.fonts.ready;
     const sheets = [];
     for (const s of document.styleSheets) eachSheet(s, (href) => sheets.push(fetchSheet(href)), null);
     await Promise.all(sheets);
