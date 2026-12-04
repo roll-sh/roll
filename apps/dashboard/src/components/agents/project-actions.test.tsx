@@ -51,7 +51,7 @@ describe("a project's actions", () => {
 });
 
 describe("a new sandbox for a project", () => {
-  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating", hourly_cents: 3 } };
+  const BOX: Machine = { ...machine(), id: "mch_box", name: "roll-sandbox", online: false, info: null, sandbox: { backend: "docker", size: "standard", status: "creating" } };
 
   function setup() {
     const create = vi.fn(async () => ({ sandbox: { id: "sbx_1" } as never, machine: BOX }));
@@ -63,7 +63,7 @@ describe("a new sandbox for a project", () => {
       ctx: {
         startNew,
         services: fakeServices({ sandboxes: { create } }),
-        sandboxes: { list: { sandboxes: [], sizes: [SIZE], max: 5, backend: "docker" }, error: null, byMachine: new Map(), usage: new Map(), reload },
+        sandboxes: { list: { sandboxes: [], sizes: [SIZE], markup_percent: 20, max: 5, backend: "docker" }, error: null, byMachine: new Map(), usage: new Map(), reload },
       },
     });
     // Strict, as in development: effects run twice.

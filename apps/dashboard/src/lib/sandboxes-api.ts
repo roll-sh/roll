@@ -4,23 +4,29 @@
  *
  * A sandbox is also a machine: it shows up in the agents state and stream with `Machine.sandbox`
  * set, and its status changes arrive there as `machine` events. This client lists, creates,
- * starts, stops and deletes sandboxes and reads their metered running time. The env given at
- * create (provider keys) is sent once and never comes back.
+ * starts, stops and deletes sandboxes and reads what they were charged. A sandbox costs what its
+ * provider charges roll plus roll's markup (docs/code/agents.md, "Metering"), and every price
+ * comes with that breakdown. The env given at create (provider keys) is sent once and never comes
+ * back.
  */
 
 import { ApiError } from "./code-api";
 import { getToken, requestSignIn, withSession } from "./code-token";
 import { array, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
-import { machineD, type Machine, type Millis, type SandboxStatus, type StopReason } from "./agents-api";
+import { machineD, sandboxPriceD, type Machine, type Millis, type SandboxPrice, type SandboxStatus, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
 
-/** A size on offer and its always-on price. */
+/** A size on offer. */
 export interface SandboxSize {
   name: string;
   cpu: number;
   memory_gb: number;
   disk_gb: number;
-  hourly_cents: number;
+}
+
+/** A size on offer and what an hour of it is charged now. */
+export interface SandboxOffer extends SandboxSize {
+  hourly: SandboxPrice;
 }
 
 /** What the sandbox should be: what the owner asked for, or asleep (stopped while idle; the next command wakes it). */
@@ -34,6 +40,8 @@ export interface Sandbox {
   machine: string;
   backend: string;
   size: SandboxSize;
+  /** What an hour of it is charged, as of the server's last look (`null` until then). */
+  hourly: SandboxPrice | null;
   /** The same as its machine's `sandbox.status`. */
   status: SandboxStatus;
   desired: SandboxDesired;
@@ -50,7 +58,9 @@ export interface Sandbox {
 export interface SandboxList {
   sandboxes: Sandbox[];
   /** The first is the default. */
-  sizes: SandboxSize[];
+  sizes: SandboxOffer[];
+  /** roll's markup on what the provider charges, in percent. */
+  markup_percent: number;
   /** Sandboxes one owner may have. */
   max: number;
   /** `null`: sandboxes are off on this server (creating one is a 503). */
@@ -70,26 +80,38 @@ export interface CreatedSandbox {
   machine: Machine;
 }
 
-export interface SandboxUsageRow {
+/** A month's time and what it came to, in US dollars. */
+export interface SandboxCharges {
+  running_ms: number;
+  running_hours: number;
+  /** Stopped or asleep: charged only what the provider charges to keep its disk. */
+  stopped_ms: number;
+  stopped_hours: number;
+  /** What the provider charged roll; `null` when part of the month was charged at roll's old prices. */
+  cost_usd: number | null;
+  /** roll's markup: the price less the cost. */
+  markup_usd: number | null;
+  price_usd: number;
+}
+
+export interface SandboxUsageRow extends SandboxCharges {
   sandbox: string;
   /** `null` for a row whose sandbox record is gone. */
   name: string | null;
   size: string;
-  hourly_cents: number;
-  running_ms: number;
-  running_hours: number;
-  price_usd: number;
 }
 
 export interface SandboxUsage {
   owner: string;
   /** `YYYY-MM` (UTC). */
   month: string;
+  markup_percent: number;
   sandboxes: SandboxUsageRow[];
-  totals: { running_ms: number; running_hours: number; price_usd: number };
+  totals: SandboxCharges;
 }
 
-const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int, hourly_cents: int });
+const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int });
+const offerD = obj<SandboxOffer>({ name: str, cpu: int, memory_gb: int, disk_gb: int, hourly: sandboxPriceD });
 
 export const sandboxD = obj<Sandbox>({
   id: str,
@@ -97,6 +119,7 @@ export const sandboxD = obj<Sandbox>({
   machine: str,
   backend: str,
   size: sizeD,
+  hourly: withDefault(nullable(sandboxPriceD), () => null),
   status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
   desired: literal("running", "stopped", "asleep", "deleted"),
   stopped_reason: withDefault(nullable(literal("idle", "owner")), () => null),
@@ -108,35 +131,58 @@ export const sandboxD = obj<Sandbox>({
 
 export const sandboxListD = obj<SandboxList>({
   sandboxes: array(sandboxD),
-  sizes: array(sizeD),
+  sizes: array(offerD),
+  markup_percent: int,
   max: int,
   backend: withDefault(nullable(str), () => null),
 });
 
 const createdD = obj<CreatedSandbox>({ sandbox: sandboxD, machine: machineD });
 
+const charges = {
+  running_ms: int,
+  running_hours: num,
+  stopped_ms: int,
+  stopped_hours: num,
+  cost_usd: nullable(num),
+  markup_usd: nullable(num),
+  price_usd: num,
+};
+
 export const sandboxUsageD = obj<SandboxUsage>({
   owner: str,
   month: str,
-  sandboxes: array(
-    obj<SandboxUsageRow>({
-      sandbox: str,
-      name: withDefault(nullable(str), () => null),
-      size: str,
-      hourly_cents: int,
-      running_ms: int,
-      running_hours: num,
-      price_usd: num,
-    }),
-  ),
-  totals: obj<SandboxUsage["totals"]>({ running_ms: int, running_hours: num, price_usd: num }),
+  markup_percent: int,
+  sandboxes: array(obj<SandboxUsageRow>({ sandbox: str, name: withDefault(nullable(str), () => null), size: str, ...charges })),
+  totals: obj<SandboxCharges>(charges),
 });
 
-/** What a sandbox costs per running hour, as shown: `$0.03/h`, `$1.20/h`. */
-export function formatHourly(cents: number | undefined): string {
-  // A server from before hourly prices sends none: say nothing rather than "$NaN/h".
-  if (cents === undefined || !Number.isFinite(cents)) return "";
-  return `$${(cents / 100).toFixed(2)}/h`;
+/** Dollars with enough digits that a fraction of a cent isn't `$0.00`: `$0.0084`, `$0.19`, `$4.76`. */
+export function formatUsd(usd: number): string {
+  if (Math.abs(usd) >= 1) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(4).replace(/(\.\d\d\d*?)0+$/, "$1")}`;
+}
+
+/** What a sandbox is charged per running hour, as shown: `$0.0084/h`. */
+export function formatHourly(price: SandboxPrice | null | undefined): string {
+  return price ? `${formatUsd(price.running.price_usd)}/h` : "";
+}
+
+/** Who charges roll for a backend's sandboxes, as a price's breakdown names them. */
+export function providerName(backend: string | null | undefined): string {
+  if (backend === "fargate") return "AWS";
+  if (backend === "docker") return "this server";
+  return backend ?? "the provider";
+}
+
+/**
+ * What a running hour is made of: "$0.0070 agent37 + $0.0014 roll (20%)". Empty for a free one
+ * (a self-hosted server that states no cost).
+ */
+export function formatBreakdown(price: SandboxPrice | null | undefined, backend: string | null | undefined): string {
+  if (!price || price.running.price_usd <= 0) return "";
+  const { cost_usd, price_usd } = price.running;
+  return `${formatUsd(cost_usd)} ${providerName(backend)} + ${formatUsd(price_usd - cost_usd)} roll (${price.markup_percent}%)`;
 }
 
 /** A sandbox the owner can start (stopped or asleep, and not on its way out). */

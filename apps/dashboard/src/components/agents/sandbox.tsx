@@ -4,7 +4,7 @@ import type { Machine, SandboxInfo } from "@/lib/agents-api";
 import { ApiError } from "@/lib/code-api";
 import type { AgentsData } from "@/lib/agents-store";
 import type { AgentsServices } from "@/lib/agents-services";
-import { canStart, canStop, formatHourly, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
+import { canStart, canStop, formatBreakdown, formatHourly, formatUsd, type Sandbox, type SandboxList, type SandboxUsageRow } from "@/lib/sandboxes-api";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 
@@ -114,7 +114,6 @@ export function sandboxLabel(info: SandboxInfo): string {
 }
 
 /** `$3.90`. */
-export const dollars = (n: number) => `$${n.toFixed(2)}`;
 
 /** A sandbox machine's own panel: size, status, price, this month's usage, start/stop/delete. */
 export function SandboxPanel({ machine }: { machine: Machine }) {
@@ -145,13 +144,16 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
   };
 
   const size = sb?.size;
+  const hourly = sb?.hourly ?? info.hourly;
+  // Asleep it's billed only what its provider charges for its disk, if anything.
+  const asleepCost = hourly && hourly.stopped.price_usd > 0 ? formatHourly({ ...hourly, running: hourly.stopped }) : null;
   const tool = "grid size-6 place-items-center rounded-md hover:bg-panel-2 hover:text-fg disabled:opacity-40";
   return (
     <div className="space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2" data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
         <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />
         {/* Running is the machine's "online": then the line is what's rented. */}
-        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk`, used && `${used.running_hours.toFixed(1)} h this month, ${dollars(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
+        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && `${size.name}: ${size.cpu} vCPU, ${size.memory_gb} GB, ${size.disk_gb} GB disk`, used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
             ? "Starting…"
             : busy === "stop"
@@ -164,7 +166,9 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
                     : info.size
                   : sandboxLabel(info)}
         </span>
-        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{formatHourly(size?.hourly_cents ?? info.hourly_cents)}</span>
+        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={formatBreakdown(hourly, info.backend) || undefined}>
+          {formatHourly(hourly)}
+        </span>
         {sb && services && status !== "deleting" && !confirm && (
           <span className="-mr-1 flex shrink-0 items-center text-subtle">
             {canStart(sb) && (
@@ -173,7 +177,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
               </button>
             )}
             {canStop(sb) && (
-              <button disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={tool} aria-label="Stop" title="Stop (a stopped sandbox isn't billed)">
+              <button disabled={busy !== null} onClick={() => act("stop", () => services.sandboxes.stop(owner, sb.id))} className={tool} aria-label="Stop" title={asleepCost ? `Stop (stopped, it's billed ${asleepCost} for its disk)` : "Stop (a stopped sandbox isn't billed)"}>
                 <Square className="size-3" />
               </button>
             )}
@@ -186,7 +190,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
       {used && (
         // This month's use: a detail (compact density hides it; the size's tooltip keeps it).
         <p data-detail data-line className="text-[11.5px] text-subtle">
-          <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month · <span className="font-mono text-muted">{dollars(used.price_usd)}</span>
+          <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month · <span className="font-mono text-muted">{formatUsd(used.price_usd)}</span>
         </p>
       )}
       {status === "creating" && <p data-line className="text-[11.5px] text-subtle">Booting. It connects on its own in a minute or so, and isn't billed until it does.</p>}
@@ -194,7 +198,7 @@ export function SandboxPanel({ machine }: { machine: Machine }) {
       {status === "running" && !machine.online && !machine.last_seen && (
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
-      {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, it isn't billed.</p>}
+      {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
       {sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
       {confirm && sb && services && (
         <div className="flex items-center gap-1 text-[11.5px]">
