@@ -305,10 +305,11 @@ ten minutes; guides/app-search.md). `roll search index create <cluster> <index> 
 new-index editor's **Start from: app search**, or `POST …/indices/{index}/preset` with
 `{"preset": "app"}` (MCP `search_create_app_index`) makes the index and the search application
 `<index>-search` over it:
-- *the index*: dynamic templates (a string is `text` with `keyword` and `search_as_you_type`
-  (`prefix`) subfields, and is copied into the catch-all `_app.text`, with a `prefix` subfield of
-  its own, which `q` searches; every number a `double`, so a price first sent as `10` keeps later
-  decimals; a number, boolean or date gets a `keyword` subfield too), and
+- *the index*: dynamic templates (a string is `text` with a `keyword` subfield; every number a
+  `double`, so a price first sent as `10` keeps later decimals; a number, boolean or date gets a
+  `keyword` subfield too; every value is copied into the catch-all `_app.text`, whose
+  `search_as_you_type` subfield `prefix` serves prefixes, and which `q` searches; fields have no
+  prefix subfield of their own, which made the index 1.7× larger for nothing), and
   `index.mapping.total_fields.ignore_dynamic_beyond_limit`, so fields past the 1,000-field limit
   (about 330 string fields) stay unmapped in `_source` instead of failing the document;
 - *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
@@ -325,7 +326,8 @@ new-index editor's **Start from: app search**, or `POST …/indices/{index}/pres
   word prefixes (a fuzzy query highlighted over every field took 14 s at 40 string fields on
   Elasticsearch 9.5.5 and ran it out of heap at 150; this takes 0.3 s at 40). A browser key's
   highlights stay within its limits (below): past them, the hits answer without highlights and
-  the answer says `"highlight_skipped": "too many fields; name up to 10 in highlight"`, never a
+  the answer says `"highlight_skipped": "highlighting skipped: too many fields or too much text;
+  name up to 10 fields in highlight"` (per `_msearch` item: no item's limits reach another), never a
   400. Lists render by
   position (Mustache can't tell a list's last item), and the sort as `{{#sort.size}}`, so a field
   named `sort` sorts.
@@ -336,10 +338,8 @@ search, under the key's highlight budget (below). It reads what the application'
 now: only the cluster's admins can change the application, and a repointed application takes its
 keys along (revoke them first). Both objects are Elasticsearch's own, so a stock client calls them
 and the owner can edit them. Making the preset again answers the same, and finishes one that
-stopped between the index and the application, and brings an index made before the catch-all
-field up to date (`upgraded`: its documents need an `_update_by_query` to be searched); an index
-the preset didn't make (no
-`_meta.roll_preset`), an `<index>-search` name an index or alias has, or an application of that
+stopped between the index and the application (two at once both answer it); an index the preset
+didn't make (no `_meta.roll_preset` and catch-all field: create a new preset index and reindex), an `<index>-search` name an index or alias has, or an application of that
 name over other indices is a 409, and OpenSearch-flavor clusters a 400 (no search applications);
 the index is deleted again if this run made it and the application can't be put. `roll-access`
 classes the route as a write of the index (docs/permissions.md says why that's enough).

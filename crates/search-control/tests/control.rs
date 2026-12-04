@@ -1951,7 +1951,7 @@ async fn browsers_search_with_browser_keys() {
 /// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write,
 /// and a list past its cap is refused as Elasticsearch refuses it. Making it again is a no-op and
 /// finishes a half-made one; an index made otherwise is a 409, and an OpenSearch-flavor cluster
-/// has no preset; one made before the catch-all field is brought up to date. On 150 string fields
+/// has no preset. On 150 string fields
 /// the preset's searches answer, a wildcard `highlight` is refused, and an owner's template that
 /// highlights past the key's limits answers without highlights (`highlight_skipped`); ten 20 KB
 /// articles highlight within them.
@@ -1998,16 +1998,10 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
     assert_eq!(console("DELETE", "/_application/search_application/products-search", Value::Null).await["status"], 200);
     assert_eq!(e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await, made);
     assert_eq!(console("GET", "/_application/search_application/products-search", Value::Null).await["status"], 200);
-    // An index the preset made before the catch-all field is brought up to date, and says its
-    // documents need a reindex.
-    assert_eq!(console("PUT", "/older", json!({"mappings": {"_meta": {"roll_preset": "app"}}})).await["status"], 200);
-    let up = e.post(&format!("{path}/indices/older/preset"), json!({"preset": "app"})).await;
-    assert!(up["upgraded"].as_str().unwrap().contains("_update_by_query"), "{up}");
-    let m = body(&console("GET", "/older/_mapping", Value::Null).await);
-    assert_eq!(m["older"]["mappings"]["properties"]["_app"]["properties"]["text"]["type"], "text", "{m}");
     assert_eq!(console("PUT", "/plain", json!({})).await["status"], 200);
     let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/indices/plain/preset"), Some(json!({"preset": "app"}))).await;
     assert_eq!(s, 409, "an index the preset didn't make: {v}");
+    assert!(v.to_string().contains("create a new index with it and reindex"), "{v}");
     let os = e.post("/v1/search/clusters", json!({"name": "osstore", "flavor": "opensearch"})).await;
     let (s, v) = e.call(reqwest::Method::POST, &format!("/v1/search/clusters/{}/indices/p/preset", os["id"].as_str().unwrap()), Some(json!({"preset": "app"}))).await;
     assert_eq!(s, 400, "{v}");
@@ -2048,9 +2042,19 @@ async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
         assert_eq!(console("PUT", "/_application/search_application/wide-search", template(fields)).await["status"], 200);
         let v: Value = run("wide-search", json!({"q": "laptp bag"})).await.unwrap().json().await.unwrap();
         assert_eq!(v["hits"]["hits"].as_array().unwrap().len(), 10, "{v}");
-        assert_eq!(v["highlight_skipped"], "too many fields; name up to 10 in highlight", "{v}");
+        assert_eq!(v["highlight_skipped"], "highlighting skipped: too many fields or too much text; name up to 10 fields in highlight", "{v}");
         assert!(v["hits"]["hits"].as_array().unwrap().iter().all(|h| h.get("highlight").is_none()), "{v}");
     }
+    // In an `_msearch`, each search keeps to its own limits: the wide one answers without
+    // highlights and says so, the narrow one after it is highlighted.
+    let key = e.post(&keys, json!({"name": "wide-page", "indices": ["wide"]})).await;
+    let heavy = json!({"query": {"match_all": {}}, "highlight": {"fields": {"*": {}}, "highlight_query": {"multi_match": {"query": "laptp bag", "fuzziness": "AUTO"}}}});
+    let narrow = json!({"query": {"match": {"f0": "laptop"}}, "highlight": {"fields": {"f0": {}}}});
+    let lines = format!("{{\"index\":\"wide\"}}\n{heavy}\n{{\"index\":\"wide\"}}\n{narrow}\n");
+    let v: Value = e.http.post(format!("{}/_msearch", e.es)).header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap())).header("content-type", "application/x-ndjson").body(lines).send().await.unwrap().json().await.unwrap();
+    let (wide_item, narrow_item) = (&v["responses"][0], &v["responses"][1]);
+    assert!(wide_item["highlight_skipped"].is_string() && wide_item["hits"]["hits"].as_array().unwrap().iter().all(|h| h.get("highlight").is_none()), "{v}");
+    assert!(narrow_item.get("highlight_skipped").is_none() && narrow_item["hits"]["hits"][0]["highlight"]["f0"].is_array(), "{v}");
 
     // Long text: ten 20 KB articles, five words, highlighted within the default budget.
     e.post(&format!("{path}/indices/articles/preset"), json!({"preset": "app"})).await;

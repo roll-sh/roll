@@ -74,8 +74,8 @@ struct Inner {
     sub_searches_left: std::sync::atomic::AtomicI64,
     /// The highlighting work the request may still do under the policy.
     highlight_left: std::sync::atomic::AtomicI64,
-    /// Why the request's highlights were dropped (past the policy's highlighting limits).
-    highlights_skipped: std::sync::OnceLock<String>,
+    /// Why the search's highlights were dropped (past the policy's highlighting limits).
+    highlights_skipped: parking_lot::Mutex<Option<String>>,
     /// The lookups ([`ReadSecurity::authorize`]) the request's reader passed, by action and
     /// name: one check each per request (a `lookup` runtime field asks for every hit).
     authorized: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
@@ -349,15 +349,29 @@ impl ReadSecurity {
         Ok(())
     }
 
-    /// Drops the request's highlights (a browser key's past its highlighting limits): its hits
-    /// answer without them, and the answer says why ([`Self::highlights_skipped`]).
-    pub fn skip_highlights(&self, why: &str) {
-        let _ = self.0.highlights_skipped.set(why.to_string());
+    /// Starts one search of the request (an `_msearch` item) with the policy's whole highlighting
+    /// budget and its highlights not dropped: nothing carries over from the search before.
+    pub fn begin_search(&self) {
+        if let Some(b) = &self.0.browser {
+            self.0.highlight_left.store(b.max_highlight_work, std::sync::atomic::Ordering::Relaxed);
+        }
+        *self.0.highlights_skipped.lock() = None;
     }
 
-    /// Why the request's highlights were dropped, once they were.
-    pub fn highlights_skipped(&self) -> Option<&str> {
-        self.0.highlights_skipped.get().map(String::as_str)
+    /// Drops the search's highlights (a browser key's past its highlighting limits): its hits
+    /// answer without them, and the answer says why ([`Self::take_highlights_skipped`]).
+    pub fn skip_highlights(&self, why: &str) {
+        self.0.highlights_skipped.lock().get_or_insert_with(|| why.to_string());
+    }
+
+    /// Whether the search's highlights were dropped.
+    pub fn highlights_skipped(&self) -> bool {
+        self.0.highlights_skipped.lock().is_some()
+    }
+
+    /// Why the search's highlights were dropped, once they were, clearing it for the next.
+    pub fn take_highlights_skipped(&self) -> Option<String> {
+        self.0.highlights_skipped.lock().take()
     }
 
     /// Takes `n` distinct texts from what the request may embed (a browser key's

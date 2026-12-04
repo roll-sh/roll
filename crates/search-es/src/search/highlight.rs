@@ -418,7 +418,7 @@ pub fn highlight_hit(
         super::query::Reader::Restricted(s) if qctx.browser().is_some() => Some(s),
         _ => None,
     };
-    if sec.is_some_and(|s| s.highlights_skipped().is_some()) {
+    if sec.is_some_and(|s| s.highlights_skipped()) {
         return Ok(Map::new());
     }
     match hit_highlights(qctx, spec, query, source, doc_id, searcher, doc, stored, weights) {
@@ -436,28 +436,39 @@ pub fn highlight_hit(
 const HIGHLIGHT_LIMIT: &str = "roll_highlight_limit";
 
 /// What a search answers in `highlight_skipped` when it dropped its highlights.
-pub const HIGHLIGHTS_SKIPPED: &str = "too many fields; name up to 10 in highlight";
+pub const HIGHLIGHTS_SKIPPED: &str = "highlighting skipped: too many fields or too much text; name up to 10 fields in highlight";
 
 fn limit() -> EsError {
     EsError::new(400, HIGHLIGHT_LIMIT, HIGHLIGHTS_SKIPPED)
 }
 
-/// Adds `highlight_skipped` to a search's answer, and takes the highlights its first hits got
-/// out, when its highlights were dropped ([`highlight_hit`]).
+/// Adds `highlight_skipped` to a search's answer (one `_msearch` item's), and takes out the
+/// highlights its first hits and their inner hits got, when its highlights were dropped
+/// ([`highlight_hit`]): a page is highlighted whole or not at all.
 pub fn note_skipped(ctx: &crate::rest::Ctx, v: &mut Value) {
     let Some(sec) = crate::xpack::security::dls::ReadSecurity::of(ctx) else { return };
-    let Some(why) = sec.highlights_skipped() else { return };
+    let Some(why) = sec.take_highlights_skipped() else { return };
     let Value::Obj(m) = v else { return };
-    if let Some(Value::Obj(hits)) = m.get_mut("hits")
-        && let Some(Value::Arr(hs)) = hits.get_mut("hits")
-    {
-        for h in hs {
-            if let Value::Obj(h) = h {
-                h.shift_remove("highlight");
+    if let Some(hits) = m.get_mut("hits") {
+        strip_highlights(hits);
+    }
+    m.insert("highlight_skipped".into(), Value::from(why));
+}
+
+/// Takes `highlight` out of a `hits` section's hits and, recursively, their inner hits'.
+fn strip_highlights(hits: &mut Value) {
+    let Some(Value::Arr(hs)) = hits.as_object_mut().and_then(|h| h.get_mut("hits")) else { return };
+    for h in hs {
+        let Value::Obj(h) = h else { continue };
+        h.shift_remove("highlight");
+        if let Some(Value::Obj(inner)) = h.get_mut("inner_hits") {
+            for named in inner.values_mut() {
+                if let Some(nested) = named.as_object_mut().and_then(|n| n.get_mut("hits")) {
+                    strip_highlights(nested);
+                }
             }
         }
     }
-    m.insert("highlight_skipped".into(), Value::from(why));
 }
 
 #[allow(clippy::too_many_arguments)]

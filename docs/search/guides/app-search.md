@@ -31,15 +31,15 @@ that stopped half-way.
 This makes two things:
 
 - the index `products`, whose dynamic templates map each new field as it arrives: a string is
-  `text` with a `keyword` subfield (facets, filters, sorting) and a `search_as_you_type` subfield,
-  `prefix`, and is also copied into one catch-all field, `_app.text`, which is what `q` searches;
-  every number is a `double` (a price first sent as `10` keeps the decimals that come later),
-  and a number, boolean or date gets a `keyword` subfield too, so it facets the same way;
+  `text` with a `keyword` subfield (facets, filters, sorting); every number is a `double` (a
+  price first sent as `10` keeps the decimals that come later), and a number, boolean or date
+  gets a `keyword` subfield too, so it facets the same way. Every value, numbers, dates and
+  booleans included, is also copied into one catch-all field, `_app.text` (with a
+  search-as-you-type subfield for prefixes), which is what `q` searches;
 - the search application `products-search` over it: the one call a page makes.
 
-An index made with the preset before the catch-all field (December 2026's first days) is brought
-up to date when you run the same command again. Its documents need a reindex to be found by `q`:
-`roll search request store POST '/products/_update_by_query?conflicts=proceed'`.
+Run on an index made any other way, the command is a 409: create a new index with the preset and
+reindex into it.
 
 ## 2. Push JSON
 
@@ -80,7 +80,7 @@ is a prefix.
 | `q` | string | `""` | The user's words. Every word may have typos (one from 4 letters, two from 8; the first letter must match); the last word is also a prefix. Empty: every document, for browsing by facets. |
 | `filters` | object | none | One Elasticsearch query every hit must match, e.g. `{"term": {"brand.keyword": "Acme"}}`, `{"range": {"price": {"lt": 100}}}`, or a `bool` of several. Use `<field>.keyword` for exact string values. Leave it out when nothing is chosen: `{}` is a 400. |
 | `facets` | array of field names | none | Up to 20 fields to count values of (each a `terms` aggregation on `<field>.keyword`, 20 values). |
-| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included (names, no `*` or `?` patterns). Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents); on records too wide for that, the hits come back without highlights and the answer says `"highlight_skipped": "too many fields; name up to 10 in highlight"`. |
+| `highlight` | array of field names | every field | Up to 10 fields to highlight, typos included (names, no `*` or `?` patterns). Without it, every field is highlighted where the words match exactly or the last word is a prefix, typos not (a typo highlighted in every field costs too much on wide documents); on records too wide for that, the hits come back without highlights and the answer says `"highlight_skipped": "highlighting skipped: too many fields or too much text; name up to 10 fields in highlight"`. Highlights are on your own fields: `_app.text` itself isn't highlighted. |
 | `sort` | array | relevance | Elasticsearch sorts, e.g. `[{"price": "asc"}]`; strings sort on `<field>.keyword`. |
 | `from`, `size` | integers | 0, 10 | Paging. |
 
@@ -157,9 +157,17 @@ budget): the README's ["Search from the browser"](../README.md).
 
 ## Limits
 
-- **Fields.** An index holds 1,000 mapped fields. A string field takes 3 (text, `keyword`,
-  `prefix`), a number, boolean or date 2, so about 330 string fields. Fields past that are kept
-  in `_source` and returned with the hit, but aren't searchable, facetable or sortable.
+- **Fields.** An index holds 1,000 mapped fields. Every field takes 2 (its value and `keyword`), so
+  about 500 fields. Fields past that are kept in `_source` and returned with the hit, but aren't
+  searchable, facetable or sortable.
+- **Size and indexing.** Prefixes as you type are indexed ahead (shingles and edge n-grams of the
+  catch-all), which costs space and indexing time. Measured on Elasticsearch 9.5.5 with 10,000
+  records of 40 short text fields (25 MB of JSON), against an index with no mapping written: 5.4×
+  the size (333 MB against 61 MB) and 7 to 10× the indexing CPU. Searching stays fast whatever the
+  width.
+- **`_app` is reserved.** It holds the catch-all field: a document with `"_app": "x"` is a 400.
+  Because every value is in `_app.text`, a key whose filter or field security hides a field still
+  finds that field's words through `q` (Elasticsearch's `copy_to` works the same way).
 - **One type per field.** A field's first value decides its type: after `"price": 10`,
   `"price": "n/a"` fails that document (a 400 in the bulk answer). Send ids and codes as strings.
 - **Width doesn't limit search.** `q` searches the one catch-all field, so a search costs about the

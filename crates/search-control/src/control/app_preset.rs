@@ -6,14 +6,16 @@
 //! Both are Elasticsearch's own objects, so a stock client works and the owner can change them:
 //!
 //! - the index's dynamic templates: a string is `text` with a `keyword` subfield (facets, filters
-//!   and sorting) and a `search_as_you_type` one (`prefix`: prefixes as you type, from the index,
-//!   not a query-time expansion); every number is a `double` (a price first sent as `10` keeps
-//!   later decimals), and a number, a boolean or a date keeps a `keyword` too, so every field
-//!   facets the same way. Past the index's field limit, new fields stay in `_source` unmapped
-//!   (`ignore_dynamic_beyond_limit`) rather than failing the document;
+//!   and sorting); every number is a `double` (a price first sent as `10` keeps later decimals),
+//!   and a number, a boolean or a date gets a `keyword` too, so every field facets the same way.
+//!   Every value is also copied into one catch-all field ([`CATCH_ALL`]) with a
+//!   `search_as_you_type` subfield (prefixes as you type, from the index): `q` reads only it, so
+//!   a search's clauses and cost follow its words, never the record's width. Past the index's
+//!   field limit, new fields stay in `_source` unmapped (`ignore_dynamic_beyond_limit`) rather
+//!   than failing the document;
 //! - the application's template: every word typo-tolerant (`fuzziness: AUTO:4,8`, Algolia's 4 and
 //!   8 letters for one and two typos, the first letter exact), the last word also a prefix
-//!   (`bool_prefix` on the `prefix` subfields), and up to [`MAX_FACETS`] facets as `terms`
+//!   (`bool_prefix` on the catch-all's `prefix` subfield), and up to [`MAX_FACETS`] facets as `terms`
 //!   aggregations on `<field>.keyword`, named after the field. Highlights mark every field the
 //!   words match exactly or the last word prefixes, or, with typos too, up to [`MAX_HIGHLIGHT`]
 //!   fields the caller names (`highlight`): a fuzzy query highlighted over every field costs the
@@ -59,16 +61,18 @@ pub fn index_body() -> Value {
     })
 }
 
-/// The preset's mappings: the catch-all ([`CATCH_ALL`], with a `prefix` subfield) and the
-/// dynamic templates; `PUT /<index>/_mapping` takes them as they are.
+/// The preset's mappings: the catch-all ([`CATCH_ALL`], with the one `prefix` subfield search
+/// reads) and the dynamic templates, every one copying into the catch-all (so `q` finds years,
+/// numeric codes and `true` too). Fields have no prefix subfield of their own: nothing reads one,
+/// and they made the index 1.7× its size.
 pub fn mappings() -> Value {
     let keyword = json!({ "keyword": { "type": "keyword", "ignore_above": 256 } });
-    let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "fields": { "keyword": { "type": "keyword" } } } });
+    let typed = |from: &str, to: &str| json!({ "match_mapping_type": from, "mapping": { "type": to, "copy_to": CATCH_ALL, "fields": { "keyword": { "type": "keyword" } } } });
     let prefix = json!({ "prefix": { "type": "search_as_you_type" } });
     json!({
         "_meta": { "roll_preset": "app" },
         "dynamic_templates": [
-            { "strings": { "match_mapping_type": "string", "mapping": { "type": "text", "copy_to": CATCH_ALL, "fields": { "keyword": keyword["keyword"], "prefix": prefix["prefix"] } } } },
+            { "strings": { "match_mapping_type": "string", "mapping": { "type": "text", "copy_to": CATCH_ALL, "fields": { "keyword": keyword["keyword"] } } } },
             { "longs": typed("long", "double") },
             { "doubles": typed("double", "double") },
             { "booleans": typed("boolean", "boolean") },
@@ -174,37 +178,23 @@ impl Control {
         let app = application_name(index);
         let seg = urlencoding::encode(index).into_owned();
         let app_path = format!("/_application/search_application/{}", urlencoding::encode(&app));
-        let (status, _, mapping) = self.es(id, "GET", &format!("/{seg}/_mapping"), Some(index), None, bytes::Bytes::new()).await?;
-        // An index the preset made before the catch-all field: its mappings and application are
-        // brought up to date, and documents indexed before need a reindex to be searched.
-        let mut upgraded = false;
-        let made_here = match status {
-            200 => {
-                let v: Value = serde_json::from_slice(&mapping).unwrap_or(Value::Null);
-                let m = v.as_object().and_then(|m| m.values().next()).map(|m| m["mappings"].clone()).unwrap_or(Value::Null);
-                if m["_meta"]["roll_preset"] != preset {
-                    return Err(ControlError::Conflict(format!("index [{index}] exists already and wasn't made with the {preset} preset: pick another name, or delete it first")));
-                }
-                if m["properties"]["_app"].is_null() {
-                    let body = bytes::Bytes::from(serde_json::to_vec(&mappings()).unwrap_or_default());
-                    let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}/_mapping"), Some(index), Some("application/json"), body).await?;
-                    if status != 200 {
-                        return Err(refused(status, &answer));
-                    }
-                    upgraded = true;
-                }
-                false
-            }
-            404 => {
+        let made_here = match self.preset_index(id, index, preset).await? {
+            Some(()) => false,
+            None => {
                 self.check_application_name_free(&c, &app).await?;
                 let body = bytes::Bytes::from(serde_json::to_vec(&index_body()).unwrap_or_default());
                 let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}"), Some(index), Some("application/json"), body).await?;
-                if status != 200 {
-                    return Err(refused(status, &answer));
+                match status {
+                    200 => true,
+                    // Another run made it meanwhile (a double submit): it's the preset's, or the
+                    // check below says what it is.
+                    400 if exists(&answer) => {
+                        self.preset_index(id, index, preset).await?.ok_or_else(|| refused(status, &answer))?;
+                        false
+                    }
+                    _ => return Err(refused(status, &answer)),
                 }
-                true
             }
-            s => return Err(refused(s, &mapping)),
         };
         let existing = self.call(&c, EsRequest::new("GET", &app_path)).await;
         match existing.status {
@@ -213,21 +203,19 @@ impl Control {
                 if v["indices"] != json!([index]) {
                     return Err(ControlError::Conflict(format!("search application [{app}] exists already over other indices: delete it, or pick another index name")));
                 }
-                if upgraded {
-                    let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
-                    let resp = self.call(&c, EsRequest::json("PUT", &app_path, put)).await;
-                    if !(200..300).contains(&resp.status) {
-                        return Err(refused(resp.status, &resp.body));
-                    }
-                }
             }
             404 => {
-                if !made_here {
-                    self.check_application_name_free(&c, &app).await?;
-                }
-                let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
-                let resp = self.call(&c, EsRequest::json("PUT", &format!("{app_path}?create=true"), put)).await;
-                if !(200..300).contains(&resp.status) {
+                // A preset index with no application yet (this run's, one that stopped, or one
+                // racing this): the name must be free, or become the other run's application.
+                let free = made_here || self.check_application_name_free(&c, &app).await.is_ok();
+                let refusal = if free {
+                    let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
+                    let resp = self.call(&c, EsRequest::json("PUT", &format!("{app_path}?create=true"), put)).await;
+                    (!(200..300).contains(&resp.status)).then(|| refused(resp.status, &resp.body))
+                } else {
+                    Some(ControlError::Conflict(format!("[{app}] is taken already (an index or alias): the app preset's search application needs that name")))
+                };
+                if let Some(refusal) = refusal {
                     // Another run may have put it meanwhile (a double submit): then the preset is
                     // whole, and the index is that application's.
                     let again = self.call(&c, EsRequest::new("GET", &app_path)).await;
@@ -237,22 +225,40 @@ impl Control {
                         if made_here && again.status == 404 {
                             self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
                         }
-                        return Err(refused(resp.status, &resp.body));
+                        return Err(refusal);
                     }
                 }
             }
             s => return Err(refused(s, &existing.body)),
         }
-        let mut out = json!({
+        Ok(json!({
             "preset": preset,
             "index": index,
             "application": app,
             "search": format!("POST /_application/search_application/{app}/_search"),
-        });
-        if upgraded {
-            out["upgraded"] = json!(format!("index [{index}] now copies every string into {CATCH_ALL}, which search reads: documents indexed before need a reindex to be found by it (POST /{index}/_update_by_query?conflicts=proceed)"));
+        }))
+    }
+
+    /// Whether `index` is one this preset made (`Some`), or doesn't exist (`None`); an index made
+    /// otherwise (or by the preset before its catch-all field) is a 409: its fields' mappings can't
+    /// be changed in place, so its documents need a new index.
+    async fn preset_index(&self, id: &str, index: &str, preset: &str) -> Result<Option<()>> {
+        let seg = urlencoding::encode(index).into_owned();
+        let (status, _, mapping) = self.es(id, "GET", &format!("/{seg}/_mapping"), Some(index), None, bytes::Bytes::new()).await?;
+        match status {
+            404 => Ok(None),
+            200 => {
+                let v: Value = serde_json::from_slice(&mapping).unwrap_or(Value::Null);
+                let m = v.as_object().and_then(|m| m.values().next()).map(|m| m["mappings"].clone()).unwrap_or(Value::Null);
+                if m["_meta"]["roll_preset"] != preset || m["properties"]["_app"].is_null() {
+                    return Err(ControlError::Conflict(format!(
+                        "index [{index}] wasn't made with the {preset} preset: create a new index with it and reindex into that one"
+                    )));
+                }
+                Ok(Some(()))
+            }
+            s => Err(refused(s, &mapping)),
         }
-        Ok(out)
     }
 
     /// Refuses an application name an index or alias already has: putting the application would
@@ -264,6 +270,11 @@ impl Control {
         }
         Ok(())
     }
+}
+
+/// Whether Elasticsearch refused because the index exists already.
+fn exists(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok().and_then(|v| v["error"]["type"].as_str().map(|t| t == "resource_already_exists_exception")).unwrap_or(false)
 }
 
 /// Elasticsearch's refusal as the API's error: its reason, a conflict when the thing exists.

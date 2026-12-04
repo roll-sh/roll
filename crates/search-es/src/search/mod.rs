@@ -4694,7 +4694,12 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // such accounting.
     let mut held = (ctx.cluster.dialect != crate::cluster::Dialect::OpenSearch)
         .then(|| crate::breaker::Reservation::new(ctx.cluster.breakers.request(ctx.cluster, &ctx.state())));
+    let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
     for ((mut req, body), watch) in reqs.into_iter().zip(watches) {
+        // A browser key's highlighting limits hold per search: nothing carries over.
+        if let Some(s) = &security {
+            s.begin_search();
+        }
         // Each search is authorized as a search request of its own: one on a point in time
         // against the point in time's indices (its own stay empty, or `run` refuses them).
         let authorized = match &req.source.pit {
@@ -4726,6 +4731,7 @@ pub async fn msearch(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let mut rreq = req.clone();
             rreq.source.seq_no_primary_term = None;
             let mut v = render(&out, &rreq);
+            highlight::note_skipped(ctx, &mut v);
             if let Value::Obj(m) = &mut v {
                 m.insert("status".into(), Value::from(200i64));
             }
