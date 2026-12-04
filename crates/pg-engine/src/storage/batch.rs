@@ -207,6 +207,15 @@ impl LazyRows {
         self.runs.iter().map(|r| r.n as usize).sum()
     }
 
+    /// `other`'s unmade rows taken as its own, with their batch (swapped into its): its own are
+    /// none. What its reader wants and has been told stays its own.
+    pub fn adopt(&mut self, other: &mut LazyRows) {
+        debug_assert!(self.runs.is_empty() && self.blocks.is_empty(), "rows of a batch it no longer describes");
+        std::mem::swap(&mut self.blocks, &mut other.blocks);
+        std::mem::swap(&mut self.runs, &mut other.runs);
+        other.clear();
+    }
+
     /// With its batch cleared.
     pub fn clear(&mut self) {
         self.blocks.clear();
