@@ -380,7 +380,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     let now = code_sql::now_ms();
     let at = crate::parse_at(c.at.as_deref(), now)?;
     let policy = a.policy_now();
-    let with = crate::decide::With { policy: &policy, quotas: true, rules_of: None };
+    let with = crate::decide::With { policy: &policy, quotas: true, unusual: true, rules_of: None };
     use crate::decide::Subject;
     let subject = match (&who, &c.token, c.rules.clone()) {
         (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
@@ -926,7 +926,9 @@ async fn revoke(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
         // A grant revokes itself, or tokens it covers.
         may_touch(&a, &g, &target).await?;
     }
-    Ok(Json(json!(blocking(a, move |a| a.store.revoke(&id)).await?)))
+    let g = blocking(a.clone(), move |a| a.store.revoke(&id)).await?;
+    a.ended_cards(&g);
+    Ok(Json(json!(g)))
 }
 
 #[derive(Deserialize)]
@@ -954,7 +956,13 @@ impl Access {
             return Err(Error::BadRequest("say why (the incident): it's on every revoked token".into()));
         }
         let (w, a2) = (why.clone(), self.clone());
-        let revoked = tokio::task::spawn_blocking(move || a2.store.revoke_many(&ids, &w)).await.map_err(|e| Error::Internal(e.to_string()))??;
+        let revoked = tokio::task::spawn_blocking(move || {
+            let revoked = a2.store.revoke_many(&ids, &w)?;
+            revoked.iter().for_each(|g| a2.ended_cards(g));
+            Ok::<_, Error>(revoked)
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
         let at = code_sql::now_ms();
         for g in &revoked {
             self.store.audit(&crate::store::AuditEvent {
@@ -1304,6 +1312,11 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if found.flow.is_some() {
         return Err(Error::BadRequest("the flow guard asked this (the token's rules allow it): approving it lets this destination through for an hour; approve it once".into()));
     }
+    // Unusual for its token (crate::unusual), and allowed by its rules: the yes lets it through for
+    // the rest of the day, and the run it approved joins the token's month.
+    if found.unusual.is_some() {
+        return Err(Error::BadRequest("roll asked this because it's unusual for the token (its rules allow it): approving it lets it through for the rest of the day; approve it once".into()));
+    }
     // What needs several people is approved once each time: a rule for a while would let the next
     // ones through with fewer.
     if let Some(g) = a.policy().gates(&found).first() {
@@ -1558,6 +1571,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             wait_ms,
             also: None,
             flow: None,
+            unusual: None,
         })
     })
     .await?;

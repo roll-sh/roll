@@ -86,6 +86,10 @@ pub enum Issue {
     /// in. Re-saving it from a person's session binds it to them. `key` is the sync's or the
     /// identity's id (the identity's `environment` and `path` are empty).
     OperatorMade,
+    /// A sync whose maker may no longer push it (gone, or no longer allowed to make it: an admin
+    /// made developer), so it stopped: its target keeps what it had. `key` is the sync's id,
+    /// `detail` why. Making it again from someone who may resumes it.
+    SyncStopped,
     /// A sync that signs in to AWS, Google or Azure with a cloud key stored in roll where it could
     /// sign in without one (the project's AWS role, workload identity federation, a federated
     /// credential: docs/secrets.md, "Syncing without a cloud key"). A recommendation: the key
@@ -123,7 +127,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -531,15 +535,17 @@ impl Secrets {
         // A public certificate's revocation the CA hasn't taken (a leak's, or asked by hand): the
         // job keeps asking. On the registration (`key` its name, `environment` empty).
         if caller.allows(Action::Read, &Scope::whole(project)) {
-            let pending: Vec<(String, String, String)> = self.db.read(|c| {
+            let pending: Vec<(String, String, String, bool)> = self.db.read(|c| {
                 c.query(
-                    "SELECT p.name, r.serial, r.last_error FROM public_cert_revocations r JOIN public_certs p ON p.id = r.cert_id WHERE r.project_id = ? AND r.revoked_at IS NULL AND r.last_error IS NOT NULL AND r.not_after > ? ORDER BY p.name, r.serial",
+                    "SELECT p.name, r.serial, COALESCE(r.held, r.last_error), CASE WHEN r.held IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations r JOIN public_certs p ON p.id = r.cert_id WHERE r.project_id = ? AND r.revoked_at IS NULL AND (r.last_error IS NOT NULL OR r.held IS NOT NULL) AND r.not_after > ? ORDER BY p.name, r.serial",
                     params![project, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 )
             })?;
-            for (name, serial, why) in pending {
-                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail: format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}"), owner: None, decoy: None, leak: None, dismissed: None });
+            for (name, serial, why, held) in pending {
+                // A leak's held for an admin: roll doesn't send it until one asks.
+                let detail = if held { format!("certificate {serial} isn't revoked: {why}") } else { format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}") };
+                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // What acts later made as the operator account (syncs, identities, folder shares, open secret
@@ -577,6 +583,19 @@ impl Secrets {
                     _ => format!("placeholder for {what} taken by the operator account: it swaps whatever its taker's rights; revoke it and resolve again from a person's session or a token"),
                 };
                 out.push(Finding { issue: Issue::OperatorMade, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
+            }
+        }
+        // Syncs whose maker may no longer push them (their last push said so).
+        let stopped: Vec<(String, String, String, String, String)> = self.db.read(|c| {
+            c.query(
+                "SELECT e.slug, s.path, s.id, s.kind, s.error FROM syncs s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.status = 'error' AND s.error LIKE '%make the sync again%' ORDER BY s.id",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        })?;
+        for (env, path, id, kind, why) in stopped {
+            if caller.allows(Action::Read, &Scope::at(project, &env, &path)) {
+                out.push(Finding { issue: Issue::SyncStopped, environment: env, path, key: id, detail: format!("{kind} sync stopped: {why}"), owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // Syncs that keep a cloud key where they could sign in without one.

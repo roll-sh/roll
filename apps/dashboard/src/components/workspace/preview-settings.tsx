@@ -1,6 +1,6 @@
 import { AlertTriangle, KeyRound, Plus, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
+import { GITHUB_ACTIONS_ISSUER, isProduction, issuerForm, issuerRules, parseRelations, parseRouteBudgets, parseSubset, PREVIEW_OIDC_AUDIENCE, previewsApi, relationLines, routeBudgetLines, subsetEstimateLine, subsetLines, unmaskedNote, type IssuerRow, type MaskSuggestion, type MaskSuggestions, type PageState, type PreviewBypass, type PreviewHook, type PreviewJob, type PreviewSettings, type Relation, type ResourceRule, type SettingsPatch, type SubsetEstimate, type SubsetRule } from "@/lib/previews-api";
 import { ROLL_API } from "@/lib/roll-api";
 import { keepable } from "@/lib/secret-names";
 import { needsApproval, secretsApi } from "@/lib/secrets-api";
@@ -321,6 +321,23 @@ function Form({
                       <SubsetSize projectId={projectId} resource={id} rule={s.subset?.[id]} />
                       <p className="mt-1 text-[11px] text-subtle">
                         Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
+                      </p>
+                    </div>
+                  )}
+                  {r.kind === "postgres" && copies && (
+                    <div className="px-2.5 pb-2">
+                      <RelationsField
+                        label={`Relations of ${names.get(id) ?? r.ref}`}
+                        relations={s.relations?.[id]}
+                        onChange={(relations) => {
+                          const map = { ...(s.relations ?? {}) };
+                          if (relations.length) map[id] = relations;
+                          else delete map[id];
+                          set("relations", map);
+                        }}
+                      />
+                      <p className="mt-1 text-[11px] text-subtle">
+                        Keys the database doesn't declare (an ORM's, with no foreign key), one per line: schema.table(column) -&gt; schema.table(key). A subset follows each as it follows a foreign key, and a mask on the key is carried to its column, so the two stay equal.
                       </p>
                     </div>
                   )}
@@ -1074,6 +1091,37 @@ function Choice<T extends string>({ value, options, labels, onChange }: { value:
         </button>
       ))}
     </span>
+  );
+}
+
+/** A resource's relations, one per line. A line that isn't one is said back and the text kept as typed: nothing
+ *  is taken in until every line reads. */
+function RelationsField({ label, relations, onChange }: { label: string; relations: Relation[] | undefined; onChange: (relations: Relation[]) => void }) {
+  const [bad, setBad] = useState<string[]>([]);
+  const lines = relationLines(relations);
+  return (
+    <>
+      <textarea
+        aria-label={label}
+        aria-invalid={bad.length > 0 || undefined}
+        key={lines}
+        defaultValue={lines}
+        placeholder="public.orders(user_id) -> public.users(id)"
+        rows={Math.max(1, lines.split("\n").length)}
+        onBlur={(e) => {
+          const read = parseRelations(e.target.value);
+          setBad(read.bad);
+          if (!read.bad.length) onChange(read.relations);
+        }}
+        className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+        spellCheck={false}
+      />
+      {bad.length > 0 && (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
+        </p>
+      )}
+    </>
   );
 }
 

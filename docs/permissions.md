@@ -209,9 +209,13 @@ Decided (2026-12-03, the safest of each; docs/mcp.md has them too):
 - **Once bound, always bound.** A bound token never works as a bearer token, its refresh keeps the
   binding, and nothing turns it back. Why: a fallback is exactly what a thief with a copy would use.
   (A bearer child for git is a new token, asked for with the key.)
-- **The replay cache is per node** (`jti`s per token, each kept until its proof would be stale
-  anyway: a minute after its `iat`; at most 5,000 a token and 200,000 in all, a full one refusing
-  rather than forgetting). Accepted risk: a proof replayed to another node inside its minute is
+- **The replay cache is per node and per family** (`jti`s per token, each kept until its proof
+  would be stale anyway: a minute after its `iat`). At most 5,000 a token and 20,000 a family (a
+  token and the tokens exchanged from it: one tenant's sub-agents share one share), refused past
+  either. A proof is remembered only after the grant's own request limit counted its request, so a
+  flood is its grant's to pay first. 200,000 in all is the node's backstop: full, it forgets the
+  largest family's oldest proofs (the one flooding) rather than refusing anyone, so one tenant's
+  flood never stops another's valid proof. Accepted risk: a proof replayed to another node inside its minute is
   taken there once. It's narrow (seconds, the same method and URL, the proof taken off the wire
   with its token), and the token is still bound to the key: nothing new can be signed. The token
   endpoint keeps no `jti`s: a replay there gets only tokens bound to the same key.
@@ -260,9 +264,26 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
       same syntax as roll secrets' workload identities (docs/secrets.md, "Claims").
       `jwks` pins the issuer's keys for one roll can't reach.
     - **Signing in:** RFC 7523's grant,
-      `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&client_id=mcl_…&assertion=<the OIDC token>`.
-      The client id is named because a shared issuer's token says nothing about which roll client
-      it's for.
+      `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=<the OIDC token>`, with
+      `client_id=mcl_…` or without it.
+      - **Without a client id** (SEP-1933, Workload Identity Federation: a workload presents its
+        platform's token and nothing it was registered with), every live client trusting an
+        identity from the token's issuer is checked. Exactly one must trust it. When two or more
+        do, it's `invalid_grant` saying to name one, since a shared issuer's token can't say which
+        roll client it's for. Past 1,000 clients on one issuer, the request names its client.
+      - **The audience:** the identity's `audience`, exactly. For the default (roll's API, which
+        is its authorization server's issuer), the token may name the issuer with or without a
+        trailing `/`, or the token endpoint, as RFC 7523 §3 allows.
+      - **Not refused:** a token presented twice within its lifetime. GitLab's `id_tokens` are one
+        token for a whole job, and SEP-1933 leaves replay open (its question 4). The conformance
+        suite counts replay as the server's own policy.
+      - **Checked:** `a_workload_signs_in_as_sep_1933_profiles_it` (roll-access) holds this to the
+        SEP's draft (modelcontextprotocol PR #1933) and to the official conformance suite's
+        `auth/wif-jwt-bearer` scenario (conformance #223; a client scenario, so it isn't in
+        `pnpm test:mcp-conformance`, which runs server scenarios). The test sends `grant_type`,
+        `assertion` and `resource`, the metadata's `grant_types_supported` has the grant, and an
+        expired, misaddressed, foreign-key, untrusted-subject or malformed token is `invalid_grant`.
+        A missing assertion is `invalid_request` and another `resource` is `invalid_target`.
     - **What's checked:** `crates/roll-oidc`, the same code roll secrets' workload identities use
       (moved there with the secrets thread's review): RS256 or ES256, `iss` exactly, `aud`, `exp`
       and `nbf` with 60 s of leeway, a lifetime of at most a day, then the subject and the claims.
@@ -1465,6 +1486,10 @@ type Approval = {
   API. Only the operator (or an admin) decides, and a person decides their own tokens' requests
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
+- A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
+  secrets' change-request review) is decided only from a person's signed-in session. Every token
+  (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
+  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
@@ -1486,6 +1511,10 @@ type Approval = {
   has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
   `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
   remembered as a rule (the rules allow it already).
+- With the policy's `unusual: "ask"`, a request that's unusual for its token asks too ("Unusual
+  behaviour"): its approval has `unusual` (why), its summary starts "unusual:", and the audit row's
+  decision is `ask (unusual)`. Approving lets the same through for the rest of the day; it can't be
+  remembered either.
 
 ### Ask for anything else
 
@@ -2190,7 +2219,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   no consent, no token and no use of a connection it has, which isn't revoked: allowing it again
   brings it back. `flow_guard` (`ask`, the default; `refuse`; `off`) is what an agent's call that
   sends data out does once its token read outside text and private data in the last hour
-  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded.
+  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded. `unusual` (`alert`, the
+  default; `ask`) is what a token's unusual request does besides its alert ("Unusual behaviour").
 - The secret is shown once, at creation. The store keeps its SHA-256, and a scoped token's `hint`
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
   config or a leak report can be matched to its row; rotating changes it. The last six characters
@@ -2319,6 +2349,64 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+### Unusual behaviour
+
+A token or an agent's grant that does something it hasn't done in its last 30 days, or does it far
+more often than it does, is unusual (`roll_access::unusual`), as Zenity watches an agent's execution
+paths, Lasso's intent deputy weighs what an agent does against what it's for, and Entra's
+Conditional Access weighs an agent's risk. roll learns each grant's own pattern from what it ran.
+
+- **What's unusual.** A request the grant's rules allow is unusual when it's the grant's first use
+  in 30 days of a product, of an action on a product (its first `delete` on postgres), or of an
+  upstream MCP server's tool (`<upstream>/<tool>`); or when today's count of the action (this
+  request included) reaches 10 times the grant's median day of it over the window, and at least
+  100. A day it didn't use the action counts as none, so 100 deletes in a day from a token that
+  deletes a few a week is a spike.
+- **Always an alert.** One `unusual` alert on the operator's feed (`GET /v1/access/alerts`, MCP
+  Events' `access.alert`), and on its person's for their own token, per grant, kind (`product`,
+  `action`, `tool`, `spike`) and UTC day, on any node: `{grant, name, unusual, product, action,
+  tool?, today?, median?, threshold?, why, asks}`.
+- **Asks with the policy's `unusual: "ask"`.** The request asks a person first, as the flow guard's
+  do: its approval has `unusual` (why), its summary starts "unusual:", and the audit row's decision
+  is `ask (unusual)`. Approving lets the same through for the rest of the UTC day; the run it
+  approved joins the grant's month, so it isn't new tomorrow. It can't be remembered as a rule (the
+  rules allow it already).
+- **Who.** Tokens, OAuth connections, machine clients and workloads. An exchanged child (a
+  sub-agent's token) counts toward its root's month and is judged by it, so a fresh child neither
+  starts learning again nor hides what it does. roll's own work for a grant (an MCP Events
+  delivery) is told about but never asks (it can't); a quiet probe whose answer reaches nobody
+  isn't looked at.
+- **Where it sits.** After the rules, the guardrails, quotas, `agents_ask` and the flow guard: it
+  only ever turns an allow into an ask. A request the rules refuse is refused; one that asks
+  anyway is in front of a person already; one the flow guard asks about asks once, as the flow
+  guard's (and is still told as unusual).
+- **`POST /v1/access/check`** reads the grant's month as the gate does: what's unusual is in its
+  answer (`unusual`, the findings), and it's `ask` under `unusual: "ask"` unless a person let it
+  through today. The what-if replays rows without it (a row's month then isn't kept): a token's
+  allowed row is `may` when `unusual` changes ("What would change").
+
+Decided 2026-12-04 (the safest option each time):
+
+- **Alert only by default.** Asking is the policy's opt-in, and it only ever turns an allow into an
+  ask: it never refuses and never widens anything. A pattern roll learned is a guess about intent,
+  and refusing on a guess would break the agents it watches.
+- **A week's grace.** A grant's first 7 days are its learning window, and so are the first 7 days
+  after roll starts counting (an upgrade doesn't find every grant's every request new): nothing is
+  unusual then.
+- **People's own sessions are never unusual.** A person browsing roll is no anomaly; it's for
+  tokens and agents' grants. A person's own token is a token, and is held.
+- **The operator's own token is never held.** It has no grant (break-glass, as for the guardrails).
+- **Counts come from what the gate already writes.** The audit writer adds a batch's counts per
+  grant family, day, product, action and tool (`grant_usage`) after writing its rows, in its own
+  thread: no new write on a request's path. The gate keeps each grant's month in memory for a
+  minute per node (one read a minute per busy grant), counts what it lets through at once, and
+  reads the month again before it asks anyone, so a person's yes on another node counts.
+- **One alert per grant, kind and day,** claimed in the store (`unusual_told`), so nodes tell it
+  once.
+- **No values.** The alert, the approval's `unusual` and `/check`'s findings name the grant, the
+  product, the action and the upstream tool, and counts: never a resource (a tool's resource
+  carries its argument's value), a body or an argument.
+
 ### When a client changes
 
 An OAuth connection is held for its person when its client says it's something other than what they
@@ -2385,7 +2473,7 @@ a proposed change, as GCP's Policy Simulator replays recent access. The change i
 
 - a token's new rules (`token` and `rules`): its rows, and its children's (tokens exchanged from it
   are honoured only while its rules cover theirs);
-- a policy change (`policy`): any of `never`, `agents_ask` and `flow_guard`, each replacing the
+- a policy change (`policy`): any of `never`, `agents_ask`, `flow_guard` and `unusual`, each replacing the
   policy's (the other fields stay as they are), held to `PUT /v1/access/policy`'s checks: everyone's
   rows;
 - an upstream tool's pin (`upstream: {id, tool, action?, constraints?}`): the calls of that tool, at
@@ -2404,10 +2492,20 @@ the function `POST /v1/access/check` answers with: the catalogue row and the act
 the grant's standing (revoked, expired, idle, a decoy: refused) and the tokens it was exchanged from,
 its temporary rules (those the policy's approval rules now ask again), a person's token within their
 session (D19), the guardrails (admins too unless `exempt_admins`), `agents_ask` for an MCP call, a
-session's "never asks", "ask for anything else", and argument constraints from a tool call's
-`arguments`. A request's own row is replayed as that one check: a copy's or a link's reveal is a row
+session's "never asks", "ask for anything else", argument constraints from a tool call's
+`arguments`, and unusual behaviour (`/check` only, from the token's month as it is now; a replay
+leaves it out). A request's own row is replayed as that one check: a copy's or a link's reveal is a row
 of its own. The gate (`evaluate::judge`) keeps what only a request that runs has: audit rows,
 approvals asked, quotas charged, the flow guard's marks.
+
+It matches `/check` and the simulator, not every refusal of the live gate. What only a live request
+carries isn't decided here: the flow guard (a request's marks and destinations), the grant's
+`ip_allow` (no address), DPoP proofs and a token's audience (`mcp_only`: no credential is
+presented), the request limit, and an approval's wait. So a `yes` here is the gate's rules saying
+yes; the live request can still be refused for one of those. A product's pre-check
+(`Access::acting_may`, roll apps' rollback with its data) decides this way too, as an agent's when
+the request it acts for was one (`roll_auth::AgentCall`), and the call it then makes still goes
+through the gate.
 
 Decided 2026-12-03 (the safest choice each time):
 
@@ -2418,15 +2516,16 @@ Decided 2026-12-03 (the safest choice each time):
   below that, or a person who isn't an admin, is refused (403); a person's own token never reaches it.
 - **No values in answers:** ids, routes, resources, actions and the rules that decide. Never a body,
   a value or an argument (an MCP call's row keeps its arguments; the answer never repeats them).
-- **One evaluator:** the replay and `/check` call the same function, so a simulated answer and a
-  real one can't drift.
+- **One evaluator:** the replay and `/check` call the same function, so their answers can't drift
+  from each other or from the gate's rules; the live gate adds the request-only checks above.
 - **What a row didn't keep is `may`.** An audit row keeps the route, the resource and the action,
   never the body, the environment or folder a path or body named, a secret's key, or a call's
   arguments. When a rule, guardrail or agents' ask that reads one of those (`environments`,
   `unprotected`, `paths`, `keys`, a constraint set) is about the row's product and action and the
   change touches it, the row is `would_be: "may"` (with `rule_would_be: null`), never gained or
   lost. So is an agent's call that could send data out when `flow_guard` changes: the guard reads
-  what the token read in the hour before, which no row keeps.
+  what the token read in the hour before, which no row keeps. So is a token's allowed request when
+  `unusual` changes: whether it was unusual reads the token's month before it.
 
 ### Who can do X
 
@@ -2704,6 +2803,14 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   rule, so it's never another decision. No `WWW-Authenticate` challenge: signing in again wouldn't
   help, a person resumes it. roll's own work for it (`roll_auth::Grants::grant`, `ActAs`, reach,
   token exchange, an exchanged child) stops too.
+- **A request held for an approval** (the gate waits up to 55 s for a person) reads its grant again
+  once the approval is decided, its standing and the tokens it was exchanged from as the gate does
+  (`evaluate::still_honoured`), before the approval is used: suspended or revoked while it waited,
+  it's refused with that 401 (`suspended`, or `invalid_token` for a revoked one) whoever approved
+  it. A suspend or a revoke also ends the grant's pending approvals, and those of every token
+  exchanged from it, in the same write (`store::end_approvals`): each turns `expired`, decided by
+  `roll`, with why on its card (the dashboard's list, a chat card), so nobody approves what can't
+  run. Resuming brings none back: the request is sent again.
 - **Who:** an admin (`why: "admin"`); a person for a grant they own or sponsor, themselves or with a
   token of theirs (`why: "person"`); a token of no person's with `admin` on `access` for a grant it
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
@@ -2746,8 +2853,10 @@ only stopped being an admin can still sign in, so they still answer for theirs.
 - **Offboarding suspends what the person sponsors:** nothing keeps running with nobody answering for
   it.
 - **A suspended grant gets 401 `suspended`, never another decision,** checked where standing is,
-  before rules: a suspended credential's holder learns exactly that, and no rule or approval can let
-  it through.
+  before rules: a suspended credential's holder learns exactly that, and no rule can let it
+  through. An approval can't either: a held request is checked again after its approval (and its
+  pending approvals end with the suspension), so suspending during an incident stops what was
+  already waiting on a person.
 - **Reviews are off by default** (a policy setting): turning them on is the operator's choice, and
   starts no clock in the past.
 - **A person's own grants need no sponsor:** they're already theirs, and offboarding already ends
@@ -2762,7 +2871,9 @@ only stopped being an admin can still sign in, so they still answer for theirs.
 - **Tests:** `roll-access/tests/access.rs::a_suspended_token_is_refused_at_once_and_works_again_when_resumed`
   (401 `suspended` at once, resumed it works; only an admin or the sponsor suspends; a person's own
   token takes no sponsor), `a_missed_access_review_suspends_the_token_with_an_alert`,
-  `a_sponsors_offboarding_suspends_what_they_sponsor`;
+  `a_sponsors_offboarding_suspends_what_they_sponsor`,
+  `a_held_request_is_refused_once_its_token_is_suspended_or_revoked` (a request held for an
+  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended);
   `roll-cli/tests/token.rs::suspending_from_the_cli_stops_a_token_until_it_is_resumed`.
 
 ## Decoy tokens
@@ -2869,7 +2980,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?, unusual?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry, unmet?}`; a call of an upstream's tool is checked against its argument constraints from `body.arguments`, and one that missed a rule's set names it in `rule` (`kind: "unmet"`) and `why`, never the value; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial, but for the constraint sets a call missed). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas"); a held OAuth connection's `client_changed: {fields, was, now}` ("When a client changes") |
@@ -2882,7 +2993,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |
 | `POST /v1/access/requests` | the token itself | `{product, action, resource?, environment?, path?, index?, for, reason}`: ask for one more rule for a while ("Access requests"); `202` the pending approval |
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
-| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?}}` or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
+| `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}}` or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
 | `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
@@ -2908,7 +3019,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

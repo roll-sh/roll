@@ -171,7 +171,30 @@ impl Api {
             A::Grant(id) => request(&self.1, Method::POST, path, "application/json", content, |e| {
                 e.insert(roll_auth::ActAs(id.as_str().into()));
             })?,
+            // An agent's: held by the policy's agent rules as its own call would be, and never
+            // waiting on a person (nobody is asked mid-rollback: `unattended`).
+            A::Agent(id) => request(&self.1, Method::POST, path, "application/json", content, |e| {
+                e.insert(roll_auth::ActAs(id.as_str().into()));
+                e.insert(roll_access::evaluate::McpCall {
+                    tool: "apps_rollback".into(),
+                    args: std::sync::Arc::new(serde_json::json!({ "restore": path })),
+                    ip: None,
+                    elicits: false,
+                    client: None,
+                    connection: None,
+                    quiet: false,
+                    unattended: true,
+                    egress: false,
+                });
+            })?,
         };
+        answer(router, req).await
+    }
+
+    /// `method path` as the operator, on the routes as they are (roll's own work): its status and
+    /// JSON answer, whatever the status. For async callers (roll apps' layer cache).
+    pub(crate) async fn call_async(&self, method: Method, path: &str, body: Option<Json>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        let (router, req) = request(&self.0, method, path, "application/json", body.map_or(Body::empty(), |b| Body::from(b.to_string())), roll_own)?;
         answer(router, req).await
     }
 
@@ -2892,7 +2915,14 @@ impl roll_secrets::Workloads for Workloads {
     /// fields.
     fn token(&self, ext: &axum::http::Extensions, name: &str, rule: roll_auth::scope::Rule) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: roll_auth::scope::Scope(vec![rule]), ..Default::default() };
-        let (access, ext) = (self.0.clone(), ext.clone());
+        let mut ext = ext.clone();
+        // A person's session reaches products as a session grant (the gate's), which isn't a
+        // stored token: roll-access makes their token as theirs, from `SignedIn` (with its recent
+        // sign-in check), as `POST /v1/access/tokens` does, never as a token's child.
+        if roll_auth::Grant::on(&ext).is_some_and(|g| g.kind == roll_auth::GrantKind::Session) {
+            ext.remove::<roll_auth::Grant>();
+        }
+        let access = self.0.clone();
         // On the store's blocking threads, as `mint`.
         match tokio::runtime::Handle::current().block_on(async move { access.create_grant(&ext, new).await }) {
             Ok((g, secret)) => Ok(roll_secrets::Minted { id: g.id, secret, expires_at: g.expires_at.unwrap_or_default() }),

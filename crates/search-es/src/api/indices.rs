@@ -2126,7 +2126,11 @@ fn force_merge(ctx: &Ctx, max_segments: i64, expunge: bool, flush: bool) -> EsRe
             for s in &e.shards {
                 s.refresh()?;
                 let max = if max_segments > 0 { Some(max_segments as usize) } else { None };
-                s.shard.force_merge(max, expunge).map_err(crate::engine::convert::index_error)?;
+                // Off the reactor: the merge runs for minutes, and waits for the node's
+                // forced-merge slot first (another tenant's merge may hold it).
+                let merge = || s.shard.force_merge(max, expunge);
+                let r = if crate::rest::can_block_in_place() { tokio::task::block_in_place(merge) } else { merge() };
+                r.map_err(crate::engine::convert::index_error)?;
                 s.shard.refresh().map_err(crate::engine::convert::index_error)?;
                 if flush {
                     s.shard.flush().map_err(crate::engine::convert::index_error)?;

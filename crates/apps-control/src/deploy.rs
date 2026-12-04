@@ -2051,9 +2051,23 @@ impl Apps {
             true => Vec::new(),
             false => self.build_cache_vars(&svc.project, &crate::build_cache::scope(&svc.source, &svc.id, &d.environment)).await?.into_iter().filter(|(k, _)| !resolved.vars.iter().any(|(v, _)| v == k || (k.starts_with("TURBO_") && v.starts_with("TURBO_")) || (k.starts_with("NX_SELF_HOSTED") && v.starts_with("NX_SELF_HOSTED")))).collect(),
         };
+        // The project's layer cache in roll storage (`layer_cache`): a session for its prefix
+        // alone. Never a closed build's: a fork's code would write layers trusted builds run, and
+        // read what trusted builds made with their secrets.
+        let layer_grant = match (self.layer_cache.get(), env_row.egress.closed()) {
+            (Some(c), false) if self.deps.builder.takes_remote_layers() => match c.grant(&svc.project, self.cfg.build_timeout + std::time::Duration::from_secs(15 * 60)).await {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    log.line(format!("the project's layer cache in roll storage isn't available ({e:#}): this build reads only this node's"));
+                    None
+                }
+            },
+            _ => None,
+        };
         // Its secret values never reach the build's log, whatever a step prints.
         let mut hidden = resolved.secret_values();
         hidden.extend(cache_vars.iter().filter(|(k, _)| k.ends_with("TOKEN")).map(|(_, v)| v.clone()));
+        hidden.extend(layer_grant.iter().flat_map(crate::layer_cache::Grant::secrets));
         self.logs.redact(&format!("build:{}", d.id), &d.id, hidden);
         let closed_vars = env_row.egress.closed().then(|| resolved.without_secrets());
         let mut build_env = resolved.vars;
@@ -2075,6 +2089,21 @@ impl Apps {
             // Never on the default network instead: a node that can't build it closed fails it.
             true => Some(self.deps.runtime.build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("a closed build's network: {e:#}"))?.ok_or_else(|| anyhow::anyhow!("this node can't build a closed environment (it needs Docker here)"))?),
             false => self.deps.runtime.open_build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("the build's network: {e:#}"))?,
+        };
+        let remote_layers = match (layer_grant, &build_egress) {
+            (Some(mut grant), Some(e)) => match self.deps.runtime.reach_from_build(e, &grant.endpoint).await {
+                Ok((endpoint, direct)) => {
+                    grant.endpoint = endpoint;
+                    let (import, export) = layer_manifests(&svc.id, &d.environment, ephemeral);
+                    log.line("layers: read from and written to the project's cache in roll storage, which every node reads");
+                    Some(crate::runtime::RemoteLayers { grant, direct, import, export })
+                }
+                Err(e) => {
+                    log.line(format!("the project's layer cache isn't reachable from this build ({e:#}): it reads only this node's"));
+                    None
+                }
+            },
+            _ => None,
         };
         match (&build_egress, env_row.egress.closed()) {
             (Some(_), true) => log.line("a closed environment builds on a network of its own: out only through roll's proxy, to public hosts"),
@@ -2270,6 +2299,7 @@ impl Apps {
             layers,
             egress: build_egress,
             priority: !ephemeral,
+            remote_layers,
         };
         // The same inputs built before in this project (Railway's skipped builds): the same tree,
         // Dockerfile, target and build variables, and its image still kept. Never with `no_cache`.
@@ -3828,6 +3858,7 @@ impl Apps {
             self.logs_expired.store(now, std::sync::atomic::Ordering::Relaxed);
             self.expire_logs_pass(&services, now).await;
             self.build_cache_pass(&services, now).await;
+            self.layer_cache_pass(&services, now).await;
             self.source_pass(now).await;
             self.next_cache_pass(now).await;
         }
@@ -4233,6 +4264,16 @@ fn build_failure(lines: &[String]) -> Option<String> {
 
 
 /// How long a build may take: the service's `build.timeout_s`, held to the node's own limit.
+/// The layer cache's manifests a build reads, then writes: its environment's, then its service's,
+/// which only a lasting environment's builds write, so a new preview starts from what the
+/// service's other builds made.
+pub fn layer_manifests(service: &str, env: &str, ephemeral: bool) -> (Vec<String>, Vec<String>) {
+    let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect::<String>();
+    let (own, shared) = (format!("{}.{}", clean(service), clean(env)), clean(service));
+    let export = if ephemeral { vec![own.clone()] } else { vec![own.clone(), shared.clone()] };
+    (vec![own, shared], export)
+}
+
 fn build_timeout(own: Option<u32>, node: Duration, log: &LogSink) -> Duration {
     match own.map(|s| Duration::from_secs(s.into())) {
         Some(t) if t > node => {

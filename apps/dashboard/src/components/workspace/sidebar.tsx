@@ -10,7 +10,7 @@ import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
-import { ActiveElevations, ElevationOfferNote } from "./elevation";
+import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";

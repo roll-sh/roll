@@ -28,6 +28,7 @@ pub mod browser;
 pub mod moving;
 pub mod provenance;
 pub mod build_cache;
+pub mod layer_cache;
 pub mod next_cache;
 pub mod hooks;
 pub mod tags;
@@ -502,6 +503,8 @@ pub struct Apps {
     capped_refresh: tokio::sync::Mutex<()>,
     /// roll previews' notes for a preview's feedback button ([`Apps::set_feedback_notes`]).
     notes: std::sync::OnceLock<Arc<dyn integrations::FeedbackNotes>>,
+    /// Builds' layer cache in roll storage, which every node reads ([`Apps::set_layer_cache`]).
+    pub(crate) layer_cache: std::sync::OnceLock<Arc<layer_cache::LayerCache>>,
     /// roll previews' share links for a preview's host ([`Apps::set_preview_shares`]).
     shares: std::sync::OnceLock<Arc<dyn integrations::PreviewShares>>,
     /// Where a name under a project's preview domain no environment holds goes (roll previews).
@@ -985,6 +988,7 @@ impl Apps {
             capped: Mutex::new(Default::default()),
             capped_refresh: tokio::sync::Mutex::new(()),
             notes: std::sync::OnceLock::new(),
+            layer_cache: std::sync::OnceLock::new(),
             shares: std::sync::OnceLock::new(),
             preview_router: std::sync::OnceLock::new(),
             dns_writer: std::sync::OnceLock::new(),
@@ -2091,6 +2095,7 @@ impl Apps {
             }
             self.logs.delete(&format!("build:{}", d.id)).await;
         }
+        self.deps.builder.forget_service(id).await;
         let sid = id.to_string();
         let domains = self.db(move |s| s.custom_domains_of(&sid, None)).await?;
         let sid = id.to_string();
@@ -2128,6 +2133,12 @@ impl Apps {
         let p = project.to_string();
         if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
             self.deps.runtime.remove_build_egress(project).await;
+            // Its layers in roll storage too (the next hourly pass tries again on a failure).
+            if let Some(c) = self.layer_cache.get()
+                && let Err(e) = c.purge(project).await
+            {
+                tracing::warn!(project, error = %e, "apps: the project's layer cache couldn't be emptied");
+            }
         }
     }
 
@@ -5257,6 +5268,12 @@ impl Apps {
 
     /// Where a preview's feedback button reads what's been said (roll previews, once it's on this
     /// node). Set once.
+    /// Builds read and write their project's layers in roll storage from now on
+    /// ([`layer_cache`]), on a builder that takes them ([`runtime::Builder::takes_remote_layers`]).
+    pub fn set_layer_cache(&self, cache: layer_cache::LayerCache) {
+        let _ = self.layer_cache.set(Arc::new(cache));
+    }
+
     pub fn set_feedback_notes(&self, notes: Arc<dyn integrations::FeedbackNotes>) {
         let _ = self.notes.set(notes);
     }

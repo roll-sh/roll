@@ -55,7 +55,10 @@ export function Approvals({ focus }: { focus?: string }) {
               {decided.map((a) => (
                 <li key={a.id} className="flex items-center gap-3 px-5 py-2.5 text-[12px]">
                   <span className={`w-16 shrink-0 ${a.state === "denied" ? "text-danger" : a.state === "expired" ? "text-subtle" : "text-ok"}`}>{a.state}</span>
-                  <span className="min-w-0 flex-1 truncate text-muted">{a.summary}</span>
+                  <span className="min-w-0 flex-1 truncate text-muted" title={a.state === "expired" && a.reason ? a.reason : undefined}>
+                    {a.summary}
+                    {a.state === "expired" && a.reason && <span className="text-subtle"> · {a.reason}</span>}
+                  </span>
                   <span className="shrink-0 text-subtle">
                     {a.grant_name} · {relative(a.decided_at ?? a.created_at)}
                   </span>
@@ -157,6 +160,11 @@ function Pending({ a, focused, refresh, viewer }: { a: Approval; focused: boolea
           {a.flow && (
             <p className="mt-1 text-[12px] text-subtle">
               <b className="font-medium text-fg">Flow guard:</b> {a.flow}. Approving lets this destination through for an hour.
+            </p>
+          )}
+          {a.unusual && (
+            <p className="mt-1 text-[12px] text-subtle">
+              <b className="font-medium text-fg">Unusual:</b> {a.unusual}. Approving lets it through for the rest of the day.
             </p>
           )}
           {changed ? (

@@ -1889,11 +1889,15 @@ fn with_data(o: &Value) -> Result<Option<bool>, Error> {
 
 /// Who a request is, for another product's route roll apps calls for them: their own token, a
 /// signed-in person (as their session), or the operator (its token, an open daemon). Anyone else
-/// is refused: roll apps never calls another product with rights nobody showed.
+/// is refused: roll apps never calls another product with rights nobody showed. A token's call the
+/// gate decided as an agent's stays an agent's.
 fn acting(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
     use crate::integrations::Acting;
     if let Some(g) = token(ext) {
-        return Ok(Acting::Grant(g.id.to_string()));
+        return Ok(match ext.get::<roll_auth::AgentCall>() {
+            Some(_) => Acting::Agent(g.id.to_string()),
+            None => Acting::Grant(g.id.to_string()),
+        });
     }
     if let Some(u) = ext.get::<roll_auth::SignedIn>() {
         return Ok(Acting::Person(u.user.clone()));

@@ -361,6 +361,7 @@ impl Access {
             for id in &ids {
                 c.execute("UPDATE grants SET revoked_at = ?, revoked_why = 'its enterprise app was removed' WHERE id = ?", params![now, id])?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+                crate::store::revoke_children(c, id, now, "the connection it was made from was revoked")?;
             }
             Ok::<_, Error>(ids.len())
         })

@@ -3527,6 +3527,21 @@ async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rota
         assert!(!everything.contains(line), "a private key in the audit or events");
     }
 
+    // A sensitive key's private key never leaves through a certificate sync: not through a sibling
+    // that shares its credential, nor through a forced run of a sync on the key itself.
+    let key_link = json!({ "kind": "pki", "ref": ca["id"], "field": "private_key", "mode": "managed", "options": { "names": "api.svc.internal", "rotate_days": 7 } });
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "link": key_link }))).await;
+    let on_key = api.ok(Method::POST, "/syncs", Some(sync("production", json!(["TLS_KEY"])))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "tags": ["sensitive"] }))).await;
+    let (s, e) = api.call(Method::POST, "/syncs", Some(sync("production", json!(["TLS_CERT"])))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("TLS_KEY, which is sensitive"), "{s} {e}");
+    let pushed = pushes().len();
+    for sync in [id.as_str(), on_key["id"].as_str().unwrap()] {
+        api.call(Method::POST, &format!("/syncs/{sync}/run"), None).await;
+    }
+    assert_eq!(pushes().len(), pushed, "neither run sent the certificate");
+    api.ok(Method::DELETE, &format!("/syncs/{}", on_key["id"].as_str().unwrap()), None).await;
+
     // Deleting it with remove=true deletes the certificate at the target first; while the target
     // refuses (in use), the sync stays with its error.
     api.certs.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8304,6 +8319,7 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
+
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
@@ -9316,9 +9332,9 @@ async fn a_removed_group_members_token_sync_and_identity_stop() {
 }
 
 /// docs/members.md: what a member made runs at their rights as they are now. Demoted from admin to
-/// developer, their backup schedule and gateway stop (they're an admin's) while their identity and
-/// sync narrow to a developer's reach; demoted to viewer, the identity's logins and the sync stop
-/// too.
+/// developer, their backup schedule, gateway and sync stop (they're an admin's to make; the sync
+/// shows on Health) while their identity narrows to a developer's reach; demoted to viewer, the
+/// identity's logins stop too.
 #[tokio::test]
 async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     let api = Api::new().await;
@@ -9389,7 +9405,9 @@ async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     assert_eq!(s, StatusCode::OK, "staging reveal is a developer's: {l}");
     let narrowed = l["token"].as_str().unwrap().to_string();
     assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&narrowed)).await.0, StatusCode::OK);
-    assert!(api.sync.pushes.lock().unwrap().len() > pushed, "development is a developer's");
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "her sync stopped: making one is an admin's");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["detail"].as_str().unwrap().contains("may no longer admin")), "{health}");
 
     // A viewer: no values anywhere, so the identity doesn't log in, the token it gave reaches
     // nothing it can't, and the sync stops.
@@ -10492,9 +10510,28 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("confirm_required"), "{s} {e}");
     let mut confirmed = link("private_key");
     confirmed["confirm"] = json!(id);
+    // Linking it takes reveal and write on the whole project, as a CA's link does: an admin of
+    // staging alone never reads production's key, whatever it confirms.
+    let staging_admin = api.token(json!({ "name": "staging", "environments": ["staging"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed.clone()), Some(&staging_admin)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
     api.ok(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed)).await;
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "exposed" && f["environment"] == "production" && f["key"] == "TLS_KEY" && f["detail"].as_str().unwrap().contains("staging")), "{health}");
+    // Nor revokes it at the CA by reporting staging's copy leaked: it renews, and the revocation
+    // of the certificate production serves waits for an admin, who sends it.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    let revoked = ca.revoked.lock().unwrap().len();
+    let key = api.values("staging", "/").await["values"]["TLS_KEY"].clone();
+    api.req(Method::POST, "/leaks", Some(json!({ "candidates": [key], "leaked": true })), Some(&staging_admin)).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked, "held, not sent");
+    let held = api.ok(Method::GET, "/public-certs", None).await[0]["revocations"][0].clone();
+    assert_eq!(held["state"], "held", "{held}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "revoke_failing" && f["detail"].as_str().unwrap().contains("an admin revokes it")), "{health}");
+    // Sent before the renewal it asks for (which the week's cap may refuse).
+    api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");
 }
 
 /// Route 53 proves a public certificate's names as one of the project's AWS roles (#945: a session
