@@ -256,8 +256,9 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
     - **Making one:** `oidc: {issuer, audience?, subject, claims?, jwks?}` in place of a key or a
       secret. The audience defaults to roll's API. `subject` is the token's `sub` or a pattern with
       `*`. A shared issuer (GitHub Actions, an enterprise's own GitHub issuer, GitLab.com,
-      Terraform Cloud, Buildkite, Google, in any spelling whose tokens verify) must name one
-      tenant literally (`repo:acme/web:…`), or anyone's job could sign in, and that rule is never
+      Terraform Cloud, Buildkite, Google, in any spelling whose tokens verify; CircleCI's and
+      Bitbucket Pipelines', one per organization or workspace, name one project or repository)
+      must name one tenant literally (`repo:acme/web:…`), or anyone's job could sign in, and that rule is never
       optional: it's checked when the identity is saved and again at every sign-in, so one saved
       before the rule knew a spelling stops working until it's saved again. `claims` are up to ten others that must match (`repository_owner_id`, `ref`),
       each a name or a JSON pointer to a nested or list claim (`/realm_access/roles`), with the
@@ -1496,7 +1497,9 @@ type Approval = {
 - A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
   secrets' change-request review) is decided only from a person's signed-in session. Every token
   (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
-  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged.
+  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
+  through roll's MCP server is refused too, even on the person's own session: an agent would be
+  acting through their open session.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
@@ -2135,9 +2138,11 @@ their own there (`access.rs`). It's on with `ROLL_SECRET_KEY`; without the key n
 
 ### Audit sinks
 
-The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda): the audit page's "Stream to
-a SIEM", `roll mcp sinks add https://…`, or `POST /v1/access/audit/sinks {url, from_start?}`
-(`roll-access/src/sinks.rs`).
+The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda) or an OpenTelemetry
+collector: the audit page's "Stream to a SIEM", `roll mcp sinks add https://…` (or
+`--otlp https://…/v1/logs --header NAME`), or
+`POST /v1/access/audit/sinks {url, from_start?, kind?, headers?}` (`roll-access/src/sinks.rs`).
+A sink's `kind` is `webhook` (the default) or `otlp`.
 
 - A sink is a public HTTPS URL (roll-net's guard, no redirects, 10 s, the answer read to 64 KiB).
   It gets new rows in order, in batches of up to 200: `{sink, source: "access", events:
@@ -2151,6 +2156,26 @@ a SIEM", `roll mcp sinks add https://…`, or `POST /v1/access/audit/sinks {url,
 - Rows carry their place in the audit chain (`seq`, `hash`), and the hourly digests arrive as rows
   too (`source: "audit"`, `digest`): a receiver keeps roll's signatures outside its database
   ("Tamper evidence").
+- **Over OTLP** (`kind: "otlp"`; AgentCore's observability, Teleport's and Datadog's audit
+  forwarding): the URL is a collector's OTLP/HTTP logs endpoint (`https://collector.example/v1/logs`,
+  under the same guard), and each batch is one `ExportLogsServiceRequest` in OTLP's JSON encoding
+  (`Content-Type: application/json`): resource `service.name=roll`, scope `roll.access`, a log
+  record a row. A record's `timeUnixNano` is the row's time, its `body` a short summary
+  (`allow tool postgres_query (200)`, `audit digest through seq N`), its severity `WARN` for a
+  denial or a 5xx and `INFO` otherwise, and its attributes the row's fields as the webhook sends
+  them (`seq` and `hash` among them, a digest's `digest`), less `args`: never arguments or answers.
+  Objects (`rule`) go as their JSON text. The digests are records too.
+- An `otlp` sink has no signing secret and its batches no `X-Roll-*` headers (collectors don't
+  read them): the collector's own `headers` (`{"Authorization": "Bearer …"}`, `DD-API-KEY`,
+  `x-honeycomb-team`) authenticate it. They're sealed with `ROLL_SECRET_KEY`, bound to the sink
+  (apart from any secret), sent on every batch, and never returned or logged: the sink's `headers`
+  lists their names only. At most 8, 8 KiB all told, plain-text values, none roll sets itself
+  (`Content-Type`, `Host`…); a webhook takes none. `roll mcp sinks add --otlp URL --header NAME`
+  reads the value from stdin (`NAME=VALUE` takes it from the argument).
+- A collector that answers 2xx with `partialSuccess.rejectedLogRecords` above 0 took the batch only
+  in part: the delivery counts as failed (`<host> rejected N of M log records`), and the whole
+  batch is sent again on the retry below, so records it took the first time arrive twice (their
+  `id` attribute tells them apart).
 - Each sink keeps a cursor (the last row's time and id). Every node sweeps every 10 seconds, sending batches until a
   sink has no full one waiting (up to 5,000 rows a sink a sweep); a claim in the store keeps a
   batch to one node, and only rows 30 seconds old go (a row is written

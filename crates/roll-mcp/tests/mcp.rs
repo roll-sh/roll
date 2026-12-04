@@ -579,8 +579,8 @@ impl roll_access::sinks::SinkTransport for TestSealer {
         let rest = sealed.strip_prefix(&format!("{id}|")).ok_or("sealed for another task")?;
         Ok(rest.chars().rev().collect())
     }
-    fn post(&self, _: String, _: Vec<(String, String)>, _: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn post(&self, _: String, _: Vec<(String, String)>, _: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -1497,8 +1497,8 @@ impl roll_access::sinks::SinkTransport for Receiver {
     fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
         sealed.strip_prefix(&format!("{id}:")).map(str::to_string).ok_or_else(|| "not this row's".into())
     }
-    fn post(&self, _: String, _: Vec<(String, String)>, _: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn post(&self, _: String, _: Vec<(String, String)>, _: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn post_answer(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(u16, Vec<u8>), String>> {
         let sent: Value = serde_json::from_slice(&body).unwrap();

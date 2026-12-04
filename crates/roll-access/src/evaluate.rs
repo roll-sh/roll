@@ -982,8 +982,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     };
     // A person's own call (a review of someone else's change request): their session decides it,
-    // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's).
-    if let Some(only) = row.session_only.filter(|_| !session) {
+    // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
+    // never a call through roll's MCP server, even on their session: an agent would be acting
+    // through the person's open session.
+    if let Some(only) = row.session_only.filter(|_| !session || parts.extensions.get::<McpCall>().is_some()) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
         return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
     }

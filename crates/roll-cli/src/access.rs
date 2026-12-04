@@ -727,9 +727,19 @@ pub struct Edit {
 
 #[derive(Subcommand)]
 pub enum SinkCmd {
-    /// Stream new audit rows to an https URL (signed batches; the secret is shown once).
+    /// Stream new audit rows to an https URL (signed batches; the secret is shown once), or with
+    /// --otlp to an OpenTelemetry collector's OTLP/HTTP logs endpoint.
     Add {
-        url: String,
+        #[arg(required_unless_present = "otlp", conflicts_with = "otlp")]
+        url: Option<String>,
+        /// An OTLP/HTTP logs endpoint (`https://collector.example/v1/logs`): a log record a row.
+        #[arg(long, value_name = "URL")]
+        otlp: Option<String>,
+        /// A header the collector needs (its key), sealed in roll and never shown again: `NAME`
+        /// reads the value from stdin (one line per header, kept out of the shell's history),
+        /// `NAME=VALUE` takes it as given.
+        #[arg(long = "header", value_name = "NAME[=VALUE]", requires = "otlp")]
+        headers: Vec<String>,
         /// Send every row the log still has, not just new ones.
         #[arg(long)]
         from_start: bool,
@@ -738,6 +748,27 @@ pub enum SinkCmd {
     Retry { id: String },
     /// Stop streaming to a sink.
     Rm { id: String },
+}
+
+/// `--header` values: `NAME=VALUE` as given, a bare `NAME`'s value the next line of stdin.
+fn collector_headers(given: &[String]) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let mut stdin = None::<std::io::Lines<std::io::StdinLock<'static>>>;
+    for h in given {
+        let (name, value) = match h.split_once('=') {
+            Some((n, v)) => (n.trim().to_string(), v.to_string()),
+            None => {
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    eprint!("{h}'s value, then Enter: ");
+                }
+                let lines = stdin.get_or_insert_with(|| std::io::BufRead::lines(std::io::stdin().lock()));
+                let line = lines.next().transpose()?.ok_or_else(|| anyhow::anyhow!("no value for header {h} on stdin"))?;
+                (h.trim().to_string(), line)
+            }
+        };
+        out.insert(name, json!(value.trim()));
+    }
+    Ok(out)
 }
 
 #[derive(Subcommand)]
@@ -759,11 +790,10 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// A search tool and two run tools instead of every tool (the default for clients with a
-        /// tool limit: VS Code, Cursor).
+        /// A search tool and two run tools instead of every tool (the default for every client).
         #[arg(long, conflicts_with = "all_tools")]
         search: bool,
-        /// Every tool, even for a client with a tool limit.
+        /// Every tool instead of search mode (a client with a tool limit is warned).
         #[arg(long)]
         all_tools: bool,
     },
@@ -803,7 +833,7 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// Every tool, even for a client with a tool limit (which get search mode otherwise).
+        /// Every tool instead of search mode, the default for every client.
         #[arg(long)]
         all_tools: bool,
     },
@@ -1954,10 +1984,11 @@ fn asked_because(b: &Value) -> Option<String> {
 pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
     match cmd {
         Mcp::Config { client, with_token, toolsets, readonly, lockdown, search, all_tools } => {
-            let limit = tool_limit(client);
-            let search = search || (limit.is_some() && !all_tools);
-            if let (Some((why, _)), true, false) = (limit, search, json_out) {
-                eprintln!("search mode: {why}, and roll lists every product's tools (--all-tools for the whole list)");
+            // Search mode for every client: the whole list costs an agent tens of thousands of
+            // tokens of its context before it does anything (docs/mcp.md, "Toolsets").
+            let search = search || !all_tools;
+            if let (Some((why, _)), false, false) = (tool_limit(client), search, json_out) {
+                eprintln!("every tool: {why}, and roll lists more than that (leave out --all-tools for search mode)");
             }
             check_toolsets(&toolsets)?;
             println!("{}", config(client, &with_mode(&server(&api.base), &toolsets, readonly, search, lockdown), with_token.as_deref()));
@@ -1993,7 +2024,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("no MCP client found here (Claude Code, Cursor, VS Code, Codex): roll mcp config <client> prints a config to add by hand");
             }
             for client in clients {
-                let search = tool_limit(client).is_some() && !all_tools;
+                let search = !all_tools;
                 let url = with_mode(&server(&api.base), &toolsets, readonly, search, lockdown);
                 match crate::mcp_install::install(&here, client, &url, dry_run) {
                     Ok(o) => println!("{}{o}", if dry_run { "would be " } else { "" }),
@@ -2002,7 +2033,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             }
         }
         Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
-            let url = |client: Client| with_mode(&server(&api.base), &[], false, tool_limit(client).is_some(), false);
+            let url = |_: Client| with_mode(&server(&api.base), &[], false, true, false);
             let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
             return crate::mcp_adopt::adopt(api, json_out, a, url).await;
         }
@@ -2037,7 +2068,11 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
         Mcp::Apply { file, yes } => return crate::mcp_code::apply(api, json_out, &file, yes).await,
         Mcp::Sinks { what } => {
             let out = match what {
-                Some(SinkCmd::Add { url, from_start }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
+                Some(SinkCmd::Add { otlp: Some(otlp), headers, from_start, .. }) => {
+                    let headers = collector_headers(&headers)?;
+                    api.post("/v1/access/audit/sinks", json!({ "kind": "otlp", "url": otlp, "headers": headers, "from_start": from_start })).await?
+                }
+                Some(SinkCmd::Add { url, from_start, .. }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
                 Some(SinkCmd::Retry { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/retry"), json!({})).await?,
                 Some(SinkCmd::Rm { id }) => api.call(reqwest::Method::DELETE, &format!("/v1/access/audit/sinks/{id}"), None).await?,
                 None => api.get("/v1/access/audit/sinks").await?,
@@ -2047,13 +2082,16 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             } else if let Some(secret) = out["secret"].as_str() {
                 println!("streaming the audit log to {} as {}", s(&out["sink"]["url"]), s(&out["sink"]["id"]));
                 println!("signing secret (shown once): {secret}");
+            } else if out["sink"]["kind"] == "otlp" {
+                println!("streaming the audit log over OTLP to {} as {}", s(&out["sink"]["url"]), s(&out["sink"]["id"]));
             } else if let Some(list) = out.as_array() {
                 if list.is_empty() {
                     println!("the audit log isn't streamed anywhere (roll mcp sinks add https://…)");
                 }
                 for k in list {
                     let err = k["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
-                    println!("{}  {:<6} {}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
+                    let kind = if k["kind"] == "otlp" { "otlp " } else { "" };
+                    println!("{}  {:<6} {kind}{}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
                 }
             } else {
                 println!("done");
