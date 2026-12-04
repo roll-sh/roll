@@ -468,7 +468,7 @@ export function EnvView({ env, compact = false }: { env: Environment; compact?: 
                 onCancel={() => setAdding(false)}
                 onAdd={async (op) => {
                   const batch: Batch = { path, ops: [op], message: `added ${op.key}` };
-                  const ok = await write(() => api.set(env.slug, op.key, { value: op.op === "set" ? op.value : undefined, comment: op.op === "set" ? op.comment : undefined, tags: op.op === "set" ? op.tags : undefined, type: op.type }, path), batch, `Added ${op.key}`);
+                  const ok = await write(() => api.set(env.slug, op.key, { value: op.op === "set" ? op.value : undefined, comment: op.op === "set" ? op.comment : undefined, tags: op.op === "set" ? op.tags : undefined, type: op.op === "move" ? undefined : op.type }, path), batch, `Added ${op.key}`);
                   if (ok) setAdding(false);
                   return ok;
                 }}
