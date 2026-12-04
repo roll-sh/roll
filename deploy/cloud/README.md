@@ -88,7 +88,7 @@
   job waiting in its concurrency group is replaced by a newer merge's ("Canceling since a higher
   priority waiting request for deploy-production exists"), never started, and the newest commit
   deploys: that's the batching, not a fault, and it opens no issue. A job cancelled while it ran
-  (its timeout, or a person) does report, as "failed (cancelled while it ran …)" (#1811).
+  (its timeout, or a person) does report, as "failed (cancelled while it ran …)" (#1802).
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why, or comments on the oldest open one (looked up through the REST
   list, not search, whose index lagged into a duplicate: #1679). A green deploy closes it only if
