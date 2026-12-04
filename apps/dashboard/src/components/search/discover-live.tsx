@@ -11,6 +11,9 @@ export type HoldReason = "hover" | "focus" | "scroll" | "open";
 
 export type LiveGap = ShownGap;
 
+/** The gaps as one string (ids, ranges, counts), to tell whether a poll changed them. */
+const gapsKey = (gaps: LiveGap[]) => gaps.map((g) => `${g.id}:${g.from}:${g.to}:${g.count}`).join(",");
+
 export type LiveStatus = "starting" | "live" | "hidden" | "paused" | "stopped" | "watching";
 
 export interface LiveTail<H> {
@@ -72,6 +75,7 @@ export function useLiveTail<H extends TailHit>({
   const allGaps = useRef<LiveGap[]>([]);
   const gapIds = useRef(0);
   const shown = useRef<H[]>([]);
+  const shownGaps = useRef("");
   const seeded = useRef(false);
   const holding = reasons.size > 0;
   const holdingRef = useRef(holding);
@@ -84,6 +88,7 @@ export function useLiveTail<H extends TailHit>({
   const show = useCallback((first: boolean) => {
     const before = new Set(shown.current.map(hitKey));
     shown.current = all.current;
+    shownGaps.current = gapsKey(allGaps.current);
     setRows(all.current);
     setGaps(allGaps.current);
     setFresh(first ? new Set() : new Set(all.current.map(hitKey).filter((k) => !before.has(k))));
@@ -137,7 +142,11 @@ export function useLiveTail<H extends TailHit>({
         if (!live) return;
         outcome = m.fresh.length ? "new" : "quiet";
         seeded.current = true;
-        if (first || !holdingRef.current) show(first);
+        // A redraw only when the rows or the gaps changed: a quiet poll leaves the 500 rows alone.
+        if (first) show(true);
+        else if (!holdingRef.current) {
+          if (all.current !== shown.current || gapsKey(allGaps.current) !== shownGaps.current) show(false);
+        }
         else if (m.fresh.length) setHeld((n) => Math.min(n + m.fresh.length, LIVE_ROWS));
         setError(null);
         setStatus("live");

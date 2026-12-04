@@ -80,7 +80,8 @@ export function tailBody(s: Filters, tf: string, floor: number | null, nanos = f
   const from = floor !== null && Number.isFinite(floor) ? [{ range: { [tf]: { gte: ms(floor), format: "epoch_millis" } } }] : [];
   const view = viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { lte: LIVE_AHEAD } } }, ...from]);
   return {
-    query: exclude.length ? { bool: { filter: [view], must_not: [{ ids: { values: exclude } }] } } : view,
+    // A copy: the poll goes on adding to its list.
+    query: exclude.length ? { bool: { filter: [view], must_not: [{ ids: { values: [...exclude] } }] } } : view,
     size: LIVE_BATCH,
     sort: [{ [tf]: { order: "desc", unmapped_type: "date", ...(nanos ? { numeric_type: "date_nanos" } : {}) } }],
     fields: timeValue(tf),

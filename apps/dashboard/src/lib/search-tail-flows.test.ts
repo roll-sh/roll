@@ -15,15 +15,21 @@ function cluster(shards = 1) {
   let searches = 0;
   let counts = 0;
   let bytes = 0;
-  const add = (id: string, t: number, at: number, shard = 0) => docs.push({ _index: "logs-a", _id: id, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
-  const visible = () => docs.filter((d) => d.at <= now);
-  const matches = (text: string, d: Doc) => {
-    for (const m of text.matchAll(/"gte":(\d+)/g)) if (d.t < Number(m[1])) return false;
-    for (const m of text.matchAll(/"lte":(\d+)/g)) if (d.t > Number(m[1])) return false;
+  // Newest first, as the searches read them (sorted again only after an add).
+  let sorted: Doc[] | null = null;
+  const add = (id: string, t: number, at: number, shard = 0) => {
+    docs.push({ _index: "logs-a", _id: id, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
+    sorted = null;
+  };
+  /** The body's bounds, read once a request: numeric `gte`/`lte`, the ahead bound, the view's now-15m. */
+  const bounds = (text: string) => {
+    let lo = now - 15 * 60_000;
+    let hi = Infinity;
+    for (const m of text.matchAll(/"gte":(\d+)/g)) lo = Math.max(lo, Number(m[1]));
+    for (const m of text.matchAll(/"lte":(\d+)/g)) hi = Math.min(hi, Number(m[1]));
     const ahead = /"lte":"now\+(\d+)s"/.exec(text);
-    if (ahead && d.t > now + Number(ahead[1]) * 1000) return false;
-    if (d.t < now - 15 * 60_000) return false;
-    return true;
+    if (ahead) hi = Math.min(hi, now + Number(ahead[1]) * 1000);
+    return (d: Doc) => d.at <= now && d.t >= lo && d.t <= hi;
   };
   const search = async (body: Record<string, unknown> | string) => {
     searches++;
@@ -31,12 +37,16 @@ function cluster(shards = 1) {
     bytes = Math.max(bytes, text.length);
     const ids = /"ids":\{"values":(\[[^\]]*\])\}/.exec(text);
     const out = new Set<string>(ids ? (JSON.parse(ids[1]) as string[]) : []);
-    const hs = visible().filter((d) => matches(text, d) && !out.has(d._id)).sort((a, b) => b.t - a.t || b.doc - a.doc || a.shard - b.shard);
-    return hs.slice(0, LIVE_BATCH);
+    const ok = bounds(text);
+    sorted ??= [...docs].sort((a, b) => b.t - a.t || b.doc - a.doc || a.shard - b.shard);
+    const hs: Doc[] = [];
+    for (const d of sorted) if (ok(d) && !out.has(d._id) && hs.push(d) >= LIVE_BATCH) break;
+    return hs;
   };
   const count = async (body: Record<string, unknown>) => {
     counts++;
-    return visible().filter((d) => matches(JSON.stringify(body), d)).length;
+    const ok = bounds(JSON.stringify(body));
+    return docs.reduce((n, d) => (ok(d) ? n + 1 : n), 0);
   };
   return { docs, add, search, count, setNow: (n: number) => (now = n), stats: () => ({ searches, counts, maxBody: bytes }) };
 }
