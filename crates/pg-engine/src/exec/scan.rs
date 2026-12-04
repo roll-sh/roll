@@ -5270,6 +5270,18 @@ impl ScanNode {
         Ok(row)
     }
 
+    /// Debug builds' re-checks of a filter the key range applies: the row of the columns `f`
+    /// reads alone, so a check reads no value the scan doesn't (an out-of-line value of a
+    /// column only the projection reads, fetched again, was counted twice: `toast_storage`).
+    #[cfg(debug_assertions)]
+    fn filter_row(&self, key: &[u8], bytes: &[u8], f: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Result<Row> {
+        let Some(need) = super::need::of([f]) else { return self.full_row(key, bytes, ctx) };
+        if self.toast.is_some() && crate::storage::toast::has_external(bytes) {
+            return self.row_ext(key, bytes, Some(&need), None, ctx);
+        }
+        scan_row_need(&self.plan, key, bytes, &need, ctx)
+    }
+
     fn full_row(&self, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<Row> {
         if self.toast.is_some() && crate::storage::toast::has_external(bytes) {
             return self.row_ext(key, bytes, self.need.as_deref(), None, ctx);
@@ -7600,7 +7612,7 @@ impl ScanNode {
         if self.implied
             && let Some(f) = &self.plan.filter
         {
-            let whole = if self.proj.is_some() { self.full_row(key, bytes, ctx)? } else { row.clone() };
+            let whole = if self.proj.is_some() { self.filter_row(key, bytes, f, ctx)? } else { row.clone() };
             assert!(eval_bool(f, &whole, ctx).unwrap_or(true), "a row outside its index range");
         }
         if !prefiltered
@@ -7621,7 +7633,7 @@ impl ScanNode {
             && let Some(f) = &self.plan.filter
             && let Some(implied) = implied_conjuncts(&self.plan)
         {
-            let whole = self.full_row(key, bytes, ctx)?;
+            let whole = self.filter_row(key, bytes, f, ctx)?;
             for (c, _) in conjuncts(f).into_iter().zip(implied).filter(|&(_, i)| i) {
                 assert!(eval_bool(c, &whole, ctx).unwrap_or(true), "a row outside its index range");
             }

@@ -701,10 +701,18 @@ impl SstWriter {
     }
 
     /// Write its blocks of a table's rows as column blocks where they fit one (format 5,
-    /// `storage::colblock`): an L1 writer (one with a dictionary) of a store that has them
-    /// switched on, before its first entry.
+    /// `storage::colblock`): an L1 writer of a store that has them switched on, before its
+    /// first entry. A zstd one with a dictionary (a compaction's), or one of LZ4 or none (a
+    /// bulk DELETE's rewrite, `Store::rewrite_writer`; a store that doesn't compress): its
+    /// file is format 5 with a dictionary's offset and length 0, which no compressing store's
+    /// compaction copies blocks of (`Copies::new`, `can_copy_from`). Not a file of plain
+    /// blocks (`plain_blocks`: L0's, a transaction's runs).
     pub(crate) fn colblocks(&mut self) {
-        if self.entries == 0 && self.v2 && self.dict.is_some() {
+        let l1 = match self.codec {
+            Codec::Zstd => self.dict.is_some(),
+            Codec::Lz4 | Codec::None => self.block_target.is_none(),
+        };
+        if self.entries == 0 && self.v2 && l1 {
             self.colblocks = true;
         }
     }
@@ -1105,6 +1113,75 @@ impl SstWriter {
         let key = [ukey, &version[..]].concat();
         let value = [table, &ukey[ukey.len() - tail.min(ukey.len())..]].concat();
         self.add(&key, Some(&value))
+    }
+
+    /// `add` of a deletion of user key `ukey` at `version` (the storage key `ukey` + `version`),
+    /// as `add_from` writes it, byte for byte, for a run of deletions in key order sharing one
+    /// version (`spill::Runs::write_deletes`): the key isn't assembled, the one before isn't
+    /// copied whole (its version is the same) and the filter's and values' cases are left out.
+    /// Anything else (another version, a key of another length or past 32 bytes, a writer
+    /// with a filter or column blocks) takes `add_from`'s way.
+    pub fn add_deletion(&mut self, ukey: &[u8], version: &[u8; 8]) -> Result<()> {
+        let ul = ukey.len();
+        let klen = ul + 8;
+        let pl = self.prev_key.len();
+        let fast = self.v2
+            && self.index_run
+            && !self.colblocks
+            && self.bloom.is_none()
+            && (8..=32).contains(&ul)
+            && self.block_entries > 0
+            && pl == klen
+            && self.prev_key[ul..] == version[..]
+            && self.b2.ts == Some(*version);
+        if !fast {
+            // (The key made whole: on the stack where it fits, as the runs' writer made it.)
+            if klen <= 48 {
+                let mut key = [0u8; 48];
+                key[..ul].copy_from_slice(ukey);
+                key[ul..klen].copy_from_slice(version);
+                return self.add_from(&key[..klen], None, None);
+            }
+            let mut key = Vec::with_capacity(klen);
+            key.extend_from_slice(ukey);
+            key.extend_from_slice(version);
+            return self.add_from(&key, None, None);
+        }
+        // (`put2` of the key and no value: its version the block's, `F_TS`.)
+        let restart = self.block_entries.is_multiple_of(1 << self.rlog);
+        let common = if restart { 0 } else { common_prefix(&self.prev_key[..ul], ukey) };
+        debug_assert!(common < ul, "deletions in key order, each key once");
+        self.raw1 += varint_len(common) + varint_len(klen - common) + 1 + klen - common;
+        let b = &mut self.b2;
+        if restart {
+            b.roffs.push(self.block.len() as u32);
+            b.rvals.push(b.vals.len() as u32);
+            b.rkeys.extend_from_slice(ukey);
+            b.rkeys.extend_from_slice(version);
+            b.rends.push(b.rkeys.len() as u32);
+        }
+        let share = if restart { 0 } else { common };
+        put_varint(&mut self.block, share as u64);
+        put_varint(&mut self.block, ((ul - share) << 2 | F_TS) as u64);
+        self.block.push(0);
+        self.block.extend_from_slice(&ukey[share..]);
+        b.odd = true;
+        // (`add_from`'s: the key before is this one, its version the same.)
+        self.prev_key[..ul].copy_from_slice(ukey);
+        self.block_entries += 1;
+        self.entries += 1;
+        self.deletes += 1;
+        self.dirty = true;
+        let ts = key_ts(&self.prev_key);
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        let index = index_entry(ukey);
+        self.rows |= !index;
+        let target = self.target(index) << self.stretched as u32;
+        if self.block_bytes1() >= target {
+            self.finish_block()?;
+        }
+        Ok(())
     }
 
     /// The block being made, whose last entry is more than the block's target, ended as two:
@@ -4198,9 +4275,26 @@ fn zip_n<const N: usize>(
     let mut last = usize::MAX;
     while z.rows < max {
         let mut m = 0;
-        for j in 1..N {
-            if cmp_words(&s[j].k, &s[m].k, s[j].klen.min(s[m].klen)).is_lt() {
-                m = j;
+        // (Two sides whose user keys are as long: the user keys compared once, which also says
+        // whether the side not taken holds the key taken: `Some(true)`, stepped past it below
+        // without comparing it again; `Some(false)`: past it already. A key's versions newest
+        // first, as the whole keys order them. None: as for more sides.)
+        let mut other: Option<bool> = None;
+        if N == 2 && s[0].klen == s[1].klen {
+            let n = s[0].klen - 8;
+            match cmp_words(&s[1].k, &s[0].k, n) {
+                std::cmp::Ordering::Less => (m, other) = (1, Some(false)),
+                std::cmp::Ordering::Greater => other = Some(false),
+                std::cmp::Ordering::Equal => {
+                    m = (s[1].ver() > s[0].ver()) as usize;
+                    other = Some(true);
+                }
+            }
+        } else {
+            for j in 1..N {
+                if cmp_words(&s[j].k, &s[m].k, s[j].klen.min(s[m].klen)).is_lt() {
+                    m = j;
+                }
             }
         }
         z.switches += (m != last) as u32;
@@ -4234,11 +4328,26 @@ fn zip_n<const N: usize>(
         // (stored whole at a restart: compared), on the others the same user key.
         while x.step() && (x.shared >= ulen || (x.shared == 0 && x.klen - 8 == ulen && cmp_words(&x.k, &u, ulen).is_eq())) {}
         let mut ended = false;
-        for y in s.iter_mut() {
-            while !y.ended() && y.klen - 8 == ulen && cmp_words(&y.k, &u, ulen).is_eq() {
-                y.step();
+        match other {
+            // (Two sides, their user keys compared above. The side taken is past the key: its
+            // loop above ends only off it. The other: on the key (stepped past each of its
+            // versions; an entry sharing fewer than the key's bytes with the one before is
+            // another key) or past it.)
+            Some(same) => {
+                let y = &mut s[1 - m];
+                if same {
+                    while y.step() && !(y.shared > 0 && y.shared < ulen) && y.klen - 8 == ulen && cmp_words(&y.k, &u, ulen).is_eq() {}
+                }
+                ended = s[0].ended() || s[1].ended();
             }
-            ended |= y.ended();
+            None => {
+                for y in s.iter_mut() {
+                    while !y.ended() && y.klen - 8 == ulen && cmp_words(&y.k, &u, ulen).is_eq() {
+                        y.step();
+                    }
+                    ended |= y.ended();
+                }
+            }
         }
         if ended {
             break;
@@ -5696,6 +5805,53 @@ mod tests {
             assert!((0..5000).all(|i| r.may_contain(user_key(&key(index, i)))));
             let passed = (5000..15000).filter(|&i| r.may_contain(user_key(&key(index, i)))).count();
             assert!(if index != 0 { passed == 10000 } else { passed < 500 }, "{passed}");
+        }
+    }
+
+    /// `SstWriter::add_deletion` writes what `add` of the whole key writes.
+    #[test]
+    fn add_deletion_writes_what_add_writes() {
+        // Runs of deletions in key order, of index entries (no filter) and of rows (a filter),
+        // keys of 8 to 40 bytes with shared prefixes, several blocks: `add_deletion` and `add`
+        // of the whole keys make the same file, byte for byte.
+        let dir = tempfile::tempdir().unwrap();
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let version = (!77u64).to_be_bytes();
+        for (case, (index, len)) in [(true, 17usize), (true, 25), (false, 17), (true, 40), (true, 8)].into_iter().enumerate() {
+            let prefix: [u8; 8] = if index { [0, 0, 0, 9, 0, 0, 0, 2] } else { [0, 0, 0, 9, 0, 0, 0, 0] };
+            let mut keys: Vec<Vec<u8>> = (0..5_000)
+                .map(|_| {
+                    let mut k = prefix[..len.min(8)].to_vec();
+                    while k.len() < len {
+                        k.push((next() % 4) as u8);
+                    }
+                    k
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            let write = |id: u64, fast: bool| {
+                let mut w = SstWriter::create_run(dir.path(), id, false).unwrap();
+                if index {
+                    w.index_run();
+                }
+                for k in &keys {
+                    match fast {
+                        true => w.add_deletion(k, &version).unwrap(),
+                        false => w.add(&[&k[..], &version[..]].concat(), None).unwrap(),
+                    }
+                }
+                w.finish().unwrap();
+                std::fs::read(sst_path(dir.path(), id)).unwrap()
+            };
+            let (a, b) = (write(2 * case as u64 + 1, false), write(2 * case as u64 + 2, true));
+            assert!(a == b, "case {case}: index {index}, keys of {len} bytes");
         }
     }
 

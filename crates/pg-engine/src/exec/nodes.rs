@@ -550,6 +550,21 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 ),
                 None => nd::of(&exprs),
             };
+            // (An output nothing reads that is a plain column: NULL, so the input's column isn't
+            // moved, and a projection reading few of a join's columns can have the join make
+            // only those, `compute_below`. TPC-H q11's aggregate reads 3 of the 16 its
+            // projection reordered.)
+            let exprs = match need {
+                Some(m) => exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| match e {
+                        Expr::Col(_, t) if !m.get(i).copied().unwrap_or(false) => Expr::Const(Value::Null, t),
+                        e => e,
+                    })
+                    .collect(),
+                None => exprs,
+            };
             Box::new(ProjectNode {
                 input: open_need(input, input_need, ctx)?,
                 exprs,
@@ -559,6 +574,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 moves: None,
                 piped: false,
                 passed: false,
+                plain: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2712,6 +2728,9 @@ struct ProjectNode {
     /// The input makes its rows of the columns moved, as projected (`Node::project_columns`):
     /// they pass through.
     passed: bool,
+    /// Its plan's expressions, when the input makes its rows of the columns they read alone
+    /// (`Node::project_columns`) and `exprs` are those over such rows (`compute_below`).
+    plain: Option<Vec<Expr>>,
 }
 
 const NOT_MOVED: u32 = u32::MAX;
@@ -2819,7 +2838,12 @@ fn project_moving(exprs: &[Expr], moves: &[u32], mut r: Row, ctx: &ExecCtx) -> R
     }
     let mut out = Vec::with_capacity(exprs.len());
     for (e, &m) in exprs.iter().zip(moves) {
-        out.push(if m == NOT_MOVED || m as usize >= r.len() { eval(e, &r, ctx)? } else { Value::Null });
+        out.push(match e {
+            // (An output nothing reads, `open_node`'s NULL: no call to `eval`.)
+            Expr::Const(Value::Null, _) => Value::Null,
+            _ if m == NOT_MOVED || m as usize >= r.len() => eval(e, &r, ctx)?,
+            _ => Value::Null,
+        });
     }
     for (o, &m) in out.iter_mut().zip(moves) {
         if m != NOT_MOVED && (m as usize) < r.len() {
@@ -2966,7 +2990,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -3014,6 +3038,27 @@ impl ProjectNode {
             self.moves = None;
             self.passed = true;
             return Ok(());
+        }
+        // (Else the input's rows made of the columns the expressions read, the expressions
+        // over those: a join's row of every column of both sides isn't made, moved from and
+        // dropped for the two or three read. TPC-H q11's `ps_supplycost * ps_availqty` over a
+        // nested loop of nation, supplier and partsupp: 16 values a row, 3 read.)
+        if self.topk.is_none()
+            && self.plain.is_none()
+            && !ctx.instrumented()
+            && let Some(need) = super::need::of(self.exprs.iter())
+        {
+            let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
+            let n = Narrow { cols, width: need.len() };
+            let mapped = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>();
+            // (Not when they read every column up to their last: nothing before it to leave out.)
+            if n.cols.len() < need.len()
+                && let Some(mapped) = mapped
+                && self.input.project_columns(&n.cols, ctx)
+            {
+                self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                self.moves = project_moves(&self.exprs);
+            }
         }
         // Large bounds build worker heaps without discarding rows. Their shallow slots
         // alone must fit work_mem before enabling numeric column computation.
@@ -3166,7 +3211,10 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs: _, computed, tried, topk, moves, piped, passed } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain } = self;
+        if let Some(p) = plain.take() {
+            *exprs = p;
+        }
         *computed = None;
         *passed = false;
         *tried = false;

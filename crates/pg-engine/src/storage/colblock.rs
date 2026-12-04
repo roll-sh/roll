@@ -929,7 +929,6 @@ impl ColDir {
         }
     }
 
-
     /// Column `c`'s value in row `r` decoded, as `row::decode_value` decodes what `value`
     /// writes: from the column's layout where it is a plain one (integers, dates, timestamps,
     /// floats, numerics of one scale, text, booleans), else through `value` (`scratch`).
