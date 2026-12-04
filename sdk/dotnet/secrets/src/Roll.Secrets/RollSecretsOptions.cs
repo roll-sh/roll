@@ -50,6 +50,13 @@ public sealed class RollSecretsOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How many times a read (a GET) is tried again when roll didn't answer or answered 5xx, after
+    /// 250 ms and then 500 ms (with jitter), as every roll client does: 2 by default, 0 for none.
+    /// Never a write, and never a 4xx.
+    /// </summary>
+    public int Retries { get; set; } = 2;
+
+    /// <summary>
     /// Keep <see cref="RollSecretsClient.ValuesAsync(string, ValuesOptions, CancellationToken)"/> answers this long and answer from memory
     /// meanwhile; after that, ask again with the answer's digest and every key's stamp
     /// (<c>…/values/delta</c>): an unchanged folder costs what a 304 does, and a changed one only

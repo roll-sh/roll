@@ -33,8 +33,39 @@ export interface FieldEdge {
   lit: boolean;
   /** A dot travels along it (its card is selected or busy). */
   flow: boolean;
-  /** A line that isn't made yet (the empty canvas's sketch). */
+  /** A line that isn't made yet (the empty canvas's sketch), or one only traffic draws (no declared link). */
   dashed: boolean;
+  /** Its stroke's width (px at life size): how much traffic it carries. Default 1.25. */
+  width?: number;
+  /** Drawn in the danger colour: its calls were refused or broken off. */
+  danger?: boolean;
+}
+
+/** A line's curve from one box to another (`k`, `vx`, `vy`: the view; world px without them). */
+export function edgeCurve(from: FieldBox, to: FieldBox, k = 1, vx = 0, vy = 0): [Point, Point, Point, Point] {
+  // One over the other (a card made under the one it's for): the line runs between their
+  // facing edges, top to bottom. Side by side, between their facing sides.
+  const stacked = Math.abs(from.x - to.x) < Math.min(from.w, to.w);
+  const fwd = stacked ? from.y <= to.y : from.x <= to.x;
+  const p0 = stacked
+    ? { x: (from.x + from.w / 2) * k + vx, y: (fwd ? from.y + from.h : from.y) * k + vy }
+    : { x: (fwd ? from.x + from.w : from.x) * k + vx, y: (from.y + from.h / 2) * k + vy };
+  const p3 = stacked
+    ? { x: (to.x + to.w / 2) * k + vx, y: (fwd ? to.y : to.y + to.h) * k + vy }
+    : { x: (fwd ? to.x : to.x + to.w) * k + vx, y: (to.y + to.h / 2) * k + vy };
+  const bend = (stacked ? Math.max(16 * k, Math.abs(p3.y - p0.y) / 2) : Math.max(40 * k, Math.abs(p3.x - p0.x) / 2)) * (fwd ? 1 : -1);
+  const p1 = stacked ? { x: p0.x, y: p0.y + bend } : { x: p0.x + bend, y: p0.y };
+  const p2 = stacked ? { x: p3.x, y: p3.y - bend } : { x: p3.x - bend, y: p3.y };
+  return [p0, p1, p2, p3];
+}
+
+/** The point at `u` (0–1) along a curve. */
+export function curveAt([p0, p1, p2, p3]: [Point, Point, Point, Point], u: number): Point {
+  const w = 1 - u;
+  return {
+    x: w * w * w * p0.x + 3 * w * w * u * p1.x + 3 * w * u * u * p2.x + u * u * u * p3.x,
+    y: w * w * w * p0.y + 3 * w * w * u * p1.y + 3 * w * u * u * p2.y + u * u * u * p3.y,
+  };
 }
 
 export interface FieldScene {
@@ -80,6 +111,7 @@ export class BoardField {
   private ink: RGB = [126, 130, 139];
   private line: RGB = [46, 48, 53];
   private accent: RGB = [76, 141, 255];
+  private danger: RGB = [255, 59, 48];
   private ground: RGB = [13, 14, 16];
   private dotAlpha = 0.24;
 
@@ -169,6 +201,7 @@ export class BoardField {
     this.ink = resolveColor(cssVar(c, "--dot", "#7e828b"));
     this.line = resolveColor(cssVar(c, "--edge", "#2e3035"));
     this.accent = resolveColor(cssVar(c, "--accent", "#4c8dff"));
+    this.danger = resolveColor(cssVar(c, "--danger", "#ff3b30"));
     this.ground = resolveColor(cssVar(c, "--canvas", "#0d0e10"));
     const lum = (0.2126 * this.ground[0] + 0.7152 * this.ground[1] + 0.0722 * this.ground[2]) / 255;
     this.dotAlpha = lum > 0.5 ? 0.3 : 0.28;
@@ -415,27 +448,18 @@ export class BoardField {
         const from = box(e.from);
         const to = box(e.to);
         if (!from || !to) continue;
-        // One over the other (a card made under the one it's for): the line runs between their
-        // facing edges, top to bottom. Side by side, between their facing sides.
-        const stacked = Math.abs(from.x - to.x) < Math.min(from.w, to.w);
-        const fwd = stacked ? from.y <= to.y : from.x <= to.x;
-        const p0 = stacked
-          ? { x: (from.x + from.w / 2) * k + vx, y: (fwd ? from.y + from.h : from.y) * k + vy }
-          : { x: (fwd ? from.x + from.w : from.x) * k + vx, y: (from.y + from.h / 2) * k + vy };
-        const p3 = stacked
-          ? { x: (to.x + to.w / 2) * k + vx, y: (fwd ? to.y : to.y + to.h) * k + vy }
-          : { x: (fwd ? to.x : to.x + to.w) * k + vx, y: (to.y + to.h / 2) * k + vy };
+        const curve = edgeCurve(from, to, k, vx, vy);
+        const [p0, p1, p2, p3] = curve;
         if (Math.max(p0.x, p3.x) < -8 || Math.min(p0.x, p3.x) > this.w + 8 || Math.max(p0.y, p3.y) < -8 || Math.min(p0.y, p3.y) > this.h + 8) continue;
-        const bend = (stacked ? Math.max(16 * k, Math.abs(p3.y - p0.y) / 2) : Math.max(40 * k, Math.abs(p3.x - p0.x) / 2)) * (fwd ? 1 : -1);
-        const p1 = stacked ? { x: p0.x, y: p0.y + bend } : { x: p0.x + bend, y: p0.y };
-        const p2 = stacked ? { x: p3.x, y: p3.y - bend } : { x: p3.x - bend, y: p3.y };
-        ctx.strokeStyle = lit ? rgba(this.accent, 0.6) : rgba(this.line, 1);
+        ctx.strokeStyle = e.danger ? rgba(this.danger, lit ? 0.9 : 0.7) : lit ? rgba(this.accent, 0.6) : rgba(this.line, 1);
+        ctx.lineWidth = (e.width ?? 1.25) * Math.min(1, Math.max(0.6, k));
         ctx.setLineDash(e.dashed ? [3, 4] : []);
         ctx.beginPath();
         ctx.moveTo(p0.x, p0.y);
         ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
         ctx.stroke();
         ctx.setLineDash([]);
+        ctx.lineWidth = 1.25;
         if (ports)
           for (const q of [p0, p3]) {
             ctx.beginPath();
@@ -449,10 +473,8 @@ export class BoardField {
         for (let i = 0; i < 4; i++) {
           const u = phase - i * 0.035;
           if (u < 0) continue;
-          const v = easeInOut(u);
-          const w = 1 - v;
-          const qx = w * w * w * p0.x + 3 * w * w * v * p1.x + 3 * w * v * v * p2.x + v * v * v * p3.x;
-          const qy = w * w * w * p0.y + 3 * w * w * v * p1.y + 3 * w * v * v * p2.y + v * v * v * p3.y;
+          const q = curveAt(curve, easeInOut(u));
+          const [qx, qy] = [q.x, q.y];
           ctx.fillStyle = rgba(this.accent, (1 - i / 4) * 0.9);
           ctx.beginPath();
           ctx.arc(qx, qy, Math.max(1.2, 2.4 * Math.min(1, k)) * (1 - i * 0.18), 0, Math.PI * 2);

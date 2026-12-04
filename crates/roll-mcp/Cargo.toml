@@ -37,3 +37,4 @@ code-sql.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 roll-workspace.workspace = true
 roll-cluster.workspace = true
+ring.workspace = true

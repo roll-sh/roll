@@ -120,6 +120,13 @@ behave alike in these places:
   `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
   Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
   Ruby clients fail on one over 16 MiB.
+- **No answer is the client's own error, and a read is tried again.** A network failure or a
+  timeout is the client's error type (`SecretsError`, `*secrets.Error`, `RollSecretsException`)
+  with status 0 and the code `io` or `timeout`, the transport's error as its cause, named by its
+  kind only (never the URL's token or a value), so `except SecretsError: use_cached()` holds in an
+  outage. A read (a GET) that got no answer or a 5xx is tried again `retries` times (2 by default,
+  0 for none; Go's `Retries`: 0 is the default, negative none) after 250 ms and then 500 ms, with
+  jitter; never a write, and never a 4xx.
 - **Printed, a `Values` names its keys only.** Go's `String`/`GoString`/`Format`/`LogValue`,
   Python's `__repr__`, Java's `toString`, .NET's and Ruby's `inspect`, and TypeScript's
   `toString`, `toJSON` and `util.inspect` say `Values{keys: […], problems: n, leases: n}`, so a
@@ -225,7 +232,9 @@ tarballs, and checks the x86_64 build on every pull request that touches `crates
   still set by name (never on its command line), and roll exits with its exit code. Ctrl-C and
   Ctrl-Break reach the command from the console themselves, so roll doesn't pass them on; closing
   the console, logging off or shutting down ends the command (Windows has no SIGTERM to pass).
-  `--watch` restarts the command by ending it at once rather than after a SIGTERM.
+  `--watch` restarts the command by ending it at once rather than after a SIGTERM: the command
+  runs in a job object (kill on close), so ending it ends what it started too (`npm.cmd`'s node),
+  and so does roll exiting.
 - **What refuses, and says so**: `roll secrets mount` (a named pipe on Windows can't be opened as a
   file: run the tool with `roll run` instead), `roll agent login` and `roll agent up` (roll code
   agents' daemon runs on Linux and macOS, or in WSL; `roll agent automation` works), and `roll
@@ -4434,8 +4443,21 @@ roll completions bash|zsh|fish|powershell
   being read (or re-read, or newly referenced) is still a change, never folded into what it
   compares against. After a change it reads only what changed (`…/values/delta`, "Delta reads"),
   merged into what it holds. The message names the folders that moved (`production:/ changed`). A change
-  that doesn't resolve keeps the running command. A live link's resource rotated through roll
+  that doesn't resolve, or whose read fails (no answer, a 5xx), keeps the running command and is
+  read again: 1 s, doubling up to `--interval`, each wait with jitter, until it arrives (what it
+  compares against moves only once a read worked). A live link's resource rotated through roll
   moves the digest of every folder that links it (a password changed outside roll can't).
+  - **A restart stops the whole command.** On Linux and macOS the command runs in a process group
+    of its own, and the SIGTERM (then SIGKILL after 10 s, to whatever is left) goes to the group,
+    so a server behind `sh -c`, `npm` or a Procfile runner stops and frees its port before the new
+    one starts. Run from a terminal, the group gets the terminal's foreground, as a shell's job
+    does: it reads the terminal (a dev server's shortcuts), Ctrl-C reaches it, and Ctrl-Z stops it
+    and roll together (`fg` resumes both).
+  - **A refused token ends it.** A 401 (the token revoked, suspended or unknown), or a 403 saying
+    it was revoked or expired, from a poll, a read or a lease's renewal stops the command (its
+    group) and roll exits non-zero, saying the token was refused: the process it fed doesn't
+    outlive it. Anything else (no answer, a 5xx, a refusal of one read) keeps it running and
+    trying. `roll secrets render --watch` does the same, its file left as it was.
 - `roll secrets edit` opens the folder's own keys as a `.env` in `$EDITOR` (a 0600 file under
   `$XDG_RUNTIME_DIR` when there is one, removed after) and applies what changed as one change
   (`import` with `replace`: a removed line deletes its key; linked and personal keys aren't in the
@@ -5896,7 +5918,15 @@ with no keys left, a new restore takes the project over. In order:
    (or pinned keys), audience, subject and the shared-issuer rule (a GitHub identity for `repo:*`
    is refused), its address list, and a scope within what the restorer may grant; a sync passes
    roll secrets' policy as making it would, and its names' `template` and `keep_removed` the checks
-   making it runs (a certificate sync has neither). An admin enables or resumes each
+   making it runs (a certificate sync has neither). A sync comes back with no names: the archive's
+   `made` and stamps are its claim, never roll's record, so its first push sends every key, a
+   GitHub sync touches only names it creates again (its old ones show as not synced, "…exists and
+   roll didn't make it", until they're deleted on GitHub), and names the archive's sync had pushed
+   that the folder no longer has stay at the target. A certificate sync comes back with no
+   `remote_id` either: a restore takes only `admin`, not `reveal`, so a forged archive's id would
+   point the folder's own credential at any certificate it reaches (another team's) to replace or
+   delete. Its first push after resuming imports a new certificate; the old one stays at the target
+   until someone removes it or it expires. Nothing an archive carries grants authority. An admin enables or resumes each
    (`PATCH …/identities/{id}`, `PATCH …/syncs/{id}`) and becomes its maker then, so a restored
    workload acts only at the rights of a person who chose to turn it on. Enabling any identity runs
    the same checks again, so one written before a rule existed stays off. A machine identity comes
@@ -6175,8 +6205,9 @@ written, so shell snippets in the file survive. The values are read through the 
 With `--watch` it keeps running, like `roll run --watch`: it checks the environment's digest every
 `--interval` seconds (default 5), renders again when it changes, and replaces the file whole (a
 file beside it, then a rename, so a reader never sees half of one) only when the text changed;
-then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted)
-leaves the last good file in place and says why. Dynamic credentials' leases are renewed every 10
+then `--exec "systemctl reload nginx"` runs through `sh -c`. A render that fails (a key deleted, a
+read with no answer) leaves the last good file in place, says why, and is tried again as `roll run
+--watch`'s reads are (1 s doubling up to `--interval`); a refused token (401) ends it non-zero. Dynamic credentials' leases are renewed every 10
 minutes.
 
 ### Finding a key
@@ -8395,7 +8426,7 @@ isn't in the workspace is 404.
 | `POST /audit/sinks` | `{url, from_start?, format?, token?}` (an HTTPS endpoint, or on the canvas `bucket:<name>`, `search:<cluster>/<index>` or `stream:<id>/<topic>`; `format` `splunk`, `datadog` or `bearer` takes an HTTPS endpoint and its `token`, sealed) | 201 `Sink & {secret}` (shown once; a `Sink` names its `format`, never its token) |
 | `DELETE /audit/sinks/{id}` | | 204 |
 | `GET /v1/secrets/findings` | | `{project, project_name, findings: Finding[]}[]`: every project's findings the caller may read, projects with none left out |
-| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}}` ("Health") |
+| `GET /health?code=` | | `Finding[]`, worst first: every standard environment's findings the caller may read (`read` on the project). A `Finding` is `{issue, level: "critical" \| "serious" \| "warning", environment, path, key, detail, owner?, decoy?, leak?: {found, first_at, last_at, rotatable}, dismissed?: {reason, comment?, by, at}, version?}` (`version`: the key's when the finding was made, on a finding about one stored key; the dashboard's fixes send it as `if_version`, so a key changed since isn't overwritten) ("Health") |
 | `POST /health/dismiss` | `{issue, environment, path, key, reason: "revoked" \| "false_positive" \| "used_in_tests" \| "wont_fix", comment?}` (the finding as `…/health` lists it; `comment` one line, at most 500 characters) | `{reason, comment?, by, at}` (`write` where it is, `admin` of the project for one with no environment; 404 for a finding the caller doesn't see now; audited as `health.dismiss`) |
 | `POST /health/reopen` | `{issue, environment, path, key}` | 204 (the same rights; 404 when it isn't dismissed; audited as `health.reopen`) |
 | `POST /leaks` | `{candidates: string[], leaked?: boolean}` (at most 20,000; `leaked`: the text was published, so what it matches is a leak, answered as in "When a value leaks": it rotates a managed key only where the caller may `write`, and a live link's resource only where it's an `admin`; 400 with the guard header); header `X-Roll-Guard: 1` from a credential guard (roll MCP's check of what a tool call would write), audited as `secrets.guard` instead of `secrets.scan`; rolld keeps the header only on a request roll MCP's guard tool makes in process, and removes anyone else's | `{index, key, environment, path, not_rotated?}[]`: candidates that are values the caller may reveal (`read` on the project); `not_rotated`, on a `leaked` report under `leaks.rotate = managed`: why this key wasn't rotated (the right `…/rotate` needs, and where) |

@@ -528,11 +528,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A fresh look, by hand, at what other threads put on main since the morning** (secrets'
-   change requests and certificate syncs, MCP's sensitive-data marking and recorded calls,
-   previews' subsets and mentions, apps' MySQL and build cache, access's unusual behaviour): the
-   sweep at 390 and 1440 px and axe in both themes, then each new surface against Linear's and
-   Vercel's, on a rolld built from main.
+1. **The flows other threads added today, driven, not only looked at**: a secrets change request
+   and an MCP upstream's recorded calls and masking are done (below); next a certificate sync, a
+   preview's subset and a mention, apps' MySQL. The seeded rolld has none
+   of these, so each needs its data made first (or the product's own harness): what a person sees
+   at each step, against Linear's and Vercel's, at 390 and 1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
    `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
    tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
@@ -771,6 +771,32 @@ Looked at and fixed on 2026-12-02:
   card ripples now only when it's staged or was placed in the last 10 s (`addedAt`); the field
   draws from its pattern while the page loads (36 ms). What's left is the first layout, read a
   little early by `fit`.
+- The fresh look at other threads' work on main since the morning (a rolld from main at 16:00 UTC):
+  the sweep at 390 and 1440 px and axe in both themes over 30 pages found nothing new; the MCP
+  connect panel now starts in search mode (23 tools, ~3,900 tokens). The secrets page's link
+  suggestions were a box of rows with no name above an empty state ("No secrets in shop yet"),
+  read as the page's first thing; they're a section headed "Link what's on the canvas" with a
+  count now. (The sweep's two "clipped" fields on a service's settings are `sr-only` checkboxes.)
+- A secrets change request driven from asking to applying (`review-1204/change-request.mjs`):
+  Production said "Protected: writes open a change request (1 approval)" and its empty state
+  "Writes here open a change request", while the write went straight in. Since #688 a new
+  project's production is protected with `approvals: 0`, and whoever may write there writes at
+  once; the dashboard still counted 0 as 1 (`Math.max(1, …)`). It says so now ("checks, sandboxes
+  and previews never reach it; writes apply at once"), and the protect switch's tooltip follows
+  the environment's own approvals. With one approval asked for: the offer said "Production is
+  protected. production is protected: open a change request." (the server's reason repeating the
+  heading; a folder gate's reason, which names its approvers, still shows); a request's added key
+  read "now ••••••••", a hidden value that isn't there ("not set" now, in Compare too); and a
+  request an admin applied without its approvals read like any applied one ("without approval"
+  now, the reason being in the audit log).
+- An MCP upstream's recorded calls and sensitive-data masking, driven (`review-1204/mcp-record.mjs`,
+  `mcp-read.mjs`; a fake upstream answering with a card number, a rolld on a fresh home with
+  `ROLL_SECRET_KEY`): added, pinned, Card numbers masked, recording on, `tracker__search` called
+  through `/v1/mcp`. The agent read `[card ••••4242]`, and the record reads well (what was sent with
+  credentials taken out, the answer, its audit row). Two things went to the MCP thread rather than
+  into the dashboard: a record's row can't say it carried sensitive data (the list has no counts;
+  opening one is an audited reveal), and a pinned server's Review tab holds its limits, hook and
+  masking above the tools it's for. Without `ROLL_SECRET_KEY`, adding a server says so plainly.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

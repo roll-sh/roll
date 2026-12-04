@@ -1684,6 +1684,35 @@
         "x-roll-action": "write"
       }
     },
+    "/v1/apps/projects/{project}/traffic": {
+      "get": {
+        "description": "Answers `{ counted, since, until, edges: { from, to, environment, conns, bytes_in, bytes_out, resets }[] }`: the calls between the project's services on its private network since `since` (unix ms; default an hour ago; kept as the metrics are), one edge per caller (`from`), service called (`to`) and environment: the connections `from` opened, the bytes it sent (`bytes_in`) and got back (`bytes_out`, IP packets' bytes), and resets either way (a refused or broken-off connection). Only the project's own services, at both ends. `counted` false: the runtime doesn't count them (Fargate, Docker without network sandboxes), and there are none (README \"Traffic between services\").",
+        "operationId": "getProjectsProjectTraffic",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ counted, since, until, edges: { from, to, environment, conns, bytes_in, bytes_out, resets }[] }`: the calls between the project's services on its private network since `since` (unix ms; default an hour ago; kept as the metrics are), one edge per caller (`from`), service called (`to`) and environment: the connections `from` opened, the bytes it sent (`bytes_in`) and got back (`bytes_out`, IP packets' bytes), and resets either way (a refused or broken-off connection). Only the project's own services, at both ends. `counted` false: the runtime doesn't count them (Fargate, Docker without network sandboxes), and there are none (README \"Traffic between services\")"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get traffic",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/projects/{project}/transfers": {
       "get": {
         "description": "Answers `Transfer[]` offered to the project and from it, newest first.",

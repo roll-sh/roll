@@ -3280,6 +3280,13 @@ impl Apps {
                     this.github_running.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
             }
+            if n.is_multiple_of(crate::flows::EVERY_S) && !self.sampling_flows.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    this.sample_flows().await;
+                    this.sampling_flows.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
             if n.is_multiple_of(10) && !self.scaling.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let this = self.clone();
                 tokio::spawn(async move {

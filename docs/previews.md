@@ -111,7 +111,12 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
     `preview_bypass`; on a queue repo the queue's own bypass).
   - **What the project's own filters leave out isn't held.** A change the project's filters
     leave out has no preview coming: its author in `skip_authors` (a dependency bot), or nothing
-    it changes since its merge base taken by `paths` and `ignore_paths` (a README). Holding it
+    it changes since its merge base taken by `paths` and `ignore_paths` (a README). For the
+    rules, an author counts only when the host checked it: a GitHub pull request's `user.login`
+    as roll code's GitHub sync records it (`github_author`, never roll's own App). A change's
+    own `author` is its word (an API body's `author`, which any writer's or agent's token sets;
+    a pushed commit's author name), so `skip_authors` still skips its preview but its rules hold
+    it, as for `[skip preview]`. Holding it
     would hold every such change forever, so roll previews tells roll code, at the change's head,
     that the project left it out and why (`Code::report_left_out`, kept by project in
     `preview_hold.left_out`), and that project's rules don't hold it at that head; another
@@ -607,7 +612,9 @@ database's or a stream's lease, storage's metadata owner) wherever the reconcile
 search's routes are called in process instead, through rolld's product routes, as roll's own
 work (the operator, marked `search_control::audit::InProcess`, which no request from the wire
 carries): search audits them as `roll`, and no cluster's IP allowlist has to let loopback
-through for them (`data.rs::search_is_called_in_process_as_roll`).
+through for them (`data.rs::search_is_called_in_process_as_roll`). They never fall back to
+loopback: one made while rolld is still building its routes waits for them (up to 30 s, then
+fails saying so).
 
 | Kind | Branch | Reset | Sleeping cost | Notes |
 | --- | --- | --- | --- | --- |
@@ -4997,7 +5004,10 @@ cleaner, the unsubscribe link or a relation's equality; it found two landing-rul
 hold that never ended. Landed from it: a required `browser` rule held until the head's checks are
 read, a renamed repo keeping its projects' rules, and a change the project's own filters leave out
 (`ignore_paths`, `paths`, `skip_authors`) no longer held while an author's own skip still is
-(#1830); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
+(#1830; a twenty-fourth review found `skip_authors` matching an author the change names itself,
+which any writer sets, and a renamed repo's old name free to take, which moved its rules to the
+new repo: since then only a login GitHub checked releases the rules, and the old name can't be
+taken while they stand); replays keeping the styles an app adds after the snapshot (`insertRule`, adopted sheets)
 and an unsubscribe link refused once its person changes the setting again, one-click over HTTPS
 only (#1831); and roll search called in process, which needed nothing of roll search's #1656 after
 all (#1825, replacing #1668). Then replays recording web components' open shadow roots (their
