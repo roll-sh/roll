@@ -188,6 +188,7 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           diff_url?: string /* the same for where it differs from the default branch's, when it does */,
                           expires_at?: number /* ms: when it goes (its TTL, or a keep, running out), once a day away */,
                           browser_checks?: [{service, name, state}] /* production's browser checks on this head: pending, passed or failed */,
+                          browser_checks_read?: true /* they were read at this head (absent: not yet, which a required rule waits for; read and empty: production has none) */,
                           served_secrets?: [{key, path}] /* its secret values its pages serve: names and where, never values */,
                           skipped?: {pages, stories, first_stories} /* what its screenshot run left out: pages past a run's ten, stories it didn't take (ids are its code's) */,
                           browser_checks_rule?: "check" | "required" /* the project's rule: the roll/browser-checks status; required also a blocker */,

@@ -3,9 +3,14 @@ image:
   tag: ""   # the chart's appVersion when empty
   pullPolicy: IfNotPresent
 
-# The roll API URLs SecretProviderClasses may name (empty: any https:// one), and whether a plain
-# http:// one is allowed (a cluster-local rolld only: pods' tokens otherwise go only over TLS).
+# The roll API URL pods' tokens go to (required: `--set apiUrl=https://api.roll.example`).
+# `apis` adds more a SecretProviderClass may pick from with `parameters.api`; a class never names
+# any other URL. `audiences`: the service account token audiences that are roll's (empty: the
+# API's URL); a class never picks another provider's (AWS's, Azure's, Vault's). `allowHttp`: a
+# plain http:// API (a cluster-local rolld only: pods' tokens otherwise go only over TLS).
+apiUrl: ""
 apis: []
+audiences: []
 allowHttp: false
 
 # The Secrets Store CSI Driver's provider directory on each node (its chart's

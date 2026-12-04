@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { envPrefix, searchApi, type ConsoleResponse, type SearchCluster } from "@/lib/search-api";
 import { parseConsole, profileShards, redactSecrets, type ProfileShard } from "@/lib/search-console";
 import { formatJson } from "@/lib/search-docs";
-import { useMarkState } from "../mark-state";
+import { useMarkActions } from "../mark-state";
 import { Segmented } from "../redis/shared";
 import { btn, CopyButton, Panel, primary, useCopy } from "../ui";
 import { JsonText } from "./json-view";
@@ -88,7 +88,7 @@ function statusTone(status: number) {
 
 /** A Dev Tools-style console: one request, its response, and a short history kept in the browser. */
 export function SearchConsole({ cluster, prefill }: { cluster: SearchCluster; prefill?: { text: string; n: number } | null }) {
-  const { setState, play } = useMarkState();
+  const { setState, play } = useMarkActions();
   const { copied, copy } = useCopy();
   const [text, setText] = useState(prefill?.text ?? EXAMPLES[2].text);
   const [running, setRunning] = useState(false);

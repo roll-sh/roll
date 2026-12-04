@@ -99,7 +99,12 @@ named), `changes_requested`, `unresolved_threads` (when required, outdated threa
 the change), from a change's first head, whether it has a preview or not, and each at the
 change's head (a visual acceptance of an earlier head doesn't count) (docs/previews.md, "A
 `required` rule holds a change with no preview"); only an admin lands over them
-(`preview_bypass`).
+(`preview_bypass`). A project whose own filters (`ignore_paths`, `paths`, `skip_authors`) left
+the change out at its head has no preview coming, so its rules don't hold it there, as Vercel's
+Ignored Build Step and Netlify's "no content change" count as passing; what the author chose
+(`[skip preview]`, `no-preview`, the branch) still holds (docs/previews.md, "What the project's
+own filters leave out isn't held"). A renamed repo is still held: the canvas's old name is
+followed to the repo (`Code::find_repo_following`).
 
 - **Auto-approval:** an auto-approved change needs no approvals or code owners, but requested
   changes and pending required reviews still block it.

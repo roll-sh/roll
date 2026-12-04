@@ -185,9 +185,17 @@ impl Engine {
             heads.insert(repo.clone(), Some(head));
         }
         let existing = self.store.rows(Some(project_id))?;
-        // Changes that match the rules and have no preview yet.
+        // Changes that match the rules and have no preview yet. One the project's own filters
+        // leave out has none coming: roll code is told, so the project's `required` rules don't
+        // hold it at that head (what its author chose still does).
+        let holding = !s.required_rules().is_empty();
         for c in open.values() {
-            if !self.wanted(s, c).await {
+            let wanted = self.wanted(s, c).await;
+            if holding {
+                let left = if wanted { None } else { self.left_out_by(s, c).await };
+                self.tell_left_out(project_id, c, left).await;
+            }
+            if !wanted {
                 continue;
             }
             if existing.iter().any(|r| r.change_id.as_deref() == Some(&c.id)) || self.store.dismissed(&c.id, &c.head)? {
@@ -572,6 +580,30 @@ impl Engine {
             }
             Err(e) => {
                 warn!(project = %project_id, error = %e, "previews: telling roll code the rules that hold the project's changes");
+                self.want(project_id);
+            }
+        }
+    }
+
+    /// Tell roll code whether the project's filters leave change `c` out at its head (`why`),
+    /// told again only when that changes (or after a restart, or after discovering was another
+    /// node's job). A failure is told again on the next pass.
+    async fn tell_left_out(&self, project_id: &str, c: &ChangeInfo, why: Option<String>) {
+        let now = why.map(|w| (c.head.clone(), w));
+        let key = (project_id.to_string(), c.id.clone());
+        if self.left_out_told.lock().get(&key) == Some(&now) {
+            return;
+        }
+        match self.source.left_out(project_id, &c.id, now.as_ref().map(|(h, w)| (h.as_str(), w.as_str()))).await {
+            Ok(()) => {
+                let mut told = self.left_out_told.lock();
+                if told.len() >= super::LEFT_OUT_KEPT {
+                    told.clear();
+                }
+                told.insert(key, now);
+            }
+            Err(e) => {
+                warn!(project = %project_id, change = %c.id, error = %e, "previews: telling roll code the project's filters leave a change out");
                 self.want(project_id);
             }
         }
