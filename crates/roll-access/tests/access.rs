@@ -2273,6 +2273,37 @@ async fn two_people_approve_what_the_policy_names() {
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
 }
 
+/// Two approvers deciding one two-person request at the same moment both count: it ends approved,
+/// never stuck pending with each write having missed the other (decided as elevations are,
+/// counted again when the approvals moved underneath).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_approvals_at_once_both_count() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_bob", "bob"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
+    d.access.policy();
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    for round in 0..8 {
+        let apr = d.call(&token, Method::DELETE, &format!("/v1/projects/race{round}"), None).await.1["approval"].as_str().unwrap().to_string();
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let decide = |who: &'static str| {
+            let (access, apr, both) = (d.access.clone(), apr.clone(), both.clone());
+            tokio::task::spawn_blocking(move || {
+                both.wait();
+                access.decide(&apr, true, who, None, None)
+            })
+        };
+        let (a, b) = tokio::join!(decide("usr_bob"), decide("usr_carol"));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        let (_, got) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+        assert_eq!(got["state"], "approved", "round {round}: {got}");
+    }
+}
+
 /// A person's own token and machine client act as them: within their account's reach, theirs alone
 /// to see and revoke, made from a session only with a recent proof, and stopped when they can't
 /// sign in.
@@ -4592,9 +4623,8 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
-    let may = |who: &str, path: &str| tokio::task::block_in_place(|| d.access.acting_may(who, "DELETE", path, None));
-    assert!(!may(&grant, "/v1/projects/prod-db") && !may("usr_root", "/v1/projects/prod-db"));
-    assert!(may(&grant, "/v1/projects/pa"), "outside production");
+    assert!(!d.access.acting_may(&grant, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4787,6 +4817,11 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert!(!cy_sees().await, "an approver doesn't see it yet");
     assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    // The same ask from his own session is its own request, never merged into the token's draft.
+    let (s, own) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, own["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{own}");
+    assert_ne!(own["id"].as_str(), Some(asked_id.as_str()), "{own}");
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{}", own["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
     let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
     assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
     let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
@@ -5292,4 +5327,87 @@ async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
     let (s, g) = d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_ada" }))).await;
     assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
     assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// The `unusual` alerts on the operator's feed so far.
+async fn unusual_alerts(d: &Daemon, at_least: usize) -> Vec<Value> {
+    let mut found = Vec::new();
+    for _ in 0..50 {
+        let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+        found = feed["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "unusual").cloned().collect();
+        if found.len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    found
+}
+
+/// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): nothing a token does in its first
+/// week is unusual. After it, its first delete on a product in 30 days is an `unusual` alert, told
+/// once a day per kind, and the request goes on (alert only by default); so is a day's count that
+/// reaches 10 times its median day and at least 100.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tokens_unusual_requests_are_told_after_its_first_week() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]);
+    let (old, grant) = d.token(rules.clone(), json!({})).await;
+    let reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    d.access.store.age_for_tests(&grant, 10, &reads).unwrap();
+    let (young, young_id) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&young, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(d.call(&old, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    }
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let a = &told[0];
+    assert_eq!((a["grant"].as_str(), a["unusual"].as_str(), a["product"].as_str(), a["action"].as_str(), a["asks"].as_bool()), (Some(grant.as_str()), Some("action"), Some("postgres"), Some("delete"), Some(false)), "{a}");
+    assert!(told.iter().all(|a| a["grant"] != young_id.as_str()), "{told:?}");
+    // A read a day for ten days, and 99 today: the 100th is a spike.
+    let (busy, busy_id) = d.token(rules, json!({})).await;
+    let mut reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    reads.push((0, "postgres", "read", 99));
+    d.access.store.age_for_tests(&busy_id, 10, &reads).unwrap();
+    assert_eq!(d.call(&busy, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 2).await;
+    let spike = told.iter().find(|a| a["grant"] == busy_id.as_str()).unwrap_or_else(|| panic!("{told:?}"));
+    assert_eq!((spike["unusual"].as_str(), spike["today"].as_u64(), spike["median"].as_u64(), spike["threshold"].as_u64()), (Some("spike"), Some(100), Some(1), Some(100)), "{spike}");
+}
+
+/// With the policy's `unusual: "ask"`, a token's unusual request asks a person, and `/check` says
+/// so first; a yes runs it, and lets the same through for the rest of the day. The alert and the
+/// approval's `unusual` name what was new, never a value from the request. A person's own session
+/// is never held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusual_request_asks_when_the_policy_says() {
+    let d = Daemon::new(50);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "unusual": "ask" }))).await.0, StatusCode::OK);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+    d.access.store.age_for_tests(&grant, 10, &[(1, "postgres", "read", 3)]).unwrap();
+    let path = "/v1/endpoints/ep_pa/query";
+    let write = json!({ "sql": "update users set password = 'hunter2'" });
+    let (_, c) = d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": write }))).await;
+    assert_eq!((c["decision"].as_str(), c["unusual"][0]["unusual"].as_str()), (Some("ask"), Some("action")), "{c}");
+    let (s, out) = d.call(&token, Method::POST, path, Some(write.clone())).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{out}");
+    assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
+    let id = out["approval"].as_str().unwrap().to_string();
+    let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
+    assert_eq!((s, approved["unusual"].is_string()), (StatusCode::OK, true), "{approved}");
+    assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
+    // The yes covers the rest of the day.
+    assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!((told.len(), told[0]["asks"].as_bool()), (1, Some(true)), "{told:?}");
+    // (The approval's `args` show the person the body, as every approval's do.)
+    assert!(!format!("{told:?}{}", approved["unusual"]).contains("hunter2"), "{told:?} {approved}");
+    let asked = |e: &Value| e["decision"] == "ask (unusual)" && e["approval"] == id.as_str();
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(asked))).await;
+    assert!(log.as_array().is_some_and(|l| l.iter().any(asked)), "{log}");
+    // A person signed in is never unusual: their first project and its first preview go on.
+    d.people.add("usr_ada", "ada");
+    let (s, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    assert!(s.is_success(), "{p}");
+    assert_eq!(d.as_user("usr_ada", Method::GET, &format!("/v1/previews/pv_in_{}", p["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
 }

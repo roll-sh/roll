@@ -50,6 +50,7 @@ pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
 pub mod upstreams;
+pub mod unusual;
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -119,6 +120,19 @@ impl IntoResponse for Error {
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
+}
+
+/// An approval decided over the approvals as they were read (a token's or an elevation's): one
+/// landing in between makes the write answer "moved" (409), and it's counted again, so two people
+/// approving at once never leave it short. At most 5 tries.
+pub(crate) fn counted_again<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..5 {
+        match once() {
+            Err(Error::Code(_, "moved", _)) => continue,
+            r => return r,
+        }
+    }
+    Err(Error::Conflict("the approvals kept changing: try again".into()))
 }
 
 /// `prefix_` and 16 random characters of lowercase base32.
@@ -750,6 +764,8 @@ pub struct Access {
     pub(crate) dpop_seen: dpop::Seen,
     /// The token policy as last read (`policy_now`).
     policy_cache: std::sync::Mutex<Option<(std::time::Instant, Policy)>>,
+    /// Grants' months for unusual behaviour, as this node read them last (crate::unusual).
+    pub(crate) patterns: unusual::Patterns,
     /// A product's own cap on the lifetime of tokens whose rules reach it (rolld: roll secrets'
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
@@ -775,7 +791,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -886,50 +902,16 @@ impl Access {
     /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
     /// What a product asks before it acts on another product's resources for someone, so a
     /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
-    /// database's restore route). The call itself still goes through the gate. Blocking; never
-    /// cached.
-    pub fn acting_may(&self, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
-        let Some(found) = catalog::by_path(method, path) else { return false };
-        let (row, params) = (found.row, found.params.unwrap_or_default());
-        if !matches!(row.target, catalog::Tgt::Param(..)) {
-            return false;
-        }
-        let action = row.action(method, &params, body);
+    /// database's restore route). The call itself still goes through the gate. Decided by
+    /// [`Access::decide_as_gate`], so it can't drift from the gate; never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
+        // grant with its standing, lineage, temporary rules and the policy's guardrails. An
+        // in-process call isn't an agent's (no MCP context).
+        let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
-        let target = |person: bool| evaluate::target(self, row, path, &params, None, &headers, row.env_in_body(body), person);
-        // The policy's `never` binds everyone the gate would hold, admins too unless they're
-        // exempt: a guardrail the gate meets on a later call would leave the caller's work half done.
-        // An in-process call isn't an agent's (no MCP context), as the gate decides it.
-        let policy = self.policy_now();
-        let guarded = |admin: bool, person: bool| crate::guardrails::Guard::new(&policy, false, policy.exempt_admins && admin).refuses(&target(person), action).is_some();
-        let person_may = |user: &str| -> bool {
-            let Some(people) = self.people.get() else { return false };
-            let Ok(Some(p)) = people.person_now(user) else { return false };
-            if guarded(p.admin, true) {
-                return false;
-            }
-            if p.admin {
-                return true;
-            }
-            let Ok(g) = self.session_grant(user, None) else { return false };
-            let mut scope = (*g.scope).clone();
-            scope.0.extend(self.own_rule(row.product, user));
-            scope.outcome(&target(true), action) == roll_auth::scope::Outcome::Allow
-        };
-        if acting.starts_with("usr_") {
-            return person_may(acting);
-        }
-        let Ok(g) = self.store.get(acting) else { return false };
-        let admin = g.user.as_deref().is_some_and(|u| self.people.get().is_some_and(|people| matches!(people.person_now(u), Ok(Some(p)) if p.admin)));
-        if guarded(admin, g.user.is_some()) {
-            return false;
-        }
-        let now = code_sql::now_ms();
-        if self.standing(&g, now) != Standing::Honoured || g.rules.at(now).outcome(&target(g.user.is_some()), action) != roll_auth::scope::Outcome::Allow {
-            return false;
-        }
-        // A person's own token reaches only what they do themselves.
-        g.user.as_deref().is_none_or(person_may)
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent: false };
+        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -1718,6 +1700,10 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
+        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+    }
+
+    fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
         // A client's change is its connection's person's consent again, not a request.
         if found.method == client_change::CLIENT_CHANGED {
@@ -1752,17 +1738,13 @@ impl Access {
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
         // Who counts is read now, outside the write (it asks the accounts), for everyone who has
-        // approved and `by`; an approval landing meanwhile counts once its name is a rule's.
+        // approved and `by`; the write takes them only over the same approvals (else "moved", and
+        // `decide` counts again: 59th review, item 3).
         let mut known: Vec<String> = found.approved_by.clone();
         known.push(by.to_string());
-        let counted: Vec<(String, Vec<bool>)> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
-        let enough = |who: &[String]| {
-            gates.iter().enumerate().all(|(i, g)| {
-                let n = who.iter().filter(|w| counted.iter().find(|(k, _)| k == *w).map_or_else(|| g.approvers.as_ref().is_some_and(|l| l.contains(w)), |(_, c)| c[i])).count();
-                n >= usize::from(g.approvals)
-            })
-        };
-        self.store.decide(id, approve, by, reason, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+        let counted: std::collections::HashMap<String, Vec<bool>> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
+        let enough = |who: &[String]| gates.iter().enumerate().all(|(i, g)| who.iter().filter(|w| counted.get(*w).is_some_and(|c| c[i])).count() >= usize::from(g.approvals));
+        self.store.decide(id, approve, by, reason, &found.approved_by, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
     }
 
     /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person
@@ -1938,6 +1920,12 @@ pub struct Policy {
     /// guarded: a script's flow is the code a person wrote.
     #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
     pub flow_guard: flow::FlowGuard,
+    /// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
+    /// in 30 days of a product, an action or an upstream tool, or a spike against its own month, is
+    /// an `unusual` alert (`alert`, the default), and asks a person first (`ask`). People's sessions
+    /// and the operator's own token are never held.
+    #[serde(default, skip_serializing_if = "unusual::Unusual::is_alert")]
+    pub unusual: unusual::Unusual,
     /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
     /// role allows. Checked after the grant's rules on every request the gate decides, admins'
     /// sessions and tokens included; only the operator's own token passes, as break-glass.

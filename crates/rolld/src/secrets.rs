@@ -2892,7 +2892,14 @@ impl roll_secrets::Workloads for Workloads {
     /// fields.
     fn token(&self, ext: &axum::http::Extensions, name: &str, rule: roll_auth::scope::Rule) -> roll_secrets::Result<roll_secrets::Minted> {
         let new = roll_access::store::NewGrant { name: name.chars().take(64).collect(), rules: roll_auth::scope::Scope(vec![rule]), ..Default::default() };
-        let (access, ext) = (self.0.clone(), ext.clone());
+        let mut ext = ext.clone();
+        // A person's session reaches products as a session grant (the gate's), which isn't a
+        // stored token: roll-access makes their token as theirs, from `SignedIn` (with its recent
+        // sign-in check), as `POST /v1/access/tokens` does, never as a token's child.
+        if roll_auth::Grant::on(&ext).is_some_and(|g| g.kind == roll_auth::GrantKind::Session) {
+            ext.remove::<roll_auth::Grant>();
+        }
+        let access = self.0.clone();
         // On the store's blocking threads, as `mint`.
         match tokio::runtime::Handle::current().block_on(async move { access.create_grant(&ext, new).await }) {
             Ok((g, secret)) => Ok(roll_secrets::Minted { id: g.id, secret, expires_at: g.expires_at.unwrap_or_default() }),

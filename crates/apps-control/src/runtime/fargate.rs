@@ -772,6 +772,7 @@ impl Runtime for Fargate {
             Some(_) => Some(SocketAddr::new(private_ip(&t)?, self.cfg.port)),
             None => None,
         };
+        let started_at = t.started_at().and_then(|s| s.to_millis().ok());
         let task_def = t.task_definition_arn().unwrap_or_default().to_string();
         let (drained_tx, drained) = watch::channel(false);
         self.instances.lock().insert(spec.name.clone(), Instance { spec: spec.clone(), task_def, task: Some(Started { arn: arn.clone(), env_key: None, addr, seen: Some((Instant::now(), true)), drained }) });
@@ -782,7 +783,7 @@ impl Runtime for Fargate {
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.follow(arn, log, drained_tx, Some(chrono::Utc::now().timestamp_millis())));
         }
-        Some(super::Adopted { addr, paused: false })
+        Some(super::Adopted { addr, paused: false, started_at })
     }
 
     async fn release(&self, name: &str) {

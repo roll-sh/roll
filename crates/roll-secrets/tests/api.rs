@@ -1584,6 +1584,8 @@ struct Gate {
     elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
     /// When the faked elevations end (Unix ms; 0: in a day), as `Grants::try_elevations` says.
     elevation_until: std::sync::atomic::AtomicI64,
+    /// More live elevations, for anyone `elevated` names (their own approvals and ends).
+    more_elevations: Mutex<Vec<roll_auth::Elevated>>,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1736,7 +1738,11 @@ impl roll_auth::Grants for Granted {
             0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 86_400_000,
             u => u,
         };
-        Ok(self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default())
+        let mut live: Vec<roll_auth::Elevated> = self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default();
+        if !live.is_empty() {
+            live.extend(self.gate.more_elevations.lock().unwrap().iter().cloned());
+        }
+        Ok(live)
     }
 
     fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -10087,6 +10093,8 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 
     fn order(&self, o: roll_secrets::public_certs::Order<'_>) -> Result<roll_secrets::public_certs::Ordered, String> {
+        // Any order, held where a test armed `order` (claimed, nothing asked of the CA yet).
+        Pause::reach(&self.pause, "order");
         let zone = Self::zone(o.dns);
         if matches!(o.dns, roll_secrets::public_certs::DnsCredential::Route53 { .. }) {
             Pause::reach(&self.pause, &zone);
@@ -10378,7 +10386,8 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     // Renewal at rotate_days: the job orders again (the same account) and every linked key rotates.
     let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
     let p = api.project.clone();
-    api.db.write(move |c| c.execute("UPDATE public_certs SET issued_at = issued_at - ? WHERE project_id = ?", code_sql::params![61 * 86_400_000i64, p])).unwrap();
+    // (61 days on: its issue and its schedule, as the clock would move them.)
+    api.db.write(move |c| c.execute("UPDATE public_certs SET issued_at = issued_at - ?, renew_at = renew_at - ? WHERE project_id = ?", code_sql::params![61 * 86_400_000i64, 61 * 86_400_000i64, p])).unwrap();
     sweep().await;
     let v = api.values("production", "/").await["values"].clone();
     assert_ne!(v["TLS_CERT"].as_str().unwrap(), first, "renewed");
@@ -10442,6 +10451,38 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "TLS_CERT"), "{health}");
     assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
     assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use);
+
+    // A renewal asked for that failed is tried again after the hour (not at the schedule, weeks
+    // away), and stays failing until one succeeds.
+    let failed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!(failed["renews_at"].as_i64(), Some(failed["failed_at"].as_i64().unwrap() + 3_600_000), "{failed}");
+    let orders = ca.orders.lock().unwrap().len();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders, "not within the hour");
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE public_certs SET failed_at = failed_at - ? WHERE project_id = ?", code_sql::params![3_600_000i64, p])).unwrap();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders + 1, "tried again after the hour");
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
+
+    // The names change while an order is in flight: the certificate it brings names the old ones,
+    // so it isn't kept, and the change's renewal stays asked for: the next pass orders the new names.
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": ["www.roll-fake.test"] }))).await;
+    let (held, go) = Pause::arm(&ca.pause, "order");
+    let ordering = tokio::spawn(sweep());
+    Pause::reached(held).await;
+    let names = vec!["www.roll-fake.test".to_string(), "api.roll-fake.test".to_string()];
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": names }))).await;
+    go.send(()).unwrap();
+    ordering.await.unwrap();
+    let listed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!((listed["domains"].clone(), listed["renews_at"].as_i64()), (json!(names), Some(0)), "still asked for: {listed}");
+    assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the old names' certificate wasn't kept");
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().last().unwrap().0, names);
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "issued");
+    assert_ne!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the new names' certificate, on every linked key");
+
     // Linked keys hold it.
     assert_eq!(api.call(Method::DELETE, &format!("/public-certs/{id}"), None).await.0, StatusCode::CONFLICT);
 
@@ -10451,9 +10492,28 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("confirm_required"), "{s} {e}");
     let mut confirmed = link("private_key");
     confirmed["confirm"] = json!(id);
+    // Linking it takes reveal and write on the whole project, as a CA's link does: an admin of
+    // staging alone never reads production's key, whatever it confirms.
+    let staging_admin = api.token(json!({ "name": "staging", "environments": ["staging"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed.clone()), Some(&staging_admin)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
     api.ok(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed)).await;
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "exposed" && f["environment"] == "production" && f["key"] == "TLS_KEY" && f["detail"].as_str().unwrap().contains("staging")), "{health}");
+    // Nor revokes it at the CA by reporting staging's copy leaked: it renews, and the revocation
+    // of the certificate production serves waits for an admin, who sends it.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    let revoked = ca.revoked.lock().unwrap().len();
+    let key = api.values("staging", "/").await["values"]["TLS_KEY"].clone();
+    api.req(Method::POST, "/leaks", Some(json!({ "candidates": [key], "leaked": true })), Some(&staging_admin)).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked, "held, not sent");
+    let held = api.ok(Method::GET, "/public-certs", None).await[0]["revocations"][0].clone();
+    assert_eq!(held["state"], "held", "{held}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "revoke_failing" && f["detail"].as_str().unwrap().contains("an admin revokes it")), "{health}");
+    // Sent before the renewal it asks for (which the week's cap may refuse).
+    api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");
 }
 
 /// Route 53 proves a public certificate's names as one of the project's AWS roles (#945: a session
@@ -10989,11 +11049,36 @@ async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained
     assert!(!theirs.is_empty() && theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "a 2-hour credential ends with the 30-minute elevation: {leases}");
     let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
     assert_eq!(issued[0]["approval"]["id"], "apr_fakeelevation", "{issued}");
+    // 59th review, item 2: the request itself let through by a second, longer elevation (on
+    // development) still clamps production's credential to production's elevation, and names it.
+    let longer = until + 8 * 3_600_000;
+    let dev = roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Developer, Some("development"));
+    api.gate.more_elevations.lock().unwrap().push(roll_auth::Elevated { rules: dev.clone(), until: longer, approval: "apr_longerdev".into(), by: vec!["usr_cy".into()] });
+    api.gate.elevated.lock().unwrap().get_mut("usr_vic").unwrap().extend(dev);
+    let mut req = Request::builder().uri(format!("/v1/secrets/projects/{p}/environments/development/values")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    req.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    req.extensions_mut().insert(roll_auth::Approved { id: "apr_longerdev".into(), by: vec!["usr_cy".into()], until: Some(longer) });
+    let before = issued.as_array().unwrap().len();
+    assert!(api.router.clone().oneshot(req).await.unwrap().status().is_success());
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let theirs: Vec<&Value> = leases.as_array().unwrap().iter().filter(|l| l["key"] == "PROD_KEY").collect();
+    assert!(theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "never the development elevation's end: {leases}");
+    let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
+    assert!(issued.as_array().unwrap().len() > before && issued.as_array().unwrap().iter().all(|r| r["approval"]["id"] == "apr_fakeelevation"), "{issued}");
+    api.gate.more_elevations.lock().unwrap().clear();
     api.gate.elevated.lock().unwrap().clear();
 
     let by = vec!["usr_cy".to_string()];
+    // 59th review, item 1: another elevation whose reason quotes this one's id doesn't keep this
+    // one's start out of the chain; telling it twice writes it once.
+    let quoting = roll_secrets::ElevationChange { id: "apr_quoting", user: "usr_bob", project: &p, role: "developer", environment: Some("staging"), reason: "follow-up to (apr_fakeelevation)", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&quoting).unwrap();
     let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };
     api.secrets.elevation_changed(&e).unwrap();
+    api.secrets.elevation_changed(&e).unwrap();
+    let starts = api.ok(Method::GET, "/audit?action=elevation.start", None).await;
+    assert_eq!(starts.as_array().unwrap().iter().filter(|r| r["summary"].as_str().is_some_and(|s| s.contains("usr_bob elevated to admin in production"))).count(), 1, "{starts}");
     e.ended = Some(roll_secrets::Ended { by: Some("usr_bob"), why: Some("done") });
     api.secrets.elevation_changed(&e).unwrap();
     let audit = api.ok(Method::GET, "/audit?action=elevation", None).await;

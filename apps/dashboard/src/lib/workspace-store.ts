@@ -6,7 +6,8 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
-import { appsApi, type LinkKind } from "./apps-api";
+import type { LinkKind } from "./apps-api";
+import { servicesApi } from "./apps-services";
 import { workspaceApi, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
 import {
   createResource,
@@ -244,7 +245,7 @@ export const workspace = {
         try {
           const ref = await workspace.make(projectId, s.kind, s.name, s, s.ref);
           workspace.unstage(projectId, s.id);
-          if (s.link) await appsApi.link(s.link.service, s.link.kind, ref).catch((e: unknown) => unlinked.push(`${s.name} was made, but not linked: ${errorText(e)}`));
+          if (s.link) await servicesApi.link(s.link.service, s.link.kind, ref).catch((e: unknown) => unlinked.push(`${s.name} was made, but not linked: ${errorText(e)}`));
         } catch (e) {
           workspace.updateStaged(projectId, s.id, { phase: "failed", error: errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }

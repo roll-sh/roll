@@ -1377,6 +1377,68 @@ thirty-fourth review found them in the clear.
     so: a database that holds large objects (nothing says which rows point at one) and a
     partitioned table with a foreign table among its partitions. A rule naming a table the
     parent doesn't have fails the branch, naming it.
+  - **Relations the database doesn't declare** (Tonic's and Neosync's virtual foreign keys): an
+    app whose tables are related only in its ORM (Rails, Django, Prisma), with no foreign key
+    constraint, declares the keys in `relations["postgres:<ref>"]`, at most 100:
+
+    ```json
+    "relations": { "postgres:prj_1": [
+      { "from": "public.orders(user_id)", "to": "public.users(id)" },
+      { "from": "public.line_items(order_id, n)", "to": "public.order_lines(order_id, n)" } ] }
+    ```
+
+    `from` is the referencing columns, `to` the key they reference, each
+    `schema.table(column[, column…])` named as Postgres stores them (no quotes; `Settings::check`
+    refuses a side that isn't one, sides with different column counts, a column twice, a relation
+    twice or one whose columns reference themselves). A subset follows each exactly as a foreign
+    key: up from every kept row, and down where `children` names its table (a child naming a
+    table it has only a relation to is fine). Before anything is chosen, each relation's tables
+    and columns are read from the parent's catalog in the reading role's snapshot (only the
+    catalog's names in reach), and a relation naming a table or column the parent doesn't have,
+    a partition (name its table), or two types with no equality between them fails the subset,
+    naming the relation. A pair is compared as Postgres would compare a foreign key's: with the
+    key's type's default B-tree operator class (or one its type is binary-coercible to, or an
+    array's, enum's or range's), and that class family's equality taking the key's type then the
+    referencing column's (`bigint` key, `integer` column: `int84eq`), or the key's own where the
+    column's type is binary-coercible to it (`varchar` and `text`). A referencing value with no
+    matching row on the parent (a dangling reference, which Postgres would refuse only if a
+    constraint existed) stays as it is in the subset: the row is kept and references nothing
+    there, as it did on the parent
+    (`data.rs::subset_on_real_postgres_follows_relations_the_database_doesnt_declare`).
+  - **A subset's size before it runs.** `POST /v1/previews/projects/{project}/subset-estimate`
+    (the settings' Subset field, under its rules as they're typed; `roll preview subset
+    --estimate`; roll MCP's `previews_subset_estimate`) says what a subset would keep, table by
+    table and in all, against the 10,000,000-row cap and the 15-minute deadline (Tonic's and
+    Neosync's estimates). It reads the parent's statistics alone, never a row: `main`'s catalog as
+    roll's own superuser SQL (`pg_class.reltuples`, or the activity statistics' live rows for a
+    table never analyzed; a key's first column's `n_distinct` and `null_frac`; whether an index
+    leads with a key's columns). A `where` is only planned (`EXPLAIN`, its plan's rows), as a
+    reading role made for the estimate as a subset's is (only `pg_read_all_data`, its statements
+    5 s at most, dropped after); one that can't be planned in time is counted whole and named,
+    with its SQLSTATE. The saved `relations` are keys to it as to the subset, read from the same
+    catalog the same way (whether an index leads with the referencing columns, their first one's
+    `n_distinct` and `null_frac`), and one the subset would refuse is refused, said as the subset
+    says it (`data.rs::subset_on_real_postgres_follows_relations_the_database_doesnt_declare`
+    holds it near what that subset keeps). Then it follows the keys as the subset does: down to
+    `children` from rows kept for their own sake, a child's rows coming with the share of their
+    parents kept; up
+    from every kept row, `k` references to a parent's `d` distinct values reaching
+    `d·(1 − (1 − 1/d)^k)` of them (references spread evenly, which reaches the most a share of
+    `k` can). So it leans high where the data is skewed, and is as good as the last `ANALYZE`.
+    Its time is the rows at 10,000 a second (the measurement below, a debug build under load),
+    plus each scan a key followed down without an index makes (each batch of 20,000 scans the
+    child whole, at about a million rows a second), named in a warning with the columns to
+    index. A parent that sleeps isn't woken for it. Measured
+    (`data.rs::subset_on_real_postgres_estimate_is_near_what_it_keeps`, Postgres 18 in Docker,
+    references spread evenly; the test holds it to a factor of 2 per table and 1.5 in all):
+
+    | Table (rule) | Estimated | Kept |
+    | --- | --- | --- |
+    | countries (`all`) | 50 | 50 |
+    | customers (10%, and what the orders reference) | 1,335 | 1,332 |
+    | orders (a `where` on a date) | 1,992 | 1,980 |
+    | order_items (children of orders) | 5,976 | 5,940 |
+    | In all | 9,353 | 9,302 |
   - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
     subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
     preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
@@ -1488,8 +1550,12 @@ thirty-fourth review found them in the clear.
         one, no project's says anything of another's, and nothing more is stored. It's in no
         answer, log line, error or `Debug`: it goes to the branch once, inside the masking
         statement, into a temporary table of that transaction's (`roll_salt`, dropped at its end
-        and never in the write-ahead log), and the statement turns off the server's logging of
-        itself on failure and of its duration. Not a setting: any code that runs in the session
+        and never in the write-ahead log). Before it, on the same session and as a batch of its
+        own, pg-control's `QUIET` turns off activity tracking, the statement, error and duration
+        logs and `pg_stat_statements` for it (`Su::run_quiet`), so no line of the server's log and
+        no `pg_stat_activity` row holds the statement, whatever the server's admin set
+        (`log_statement = all` too: a `SET` inside the statement can't, it's logged whole before it
+        runs; `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`). Not a setting: any code that runs in the session
         reads those whoever it runs as, and could keep the salt in a table that stays in the
         masked base, where only the superuser reads the table. None of the database's code should run
         during the rewrite (above); this holds if something still does. The masking runs as the
@@ -1581,6 +1647,16 @@ thirty-fourth review found them in the clear.
         - A table a rule is only carried to is masked as any other: its triggers and rules off,
           its rows counted, and a function no superuser owns that its constraints call refusing
           the mask, named (`data.rs::masks_on_real_postgres_carry_a_key_to_its_foreign_keys`).
+        - **Relations the database doesn't declare** (`relations`, "A subset holds every foreign
+          key") are carried along as foreign keys `ON UPDATE NO ACTION`: mask `users.email` and a
+          relation `public.orders(user_email)` → `public.users(email)` masks `orders.user_email`
+          the same. Each is read from the branch's catalog as it's masked, as the superuser with
+          only the catalog's names in reach, and one naming a table or column the branch doesn't
+          have fails the mask, naming it. Byte equality is required as for a key: both columns one
+          type, and that type's default B-tree operator class's `equalimage` a yes; otherwise a
+          rule carried along it is refused, naming the relation. No constraint checks a relation,
+          so nothing is deferred and it orders no writes
+          (`data.rs::subset_on_real_postgres_follows_relations_the_database_doesnt_declare`).
       - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
         `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
         element of an array on the way is masked, so `contacts.phone` is every contact's phone
@@ -1604,11 +1680,6 @@ thirty-fourth review found them in the clear.
           fits;
         - a unique index over a JSON column that roll doesn't follow to a path (a cast, another
           function) gives its paths one pass: on values that dense the mask fails, naming it;
-        - the salt is in the statement's text while it runs. Postgres shows the first 1,024
-          bytes of a running statement (`track_activity_query_size`) to roles holding
-          `pg_read_all_stats`, and the salt comes after them; a server its admin set to log
-          every statement as it arrives (`log_statement`) logs this one too. Both readers hold
-          the parent's real data already; the preview's role is neither.
       - **What it costs** (measured on `postgres:18-alpine`, 100,000 rows, one column, the
         rewrite's transaction alone): `hash` 1.9 to 2.5 s; `name` 1.9 s and
         `address` 1.9 s (what `hash` costs); `postcode` on 5 digits 5.0 s; `phone` 8.8 s and
@@ -3406,6 +3477,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
@@ -3537,6 +3609,7 @@ type Settings = {
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
   subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
+  relations: Record<string, { from: string; to: string }[]>; // "postgres:<ref>" → keys the database doesn't declare, at most 100: from "schema.table(col[, col…])" (the referencing columns) → to "schema.table(col[, col…])" (the key); followed by subsets and carried by masks as foreign keys ("A subset holds every foreign key", "Keys carry their rule")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked); a key's rule is carried to the columns of the foreign keys that reference it, over their own}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -4691,11 +4764,14 @@ reads do, the hand-off and URL grants taken on a top-level navigation only, `__H
 page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); a branch that moved
 with no change waking its preview at the next pass (#1600); and `@mentions` on notes, with a reply
-mailing its whole thread (#1719).
+mailing its whole thread (#1719). From the twenty-first review (gap 8): a subset's size before it
+runs, from the parent's statistics, in the settings, `roll preview subset --estimate` and roll MCP
+("A subset's size before it runs").
 
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
-takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
+takes `access.bypass_issuers` too, since roll apps' #1704, its default rule pinned to GitHub's ids
+as exact claims since #1710); and
 `roll preview notes --post` and `--reply` (#1665); open notes holding a change (#1694: `notes:
 check | required`, shaped like `visual_review`); a masked key's rule carried to the columns whose
 foreign keys reference it, so every key holds on a masked branch (#1678); and each preview's own
@@ -4721,7 +4797,12 @@ visitor sees": deleted told apart from waiting for approval, the waking page's s
 time, what didn't start, linked to the sheet for a signed-in member) (#1755); and the hosted
 fleet's path tested for real, a subset with a foreign key and a mask through a real
 `pg_control::Control` with `tenant_superuser` off (`Su::Internal`, the proxy refusing the
-superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762).
+superuser: `data.rs::subset_and_masks_on_real_pg_control_take_the_fleets_path`) (#1762); the
+masks' salt kept out of a server's log and `pg_stat_activity` whatever its admin set, the
+rewrite run after pg-control's `QUIET` as a batch of its own on the same session
+(`query_internal_after`), checked on a compute set to `log_statement = all` (#1779); and
+relations the database doesn't declare (`relations`: an ORM's keys, followed by subsets and
+carried by masks as foreign keys, gap 9 of the twenty-first review) (#1773).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4745,23 +4826,37 @@ Ranked again on 2026-12-03, morning, after a twenty-first review: everything sin
 twentieth, with #1704, #1710 and #1668, and the product against Vercel, Netlify, Neon, Render,
 Railway, PlanetScale, Supabase, Tonic and Neosync. No high-severity bug. Its findings that are
 roll apps' or pg-control's to fix are told to them (a preview's deploys skipping `release_after`,
-apps' `leader_of` waiting on pushes only; the masks' salt, blocked item 1 below).
+apps' `leader_of` waiting on pushes only; the masks' salt, landed above).
 
-1. **roll search called in process** (#1668, after roll search's #1656).
-2. **A subset's size before it runs**, in progress: an estimate (`reltuples` and the rules' shares) in the
-   settings and `roll preview subset --dry-run`, before the 10-million-row cap fails it (Tonic,
-   Neosync).
-3. **Relations the database doesn't declare**: a `relations` rule for keys an ORM keeps
-    without a constraint, followed by subsets and carried by masks (Tonic's and Neosync's
-    virtual foreign keys).
+Landed from it as well: a subset's size before it runs, from the parent's statistics alone
+(`POST …/subset-estimate`, the settings' "Estimate its size", `roll preview subset --estimate`,
+roll MCP's `previews_subset_estimate`) (#1765).
+
+Ranked again on 2026-12-04, early morning, after a twenty-second review: everything since the
+twenty-first, with #1773. Three of its four bugs are in #1737's holds; one is in #1719's
+mentions. Its finding that is the dashboard's (session replays under its enforced CSP) is taken
+here at the dashboard thread's choice: replays carry their styles inline.
+
+1. **Required rules that hold from a change's first head, at its head, and let go when previews
+   are off** (security, twenty-second review), in progress: `visual` and `notes` aren't required
+   until the preview has computed them, so a change whose preview is still comparing lands; an
+   acceptance at one head counts at the next; a change made before previews' first pass has no
+   hold; turning previews off or deleting the project leaves every held change held for good (only
+   the operator's admin token lands past); a repo on two projects' canvases flips its hold each pass.
+2. **Mentions only of the project's members, and previews mail with an off switch** (twenty-second
+   review), in progress: a mention reaches roll's instance admins from any project and says which
+   handles are admins; there's no per-person setting and no one-click unsubscribe (Vercel's and
+   Netlify's comments have both).
+3. **A session replay that carries its styles inline** (for the dashboard's enforced CSP, which
+   waits on it), in progress: the replay frame loads the preview origin's stylesheets and fonts by
+   URL, which the policy refuses; inlined at record time (fonts as `data:`), it also replays a
+   preview that's asleep or gone.
+
 Blocked on other threads or unowned:
 
-1. **The masks' salt kept out of a server that logs every statement or shows it** (after roll
-   apps' #1671): with `log_statement = all` the masking statement is logged with its salt, and a
-   running one shows in `pg_stat_activity`. It's to run through pg-control's
-   `query_internal_after(ep, QUIET, sql)`, QUIET (no activity tracking, no statement or error log,
-   no `pg_stat_statements` for it) a batch of its own on the same session before it, since a
-   `SET` inside the statement is logged with it, salt and all.
+1. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
+   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
+   loopback rule, with roll apps' one line in `apps.rs`.
 2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

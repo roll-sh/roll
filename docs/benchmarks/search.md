@@ -91,8 +91,10 @@ curves (it doesn't load one huge index).
   index, 123 ms with 2,100 segments, and 383 ms with 4,406. At a steady 20,000 documents a second,
   the one thread kept up (11–91 segments). A build with 4 merge threads kept up at full speed
   (21–172 segments up to 4 GiB). It spent more CPU a document on merges (84–105 µs, against
-  60–72), so its peak indexing rate was 15–30% lower. That build is an experiment and isn't
-  shipped (follow-up 1).
+  60–72), so its peak indexing rate was 15–30% lower. Since then, persistent shards merge on
+  more than one thread under a node budget ("Merge threads" below): at about 34,000
+  documents a second, 14–50 segments past the first minute (21 at the 1 GiB checkpoint) against
+  308–461 at the checkpoint on one thread.
 - **Aggregations over every document grow linearly with the documents.** A `terms` or
   `date_histogram` over the whole shard costs 20–50 ns a document on one core, whatever the
   segment count. That is 0.25 s at 7M documents, 0.6–1.0 s at 28M and 2–2.6 s at 66M. On these
@@ -134,8 +136,8 @@ roll has no heap rule. The limits that apply instead:
 
 - Keep a shard under about 10 GiB (about 65M log documents like these). Use more shards beyond
   that: a search runs its shards in parallel.
-- Keep each shard under about 20,000 documents a second of sustained indexing until merges run in
-  parallel (follow-up 1).
+- Sustained indexing past about 20,000 documents a second per shard needs merges on several
+  threads ("Merge threads" below); on one node, several such shards share its merge pool.
 - For a dashboard budget of a second, plan about 30M documents per shard for full-range
   aggregations.
 
@@ -281,7 +283,7 @@ First and second query after the port opens; two starts each.
 | --- | --- | --- |
 | largest index | nothing reached at 9.7 GiB; by extrapolation, aggregation latency and takeover time, not memory | anon flat at 0.85–1.85 GiB; aggregations linear; download time linear |
 | documents and stored bytes | 150–158 B a document; local disk must hold the loaded shard | run1–3 |
-| sustained indexing | CPU (60–72 µs a document with merges); beyond ~20,000 docs/s per shard, the single merge thread falls behind | run1 vs run2b vs run3 |
+| sustained indexing | CPU (60–72 µs a document with merges on one thread, about 105 with merges that keep up); beyond ~20,000 docs/s per shard, one merge thread falls behind | run1 vs run2b vs run3; "Merge threads" |
 | queries at a latency | segment count while merges lag; full-range aggregations at 20–50 ns a document | the queries table |
 | memory | not a limit at these sizes | 8 GiB cgroup never neared on anon |
 | the WAL | not a limit: at most ~60 s of writes | peaks of 150–606 MiB |
@@ -297,7 +299,8 @@ First and second query after the port opens; two starts each.
    threads, segments stayed at 21–172 at full speed instead of 2,100 at 4 GiB, for about 40%
    more CPU a document. It's a one-line change, but on a fleet merges are CPU a tenant doesn't
    pay for per request, so it needs a fairness decision: a node-wide merge pool, or threads sized
-   to a cluster's plan. Not in this PR.
+   to a cluster's plan. Done after this section: a node-wide pool with a fairness rule ("Merge
+   threads" below).
 2. **Searches wait behind indexing on a busy node.** Elasticsearch gives searches and writes
    separate thread pools. On roll, while a shard indexed at full speed, a top-10 match took
    0.3–0.6 s, and 91 ms at 20,000 docs/s, against 2.4 ms with nothing writing.
@@ -314,6 +317,83 @@ First and second query after the port opens; two starts each.
      docs/s here);
    - a high-cardinality aggregation against the request breaker;
    - Elasticsearch at the same sizes.
+
+### Merge threads (2026-12-02)
+
+Follow-up 1, built: a persistent shard with merges to do runs one on a thread of its own, and
+each merge beside it takes a thread from the node's pool of `cores / 2`, at most
+`clamp(cores / 2, 1, 4)` at once per shard. The pool is split evenly among payers, tenants,
+clusters and shards with a merge running, merges reserve their memory first, and a merge's BP
+and HNSW fan-out is borrowed from the same pool (docs/search/architecture.md, "Write path"). On
+the server's 8 hardware threads that is a pool of 4 and up to 4 merges for the one shard.
+
+These numbers were measured at 49f034736c, the first version of #1677. Its review round then
+changed how merges take threads and memory: a merge's BP and HNSW fan-out now comes from the
+pool (a merge on a pool thread runs BP on one thread, where each merge used up to 8 before),
+merges reserve their memory first, and own threads are capped per node. The rerun on that
+version waits for disk on the shared host.
+
+The check is the size-ceiling harness at a small scale: one shard, unthrottled, to 1 GiB (about
+4 minutes of indexing), a checkpoint bench at 1 GiB, cold starts and a quiet bench. It ran once
+per arm, on one binary (`--merge-threads 0`: one thread per shard, as before). The arms ran
+A, B, A, with the host at a load of 90–190 and 4–6 foreign cores busy on the server's 8 CPUs
+throughout. The data directory was capped at 10 GB and deleted after each arm.
+
+| | A1: 1 thread | B: the budget | A2: 1 thread |
+| --- | ---: | ---: | ---: |
+| documents, indexing time | 7.0M, 216 s | 7.3M, 213 s | 6.8M, 163 s |
+| docs/s (acknowledged at the last sample ÷ its indexing seconds) | 32,477 | 34,225 | 41,963 |
+| foreign cores (mean) | 5.7 | 4.3 | 5.0 |
+| merges running | 1 | up to 4 | 1 |
+| segments past 0.5 GiB | 173–314 | 28–50 | 150–453 |
+| segments at the 1 GiB checkpoint | 308 | 21 | 461 |
+| segments at the quiet bench | 173 | 18 | 217 |
+| server CPU a document | 68 µs | 105 µs | 68 µs |
+| `text_match` p50, 1 client, checkpoint / quiet | 43.9 / 31.4 ms | 7.1 / 3.9 ms | 52.0 / 28.7 ms |
+| `filter_count` p50, 1 client, checkpoint / quiet | 33.9 / 16.4 ms | 8.1 / 7.1 ms | 31.7 / 13.9 ms |
+| full-range aggregations p50, 1 client | 292–465 ms | 242–416 ms | 244–385 ms |
+
+- **Segments.** With the budget, segments stayed between 14 and 50 at every sample and checkpoint
+  past the first minute, the same as run2b's experiment (21–52 to 2.5 GiB). On one thread, they grew by
+  70–120 a minute and never merged down: a shard only merges while it's written.
+- **Selective queries** follow the segment count: 4–8× faster on the merged index.
+  Full-range aggregations cost per document, not per segment, and didn't change.
+- **CPU.** Merges that keep up cost more: 105 µs a document against 68 (run2b's 84–105 against
+  60–72). That is the work one thread left undone. The indexing rate is within this host's
+  noise: B indexed as fast as A1, under less foreign load, and A2 ran faster in bursts.
+- **Merges aren't billed.** Neither that CPU nor merge memory is metered (README, "Metering and
+  pricing"): about a third of indexing CPU is roll's cost when merges keep up. The fairness rule
+  bounds how much of a node one person's indexing drives.
+- **Memory.** B's anonymous memory peaked at 1,186 MiB, against 860 and 1,015 MiB on one thread:
+  more merges hold memory at once. A merge's reservation is what bounds it now
+  (architecture.md, "Write path").
+- **Durability and correctness.** `_count` matched the acknowledged documents in every arm
+  (7,055,000, 7,330,000 and 6,880,000), and no bulk or query failed. Merges commit as before: through the shard's flush and manifest.
+
+**A merge's memory against its reservation (2026-12-04).** One forced merge of 2^18 documents
+with a text-like vocabulary (a zipf over 20,000 words, 40–120 tokens a document, plus a title, a
+tag and a number): two segments, 116 MiB on disk, into one, BP-reordered, in a debug build
+(`search-index/tests`, #1677 round 2's `reservation_vs_rss_2_18` probe). The process's anonymous
+memory grew by 118 MiB at its peak (sampled every 2 ms), and the merge reserved 120 MiB: 1.0×.
+The first estimate (BP's budget at 12 bytes a posting of every term, BP's and the writer's
+phases added) reserved 331 MiB, 2.8× the growth. Now BP's list is sized from the inputs'
+frequent terms (doc freqs from their term dictionaries) and its budget is exact, and a merge
+reserves the larger of BP's phase and the writer's, which run one after the other
+(architecture.md, "Write path").
+
+The same on a skewed forced merge (round 3, `reservation_vs_rss_skewed`): 260,000 such documents
+in 24 segments (the first 200,000 in a few large ones, then 20 of 3,000) into one. The process
+grew by 89–95 MiB at its peak, and the merge reserved 129 MiB: 1.4×. BP reordered it
+(`merges.bp_skipped` 0). BP's estimate now sums each term's doc freqs across the merged term
+dictionaries, as BP itself does; on one segment of 4,000 documents and nine of 400 with the same
+50 terms it counted the 380,000 postings BP keeps exactly, where the per-segment count before
+gave 200,000. A 2^18 merge measured again with these changes: 120 MiB reserved, a 122–123 MiB
+peak (1.0×).
+
+Not measured yet: several tenants sharing one node's pool under load (the unit tests check the
+rule: `search_index::merge::budget`, two shards sharing a pool in `search-index/tests/shard.rs`,
+and two payers on one node in `search-server/tests/persist.rs`); and the reservation of a
+vector merge's HNSW graph, which is estimated from its `m`.
 
 ### Rerun
 

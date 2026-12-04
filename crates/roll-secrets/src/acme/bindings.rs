@@ -137,7 +137,18 @@ impl Secrets {
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             c.execute("UPDATE cas SET acme_preauthorize = ? WHERE id = ?", params![i64::from(pre_authorize), ca])?;
-            let what = if pre_authorize { "turned on pre-authorized ACME names (a binding's key is the whole proof)" } else { "turned off pre-authorized ACME names" };
+            // Off: the names it took on a binding's word alone (valid, no challenge validated) end
+            // now, so no new order reuses them without proving a name.
+            let ended = if pre_authorize {
+                0
+            } else {
+                c.execute(
+                    "UPDATE acme_authz SET status = 'deactivated' WHERE ca_id = ? AND status = 'valid' AND NOT EXISTS (SELECT 1 FROM acme_challenges ch WHERE ch.authz_id = acme_authz.id AND ch.status = 'valid')",
+                    [ca],
+                )?
+            };
+            let off = format!("turned off pre-authorized ACME names ({ended} unproven authorization{} deactivated)", if ended == 1 { "" } else { "s" });
+            let what = if pre_authorize { "turned on pre-authorized ACME names (a binding's key is the whole proof)" } else { off.as_str() };
             audit::record(c, self.keys()?, project, caller, "ca.acme", None, None, &[], &format!("{name}: {what}"), now)
         })?;
         self.acme_settings(project, ca, caller)

@@ -431,20 +431,20 @@ struct World {
     tls: Arc<FakeTls>,
     project: String,
     ws: Arc<roll_workspace::Workspace>,
-    db: code_sql::Db,
+    cfg: AppsConfig,
+    objects: bool,
     _dir: tempfile::TempDir,
 }
 
 impl World {
-    /// rolld again, a new process on the same store with the default settings: the old one's
-    /// loops stop, and whatever it was doing midway is left as a crash leaves it.
+    /// rolld restarted: this `Apps` stops tending anything (what it ran keeps running, as a
+    /// killed rolld's containers do) and a new one opens the same store and runtime, adopting
+    /// what it finds.
     async fn restart(&mut self) {
         self.apps.shutdown().await;
-        let store = Store::new(self.db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
-        let deps = test_deps(&self.fake, &self.code, &self.dns, &self.tls, &self.ws, None);
-        let apps = Apps::new(test_config(self._dir.path()), store, deps);
-        apps.start();
-        (self.api, self.public, self.apps) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()), apps);
+        let apps = open_apps(self._dir.path(), self.cfg.clone(), self.objects, self.fake.clone(), self.code.clone(), self.dns.clone(), self.tls.clone(), self.ws.clone(), |_| {});
+        (self.api, self.public) = (apps_control::api::router(apps.clone()), apps_control::public::router(apps.clone()));
+        self.apps = apps;
     }
 }
 
@@ -467,25 +467,12 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     let dir = tempfile::tempdir().unwrap();
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let project = ws.create("", "acme", "", None).unwrap().id;
-    let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
-    let store = Store::new(db.clone(), Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let fake = Fake::new();
     let code = Arc::new(FakeCode::default());
     code.push("a1a1a1a1a1a1", "first", &[("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "require('http')")]);
     let dns = Arc::new(StaticDns::default());
     let tls = Arc::new(FakeTls::default());
-    let mut cfg = test_config(dir.path());
-    setup(&mut cfg);
-    let objects = objects.then(|| pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap());
-    let mut deps = test_deps(&fake, &code, &dns, &tls, &ws, objects);
-    deps_setup(&mut deps);
-    let apps = Apps::new(cfg, store, deps);
-    apps.start();
-    World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, db, _dir: dir }
-}
-
-fn test_config(dir: &std::path::Path) -> AppsConfig {
-    let mut cfg = AppsConfig::new(dir.to_path_buf());
+    let mut cfg = AppsConfig::new(dir.path().to_path_buf());
     cfg.live.worker_grace = Duration::from_millis(20);
     cfg.live.probe_every = Duration::from_millis(2);
     cfg.live.drain = Duration::from_millis(50);
@@ -497,13 +484,18 @@ fn test_config(dir: &std::path::Path) -> AppsConfig {
     cfg.drain_key_grace = Duration::from_millis(50);
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
-    cfg
+    setup(&mut cfg);
+    let apps = open_apps(dir.path(), cfg.clone(), objects, fake.clone(), code.clone(), dns.clone(), tls.clone(), ws.clone(), deps_setup);
+    World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, code, dns, tls, project, ws, cfg, objects, _dir: dir }
 }
 
-/// One process's dependencies on the fakes (a new cluster of one each time).
-fn test_deps(fake: &Arc<Fake>, code: &Arc<FakeCode>, dns: &Arc<StaticDns>, tls: &Arc<FakeTls>, ws: &Arc<roll_workspace::Workspace>, objects: Option<pg_storage::Objects>) -> Deps {
+/// An `Apps` on the store in `dir`, started.
+#[allow(clippy::too_many_arguments)]
+fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps)) -> Arc<Apps> {
+    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let store = Store::new(db, Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
-    Deps {
+    let mut deps = Deps {
         runtime: fake.clone(),
         builder: fake.clone(),
         sources: Some(code.clone()),
@@ -511,10 +503,14 @@ fn test_deps(fake: &Arc<Fake>, code: &Arc<FakeCode>, dns: &Arc<StaticDns>, tls: 
         resources: Arc::new(FakeResources),
         resolver: dns.clone(),
         tls: tls.clone(),
-        objects,
+        objects: objects.then(|| pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.join("objects"))).unwrap()),
         cluster,
         workspace: Some(ws.clone()),
-    }
+    };
+    deps_setup(&mut deps);
+    let apps = Apps::new(cfg, store, deps);
+    apps.start();
+    apps
 }
 
 async fn call(r: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -1793,6 +1789,95 @@ async fn one_instance_is_restarted_without_the_rest() {
     watch.1.store(true, Ordering::SeqCst);
     assert!(!running(&after).contains(&old), "{after}");
     assert_eq!(watch.0.load(Ordering::SeqCst), 1, "never two instances on the volume");
+}
+
+/// Restarts on a schedule (`run.restart_every_h`, Heroku's dyno cycling): once past the cadence
+/// and its jitter, each instance is replaced once, one at a time with a fresh one answering first,
+/// so the service never runs short; nothing goes while deploys are frozen; 5 and 169 are refused.
+/// Instances a restarted rolld adopts keep their age (the runtime's start time), and all overdue
+/// at once they still go one at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instances_are_replaced_on_a_schedule_one_at_a_time() {
+    let mut w = world().await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80, "min_instances": 3, "max_instances": 8, "restart_every_h": 6})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    for h in [5, 169] {
+        let (st, e) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"restart_every_h": h}}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{h}: {e}");
+    }
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let running = |v: &Value| v["instances"].as_array().unwrap().iter().filter(|i| i["state"] == "running").map(|i| i["id"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let first = running(&get_until(&w.api, &base, |v| running(v).len() == 3).await);
+    let restarted = |a: &Value| a.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.instance.restarted" && e["data"]["scheduled"] == true).map(|e| e["data"]["instance"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let activity = format!("/v1/apps/services/{id}/activity");
+    let live = w.apps.load_live(&id, "production").await.unwrap();
+    // Younger than 6 h: nothing is due.
+    live.age(Duration::from_secs(5 * 3600));
+    w.apps.cron_pass(code_sql::now_ms()).await;
+    // Past 6 h plus the most jitter (a tenth), but frozen: still nothing.
+    live.age(Duration::from_secs(3600 + 36 * 60 + 60));
+    call(&w.api, "PUT", &base, Some(json!({"freeze": {"reason": "the launch"}}))).await;
+    w.apps.cron_pass(code_sql::now_ms()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(restarted(&call(&w.api, "GET", &activity, None).await.1).is_empty());
+    assert_eq!(running(&call(&w.api, "GET", &base, None).await.1), first);
+    call(&w.api, "PUT", &base, Some(json!({"freeze": null}))).await;
+    // Passes as fast as they come: one replacement at a time, never fewer than three serving.
+    let (fake, sid, stop) = (w.fake.clone(), id.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let seen = Arc::new(Mutex::new((usize::MAX, 0usize)));
+    let watch = {
+        let (seen, stop) = (seen.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let n = fake.instances(&sid).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+                {
+                    let mut s = seen.lock();
+                    *s = (s.0.min(n), s.1.max(n));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        w.apps.cron_pass(code_sql::now_ms()).await;
+        if restarted(&call(&w.api, "GET", &activity, None).await.1).len() >= 3 || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The fresh ones are young: more passes replace nothing.
+    for _ in 0..5 {
+        w.apps.cron_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let env = get_until(&w.api, &base, |v| running(v).len() == 3).await;
+    stop.store(true, Ordering::SeqCst);
+    watch.await.unwrap();
+    let mut each = restarted(&call(&w.api, "GET", &activity, None).await.1);
+    each.sort();
+    assert_eq!(each, first.iter().cloned().collect::<Vec<_>>(), "each replaced once");
+    assert!(running(&env).is_disjoint(&first), "{env}");
+    let (fewest, most) = *seen.lock();
+    assert!(fewest >= 3 && most <= 4, "running: {fewest}–{most}");
+    // rolld restarts with the three 7 h old: it adopts them with their processes' start times,
+    // so all three are overdue at once, and still exactly one goes first.
+    let second = running(&env);
+    w.fake.age(&id, Duration::from_secs(7 * 3600));
+    w.restart().await;
+    let creates = Fake::count(&w.fake.counts.creates);
+    w.apps.load_live(&id, "production").await.unwrap();
+    assert_eq!(running(&call(&w.api, "GET", &base, None).await.1), second, "adopted");
+    assert_eq!(Fake::count(&w.fake.counts.creates), creates, "adopted, not made again");
+    // One pass with all three due: one goes (the next waits for another pass once it's drained).
+    w.apps.cron_pass(code_sql::now_ms()).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while restarted(&call(&w.api, "GET", &activity, None).await.1).len() < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left = running(&get_until(&w.api, &base, |v| running(v).intersection(&second).count() < 3).await);
+    assert_eq!(restarted(&call(&w.api, "GET", &activity, None).await.1).len(), 4, "one replaced first");
+    assert_eq!(left.intersection(&second).count(), 2, "{left:?}");
 }
 
 /// An environment's own rules on its answers: headers by path (the app's own header of the same

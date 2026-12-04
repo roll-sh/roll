@@ -4,7 +4,19 @@
 //! made under one already names its approval (`Caller::approval`).
 
 use crate::{Caller, Result, Secrets, audit};
-use code_sql::OptionalExtension;
+use code_sql::params;
+
+/// Each elevation's start and end chained so far, by its approval and the event: what makes telling
+/// one twice write one row.
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS elevation_chained (
+    approval TEXT NOT NULL,
+    event TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (approval, event)
+) WITHOUT ROWID;
+";
 
 /// An elevation's start or end, as roll-access tells it.
 #[derive(Clone, Debug)]
@@ -51,11 +63,12 @@ impl Secrets {
         let caller = Caller::consumer("roll:elevations");
         let now = self.db.now_ms()?;
         // Told at least once (roll-access's outbox): a row already chained for this elevation's
-        // start or end isn't written twice.
-        let marker = format!("%({})%", e.id);
+        // start or end isn't written twice. Keyed by the elevation and the event, claimed in the
+        // same write as the row: never matched on audit text, which a requester writes (a reason,
+        // an end's note).
         self.db.write(|c| {
-            let had = c.query_row("SELECT 1 FROM audit WHERE project_id = ? AND action = ? AND summary LIKE ?", [e.project, action, marker.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
-            if had {
+            let new = c.execute("INSERT INTO elevation_chained (approval, event, project_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (approval, event) DO NOTHING", params![e.id, action, e.project, now])? > 0;
+            if !new {
                 return Ok(());
             }
             audit::record(c, self.keys()?, e.project, &caller, action, e.environment, None, &[], &summary, now)

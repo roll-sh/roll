@@ -31,6 +31,7 @@ const fake = vi.hoisted(() => ({
   limit: vi.fn(),
   setHook: vi.fn(),
   removeHook: vi.fn(),
+  setMask: vi.fn(),
   setRecording: vi.fn(),
   stopRecording: vi.fn(),
   recordings: vi.fn(),
@@ -298,6 +299,26 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.removeHook).toHaveBeenCalledWith("mcpu_github"));
     expect(await panel.findByText(/No hook/)).toBeInTheDocument();
     expect(panel.queryByRole("status")).toBeNull();
+  });
+
+  it("masks the kinds of sensitive data an admin ticks, and nothing once they're unticked", async () => {
+    const detail: UpstreamDetail = { ...upstream("github", connected), auth: "shared", reachable: true, error: null, tools: [], prompts: [], resources: [], unpinned: [], mask: [] };
+    fake.upstream.mockResolvedValue(detail);
+    fake.setMask.mockImplementation(async (_id: string, mask: string[]) => ({ ...detail, mask }));
+    render(<UpstreamReview upstream={upstream("github", connected)} refresh={async () => {}} onGone={() => {}} />);
+    const panel = within(await screen.findByRole("region", { name: "github's masking" }));
+    expect(panel.getByText(/Nothing is masked/)).toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Save masking" })).toBeDisabled();
+    await userEvent.click(panel.getByRole("checkbox", { name: /IBANs/ }));
+    await userEvent.click(panel.getByRole("checkbox", { name: /Card numbers/ }));
+    await userEvent.click(panel.getByRole("button", { name: "Save masking" }));
+    await waitFor(() => expect(fake.setMask).toHaveBeenCalledWith("mcpu_github", ["card", "iban"]));
+    expect(await panel.findByText(/Masked in its answers .*Card numbers, IBANs/)).toBeInTheDocument();
+    await userEvent.click(panel.getByRole("checkbox", { name: /Card numbers/ }));
+    await userEvent.click(panel.getByRole("checkbox", { name: /IBANs/ }));
+    await userEvent.click(panel.getByRole("button", { name: "Save masking" }));
+    await waitFor(() => expect(fake.setMask).toHaveBeenLastCalledWith("mcpu_github", []));
+    expect(await panel.findByText(/Nothing is masked/)).toBeInTheDocument();
   });
 
   it("turns recording on with its retention, lists the records, and shows one's content as escaped text", async () => {
