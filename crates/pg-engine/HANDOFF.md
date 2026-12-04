@@ -28174,6 +28174,21 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**The bulk rows (DELETE, VACUUM, ANALYZE, the count steps) aren't valid since `d9c265087c`**
+(agent 351's bulk DELETE rewrite written with LZ4). `Store::rewrite_writer` writes with LZ4 and no
+dictionary, and `SstWriter::colblocks` took only writers with a dictionary. So in a store writing
+column blocks, the rewritten table had no column blocks, and from the DELETE on format 5's bulk steps
+read format 4's files. On `ca62a3a28d` format 5's `count_after`, `seq_sum` and ANALYZE equal format
+4's exactly (0.3491, 0.3057 and 0.4211 G). On `1208de4439` format 5's `count_after` was 0.2897 G
+against format 4's 0.3562. The DELETE, VACUUM, ANALYZE and count rows in the tables here measure the
+column-block rewrite from before `d9c265087c`. `cand/a356-9` writes the rewrite's column blocks with
+LZ4 (format 5 without a dictionary), and these rows are measured again on it.
+
+**`cand/a356-8`** (plain dist, **r30** on `ca62a3a28d`): q03 **-6.6%** and q04 **-4.3%** with format 5
+(they were +1.0% and +0.4%), q20 -6.0%, the 22 -11.8%. **Still worse with format 5: q05 +0.3%, q16
++0.1%.** The bulk rows are not valid (above). The load, OLTP and TPC-B-like still have to be measured
+again on the shipped build. The default stays off.
+
 **`cand/a356-7`** (plain dist, **r29** on `1208de4439`): q22 **-6.2%** with format 5 (0.475 -> 0.446
 G; it was +3.2%), q14 -3.4%, q20 off the list, the 22 -10.8%. **Still worse with format 5: q03 +1.0%,
 q05 +1.0%, q04 +0.4%, q16 +0.1%;** the bulk rows, the load, OLTP and TPC-B-like as below. The default
@@ -28201,6 +28216,68 @@ not measured again). The default stays off: nothing measured may be worse with f
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: a sorted multi-get's next key searched on from the row before; a lookup's stored comparisons over the columns they read alone (`cand/a356-8`, agent 356)
+
+Measured on origin's `ca62a3a28d` with `cand/a356-7` on it; handed in rebased onto `19e9f20a76`
+(`cand/a356-7` landed; the projection and group-order rounds and agent 351's "Bulk writes, round
+36" came in between; only `storage/sst.rs` is in common, and the patch applied as it was). Builds,
+plain dist: **h12** `cand/a356-7`'s head on that origin (`cea517c441`), **r30** this candidate on
+it (`fb4bf90697`). BENCH "Storage format 5, cand/a356-8" has every cell. Format 5 only: both
+pieces are in format 5's instances (`PointReader::get_sorted_keyed`, `Lookup::add_found` /
+`unmatched_col` with column blocks), format 4's code keeps its text.
+
+**Where q03 and q04 lost** (profiles of r29 with every symbol, format 4 against format 5 on one
+binary): q03's lookups into orders spent 3,358 samples in `ColDir::key_seek` (each key of a sorted
+multi-get searched for over the whole column block, though the keys come in order and the next
+one is most often a few rows on) and 1,881 in `ColDir::cmp_into`, which wrote every column up to
+the last one the stored comparisons read, a NULL for each one they don't. q04: `key_seek` 482,
+`cmp_into` 268, the same two.
+
+**What changed** (format 5 only):
+- `ColDir::key_seek_from`: a sorted multi-get's next key in the same column block is searched for
+  from the row found before (steps doubling from there, then a binary search between the last
+  two rows looked at); in another block, from row 0 as `key_seek` does (`key_seek` is
+  `key_seek_from(.., 0)`). `PointReader::get_sorted_in`'s key-column arm keeps the last block and
+  row it found.
+- `StoredCmps::compact`: a lookup's comparisons over stored values renumbered to the columns they
+  read alone (sorted, once, when the lookup is made), and `ColDir::cmp_cols_into` writes a column
+  block's row of those columns only (`cmp_into` goes). A row with fewer columns than the last one
+  read (a column added since) gets a count of 0, which leaves it to the kernel as before.
+
+**Measured** (r30 against h12, two alternating pairs):
+- Format 5: q03 -7.50 / -7.58%, q04 -4.43 / -4.61%, q20 -3.25 / -3.26%, q07 -2.66 / -2.68%, q21
+  -1.70 / -1.66%, q05 -0.70 / -0.86%, q09 -0.32 / -0.31%, the 22 -0.77 / -0.80%; q13 +0.82 /
+  +0.60% in the pairs, but three alternating exact counts of q13 alone (`perf stat` of the
+  engine, after a warm-up of the 22) put r30 at 11.078 G against h12's 11.101 G (-0.2%). The bulk
+  steps within their spread.
+- Switch off: the 22 and the reads within their spread (q11 -0.48 / -0.53%, q13 -0.44 / -0.07%);
+  the bulk steps within their spread. `create_index` was +0.90 / +0.50%; three more pairs gave
+  -0.18 / +1.01 / +0.18%. Each build's own runs spread 1.4-2.3% (h12 2.892-2.934 G), format 5's
+  pairs were -1.64 / +0.09%, and nothing on CREATE INDEX's path changed, so this is the spread.
+- Format 4 against format 5 on r30: q03 -6.6%, q04 -4.3%, q20 -6.0%, the 22 -11.8% (69.12 ->
+  60.99 G). Worse with format 5: q05 +0.3%, q16 +0.1%.
+
+**Test**: `colblock::tests::keyed_sections_find_their_keys` checks that `key_seek_from` gives
+`key_seek`'s answer from every row up to it. The stored comparisons' cases are the lookup tests'
+(the storage unit tests and `parallel_scan` with the switch on).
+
+**Checks** on `fb4bf90697` (this code on `ca62a3a28d`):
+- Quick-check (`QC_CHECKED=1`) with the switch off: 491 tests in 26 binaries, verify-checked,
+  regress, isolation, pg_dump, crash seeds 1-3 x 2.
+- Quick-check with the switch on (the diagnostic commit: 2,671 of 7,173 blocks written as column
+  blocks in regress): the same.
+- With the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+  pass.
+- `tools/crash-binary.py` seeds 1-5 and `--power drop` seeds 1-5 on r30 with `ROLL_COLBLOCKS=1`:
+  pass.
+
+On the commit rebased onto `1b1f65b0f6`, and again onto `19e9f20a76`: the all-targets check
+(`--features powerloss`), the storage unit tests and `parallel_scan`, switch off and on: pass.
+
+**Left** (format 4 against format 5 on r30): q05 +0.3%, q16 +0.1%. The bulk rows (DELETE, VACUUM,
+ANALYZE, the count steps) aren't valid since `d9c265087c` (see the flip section above). The load,
+OLTP and TPC-B-like still have to be measured again on the shipped build.
 
 ## Storage format 5: rows a batch filter passed decoded from the blocks' columns; a displaced fill takes whole batches (`cand/a356-7`, agent 356)
 
