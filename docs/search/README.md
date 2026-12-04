@@ -300,6 +300,60 @@ allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addres
 `the_audit_log_names_who_did_what_through_roll` and `tests/cluster.rs`
 `a_forward_carries_the_clients_address_to_the_owner` cover it.
 
+**App search with no mapping** (the `app` preset; Algolia's, Typesense's and Meilisearch's first
+ten minutes; guides/app-search.md). `roll search index create <cluster> <index> --preset app`, the
+new-index editor's **Start from: app search**, or `POST …/indices/{index}/preset` with
+`{"preset": "app"}` (MCP `search_create_app_index`) makes the index and the search application
+`<index>-search` over it:
+- *the index*: dynamic templates (a string is `text` with a `keyword` subfield; every number a
+  `double`, so a price first sent as `10` keeps later decimals; a number, boolean or date gets a
+  `keyword` subfield too; every value is copied into the catch-all `_app.text`, which `q` searches
+  and whose `index_prefixes` (1 to 10 letters) serve prefixes; no `search_as_you_type`, whose
+  shingles and edge n-grams made an index 5.4× the size of a plain one and its indexing 7–10× the
+  CPU, against 1.8× and 1.6–2.3× now), and `index.mapping.total_fields.ignore_dynamic_beyond_limit`,
+  so fields past the 1,000-field limit (about 500 fields) stay unmapped in `_source` instead of
+  failing the document;
+- *the template*: `{"params": {"q", "filters", "facets", "highlight", "sort", "from", "size"}}`,
+  checked by its dictionary. `q` reads only the catch-all field, so a search's clauses and cost
+  follow its words, never the record's width (150 string fields answer as 5 do). Its dictionary
+  refuses an unknown param, a wrong type, more than 20 `facets` or 10
+  `highlight` fields, a `highlight` field with `*` or `?`, an empty `filters` (a 400
+  `validation_exception`; `["*"]` would highlight every field with the fuzzy query, 32 s at 40
+  string fields on Elasticsearch 9.5.5). Every word is
+  typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the last a prefix
+  (`match_bool_prefix`), and the words near each other ranked higher (`match_phrase`, `slop` 2,
+  boost 2: on 2,000 products and 18 queries, Elasticsearch 9.5.5 gives every query the same first
+  hit as `search_as_you_type`'s shingles did, and 98% of the same top 10); no `q` matches every
+  document; `filters` is one query; facets are
+  `terms` aggregations on `<field>.keyword` named after the field. Highlights mark the fields
+  `highlight` names, typos included; without it, every field the words match exactly or the last
+  word prefixes (a fuzzy query highlighted over every field took 14 s at 40 string fields on
+  Elasticsearch 9.5.5 and ran it out of heap at 150; this takes 0.3 s at 40). A browser key's
+  highlights stay within its limits (below): past them, the hits answer without highlights and
+  the answer says `"highlight_skipped": "highlighting skipped: too many fields or too much text;
+  name up to 10 fields in highlight"` (per `_msearch` item: no item's limits reach another), never a
+  400. Lists render by
+  position (Mustache can't tell a list's last item), and the sort as `{{#sort.size}}`, so a field
+  named `sort` sorts.
+
+A browser key made for the application (`roll search browser-keys create <cluster> <name>
+--application <index>-search`, with `--per-minute` and `--per-ip-per-minute`) runs only that
+search, under the key's highlight budget (below). It reads what the application's `indices` name
+now: only the cluster's admins can change the application, and a repointed application takes its
+keys along (revoke them first). Both objects are Elasticsearch's own, so a stock client calls them
+and the owner can edit them. Making the preset again answers the same, and finishes one that
+stopped between the index and the application (two at once both answer it); an index the preset
+didn't make (no `_meta.roll_preset` and catch-all field: create a new preset index and reindex), an `<index>-search` name an index or alias has, or an application of that
+name over other indices is a 409, and OpenSearch-flavor clusters a 400 (no search applications);
+the index is deleted again if this run made it and the application can't be put. `roll-access`
+classes the route as a write of the index (docs/permissions.md says why that's enough).
+`search-es/tests/fixtures/xpack/app_preset.json` holds what Elasticsearch 9.5.5 answers for the
+preset's index and searches, its refusals included (`app_preset.rs`'s unit test checks the fixture
+is the preset); `crates/search-control/tests/control.rs`
+`an_app_preset_index_searches_pushed_json_from_the_browser` (150 string fields too, and a
+hand-written fuzzy highlight past the key's limits) and roll-cli's
+`an_app_preset_index_is_searchable_from_a_browser_key` cover the flow.
+
 **Search from the browser** (Algolia's search-only and secured API keys, Typesense's scoped keys,
 Meilisearch's tenant tokens, Elastic Cloud's per-deployment `http.cors.*` and Elastic's search
 applications). A web page calls a cluster directly, with no backend of its own in front:
@@ -564,12 +618,25 @@ applications). A web page calls a cluster directly, with no backend of its own i
     its lines first (a header and a body line per search): past the limit it's refused before
     any line is parsed, and its admission token goes back. Once a body was parsed, a refused
     request keeps its admission token as payment.
+  - *Highlighting*: each highlighted field of each hit costs what the highlighter does, against
+    `limits.max_highlight_work` (10,000,000) per request: 64 per clause of the query it is
+    matched with (with `require_field_match`, only the field's own clauses, cut down once per
+    page), charged before the match, then its bytes × (1 + 8 × its prefix and fuzzy terms),
+    charged before the analysis. Past it, or past the clause cap in a highlight query, the
+    request's hits answer without highlights, and the answer has `highlight_skipped` saying why
+    (highlights already made are taken out, so a page is all or nothing). A 20 KB article searched with five
+    words costs about 200,000 a hit. A fuzzy query highlighted on a pattern of fields (`"*"`) is
+    skipped the same way: it costs the square of the field count (40 string fields: 14–32 s a search
+    on Elasticsearch 9.5.5, which runs out of heap at 150). A browser key's query and highlight
+    query hold at most 1,024 clauses (`too_many_nested_clauses`), Elasticsearch's
+    `max_clause_count` at its smallest.
   - *Body*: at most `limits.max_body_bytes` (1 MiB), under the cluster's own `max_body_bytes`:
     one token never buys a parse of the cluster's whole body limit.
 
   The owner widens them in `limits` when making the key (`max_concurrent` 1-64,
   `max_result_window` up to 10,000, `max_buckets` up to 65,536, `max_items` up to 1,000,
-  `max_inference` up to 64, `max_rerank_window` up to 1,000, `max_body_bytes` up to 100 MiB,
+  `max_inference` up to 64, `max_rerank_window` up to 1,000, `max_highlight_work` up to
+  100,000,000, `max_body_bytes` up to 100 MiB,
   `inference_endpoints` up to 16 ids, the two `allow_` switches); the list shows them.
 - *Term statistics aren't filtered* (as in Elasticsearch): a filter (document level security)
   hides documents from searches and gets, and exact counts, but `_score` (idf, average field
@@ -1005,7 +1072,7 @@ origins (browser search), once they're on main.
 | DELETE | `/v1/search/clusters/{id}/keys/{key}` | revoke it (204; 404 when it's gone). On a deleted cluster (by its id) the revoke is kept and applied by its restore (204) |
 | GET | `/v1/search/clusters/{id}/browser-keys` | `{keys}`: the browser keys that still work, newest first, each `{id, name, indices or application, filter?, rate_limit, created_at, expires_at, usage_24h: {requests, throttled, refused, reasons}}` (no secret; `usage_24h` covers the hour in progress and the 23 before). Wakes the cluster |
 | GET | `/v1/search/clusters/{id}/browser-keys/{key}/usage?window=1h\|24h\|14d` | one browser key's usage (above; 24h by default): `{key, window, step_s, from, to, points: [{at, requests, throttled, refused, reasons}], totals: {requests, throttled, refused, reasons, users: [{user, requests, throttled}], origins: [{origin, refused}]}}`. `throttled` counts 429s, `refused` the other refusals, `reasons` both by name (`key_rate`, `address_rate`, `user_rate`, `concurrency`, `cluster_ceiling`, `origin`, `policy`, `body_too_large`, `invalid_key`); points only where the key made requests. 404 for a key that isn't one of the cluster's browser keys; 400 for another window |
-| POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?, chat?: {profiles, turns_per_minute?, input_tokens_per_minute?, output_tokens_per_minute?, max_concurrent?, max_history_turns?, cost?}}}` → the same fields plus `api_key` (once) and `url`. `limits.chat` lets the key run the chat profiles it names (rag.md, "Phase 2 as built"); without it the key can't chat. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
+| POST | `/v1/search/clusters/{id}/browser-keys` | a key a web page ships (above) `{name, indices or application, filter?, expires_in_s?, rate_limit?: {per_minute?, per_ip_per_minute?}, limits?: {max_concurrent?, max_result_window?, max_buckets?, max_items?, max_inference?, max_rerank_window?, max_highlight_work?, max_body_bytes?, inference_endpoints?, allow_scripts?, allow_expensive_queries?, events?, chat?: {profiles, turns_per_minute?, input_tokens_per_minute?, output_tokens_per_minute?, max_concurrent?, max_history_turns?, cost?}}}` → the same fields plus `api_key` (once) and `url`. `limits.chat` lets the key run the chat profiles it names (rag.md, "Phase 2 as built"); without it the key can't chat. `limits.events` lets the page post `search_click` and `roll_conversion` events about what the key reaches (counted for its own visitor, never stored: relevance-experiments.md). 400 on an OpenSearch-flavor cluster; 409 past 20 browser keys |
 | POST | `/v1/search/clusters/{id}/chat/{profile}` | the cluster's `POST /_roll/chat/{profile}/_answer` as its owner ([rag.md](rag.md)): `{question, params?, messages?, stream?}` → `{answer (its markdown characters as numeric entities, rag.md), sources: [{n, _index, _id, _score, fields, passages}], cited, omitted, finish_reason, usage}`, or with `stream: true` its server-sent events (`sources`, `delta`, `done` or `error`). `read` on the cluster; `roll search chat` and the `search_chat` tool call it |
 | DELETE | `/v1/search/clusters/{id}/browser-keys/{key}` | revoke a browser key (204; 404 for any other key of the cluster; on a deleted cluster, a browser key of it is kept for the restore, which revokes it: 202) |
 | GET | `/v1/search/clusters/{id}/alerts` | health alert rules with their state ("Health alerts"): `{rules: [{id, name, metric, op, threshold, window, targets, state, reason, since, value, evaluated_at, created_at}]}` (`state`: ok, firing or maker_lost); a webhook target shows its origin only |
@@ -1020,6 +1087,7 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/migrate/inspect` | list another Elasticsearch, OpenSearch, Algolia, Typesense or Meilisearch's indices for a migration ("Migrating into roll" above) |
 | POST | `/v1/search/clusters/{id}/migrate` | copy (or, `dry_run`, plan) picked indices' definitions and start their copy tasks (above) |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}` | Elasticsearch's `GET`/`PUT`/`DELETE /<index>`: mappings, settings and aliases; create (body: `mappings`, `settings`); delete |
+| POST | `/v1/search/clusters/{id}/indices/{index}/preset` | `{"preset": "app"}`: the index with the app preset's dynamic templates and its search application `<index>-search` ("App search with no mapping" above) → `{preset, index, application, search}`; 409 when the index or `<index>-search` exists, 400 on an OpenSearch-flavor cluster |
 | GET, PUT | `/v1/search/clusters/{id}/indices/{index}/mapping` | `GET`/`PUT /<index>/_mapping` |
 | GET, PUT | `/v1/search/clusters/{id}/indices/{index}/settings` | `GET`/`PUT /<index>/_settings`. A write names one index; the engine refuses private, internal and managed settings to it as to any client (`can not update private setting`). Turns on `index.roll.analytics.enabled` and `index.roll.suggestions.*`. A body naming a lifecycle (`index.lifecycle.*`, OpenSearch ISM's `index_state_management`) is `delete` in roll's permissions, not `write`: its policy can delete the index |
 | POST | `/v1/search/clusters/{id}/indices/{index}/explain/{doc}` | `POST /<index>/_explain/<id>` (a body with `query`, or `?q=`; a read) |
@@ -1943,7 +2011,13 @@ Then:
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- the review's other gaps, in its order: app search without a designed mapping (8); a live tail
+- **app search without a designed mapping** (gap 8; #1683, round-3 fixes gated, `q` on one catch-all field with `index_prefixes`: the `app` preset
+  in the CLI, the new-index editor, `/v1/search` and MCP, a search application a browser key calls
+  once, guides/app-search.md; a browser key's highlight work charged as the highlighter works and
+  its queries capped at 1,024 clauses, search applications' dictionaries checked on save and on
+  search with every keyword Elasticsearch checks, a wildcard highlight skipping non-text fields as
+  Elasticsearch's does);
+- the review's other gaps, in its order: a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
