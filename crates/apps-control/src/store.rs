@@ -1192,6 +1192,9 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
+    /// The template it was made from (`mysql`), kept for its life: it stays private, and a link
+    /// to it reads its credentials ([`crate::template::Template`]).
+    pub template: Option<String>,
 }
 
 /// What a new deployment is.
@@ -1315,7 +1318,7 @@ pub struct Store {
 pub type PreviewDomainRow = (String, DomainStatus, String, Option<String>, i64);
 pub type StatusDomainRow = (String, DomainStatus, String, Option<String>, TlsStatus, Option<String>, i64);
 
-const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at";
+const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at, template";
 /// An environment's (or any row with a `service` column's) service isn't deleted.
 /// What a hand-on ticket ([`Store::put_pass_ticket`]) holds where a dashboard's holds the SHA-256
 /// of its browser's state: never one, so neither kind is taken as the other.
@@ -1512,6 +1515,7 @@ fn service_row(r: &code_sql::Row<'_>) -> code_sql::Result<ServiceRow> {
         build: json(&r.get::<_, String>(4)?)?,
         run: json(&r.get::<_, String>(5)?)?,
         created_at: r.get(6)?,
+        template: r.get(7)?,
     })
 }
 
@@ -1757,6 +1761,8 @@ impl Store {
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
+        // The template a service was made from (`mysql`).
+        db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
         // Targets made before filters follow every environment, previews too, as they did.
@@ -2076,14 +2082,14 @@ impl Store {
     /// A service, deleted or not, and when it was deleted.
     pub fn service_any(&self, id: &str) -> Result<(ServiceRow, Option<i64>)> {
         self.db
-            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(7)?)))
+            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(8)?)))
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no service {id}")))
     }
 
     /// The deleted services (of `project`, or all), newest first, with when each was deleted.
     pub fn deleted_services(&self, project: Option<&str>) -> Result<Vec<(ServiceRow, i64)>> {
-        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(7)?));
+        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(8)?));
         Ok(match project {
             Some(p) => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE project = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC"), [p], row)?,
             None => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"), (), row)?,
@@ -2107,8 +2113,8 @@ impl Store {
                 return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             c.execute(
-                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
-                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at],
+                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at, s.template],
             )?;
             c.execute("UPDATE services SET builder_files = 1 WHERE id = ?", [&s.id])?;
             Ok(())
