@@ -112,7 +112,7 @@ async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>,
         }
     }
     let read = req.uri().path().ends_with("/values") || req.uri().path().ends_with("/values/delta");
-    if read && roll_auth::bearer(req.headers()).is_some() && p.token_reads_failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+    if read && roll_auth::bearer(req.headers()).is_some() && p.token_reads_failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(req).await
