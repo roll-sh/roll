@@ -528,9 +528,9 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The flows other threads added today, driven, not only looked at**: a secrets change request
-   and an MCP upstream's recorded calls and masking are done (below); next a certificate sync, a
-   preview's subset and a mention, apps' MySQL. The seeded rolld has none
+1. **The flows other threads added today, driven, not only looked at**: a secrets change request,
+   an MCP upstream's recorded calls and masking, and apps' MySQL are done (below); next a
+   certificate sync, a preview's subset and a mention. The seeded rolld has none
    of these, so each needs its data made first (or the product's own harness): what a person sees
    at each step, against Linear's and Vercel's, at 390 and 1440 px.
 2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
@@ -797,6 +797,13 @@ Looked at and fixed on 2026-12-02:
   into the dashboard: a record's row can't say it carried sensitive data (the list has no counts;
   opening one is an audited reveal), and a pinned server's Review tab holds its limits, hook and
   masking above the tools it's for. Without `ROLL_SECRET_KEY`, adding a server says so plainly.
+- Apps' MySQL (#1800) is a template, and the canvas offered templates only while it was empty: a
+  project with anything on it had no way to MySQL from Add (typing "mysql" said "Nothing
+  matches"), where Railway's New lists its databases whatever the canvas holds. The Add menu offers
+  the templates in both places now, and a database one (MySQL, `database: true` in
+  `lib/templates.ts`) among Databases and storage, opening its deploy page. That page said "What it
+  asks is asked below" over a template that asks nothing; it says it asks below if it needs
+  anything. Driven to the plan, not applied (it pulls MySQL's image).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
