@@ -3054,6 +3054,83 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     }
 }
 
+/// SEP-1933 (Workload Identity Federation), as its draft and the conformance suite's
+/// `auth/wif-jwt-bearer` scenario put it: a workload trades its platform's token with RFC 7523's
+/// `jwt-bearer` grant, `grant_type`, `assertion` and `resource` only, no client id; its `aud` names
+/// roll's authorization server (the issuer, with or without its `/`, or the token endpoint); an
+/// expired, misaddressed, foreign or untrusted token is `invalid_grant`.
+#[tokio::test]
+async fn a_workload_signs_in_as_sep_1933_profiles_it() {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let d = Daemon::new(50);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = |rng: &ring::rand::SystemRandom| {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
+        let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap().public_key().as_ref().to_vec();
+        (pkcs8.as_ref().to_vec(), point)
+    };
+    let ((key, point), (other_key, _)) = (pair(&rng), pair(&rng));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["grant_types_supported"].as_array().unwrap().iter().any(|g| g == "urn:ietf:params:oauth:grant-type:jwt-bearer"), "{meta}");
+    let issuer = meta["issuer"].as_str().unwrap().trim_end_matches('/').to_string();
+    let endpoint = meta["token_endpoint"].as_str().unwrap().to_string();
+    // A cluster's own issuer (a Kubernetes service account), its keys pinned; the default audience.
+    let k8s = "https://k8s.example";
+    let sa = "system:serviceaccount:ci:deployer";
+    let rules = json!([{ "product": "search", "resources": [{ "id": "cl_1" }], "actions": { "read": "allow" } }]);
+    let (s, made) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mint = |key: &[u8], sub: &str, aud: &str, exp: i64| {
+        let claims = json!({ "iss": k8s, "sub": sub, "aud": aud, "exp": exp, "iat": now, "jti": format!("{sub}-{aud}-{exp}") });
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256), &claims, &jsonwebtoken::EncodingKey::from_ec_der(key)).unwrap()
+    };
+    let mcp = format!("{issuer}/v1/mcp");
+    let sign_in = |jwt: String, extra: Vec<(&'static str, String)>| {
+        let (d, mcp) = (&d, mcp.clone());
+        async move {
+            let mut form = vec![("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()), ("resource", mcp)];
+            if !jwt.is_empty() {
+                form.push(("assertion", jwt));
+            }
+            form.extend(extra);
+            let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            d.form("/v1/access/oauth/token", &form).await
+        }
+    };
+    // No client id: the one client that trusts the token. Each spelling of roll's own audience.
+    for aud in [issuer.clone(), format!("{issuer}/"), endpoint.clone()] {
+        let (s, got) = sign_in(mint(&key, sa, &aud, now + 300), vec![]).await;
+        assert_eq!((s, got["token_type"].as_str()), (StatusCode::OK, Some("Bearer")), "aud {aud}: {got}");
+        let token = got["access_token"].as_str().unwrap();
+        assert_eq!(d.call(token, Method::POST, "/v1/search/clusters/cl_1/indices/logs/search", Some(json!({}))).await.0, StatusCode::OK);
+    }
+    for (why, jwt, error) in [
+        ("another audience", mint(&key, sa, "https://wrong.example", now + 300), "invalid_grant"),
+        ("expired", mint(&key, sa, &issuer, now - 600), "invalid_grant"),
+        ("another key", mint(&other_key, sa, &issuer, now + 300), "invalid_grant"),
+        ("a workload nobody trusts", mint(&key, "system:serviceaccount:ci:intruder", &issuer, now + 300), "invalid_grant"),
+        ("malformed", "not.a.jwt".to_string(), "invalid_grant"),
+        ("no assertion", String::new(), "invalid_request"),
+    ] {
+        let (s, e) = sign_in(jwt, vec![]).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some(error)), "{why}: {e}");
+    }
+    let (_, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("resource", "https://elsewhere.example/mcp".into())]).await;
+    assert_eq!(e["error"], "invalid_target", "{e}");
+    // A second client trusting the same workload: the token alone can't say which, so it names one.
+    let (_, second) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer-2", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    let (s, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![]).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{e}");
+    assert!(e["error_description"].as_str().unwrap().contains("client_id"), "{e}");
+    let (s, got) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("client_id", second["client_id"].as_str().unwrap().to_string())]).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+}
+
 /// What a request takes from another resource needs rights on it: a link hands over the linked
 /// resource's credentials (reveal on it), and a search branch copies its parent (write on it).
 #[tokio::test]

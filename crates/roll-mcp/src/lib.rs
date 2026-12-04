@@ -33,6 +33,7 @@
 pub mod ask;
 pub mod card;
 pub mod denials;
+pub mod early;
 pub mod events;
 pub mod find;
 pub mod gateway;
@@ -230,6 +231,8 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         lockdown: false,
         pick: Default::default(),
         tasks: false,
+        etags: false,
+        resolve: false,
         ui: false,
         client: None,
         connection: None,
@@ -264,7 +267,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items) = offered(&m, true, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
+    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -509,6 +512,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     let (modern_url, modern_name) = if modern { modern::client(&messages[0]) } else { (false, None) };
     // The tasks extension, declared on a 2026-07-28 request itself.
     let tasks = modern && tasks::declared(&messages[0]);
+    // The 2027-03-30 release's early pieces, each declared on a 2026-07-28 request itself.
+    let etags = modern && early::declared(&messages[0], early::ETAGS);
+    let resolve = modern && early::declared(&messages[0], early::RESOLVE);
     // MCP Apps: on a modern request itself, in `initialize`, or carried by the session id since.
     let ui_declared = messages.iter().find(|m| m["method"] == "initialize").map(|m| ui::declared(&m["params"]["capabilities"]));
     let ui = if modern {
@@ -544,7 +550,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // Their prompts and resources likewise, for a request that lists or reads one.
     let upstream_named = |n: Option<&str>| n.is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR));
     let wants_tools = messages.iter().any(|m| match m["method"].as_str() {
-        Some("tools/list" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
+        Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
         Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
         Some("prompts/get") => upstream_named(m["params"]["name"].as_str()),
         Some("completion/complete") => upstream_named(m["params"]["ref"]["name"].as_str()),
@@ -561,7 +567,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Some(g) if opens => g.any().await,
         _ => !upstream.is_empty(),
     };
-    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, connection: Some(connection.clone()), names: Default::default() });
+    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default() });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -607,7 +613,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
             r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
             return r;
         }
-        match responses.pop() {
+        // An experimental ETag (early::ETAGS) goes in the header too, private to this caller.
+        let etag = (!batch && responses.len() == 1).then(|| responses[0]["result"]["_meta"][early::META].as_str().and_then(|t| HeaderValue::from_str(t).ok())).flatten();
+        let mut answered = match responses.pop() {
             // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client
             // tells it from a server that has no MCP endpoint here.
             Some(r) if modern && r["error"]["code"] == -32601 => (StatusCode::NOT_FOUND, Json(r)).into_response(),
@@ -617,7 +625,12 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
                 responses.extend(last);
                 Json(Value::Array(responses)).into_response()
             }
+        };
+        if let Some(t) = etag {
+            answered.headers_mut().insert(header::ETAG, t);
+            answered.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
         }
+        answered
     };
     if let Some(url) = declared {
         use base64::Engine;
@@ -765,6 +778,10 @@ struct Ctx {
     pick: search::Pick,
     /// The request declares 2026-07-28's tasks extension: a long call may answer with a task.
     tasks: bool,
+    /// The request declares the experimental ETags (`early::ETAGS`): lists and reads are tagged.
+    etags: bool,
+    /// The request declares the experimental `tools/resolve` (`early::RESOLVE`).
+    resolve: bool,
     /// The host renders MCP Apps (`ui`): tools that show rows point at roll's table view.
     ui: bool,
     /// The client's name and version, as it said in `initialize`.
@@ -801,6 +818,8 @@ impl Ctx {
             lockdown: self.lockdown,
             pick: self.pick.clone(),
             tasks: self.tasks,
+            etags: self.etags,
+            resolve: self.resolve,
             ui: self.ui,
             client: self.client.clone(),
             connection: self.connection.clone(),
@@ -987,6 +1006,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) else { continue };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let rid = id.clone();
         let resp = match method {
             // 2026-07-28 is stateless: it has neither (removed with the handshake), so a request of
             // that revision asking for them is a method it doesn't have (404).
@@ -997,6 +1017,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 let mut caps = capabilities(tasks_available(ctx));
                 // A listen stream says when the types a connection may poll change (SEP-3415).
                 caps["extensions"][events::EXT] = json!({ "listChanged": true });
+                // The experimental pieces, said only to a request that asked for them.
+                for (on, key) in [(ctx.etags, early::ETAGS), (ctx.resolve, early::RESOLVE)] {
+                    if on {
+                        caps["experimental"][key] = json!({});
+                    }
+                }
                 rpc_result(id, modern::discover(&PROTOCOL_VERSIONS, caps, instructions(ctx)))
             }
             "ping" => rpc_result(id, json!({})),
@@ -1048,6 +1074,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 }
                 rpc_result(id, json!({ "tools": tools }))
             }
+            // Full definitions by name (the progressive-disclosure WG's proposal), only of tools
+            // this caller's `tools/list` would show: any other name resolves to nothing.
+            "tools/resolve" if ctx.resolve => match early::names(&params) {
+                Ok(names) => rpc_result(id, json!({ "tools": resolve_tools(ctx, &names) })),
+                Err(e) => rpc_error(id, -32602, e),
+            },
             "tools/call" => {
                 let mut name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1237,9 +1269,43 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             },
             other => rpc_error(id, -32601, format!("method not found: {other}")),
         };
+        // Tagged for this caller, or "not modified" when the request sent the tag back.
+        let resp = if ctx.etags && early::TAGGED.contains(&method) {
+            match early::asked(&ctx.headers, &params) {
+                Ok(asked) => early::tagged(&caller_key(ctx), resp, &asked),
+                Err(why) => rpc_error(rid, modern::HEADER_MISMATCH, format!("Header mismatch: {why}")),
+            }
+        } else {
+            resp
+        };
         responses.push(if ctx.modern { modern::finish(method, resp) } else { resp });
     }
     responses
+}
+
+/// Whose an ETag is: the grant, or the operator (never shared across callers).
+fn caller_key(ctx: &Ctx) -> String {
+    match &ctx.principal {
+        Principal::Grant(g) => format!("grant:{}", g.id),
+        Principal::Operator => "operator".into(),
+    }
+}
+
+/// `tools/resolve`: the named tools as `tools/list` would show them to this caller without search
+/// mode (a 2026-07-28 client's: output schemas, routable arguments, the table view for a host that
+/// renders it), in the order asked. A name it can't use is left out, as an unknown one is.
+fn resolve_tools(ctx: &Ctx, names: &[String]) -> Vec<Value> {
+    let mut all = ctx.tools();
+    if ctx.pick.keeps(find::NAME) {
+        all.push(find::definition());
+    }
+    let mut out: Vec<Value> = names.iter().filter_map(|n| all.iter().find(|t| t["name"] == n.as_str()).cloned()).collect();
+    if ctx.ui {
+        ui::attach(&mut out);
+    }
+    output::attach(&mut out);
+    modern::annotate(&mut out);
+    out
 }
 
 /// `completion/complete` for a prompt's argument: the values a list tool answers this connection

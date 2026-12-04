@@ -857,6 +857,96 @@ async fn a_2026_client_is_served_without_initialize() {
     assert_eq!((out["result"]["resultType"].as_str(), out["result"]["isError"].as_bool()), (Some("complete"), Some(false)), "{out}");
 }
 
+/// A 2026-07-28 request to `/v1/mcp` declaring `caps`, with its headers (and `extra` ones).
+async fn modern_call(d: &Daemon, token: &str, method: &str, mut params: Value, caps: Value, extra: &[(&str, &str)]) -> (StatusCode, axum::http::HeaderMap, Value) {
+    params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": caps });
+    let name = params["uri"].as_str().map(str::to_string);
+    let mut h = vec![("mcp-protocol-version", "2026-07-28"), ("mcp-method", method)];
+    if let Some(n) = &name {
+        h.push(("mcp-name", n.as_str()));
+    }
+    h.extend_from_slice(extra);
+    d.http_with(token, Method::POST, "/v1/mcp", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })), &h).await
+}
+
+/// The experimental ETags (docs/mcp.md, "Early pieces of 2027-03-30"): a list sent back with its
+/// tag is "not modified" while it holds, a new tag once the token's rules change, and another
+/// token's list has its own tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_etag_holds_until_what_the_caller_sees_changes() {
+    let d = Daemon::new();
+    let caps = json!({ "experimental": { "roll/etag": {} } });
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let (token, id) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
+
+    let (_, h, first) = modern_call(&d, &token, "tools/list", json!({}), caps.clone(), &[]).await;
+    let tag = first["result"]["_meta"]["roll/etag"].as_str().unwrap().to_string();
+    assert_eq!(h["etag"].to_str().unwrap(), tag, "the header says what _meta does");
+    // Sent back, either way: not modified, with no list.
+    let (_, _, again) = modern_call(&d, &token, "tools/list", json!({}), caps.clone(), &[("if-none-match", &tag)]).await;
+    assert_eq!((again["result"]["resultType"].as_str(), again["result"].get("tools")), (Some("not_modified"), None), "{again}");
+    let (_, _, again) = modern_call(&d, &token, "tools/list", json!({}), caps.clone(), &[]).await;
+    assert!(again["result"]["tools"].is_array(), "no tag sent, the whole list: {again}");
+    let (s, _, read) = modern_call(&d, &token, "resources/read", json!({ "uri": "roll://guide" }), caps.clone(), &[]).await;
+    let guide = read["result"]["_meta"]["roll/etag"].as_str().unwrap().to_string();
+    let (_, _, again) = modern_call(&d, &token, "resources/read", json!({ "uri": "roll://guide" }), caps.clone(), &[("if-none-match", &guide)]).await;
+    assert_eq!((s, again["result"]["resultType"].as_str()), (StatusCode::OK, Some("not_modified")), "a read too: {again}");
+
+    // Its rules change: the same tag gets the new list.
+    let wider = json!({ "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "write": "allow" } }] });
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/access/tokens/{id}"), Some(wider)).await.0, StatusCode::OK);
+    let (_, _, changed) = modern_call(&d, &token, "tools/list", json!({}), caps.clone(), &[("if-none-match", &tag)]).await;
+    assert!(names(&changed["result"]).contains(&"postgres_execute".into()), "{changed}");
+    assert_ne!(changed["result"]["_meta"]["roll/etag"].as_str(), Some(tag.as_str()));
+
+    // Another token, another list, another tag; the first's tag means nothing to it.
+    let other = d.token(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let (_, _, theirs) = modern_call(&d, &other, "tools/list", json!({}), caps.clone(), &[("if-none-match", &tag)]).await;
+    assert!(theirs["result"]["tools"].is_array() && theirs["result"]["_meta"]["roll/etag"].as_str() != Some(tag.as_str()), "{theirs}");
+}
+
+/// The experimental `tools/resolve` (the progressive-disclosure WG's proposal): full definitions by
+/// name, of the tools this caller's `tools/list` would show and no others, in search mode too.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_resolve_shows_only_what_the_caller_may_use() {
+    let d = Daemon::new();
+    let caps = json!({ "experimental": { "roll/tools-resolve": {} } });
+    let reader = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }])).await;
+    let ask = json!({ "names": ["postgres_query", "postgres_delete_project", "no_such_tool", "postgres_query"] });
+    let (s, _, out) = modern_call(&d, &reader, "tools/resolve", ask.clone(), caps.clone(), &[]).await;
+    assert_eq!((s, names(&out["result"])), (StatusCode::OK, vec!["postgres_query".to_string()]), "{out}");
+    let query = &out["result"]["tools"][0];
+    assert!(query["inputSchema"]["properties"]["project"]["x-mcp-header"].is_string(), "as a 2026-07-28 list shows it: {query}");
+    // Beside search mode, which lists only its own tools.
+    let (_, _, out) = d
+        .http_with(&reader, Method::POST, "/v1/mcp?tools=search", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/resolve", "params": { "names": ["postgres_query"], "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": caps } } })), &[("mcp-protocol-version", "2026-07-28"), ("mcp-method", "tools/resolve")])
+        .await;
+    assert_eq!(names(&out["result"]), vec!["postgres_query".to_string()], "{out}");
+    let (_, _, out) = modern_call(&d, OPERATOR, "tools/resolve", ask, caps, &[]).await;
+    assert_eq!(names(&out["result"]), vec!["postgres_query".to_string(), "postgres_delete_project".to_string()], "{out}");
+}
+
+/// A client that doesn't declare the experimental capabilities sees none of them: no tag, an
+/// `If-None-Match` ignored, `tools/resolve` a method roll doesn't have, discovery as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_experimental_capabilities_nothing_changes() {
+    let d = Daemon::new();
+    let (_, h, list) = modern_call(&d, OPERATOR, "tools/list", json!({}), json!({}), &[("if-none-match", "\"anything\"")]).await;
+    assert!(list["result"]["tools"].is_array() && list["result"]["_meta"].get("roll/etag").is_none() && h.get("etag").is_none(), "{list}");
+    let (s, _, out) = modern_call(&d, OPERATOR, "tools/resolve", json!({ "names": ["postgres_query"] }), json!({}), &[]).await;
+    assert_eq!((s, out["error"]["code"].as_i64()), (StatusCode::NOT_FOUND, Some(-32601)), "{out}");
+    let (_, _, plain) = modern_call(&d, OPERATOR, "server/discover", json!({}), json!({}), &[]).await;
+    assert!(plain["result"]["capabilities"].get("experimental").is_none(), "{plain}");
+    let (_, _, asked) = modern_call(&d, OPERATOR, "server/discover", json!({}), json!({ "experimental": { "roll/etag": {}, "roll/tools-resolve": {} } }), &[]).await;
+    assert_eq!(asked["result"]["capabilities"]["experimental"], json!({ "roll/etag": {}, "roll/tools-resolve": {} }), "{asked}");
+    // A handshake client, whatever it declares.
+    let init = d.rpc(OPERATOR, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": { "experimental": { "roll/etag": {} } } })).await;
+    assert!(init["capabilities"].get("experimental").is_none(), "{init}");
+    let (_, h, _) = d.http_with(OPERATOR, Method::POST, "/v1/mcp", Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })), &[("if-none-match", "\"x\"")]).await;
+    assert!(h.get("etag").is_none());
+}
+
 /// What `tools/list` costs with every product on, by hand in release:
 /// `cargo test --release -p roll-mcp --test mcp tools_list_cost -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
