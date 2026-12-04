@@ -2180,6 +2180,12 @@ impl Block {
         self.cols.as_ref()?.dir.key_seek(&self.data, sk)
     }
 
+    /// `key_seek` of a key not before row `from`'s (`ColDir::key_seek_from`).
+    #[inline]
+    pub fn key_seek_from(&self, sk: &[u8], from: usize) -> Option<(u32, bool, u64)> {
+        self.cols.as_ref()?.dir.key_seek_from(&self.data, sk, from)
+    }
+
     /// The block's buffer (a column block's section is in it).
     pub fn data(&self) -> &Bytes {
         &self.data

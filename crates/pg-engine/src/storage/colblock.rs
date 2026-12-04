@@ -863,6 +863,14 @@ impl ColDir {
     }
 
     pub fn key_seek(&self, d: &[u8], sk: &[u8]) -> Option<(u32, bool, u64)> {
+        self.key_seek_from(d, sk, 0)
+    }
+
+    /// `key_seek` of a key not before row `from`'s (a sorted multi-get's next key in the same
+    /// block, `PointReader::get_sorted_keyed`): the rows from `from` on looked at a few at a
+    /// time, then by steps doubling, then a binary search between the last two looked at.
+    #[inline]
+    pub fn key_seek_from(&self, d: &[u8], sk: &[u8], from: usize) -> Option<(u32, bool, u64)> {
         let k = self.keys.as_ref()?;
         let (l, c) = (k.len as usize, k.c as usize);
         if sk.len() != l {
@@ -875,12 +883,25 @@ impl ColDir {
         }
         let (tw, tv) = (be(&sk[c..l - 8]), be(&sk[l - 8..]));
         let n = self.n as usize;
-        // (The first row whose (word, version) is not below the key's.)
+        let below = |m: usize| (k.word.get(d, m), k.ver.get(d, m)) < (tw, tv);
+        // (From `from`: the first row not below the key's is at or after it, often near it.)
         let (mut lo, mut len) = (0usize, n);
+        if from > 0 && from < n {
+            let (mut a, mut step) = (from, 1usize);
+            while a < n && below(a) {
+                a += step;
+                step *= 2;
+            }
+            // (Not below at `a` (or past the end); below at the one looked at before it.)
+            let prev = if step == 1 { from } else { a - step / 2 + 1 };
+            lo = prev.min(n);
+            len = a.min(n) - lo;
+        }
+        // (The first row whose (word, version) is not below the key's.)
         while len > 0 {
             let half = len / 2;
             let m = lo + half;
-            if (k.word.get(d, m), k.ver.get(d, m)) < (tw, tv) {
+            if below(m) {
                 lo = m + 1;
                 len -= half + 1;
             } else {
@@ -1443,7 +1464,8 @@ mod tests {
     }
 
     /// A block's keys written as a key column (table rows' keys: a prefix, a row id, a version)
-    /// are found by a seek at their rows; keys out of order never make a key column.
+    /// are found by a seek at their rows, and from any row before (`key_seek_from`); keys out of
+    /// order never make a key column.
     #[test]
     fn keyed_sections_find_their_keys() {
         for n in [1usize, 2, 60, 300] {
@@ -1464,6 +1486,18 @@ mod tests {
             assert!(d.has_keys(), "n {n}");
             for (r, k) in keys.iter().enumerate() {
                 assert_eq!(d.key_seek(&out, k).map(|(x, same, _)| (x, same)), Some((r as u32, true)), "n {n} row {r}");
+            }
+            // (From any row not after the answer, `key_seek_from` finds what `key_seek` does: the
+            // rows' keys, the keys between them, the one past the last.)
+            for x in 0..n as u64 * 3 + 8 {
+                let mut k = b"\x01tbl".to_vec();
+                k.extend_from_slice(&x.to_be_bytes());
+                k.extend_from_slice(&(!77u64).to_be_bytes());
+                let want = d.key_seek(&out, &k);
+                let upto = want.map_or(n, |w| w.0 as usize);
+                for from in 0..=upto {
+                    assert_eq!(d.key_seek_from(&out, &k, from), want, "n {n} key {x} from {from}");
+                }
             }
             assert_eq!(d.rows(&out), enc.concat());
             if n > 1 {
