@@ -3904,6 +3904,80 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Point selects: a block index's long runs of one word (2026-12-04, agent 352)
+
+HANDOFF "Point selects: a block index's long runs of one word" has what it means. Plain dist builds (`tools/dist.sh`):
+**b44** = origin's `8a3f298f8`, **n44** = the change on it (`c6c55ac50`); the Intel PT counts on `802e070bc` (b40) and
+the forms before on it. User instructions; sums and hashes equal in every run.
+
+### `SstReader::find_block` a call (Intel PT, one pgbench client's point selects for 0.1 s, scale 32, warm)
+
+| build | instructions | calls | a call |
+|---|---:|---:|---:|
+| b40 | 171,589 | 274 | 626 |
+| n41 (16-byte words) | 101,072 | 290 | 348 |
+| n42 (`words2`, searched after the run's end) | 254,546 | 508 | 501 |
+| n43 (this change) | 257,664 | 663 | 389 |
+
+`Block::seek` 768-811 a call in every build.
+
+### `tools/bench/l0probe.sh` (lane B, B / N / N / B, with cand/a352-11's warm-up; each phase's manifest checked)
+
+| phase | read | b44 | n44 |
+|---|---|---:|---:|
+| none | point_cold | 43,730 / 46,192 | 44,922 / 48,454 (+3.84%) |
+| none | point | 34,068 / 34,077 | 33,419 / 33,405 (-1.94%) |
+| none | range100 | 272,187 / 271,999 | 271,331 / 271,180 (-0.31%) |
+| none | range1k | 1,726,053 / 1,726,376 | 1,725,936 / 1,726,365 (-0.00%) |
+| l0_30 | point | 34,852 / 34,689 | 34,089 / 34,035 (-2.04%) |
+| l0_30 | range100 | 278,910 / 279,343 | 278,072 / 278,172 (-0.36%) |
+| l0_30 | range1k | 1,766,829 / 1,767,193 | 1,767,159 / 1,766,286 (-0.02%) |
+| l0mem | point | 34,858 / 34,880 | 34,268 / 34,543 (-1.33%) |
+| l0mem | range100 | 284,782 / 285,087 | 283,986 / 284,076 (-0.32%) |
+| l0mem | range1k | 1,811,969 / 1,811,645 | 1,810,519 / 1,810,608 (-0.07%) |
+
+`point_cold` is the cache filling (-2.44% in the pair before the rebase).
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10)
+
+| read | b44 a | b44 b | n44 a | n44 b |
+|---|---:|---:|---:|---:|
+| point_simple | 39,587 | 39,263 | 38,716 (-2.2%) | 38,877 (-1.0%) |
+| point | 34,462 | 34,517 | 33,697 (-2.2%) | 34,001 (-1.5%) |
+| range100 | 273,024 | 275,603 | 272,236 (-0.3%) | 274,499 (-0.4%) |
+| range1k | 1,720,626 | 1,724,469 | 1,720,071 (-0.0%) | 1,723,259 (-0.1%) |
+
+### TPC-H SF1 (lane C, B / N / N / B; G user instructions, the two passes of each averaged)
+
+| query | b44 | n44 | |
+|---|---:|---:|---:|
+| q01 | 6.1097 | 6.1096 | -0.00% |
+| q02 | 1.6221 | 1.6219 | -0.01% |
+| q03 | 3.4612 | 3.4589 | -0.07% |
+| q04 | 0.9542 | 0.9548 | +0.05% |
+| q05 | 1.8309 | 1.8305 | -0.02% |
+| q06 | 2.7631 | 2.7630 | -0.00% |
+| q07 | 2.2660 | 2.2651 | -0.04% |
+| q08 | 1.0533 | 1.0537 | +0.04% |
+| q09 | 7.1419 | 7.1434 | +0.02% |
+| q10 | 4.3912 | 4.3849 | -0.14% |
+| q11 | 0.5853 | 0.5841 | -0.19% |
+| q12 | 5.7165 | 5.7148 | -0.03% |
+| q13 | 3.8031 | 3.7921 | -0.29% |
+| q14 | 1.3252 | 1.3220 | -0.24% |
+| q15 | 1.0757 | 1.0760 | +0.03% |
+| q16 | 1.9847 | 1.9848 | +0.00% |
+| q17 | 1.3268 | 1.3281 | +0.10% |
+| q18 | 14.1723 | 14.1768 | +0.03% |
+| q19 | 0.3731 | 0.3730 | -0.03% |
+| q20 | 0.5809 | 0.5810 | +0.01% |
+| q21 | 4.8423 | 4.8444 | +0.04% |
+| q22 | 0.4635 | 0.4636 | +0.02% |
+| the 22 | 67.843 | 67.826 | -0.02% |
+
+With 16-byte words for every file (n41 against b40): the 22 +0.37%, q07 +1.75%, q09 +1.43%, q08 +1.33%, q20 +1.25%,
+q02 +1.02%, q04 +1.03%; point selects -2.2 to -2.5%.
+
 ## Analytic CPU, round 24: a projection's unread outputs NULL, its input's rows of the columns it reads (2026-12-03, agent 360)
 
 HANDOFF "Analytic CPU, round 24" has what it means. Builds of origin's `81ea4461b1`: **h7** = the shipped build

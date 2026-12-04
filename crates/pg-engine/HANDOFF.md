@@ -26945,6 +26945,69 @@ into further: on cand/a360 the nested loop under q11's aggregate is read through
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
 
+## Point selects: a block index's long runs of one word, searched by the next 8 bytes; `Block::seek` measured (agent 352)
+
+BENCH "Point selects: a block index's long runs of one word" has the tables. The warm point select (l0probe,
+~34.8 k instructions) spends ~12% in storage: `Block::seek` 5.5%, `SstReader::find_block` 4.0%. Per call, by Intel PT
+(one pgbench client on a scale-32 table after a 10-second warm-up, `perf record -e intel_pt//u -p` for 0.1 s,
+instructions counted per function and per offset): `find_block` 626 instructions, `Block::seek` 768-811; two each a
+point select (the index entry, then the row).
+
+**Why `find_block` cost that.** `BlockIndex::find` searches `words`: each block's last key's 8 bytes past `common`,
+the prefix every last key of the file shares. Where a file holds more than one relation, `common` stops in the
+relations' prefix, and the 8 bytes past it hold the relation's own prefix and the row key's first bytes: every block
+of pgbench's accounts in its file had one word. Half the point select's searches (the table's) then found a run of
+~65 k equal words: a binary search for the run's end (16 steps) and one over the keys themselves (~16 `memcmp` calls),
+~1,100 instructions, against ~150 for the index's file.
+
+**What changed** (`storage/sst.rs`; cand/a352-12).
+
+- `BlockIndex::words2`: where more than `RUN` (8) blocks share a word, each last key's next 8 bytes (empty
+  otherwise: no memory for a file whose words tell its blocks apart). Blocks of one word share those 8 bytes past
+  `common` too, so their keys order as their `words2` do (a key shorter than them is a prefix of the others: its 0
+  is below theirs).
+- `find` on a long run: one binary search from the run's first block over both words at once (a block is below the
+  key while its word is the key's and its next 8 bytes are below the key's), then the few blocks equal in both by
+  their keys, as before. A file without long runs takes the path it took.
+- `block_index_find` adds key sets whose first and last keys differ early and most keys share 8 bytes past that
+  (long runs, `words2` built), and checks every probe against a search over the keys.
+- **The forms before.** 16-byte words for every file (n41, `b70cad006`): `find_block` 348 a call, point selects -2.2 to
+  -2.5%, but TPC-H's lookups, whose 8-byte words tell blocks apart, paid for the wider words: the 22 +0.37%, q07
+  +1.75%, q09 +1.43%, q08 +1.3%, q20 +1.25% (`find_block` ~40% more a call in q07's and q09's profiles). Then 8-byte
+  words with `words2` searched in the run after a search for its end (n42): 501 a call. This form (n43): 389.
+
+**Measured** (plain dist, `tools/dist.sh`; **b44** = origin's `8a3f298f8`, **n44** = this change on it (`c6c55ac50`,
+the candidate's code); l0probe with its warm-up; sums and hashes equal in every run):
+
+- l0probe (lane B, B / N / N / B): point -1.94% (none) / -2.04% (`l0_30`) / -1.33% (`l0mem`); range100 -0.31 / -0.36 /
+  -0.32%; range1k -0.00 / -0.02 / -0.07%. `point_cold` +3.84% (the cache filling: 43.7 k and 46.2 k in the base's two
+  runs, 44.9 k and 48.5 k here; -2.44% in the pair before).
+- lsm-states (a / b): point -2.22 / -1.49%, point_simple -2.20 / -0.98%, range100 -0.29 / -0.40%, range1k -0.03 / -0.07%.
+- TPC-H SF1 (lane C, B / N / N / B): the 22 67.843 -> 67.826 G (-0.02%); every query within 0.4%.
+- The bulk script by step: level (the whole 65.115 -> 65.089 G, -0.04%; `create_index` -0.9%, in its spread);
+  `count(*)` / `count(*), sum(c)` level (134.55 M / 279.16 M in both).
+- The pair before the rebase (n43 on `802e070bc` against b40): point -1.65 to -2.5% in every cell, the 22 +0.03%, the
+  rest level.
+
+**`Block::seek`, measured, not changed.** 768-811 instructions a call (Intel PT, on `802e070bc`: before `49db6891f`,
+"a seek's walk from a restart reads an entry's head from one word", changed that walk): the restart is found by its words
+(~3 steps), then the restart's entries are walked to the key: 8.4 entries a call (restarts every 16), ~40
+instructions an entry (three varint decodes each with its bounds test, the shared-length test, the one-byte compare),
+then `Block::read` of the entry found (121). A walk at ~15 an entry would save ~200 a call, ~400 a point select: about
+1% of the cell, at the edge of what the gates resolve, so not built.
+
+**Checks.** `storage::tests::block_index_find` (above), the storage tests (`storage::` lib, `parallel_scan`,
+`heap_order_scan`, `big_tables`, `index_key_format`, `toast_storage`, `storage_format`, `storage_read_once`, verify
+profile). `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc
+crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format storage_format
+storage_read_once"` on `c6c55ac50` (on `8a3f298f8`): clippy 16 warnings, none new in a changed file, tests 481 passed
+in 25 binaries, checked 481 passed (verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 /
+1,648, pg_dump 14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n44: ok.
+
+**Left.** (1) `Block::seek`'s entry walk (above; since `49db6891f`, not measured again here). (2) `find_block`
+still makes two libc calls a search (the `common` compare, a `memcmp`, and the probe's word, a `memcpy` of up to 8
+bytes).
+
 ## Analytic CPU, round 24: a projection's unread outputs NULL, its input's rows of the columns it reads (agent 360)
 
 BENCH "Analytic CPU, round 24" has the tables. The re-measure after round 23 (shipped build of `81ea4461b1`, lane C,
