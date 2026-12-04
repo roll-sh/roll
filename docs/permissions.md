@@ -209,9 +209,13 @@ Decided (2026-12-03, the safest of each; docs/mcp.md has them too):
 - **Once bound, always bound.** A bound token never works as a bearer token, its refresh keeps the
   binding, and nothing turns it back. Why: a fallback is exactly what a thief with a copy would use.
   (A bearer child for git is a new token, asked for with the key.)
-- **The replay cache is per node** (`jti`s per token, each kept until its proof would be stale
-  anyway: a minute after its `iat`; at most 5,000 a token and 200,000 in all, a full one refusing
-  rather than forgetting). Accepted risk: a proof replayed to another node inside its minute is
+- **The replay cache is per node and per family** (`jti`s per token, each kept until its proof
+  would be stale anyway: a minute after its `iat`). At most 5,000 a token and 20,000 a family (a
+  token and the tokens exchanged from it: one tenant's sub-agents share one share), refused past
+  either. A proof is remembered only after the grant's own request limit counted its request, so a
+  flood is its grant's to pay first. 200,000 in all is the node's backstop: full, it forgets the
+  largest family's oldest proofs (the one flooding) rather than refusing anyone, so one tenant's
+  flood never stops another's valid proof. Accepted risk: a proof replayed to another node inside its minute is
   taken there once. It's narrow (seconds, the same method and URL, the proof taken off the wire
   with its token), and the token is still bound to the key: nothing new can be signed. The token
   endpoint keeps no `jti`s: a replay there gets only tokens bound to the same key.
@@ -1482,6 +1486,10 @@ type Approval = {
   API. Only the operator (or an admin) decides, and a person decides their own tokens' requests
   unless the policy asks for someone else ("Two-person approvals"). A grant never approves its own request, not even with `admin` on
   `access`.
+- A product's second pair of eyes is a person's too: a catalogue row marked `session_only` (roll
+  secrets' change-request review) is decided only from a person's signed-in session. Every token
+  (their own, `roll login`'s `rlo_…`, an agent's, a workload's) gets 403 `needs_session` with the
+  dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
@@ -2490,6 +2498,15 @@ leaves it out). A request's own row is replayed as that one check: a copy's or a
 of its own. The gate (`evaluate::judge`) keeps what only a request that runs has: audit rows,
 approvals asked, quotas charged, the flow guard's marks.
 
+It matches `/check` and the simulator, not every refusal of the live gate. What only a live request
+carries isn't decided here: the flow guard (a request's marks and destinations), the grant's
+`ip_allow` (no address), DPoP proofs and a token's audience (`mcp_only`: no credential is
+presented), the request limit, and an approval's wait. So a `yes` here is the gate's rules saying
+yes; the live request can still be refused for one of those. A product's pre-check
+(`Access::acting_may`, roll apps' rollback with its data) decides this way too, as an agent's when
+the request it acts for was one (`roll_auth::AgentCall`), and the call it then makes still goes
+through the gate.
+
 Decided 2026-12-03 (the safest choice each time):
 
 - **Read-only.** It changes nothing and charges no quota: a quota isn't replayed at all (a day's
@@ -2499,8 +2516,8 @@ Decided 2026-12-03 (the safest choice each time):
   below that, or a person who isn't an admin, is refused (403); a person's own token never reaches it.
 - **No values in answers:** ids, routes, resources, actions and the rules that decide. Never a body,
   a value or an argument (an MCP call's row keeps its arguments; the answer never repeats them).
-- **One evaluator:** the replay and `/check` call the same function, so a simulated answer and a
-  real one can't drift.
+- **One evaluator:** the replay and `/check` call the same function, so their answers can't drift
+  from each other or from the gate's rules; the live gate adds the request-only checks above.
 - **What a row didn't keep is `may`.** An audit row keeps the route, the resource and the action,
   never the body, the environment or folder a path or body named, a secret's key, or a call's
   arguments. When a rule, guardrail or agents' ask that reads one of those (`environments`,
@@ -2786,6 +2803,14 @@ losing it, and is looked at again on a schedule (`crates/roll-access/src/sponsor
   rule, so it's never another decision. No `WWW-Authenticate` challenge: signing in again wouldn't
   help, a person resumes it. roll's own work for it (`roll_auth::Grants::grant`, `ActAs`, reach,
   token exchange, an exchanged child) stops too.
+- **A request held for an approval** (the gate waits up to 55 s for a person) reads its grant again
+  once the approval is decided, its standing and the tokens it was exchanged from as the gate does
+  (`evaluate::still_honoured`), before the approval is used: suspended or revoked while it waited,
+  it's refused with that 401 (`suspended`, or `invalid_token` for a revoked one) whoever approved
+  it. A suspend or a revoke also ends the grant's pending approvals, and those of every token
+  exchanged from it, in the same write (`store::end_approvals`): each turns `expired`, decided by
+  `roll`, with why on its card (the dashboard's list, a chat card), so nobody approves what can't
+  run. Resuming brings none back: the request is sent again.
 - **Who:** an admin (`why: "admin"`); a person for a grant they own or sponsor, themselves or with a
   token of theirs (`why: "person"`); a token of no person's with `admin` on `access` for a grant it
   covers, as it may revoke it (counted as an admin's). Anyone else gets 404.
@@ -2828,8 +2853,10 @@ only stopped being an admin can still sign in, so they still answer for theirs.
 - **Offboarding suspends what the person sponsors:** nothing keeps running with nobody answering for
   it.
 - **A suspended grant gets 401 `suspended`, never another decision,** checked where standing is,
-  before rules: a suspended credential's holder learns exactly that, and no rule or approval can let
-  it through.
+  before rules: a suspended credential's holder learns exactly that, and no rule can let it
+  through. An approval can't either: a held request is checked again after its approval (and its
+  pending approvals end with the suspension), so suspending during an incident stops what was
+  already waiting on a person.
 - **Reviews are off by default** (a policy setting): turning them on is the operator's choice, and
   starts no clock in the past.
 - **A person's own grants need no sponsor:** they're already theirs, and offboarding already ends
@@ -2844,7 +2871,9 @@ only stopped being an admin can still sign in, so they still answer for theirs.
 - **Tests:** `roll-access/tests/access.rs::a_suspended_token_is_refused_at_once_and_works_again_when_resumed`
   (401 `suspended` at once, resumed it works; only an admin or the sponsor suspends; a person's own
   token takes no sponsor), `a_missed_access_review_suspends_the_token_with_an_alert`,
-  `a_sponsors_offboarding_suspends_what_they_sponsor`;
+  `a_sponsors_offboarding_suspends_what_they_sponsor`,
+  `a_held_request_is_refused_once_its_token_is_suspended_or_revoked` (a request held for an
+  approval, its token suspended or revoked meanwhile, approved after: refused, the approval ended);
   `roll-cli/tests/token.rs::suspending_from_the_cli_stops_a_token_until_it_is_resumed`.
 
 ## Decoy tokens

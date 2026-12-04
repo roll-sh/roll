@@ -76,6 +76,7 @@ pub(crate) async fn suspend(State(a): S, ext: Extensions, Path(id): Path<String>
     };
     let (by2, id2) = (by.clone(), id.clone());
     let g = blocking(a.clone(), move |a| a.store.suspend(&id2, why, &by2, b.note.as_deref())).await?;
+    a.ended_cards(&g);
     a.told_suspended(&g, &by);
     Ok(Json(json!(g)))
 }

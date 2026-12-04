@@ -2469,7 +2469,14 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
             return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": data, "isError": false });
         }
         let text = match status {
-            StatusCode::UNAUTHORIZED => format!("{msg}: the token isn't valid any more (reconnect)"),
+            // Each refusal's own advice: reconnecting helps only a token that's gone.
+            StatusCode::UNAUTHORIZED => match code {
+                "suspended" => format!("{msg}. Reconnecting won't help: tell the user, who can resume it"),
+                "not_yet_valid" => format!("{msg}. Reconnecting won't help: wait until then"),
+                "client_changed" => format!("{msg}. Reconnecting won't help: the user decides at that page"),
+                "invalid_dpop_proof" => format!("{msg}. Send a fresh DPoP proof made with the token's key with every request"),
+                _ => format!("{msg}: the token isn't valid any more (reconnect)"),
+            },
             // Where the person can allow it, when roll says (the token's page, the rule proposed).
             // And what the agent can ask for itself, for a while (an access request).
             StatusCode::FORBIDDEN => match body.get("widen").and_then(Value::as_str) {
