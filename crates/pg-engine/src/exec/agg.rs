@@ -3453,7 +3453,7 @@ impl AggNode {
                     ok.then_some(cols)
                 })();
                 let types = crate::sql::paths::analyzejoins::col_types(plan_in);
-                let counted = ctx.instrumented().then(|| Arc::as_ptr(plan_in) as usize);
+                let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
                 input = super::nodes::sort_all(input, keys, types, held, counted, ctx)?;
             } else if let Some(keys) = presort {
                 let mut rows = Vec::new();
@@ -4394,7 +4394,7 @@ impl AggNode {
         let input = self.input.take().unwrap();
         let types = crate::sql::paths::analyzejoins::col_types(plan_in);
         // (EXPLAIN shows that Sort with its input's key: the tuplesort's figures go there.)
-        let counted = ctx.instrumented().then(|| Arc::as_ptr(plan_in) as usize);
+        let counted = ctx.instrumented().then_some(Arc::as_ptr(plan_in) as usize);
         let input = super::nodes::sort_all(input, &keys, types, self.sort_held(), counted, ctx)?;
         let share = shared_with(&self.aggs, |j| presorted.contains(&j));
         // (No groups: the one group open from the start, so empty input still makes its row.)

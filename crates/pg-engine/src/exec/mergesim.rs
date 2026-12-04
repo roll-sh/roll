@@ -488,7 +488,7 @@ mod tests {
         let mut store = store;
         let mut w = Walk::new(inner.len(), f);
         let iev = |i: usize| ev(inner[i], false);
-        let mut last = None;
+        let mut last: Option<Option<i32>> = None;
         for o in outer.iter().map(Some).chain([None]) {
             let mut ask = |a| {
                 asked.push(a);
