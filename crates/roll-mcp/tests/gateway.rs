@@ -2545,3 +2545,96 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     let (_, again) = d.http(OPERATOR, Method::POST, &call, Some(json!({}))).await;
     assert_eq!(again["blocks"][0]["upstream_text"].as_str(), Some(format!("paid with {CARD}").as_str()), "{again}");
 }
+
+/// A daemon fronting the fake upstream three times (docs/mcp.md, "Private registry"): `tracker`
+/// with the operator's credential and `wiki`, both reviewed, and `draft`, registered and never
+/// reviewed. Their ids by name.
+async fn registry_daemon() -> (Daemon, String, HashMap<String, String>) {
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let mut ids = HashMap::new();
+    for name in ["tracker", "wiki", "draft"] {
+        let mut body = json!({ "name": name, "url": format!("{base}/mcp") });
+        if name == "tracker" {
+            body["credential"] = json!({ "value": UPSTREAM_KEY });
+        }
+        let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_string();
+        if name != "draft" {
+            assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+        }
+        ids.insert(name.to_string(), id);
+    }
+    (d, base, ids)
+}
+
+fn registry_names(list: &Value) -> Vec<&str> {
+    list["servers"].as_array().unwrap().iter().map(|e| e["server"]["name"].as_str().unwrap()).collect()
+}
+
+/// The registry lists the upstreams a caller's grant reaches, a page at a time, each pointing at
+/// roll's gateway narrowed to it, and never with its credential or its own URL; that connection
+/// lists only that upstream's tools. Without a token it's a 401.
+#[tokio::test]
+async fn the_registry_lists_only_the_upstreams_a_caller_reaches_with_roll_as_the_remote() {
+    let (d, base, ids) = registry_daemon().await;
+    let one = d.token(json!([{ "product": "mcp", "resources": [{ "id": ids["tracker"] }], "actions": { "read": "allow" } }])).await;
+    let (s, list) = d.http(&one, Method::GET, "/v1/mcp/registry/v0.1/servers", None).await;
+    assert_eq!((s, registry_names(&list), list["metadata"]["count"].as_u64()), (StatusCode::OK, vec!["test.roll/tracker"], Some(1)), "{list}");
+    let entry = &list["servers"][0];
+    assert_eq!(entry["server"]["remotes"], json!([{ "type": "streamable-http", "url": format!("{API}/v1/mcp?upstream=tracker") }]), "{entry}");
+    assert_eq!((entry["server"]["version"].as_str().map(|v| v.starts_with("1.0.")), entry["_meta"]["io.modelcontextprotocol.registry/official"]["status"].as_str()), (Some(true), Some("active")), "{entry}");
+    assert!(entry["server"]["description"].as_str().is_some_and(|t| !t.is_empty() && t.len() <= 100), "{entry}");
+    let said = list.to_string();
+    assert!(!said.contains(UPSTREAM_KEY) && !said.contains(&base) && !said.contains("credential"), "{said}");
+
+    // The operator reaches both reviewed upstreams, never the unreviewed one; a page at a time.
+    let (_, first) = d.http(OPERATOR, Method::GET, "/v1/mcp/registry/v0.1/servers?limit=1", None).await;
+    assert_eq!(registry_names(&first), ["test.roll/tracker"], "{first}");
+    let cursor = first["metadata"]["nextCursor"].as_str().unwrap();
+    let (_, second) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/registry/v0.1/servers?limit=1&cursor={cursor}"), None).await;
+    assert_eq!((registry_names(&second), second["metadata"].get("nextCursor")), (vec!["test.roll/wiki"], None), "{second}");
+
+    // The entry's remote is one upstream's connection.
+    let tools = d.rpc(OPERATOR, "/v1/mcp?upstream=tracker", "tools/list", json!({})).await;
+    let gateway: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).filter(|n| n.contains("__")).collect();
+    assert_eq!(gateway, ["tracker__create_issue", "tracker__search"], "{tools}");
+
+    let (s, _, headers) = d.send(Request::builder().method(Method::GET).uri("/v1/mcp/registry/v0.1/servers"), None).await;
+    assert_eq!((s, headers.contains_key("www-authenticate")), (StatusCode::UNAUTHORIZED, true));
+}
+
+/// An upstream that wasn't approved isn't in the registry: one never reviewed, and one reviewed
+/// with nothing pinned.
+#[tokio::test]
+async fn an_unapproved_upstream_isnt_in_the_registry() {
+    let (d, _, ids) = registry_daemon().await;
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/registry/v0.1/servers", None).await;
+    assert_eq!(registry_names(&list), ["test.roll/tracker", "test.roll/wiki"], "{list}");
+    let (s, _) = d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{}/review", ids["wiki"]), Some(json!({ "tools": {}, "prompts": {}, "resources": {} }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list) = d.http(OPERATOR, Method::GET, "/v1/mcp/registry/v0.1/servers", None).await;
+    assert_eq!(registry_names(&list), ["test.roll/tracker"], "{list}");
+    assert_eq!(d.http(OPERATOR, Method::GET, "/v1/mcp/registry/v0.1/servers/test.roll%2Fdraft/versions/latest", None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// One entry by its name is there only for a caller who reaches its upstream: anyone else gets
+/// the registry's 404, the same as for a name that isn't one.
+#[tokio::test]
+async fn a_registry_entry_the_caller_cant_reach_is_a_404() {
+    let (d, _, ids) = registry_daemon().await;
+    let one = d.token(json!([{ "product": "mcp", "resources": [{ "id": ids["tracker"] }], "actions": { "read": "allow" } }])).await;
+    let (s, entry) = d.http(&one, Method::GET, "/v1/mcp/registry/v0.1/servers/test.roll%2Ftracker/versions/latest", None).await;
+    assert_eq!((s, entry["server"]["name"].as_str()), (StatusCode::OK, Some("test.roll/tracker")), "{entry}");
+    for name in ["test.roll%2Fwiki", "test.roll%2Fnone"] {
+        let (s, out) = d.http(&one, Method::GET, &format!("/v1/mcp/registry/v0.1/servers/{name}/versions/latest"), None).await;
+        assert_eq!((s, out), (StatusCode::NOT_FOUND, json!({ "error": "Server not found" })), "{name}");
+    }
+    let (s, versions) = d.http(&one, Method::GET, "/v1/mcp/registry/v0/servers/test.roll%2Ftracker/versions", None).await;
+    assert_eq!((s, registry_names(&versions)), (StatusCode::OK, vec!["test.roll/tracker"]), "{versions}");
+}
