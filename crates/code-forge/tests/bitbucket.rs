@@ -380,16 +380,18 @@ async fn answers_sort_by_what_the_caller_does_next() {
     let c = m.client(access_token());
     let at = "/repositories/acme/widgets";
     let error = |msg: &str| serde_json::to_vec(&json!({ "type": "error", "error": { "message": msg } })).unwrap();
-    let cases: [(u16, Vec<(&'static str, String)>, Vec<u8>); 6] = [
-        (401, vec![], error("Token is invalid, expired, or not supported for this endpoint.")),
-        (404, vec![], b"<html>Repository not found</html>".to_vec()),
-        (429, vec![("retry-after", "30".into())], error("Rate limit for this resource has been exceeded")),
-        (400, vec![], error("Bad request")),
-        (503, vec![], b"".to_vec()),
-        (410, vec![], error("CHANGE-3071 - Functionality has been deprecated")),
+    let reply = |status: u16, headers: Vec<(&'static str, String)>, body: Vec<u8>| Reply { status, headers, body };
+    let cases = [
+        reply(401, vec![], error("Token is invalid, expired, or not supported for this endpoint.")),
+        reply(404, vec![], b"<html>Repository not found</html>".to_vec()),
+        reply(429, vec![("retry-after", "30".into())], error("Rate limit for this resource has been exceeded")),
+        reply(400, vec![], error("Bad request")),
+        reply(503, vec![], b"".to_vec()),
+        reply(410, vec![], error("CHANGE-3071 - Functionality has been deprecated")),
     ];
-    for (status, headers, body) in cases {
-        m.reply("GET", at, Reply { status, headers, body });
+    for r in cases {
+        let status = r.status;
+        m.reply("GET", at, r);
         let e = c.repository(&repo()).await.unwrap_err();
         match status {
             401 => assert!(matches!(e, ForgeError::Unauthorized)),

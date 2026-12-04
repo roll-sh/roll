@@ -8,11 +8,12 @@ use crate::MAX_PAGE;
 use serde::Deserialize;
 use url::Url;
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Deserialize)]
 pub(super) struct Paged<T> {
+    #[serde(default = "Vec::new")]
     pub values: Vec<T>,
     /// The next page as a full URL; absent on the last.
+    #[serde(default)]
     pub next: Option<String>,
 }
 
