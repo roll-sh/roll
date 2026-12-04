@@ -8320,23 +8320,6 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
 
-    // A member who made one as the project's admin, demoted to developer (who still reveals
-    // staging): it stops, as an export does, since making it takes admin.
-    let (_, team) = api.as_ada(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "team" }))).await;
-    let p = team["id"].as_str().unwrap().to_string();
-    let at = |rest: &str| format!("/v1/secrets/projects/{p}{rest}");
-    api.ok(Method::PUT, &at("/environments/staging/secrets/PLATFORM_TOKEN"), Some(json!({ "value": "tok_1" }))).await;
-    api.join(&p, "cat", "admin", None).await;
-    let (s, cats) = api.signed_in("cat", false, Method::POST, &at("/syncs"), Some(json!({ "environment": "staging", "kind": "fake", "target": { "name": "z", "token_key": "PLATFORM_TOKEN" } }))).await;
-    assert_eq!(s, StatusCode::CREATED, "{cats}");
-    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_cat"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
-    api.ok(Method::PUT, &at("/environments/staging/secrets/A"), Some(json!({ "value": "3" }))).await;
-    api.secrets.sweep().unwrap();
-    let listed = api.ok(Method::GET, &at("/syncs"), None).await;
-    let theirs = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == cats["id"]).unwrap().clone();
-    assert!(theirs["error"].as_str().unwrap_or_default().contains("may no longer admin"), "{theirs}");
-    let health = api.ok(Method::GET, &at("/health"), None).await;
-    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["key"] == cats["id"]), "{health}");
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
@@ -9349,9 +9332,9 @@ async fn a_removed_group_members_token_sync_and_identity_stop() {
 }
 
 /// docs/members.md: what a member made runs at their rights as they are now. Demoted from admin to
-/// developer, their backup schedule and gateway stop (they're an admin's) while their identity and
-/// sync narrow to a developer's reach; demoted to viewer, the identity's logins and the sync stop
-/// too.
+/// developer, their backup schedule, gateway and sync stop (they're an admin's to make; the sync
+/// shows on Health) while their identity narrows to a developer's reach; demoted to viewer, the
+/// identity's logins stop too.
 #[tokio::test]
 async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     let api = Api::new().await;
@@ -9422,7 +9405,9 @@ async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     assert_eq!(s, StatusCode::OK, "staging reveal is a developer's: {l}");
     let narrowed = l["token"].as_str().unwrap().to_string();
     assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&narrowed)).await.0, StatusCode::OK);
-    assert!(api.sync.pushes.lock().unwrap().len() > pushed, "development is a developer's");
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "her sync stopped: making one is an admin's");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["detail"].as_str().unwrap().contains("may no longer admin")), "{health}");
 
     // A viewer: no values anywhere, so the identity doesn't log in, the token it gave reaches
     // nothing it can't, and the sync stops.
