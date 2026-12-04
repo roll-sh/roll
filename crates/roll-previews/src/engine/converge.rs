@@ -179,9 +179,10 @@ impl Engine {
 
     /// What a subset of the project's Postgres resource `resource` (`postgres:<ref>`, one on its
     /// canvas that the project stands for) would keep (`POST …/subset-estimate`): under `rules`
-    /// (a draft, checked as the settings check it), else the rules saved for it. From the
-    /// parent's statistics alone ([`crate::subset`]), read for [`ESTIMATE_READ_FOR`] at most; a
-    /// parent that sleeps isn't woken for it (409).
+    /// (a draft, checked as the settings check it), else the rules saved for it, following the
+    /// relations saved for it. From the parent's statistics alone ([`crate::subset`]), read for
+    /// [`ESTIMATE_READ_FOR`] at most; a parent that sleeps isn't woken for it (409), and a
+    /// relation the subset would refuse is refused as it would be (400).
     pub async fn subset_estimate(&self, project_id: &str, resource: &str, rules: Option<crate::settings::SubsetRule>) -> crate::Result<crate::subset::Estimate> {
         let project = self.workspace_project(project_id)?;
         let Some(parent) = resource.strip_prefix("postgres:") else {
@@ -191,17 +192,19 @@ impl Engine {
         if !on_canvas {
             return Err(crate::Error::NotFound(format!("{resource} isn't a database of {project_id}'s")));
         }
+        let settings = self.store.settings(project_id)?;
         let rules = match rules {
             Some(r) => {
                 r.check().map_err(|e| crate::Error::BadRequest(format!("rules: {e}")))?;
                 r
             }
-            None => self.store.settings(project_id)?.subset.get(resource).cloned().unwrap_or_default(),
+            None => settings.subset.get(resource).cloned().unwrap_or_default(),
         };
         let b = self.brancher(Kind::Postgres).map_err(|e| crate::Error::Conflict(e.to_string()))?;
-        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules)).await {
+        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules, settings.relations_of(resource))).await {
             Err(_) => return Err(crate::Error::Conflict(format!("{resource}'s statistics weren't read within {} s", ESTIMATE_READ_FOR.as_secs()))),
             Ok(Err(e)) if e.is::<crate::ports::Asleep>() => return Err(crate::Error::Conflict(format!("{resource} is asleep: open it to estimate a subset (reading its statistics would wake it)"))),
+            Ok(Err(e)) if e.is::<crate::ports::Refused>() => return Err(crate::Error::BadRequest(format!("{resource}: {e}"))),
             Ok(Err(e)) => return Err(crate::Error::Internal(format!("reading {resource}'s statistics: {e:#}"))),
             Ok(Ok(None)) => return Err(crate::Error::BadRequest(format!("{resource} can't be a subset"))),
             Ok(Ok(Some(s))) => s,
@@ -262,7 +265,7 @@ impl Engine {
                     // Its structure, then the rows its rules choose (masked below, as a full copy is).
                     None if res.mode == Mode::Subset => {
                         let rules = s.subset.get(&key).cloned().unwrap_or_default();
-                        b.subset(&res.parent, name, &rules).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
+                        b.subset(&res.parent, name, &rules, s.relations_of(&key)).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
                     }
                     None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
                 };
@@ -1684,7 +1687,7 @@ impl Engine {
                 if let Some(rules) = s.masking.get(&key).filter(|c| !c.is_empty()) {
                     let (cols, _) = self.effective_masks(&b, res.kind, &res.parent, (&fresh.r#ref, fresh.kept.as_deref()), rules).await?;
                     if !cols.is_empty() {
-                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, s.relations_of(&key), &self.store.mask_salt(&r.project_id)?).await?;
                     }
                 }
                 // Its variables in place of the preview's branch's: the same names, wherever their
@@ -1845,7 +1848,7 @@ impl Engine {
         if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
         }
-        let digest = super::mask_base_digest(&r.project_id, rules);
+        let digest = super::mask_base_digest(&r.project_id, rules, s.relations_of(key));
         let fresh_since = self.store.now_ms()? - self.cfg.mask_base_for.as_millis() as i64;
         // Another converge making it: waited for (as long as masking a copy would take), then
         // this branch masks its own.
@@ -1874,7 +1877,7 @@ impl Engine {
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
                     let (cols, by_default) = self.effective_masks(b, res.kind, &res.parent, (&made.r#ref, made.kept.as_deref()), rules).await?;
-                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, s.relations_of(key), &self.store.mask_salt(&r.project_id)?).await?;
                     anyhow::Ok((made, cols.len(), by_default))
                 }
                 .await;
@@ -1926,7 +1929,7 @@ impl Engine {
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;
             if !cols.is_empty() {
                 let salt = self.store.mask_salt(&self.store.row(id)?.project_id)?;
-                b.mask(parent, branch, kept.as_deref(), &cols, &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
+                b.mask(parent, branch, kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
                 self.store.log(id, &format!("masked {} column(s) of {key}", cols.len()))?;
             }
             self.said_masked_by_default(id, key, by_default)?;

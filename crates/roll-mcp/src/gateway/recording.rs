@@ -46,7 +46,13 @@ pub(super) struct Seen {
 impl Seen {
     pub(super) fn of(c: &hook::Call<'_>) -> Option<Seen> {
         c.up.recording.as_ref()?;
-        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments: c.arguments.clone(), started: Instant::now() })
+        // With masking on, what went out is kept masked as its answer is (docs/mcp.md,
+        // "Sensitive data in the gateway").
+        let mut arguments = c.arguments.clone();
+        if !c.up.mask.is_empty() {
+            roll_auth::sensitive::mask(&mut arguments, &c.up.mask);
+        }
+        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now() })
     }
 }
 

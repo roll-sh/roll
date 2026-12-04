@@ -374,6 +374,12 @@ pub trait Runtime: Send + Sync {
     async fn open_build_egress(&self, _project: &str) -> anyhow::Result<Option<BuildEgress>> {
         Ok(None)
     }
+    /// `url` (one of roll's own listeners, the layer cache's) as a build on `egress` reaches it,
+    /// and the host it dials straight rather than through its proxy, if any. As it is where the
+    /// proxy reaches it (a public address).
+    async fn reach_from_build(&self, _egress: &BuildEgress, url: &str) -> anyhow::Result<(String, Option<String>)> {
+        Ok((url.to_string(), None))
+    }
     /// The interception (roll secrets' placeholders swapped for the hosts its keys are bound to)
     /// a closed network's egress proxies run for those hosts, or none.
     fn set_interception(&self, _network: &str, _i: Option<std::sync::Arc<dyn roll_intercept::Interception>>) {}
@@ -676,6 +682,22 @@ pub struct BuildJob {
     /// Not a preview's (Vercel's prioritized production builds): a builder with a queue lets it
     /// past a burst of previews' builds.
     pub priority: bool,
+    /// Its project's layers in roll storage, read and written ([`crate::layer_cache`]): never a
+    /// closed environment's build.
+    pub remote_layers: Option<RemoteLayers>,
+}
+
+/// A build's way into its project's layer cache ([`crate::layer_cache`]).
+#[derive(Clone, Debug)]
+pub struct RemoteLayers {
+    /// Its endpoint as the build's builder reaches it ([`Runtime::reach_from_build`]).
+    pub grant: crate::layer_cache::Grant,
+    /// A host the builder reaches straight, not through its proxy (`NO_PROXY`).
+    pub direct: Option<String>,
+    /// The manifests read, in order (the environment's, then the service's).
+    pub import: Vec<String>,
+    /// The manifests written.
+    pub export: Vec<String>,
 }
 
 impl std::fmt::Debug for BuildJob {
@@ -746,6 +768,9 @@ pub trait Builder: Send + Sync {
     async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String>;
     /// Remove an image no deployment needs any more.
     async fn remove_image(&self, image: &str);
+    /// A service deleted for good: whatever its builds keep of their own (a registry repository
+    /// and its build cache).
+    async fn forget_service(&self, _service: &str) {}
     /// An image built elsewhere, its archive's names already taken out
     /// ([`crate::image_upload::untagged`]), loaded and tagged `tag`: the image reference.
     async fn load(&self, _archive: &std::path::Path, _tag: &str, _log: &LogSink) -> anyhow::Result<String> {
@@ -764,6 +789,12 @@ pub trait Builder: Send + Sync {
     /// Whether a build gets the CPU and memory its job asks (`build.size`), so its minutes are
     /// metered by that size; one node's BuildKit takes no per-build limit.
     fn sizes_builds(&self) -> bool {
+        false
+    }
+    /// Whether it reads and writes a project's layers in roll storage ([`BuildJob::remote_layers`]):
+    /// one node's BuildKit, whose own cache only that node has. CodeBuild's builds share theirs
+    /// in the service's registry.
+    fn takes_remote_layers(&self) -> bool {
         false
     }
 }
@@ -808,6 +839,7 @@ mod tests {
             layers: None,
             egress: None,
             priority: true,
+            remote_layers: None,
         };
         assert_eq!(build_args(&job), ["NPM_TOKEN", "A"]);
         job.own_dockerfile = false;

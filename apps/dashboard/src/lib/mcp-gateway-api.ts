@@ -4,7 +4,10 @@
  * and reviews. Change both together.
  */
 
+import { upstreamsApi } from "./mcp-upstreams";
 import { call } from "./roll-api";
+
+export { upstreamsApi } from "./mcp-upstreams";
 
 export type UpstreamAuth = "shared" | "oauth";
 /**
@@ -293,7 +296,26 @@ export interface Upstream {
   hook?: UpstreamHook | null;
   /** Its calls recorded, or `null`: off. Absent from a rolld before recordings. */
   recording?: UpstreamRecording | null;
+  /** The kinds of sensitive data masked in its answers (`[]`: none). Absent from a rolld before masking. */
+  mask?: SensitiveKind[];
 }
+
+/**
+ * The kinds of sensitive data roll's gateway finds in an upstream's calls (docs/mcp.md, "Sensitive
+ * data in the gateway"): each one found marks the token private for the flow guard and is counted
+ * in the audit log; the ones an upstream masks are written as roll's words before its hook, its
+ * recording or a model reads them.
+ */
+export type SensitiveKind = "card" | "iban" | "email" | "ssn" | "national_id";
+
+/** Each kind as the masking form names it, with what a masked value reads as. */
+export const SENSITIVE_KINDS: readonly { kind: SensitiveKind; label: string; masked: string }[] = [
+  { kind: "card", label: "Card numbers", masked: "[card ••••1234]" },
+  { kind: "iban", label: "IBANs", masked: "[iban ••••]" },
+  { kind: "email", label: "Email addresses, 20 or more", masked: "[email ••••]" },
+  { kind: "ssn", label: "US SSNs", masked: "[ssn ••••]" },
+  { kind: "national_id", label: "National ids", masked: "[national id ••••]" },
+];
 
 /** A pinned prompt or resource, as the list names it. */
 export interface OfferedItem {
@@ -408,11 +430,7 @@ export interface NewUpstream {
 const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
 
 export const gatewayApi = {
-  /** The upstreams the caller reaches: every one for the operator; for a person, the deployment's
-   *  `oauth` ones and their projects' (only `project`'s, when it's given).
-   *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
-  upstreams: async (project?: string) =>
-    (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
+  ...upstreamsApi,
   /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
   register: async (u: NewUpstream): Promise<Upstream> => {
     const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
@@ -432,6 +450,8 @@ export const gatewayApi = {
   setEma: (id: string, connection: string | null) => call<Upstream>("PATCH", at(id), { ema: connection === null ? null : { connection } }),
   /** Sets its hook (or replaces it, with a new secret): the operator's, or a project admin's in their session, never a token's. The secret is answered this once. */
   setHook: (id: string, url: string) => call<HookSet>("PUT", `${at(id)}/hook`, { url }),
+  /** Sets the kinds of sensitive data masked in its answers (`[]`: none): the operator's, or a project admin's in their session, never a token's. */
+  setMask: (id: string, mask: SensitiveKind[]) => call<Upstream>("PATCH", at(id), { mask: mask.length ? mask : null }),
   /** Takes its hook off: calls go unhooked from the next one. */
   removeHook: (id: string) => call<null>("DELETE", `${at(id)}/hook`),
   /** Records its calls from the next one, kept `days`: the operator's, or a project admin's in their session, never a token's. */
