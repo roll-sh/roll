@@ -51,6 +51,15 @@ pub(crate) trait Side: Send + Sync {
     fn observed(&self, code: &Code, repo_id: &str, sha: Option<String>);
     /// The mirror can't go on until someone reconciles: why, for `mirror.error`.
     fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()>;
+    /// The account the host says opened the merge request, kept as the change's
+    /// `github_author` (any host's, despite the name): the one author roll previews'
+    /// `skip_authors` trusts. `None` keeps what was recorded (a delivery that doesn't name
+    /// them); `Some(None)` records that nobody the host vouches for opened it. Every host's API
+    /// names the account that opened a merge request (GitLab's username, Bitbucket's account
+    /// uuid, Gitea's login, Azure's creator), never a commit's author line.
+    fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
+        d.author.clone().map(Some)
+    }
 }
 
 pub(crate) fn oid_hex(s: &str) -> Option<Oid> {
@@ -379,9 +388,22 @@ pub(crate) async fn upsert_change(code: &Code, side: &dyn Side, r: &RepoRow, d: 
     let mut labels: Vec<String> = d.labels.iter().map(|l| l.trim().chars().take(50).collect::<String>()).filter(|l| !l.is_empty()).collect();
     labels.sort_by_key(|l| !matches!(l.to_ascii_lowercase().as_str(), "no-preview" | "preview"));
     labels.truncate(20);
+    let opener = side.opener(d);
     code.db.sql().execute(
-        "UPDATE changes SET github_pr = ?, github_url = ?, host = ?, title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
-        params![d.number as i64, d.url, side.kind().as_str(), title, d.body, serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()), now(), id],
+        "UPDATE changes SET github_pr = ?, github_url = ?, host = ?, github_author = CASE WHEN ? = 1 THEN ? ELSE github_author END, \
+         title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
+        params![
+            d.number as i64,
+            d.url,
+            side.kind().as_str(),
+            opener.is_some() as i64,
+            opener.flatten(),
+            title,
+            d.body,
+            serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()),
+            now(),
+            id
+        ],
     )?;
     let c = code.change_or_404(&id)?;
     code.emit(&r.id, "change", serde_json::to_value(&c).unwrap_or_default());

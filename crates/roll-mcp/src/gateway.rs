@@ -64,6 +64,7 @@ mod recording;
 mod registry;
 mod scan;
 mod sensitive;
+pub mod service;
 pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
@@ -635,8 +636,8 @@ impl Reach {
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "stdio" | "credential" | "auth" | "oauth" | "limits" | "project")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url or stdio, auth, credential, oauth, limits and project")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "service" | "path" | "stdio" | "credential" | "auth" | "oauth" | "limits" | "project")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, service (with path) or stdio, auth, credential, oauth, limits and project")));
     }
     let project = match fields.get("project") {
         None | Some(Value::Null) => None,
@@ -670,8 +671,18 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         tracing::info!(upstream = %up.id, name = %up.name, url = %up.url, project = up.project.as_deref().unwrap_or("-"), "a stdio MCP server was registered on roll apps");
         return Ok((StatusCode::CREATED, Json(json!(up))).into_response());
     }
-    let url = body["url"].as_str().unwrap_or_default().trim().to_string();
-    g.check_url(&url).map_err(Error::BadRequest)?;
+    // An MCP server deployed as a roll apps service of the upstream's project, reached privately
+    // ([`service`]); otherwise a URL.
+    let url = if fields.get("service").is_some_and(|s| !s.is_null()) {
+        g.service_url(fields, auth, project.as_deref(), &ext).await?
+    } else {
+        if fields.get("path").is_some_and(|p| !p.is_null()) {
+            return Err(Error::BadRequest("path goes with service: a URL holds its own".into()));
+        }
+        let url = body["url"].as_str().unwrap_or_default().trim().to_string();
+        g.check_url(&url).map_err(Error::BadRequest)?;
+        url
+    };
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
         Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
@@ -2262,6 +2273,10 @@ impl Gateway {
         // A stdio server is reached through roll apps, never the outbound client.
         if up.url.starts_with(upstreams::STDIO_SCHEME) {
             return self.stdio_post(up, headers, msg, Bounds { limit, timeout }).await;
+        }
+        // So is a service of its project, never at an address.
+        if up.url.starts_with(upstreams::SERVICE_SCHEME) {
+            return self.service_post(up, credential, headers, msg, Bounds { limit, timeout }).await;
         }
         let url = up.url.as_str();
         // Checked on every request, as it was when it was registered.

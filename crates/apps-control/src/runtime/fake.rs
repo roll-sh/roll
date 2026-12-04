@@ -13,7 +13,9 @@
 //! has a file `FAIL_BUILD`, and takes as many milliseconds as a file `SLOW_BUILD` says. An
 //! instance of an image built from a stdio MCP server's tree (a Dockerfile with roll's bridge,
 //! `apps_build::mcp_stdio`) answers MCP on `/mcp` instead, as the bridge would: one tool, `echo`,
-//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer.
+//! and a 401 for a request without the instance's `ROLL_BRIDGE_TOKEN` as its bearer. One built
+//! from a Dockerfile with the line `# fake: mcp-http` is a Streamable-HTTP MCP server of the
+//! tenant's own, the same on `/mcp` with its `MCP_TOKEN` variable as the bearer it takes.
 
 use super::{BuildJob, Builder, InstanceSpec, Runtime, Usage};
 use crate::logs::LogSink;
@@ -149,8 +151,9 @@ pub struct Fake {
     pub removed: Mutex<Vec<String>>,
     /// Projects whose builders went ([`Runtime::remove_build_egress`]).
     pub builders_removed: Mutex<Vec<String>>,
-    /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
-    mcp_images: Mutex<std::collections::HashSet<String>>,
+    /// Images that answer MCP ([`serve_mcp`]), and the variable their bearer is in: roll's MCP
+    /// bridge's (`ROLL_BRIDGE_TOKEN`), or a tenant's own HTTP server's (`MCP_TOKEN`).
+    mcp_images: Mutex<HashMap<String, &'static str>>,
     /// Whether each request to such an instance carried its bearer, in order.
     pub mcp_bearers: Arc<Mutex<Vec<bool>>>,
     /// Instances that answer 500 from now on (a running app that broke: [`Fake::sicken`]).
@@ -179,6 +182,10 @@ pub struct Fake {
     pub scans: std::sync::atomic::AtomicUsize,
     /// Links reached as Docker's are ([`Fake::use_links`]); none: URLs as they are.
     links: Mutex<Option<Arc<super::links::Links>>>,
+    /// What each instance's network counted from its peers ([`Fake::set_flows`]), and who holds
+    /// each address on each network ([`Fake::set_address`]).
+    flows: Mutex<HashMap<String, Vec<super::flows::PeerFlow>>>,
+    addresses: Mutex<HashMap<String, super::AddressMap>>,
 }
 
 impl Fake {
@@ -223,6 +230,17 @@ impl Fake {
     /// `n` connections from other services are open to `name` now.
     pub fn set_private(&self, name: &str, n: u32) {
         self.accepted.lock().entry(name.to_string()).or_default().1 = n;
+    }
+
+    /// What `name`'s network has counted from each peer so far (cumulative, as a sandbox's
+    /// counter says it).
+    pub fn set_flows(&self, name: &str, flows: Vec<super::flows::PeerFlow>) {
+        self.flows.lock().insert(name.to_string(), flows);
+    }
+
+    /// `ip` on `network` is an instance of `service`'s environment `env`.
+    pub fn set_address(&self, network: &str, ip: std::net::IpAddr, service: &str, env: &str) {
+        self.addresses.lock().entry(network.to_string()).or_default().insert(ip, (service.to_string(), env.to_string()));
     }
 
     pub fn state(&self, name: &str) -> Option<FakeState> {
@@ -528,6 +546,18 @@ impl Runtime for Fake {
         Some(self.accepted.lock().get(name).map_or(0, |a| a.1))
     }
 
+    fn counts_flows(&self) -> bool {
+        true
+    }
+
+    async fn flows(&self, name: &str) -> Option<Vec<super::flows::PeerFlow>> {
+        self.flows.lock().get(name).cloned()
+    }
+
+    async fn addresses(&self, network: &str) -> super::AddressMap {
+        self.addresses.lock().get(network).cloned().unwrap_or_default()
+    }
+
     fn can_suspend(&self) -> bool {
         true
     }
@@ -786,12 +816,13 @@ impl Runtime for Fake {
                     }
                     false => None,
                 };
-                let server = match self.mcp_images.lock().contains(&spec.image) {
-                    true => {
-                        let token = spec.vars.iter().find(|(k, _)| k == "ROLL_BRIDGE_TOKEN").map(|(_, v)| v.clone());
+                let mcp = self.mcp_images.lock().get(&spec.image).copied();
+                let server = match mcp {
+                    Some(var) => {
+                        let token = spec.vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone());
                         tokio::spawn(serve_mcp(l, killed.clone(), token, self.mcp_bearers.clone()))
                     }
-                    false => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
+                    None => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
                 };
                 let mut m = self.instances.lock();
                 let i = m.get_mut(name).expect("exists");
@@ -1219,7 +1250,9 @@ impl Builder for Fake {
         }
         let dockerfile = std::fs::read_to_string(job.context.join(&job.dockerfile)).map_err(|_| anyhow::anyhow!("no Dockerfile in the context"))?;
         if dockerfile.contains("/usr/local/bin/roll-mcp-bridge") {
-            self.mcp_images.lock().insert(job.tag.clone());
+            self.mcp_images.lock().insert(job.tag.clone(), "ROLL_BRIDGE_TOKEN");
+        } else if dockerfile.lines().any(|l| l.trim() == "# fake: mcp-http") {
+            self.mcp_images.lock().insert(job.tag.clone(), "MCP_TOKEN");
         }
         self.built.lock().push((job.no_cache, dockerfile));
         self.build_vars.lock().push(job.env.iter().map(|(k, _)| k.clone()).collect());

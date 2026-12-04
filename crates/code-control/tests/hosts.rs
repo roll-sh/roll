@@ -403,6 +403,12 @@ async fn connect_imports_byte_exact_and_merge_requests_become_changes() {
     let by = |n: u64| changes.as_array().unwrap().iter().find(|c| c["origin"]["number"] == n).cloned().unwrap_or_else(|| panic!("MR {n}: {changes}"));
     assert_eq!((by(5)["trusted"].as_bool(), by(5)["branch"].as_str(), by(5)["origin"]["host"].as_str()), (Some(true), Some("feature"), Some("gitlab")));
     assert_eq!((by(6)["trusted"].as_bool(), by(6)["outside"].as_bool()), (Some(false), Some(true)));
+    // Who the host says opened each one is kept as the host-checked author (roll previews'
+    // `skip_authors` trusts only it), the fork's too.
+    for n in [5, 6] {
+        let id = by(n)["id"].as_str().unwrap().to_string();
+        assert_eq!(a.code.db.change(&id).unwrap().unwrap().github_author.as_deref(), Some("ada"), "MR {n}");
+    }
     // roll made its webhook on the host, pointing at this repo's route.
     assert!(host.calls().iter().any(|c| c.ends_with(&format!("/v1/code/hosts/hooks/{repo_id}"))), "{:?}", host.calls());
     assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["hook_id"], "hook-1");

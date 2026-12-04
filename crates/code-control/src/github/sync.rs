@@ -56,6 +56,12 @@ impl Side for GitHubSide<'_> {
         mirror::observed(code, repo_id, sha);
     }
 
+    /// Who GitHub says opened it, never roll's own App (a pull request roll opened for a change
+    /// someone made in roll): the one author roll previews' `skip_authors` trusts.
+    fn opener(&self, d: &ChangeDraft) -> Option<Option<String>> {
+        Some(d.author.clone().filter(|a| *a != self.hub.config.bot_login()))
+    }
+
     fn pause(&self, code: &Code, repo_id: &str, why: String) -> Result<()> {
         tracing::warn!(repo = %repo_id, "{why}");
         update_link(code, repo_id, |l| {

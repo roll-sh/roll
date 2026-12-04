@@ -231,10 +231,34 @@ fn owner_row(r: &Row<'_>) -> code_sql::Result<Owner> {
     })
 }
 
+/// What taking a repo name came to ([`Db::insert_repo`], [`Db::rename_repo`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum NameClaim {
+    Claimed,
+    /// Another repo has it.
+    Taken,
+    /// It's the old name of this repo (`owner/name`), which a project's `required` previews rules
+    /// hold: a canvas keeps the name a repo was put on it by and follows the redirect, so taking
+    /// the name would move those rules off the renamed repo's changes.
+    Held(String),
+}
+
+/// The repo (`owner/name`) that `name_lower` is an old name of, other than `id`, while a project's
+/// previews rules hold it ([`RepoRow::preview_rules`]).
+fn held_by_old_name(c: &Conn<'_>, owner_id: &str, name_lower: &str, id: &str) -> code_sql::Result<Option<String>> {
+    c.query_row(
+        "SELECT o.name, r.name FROM repo_redirects d JOIN repos r ON r.id = d.repo_id JOIN owners o ON o.id = r.owner_id \
+         WHERE d.owner_id = ? AND d.name_lower = ? AND d.repo_id <> ? AND r.preview_rules IS NOT NULL",
+        params![owner_id, name_lower, id],
+        |r| Ok(format!("{}/{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .optional()
+}
+
 /// A change row without its checks (and repo full name), filled in by the caller.
 const CHANGE_COLS: &str = "id, repo_id, number, title, body, author, state, base, head, revision, work_item, branch, github_pr, \
                            github_url, preview, landed_as, conflict, created_at, updated_at, trusted, draft, \
-                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, host";
+                           (run_approved_head IS NOT NULL AND run_approved_head = head), labels, preview_hold, github_author, host";
 
 fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
     Ok(Change {
@@ -253,7 +277,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         branch: r.get(11)?,
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
         github_url: r.get(13)?,
-        origin: match (r.get::<_, Option<String>>(24)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
+        origin: match (r.get::<_, Option<String>>(25)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
             (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)? }),
             _ => None,
         },
@@ -269,6 +293,7 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         outside: r.get::<_, i64>(19)? == 0,
         labels: serde_json::from_str(&r.get::<_, String>(22)?).unwrap_or_default(),
         preview_hold: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
+        github_author: r.get(24)?,
         queue: None,
         blockers: Vec::new(),
         notices: Vec::new(),
@@ -433,6 +458,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
     ("changes", "preview_hold", "TEXT"),
+    // Databases from before a change kept the login GitHub says opened its pull request.
+    ("changes", "github_author", "TEXT"),
     // Databases from before a project's previews rules held a repo's changes from their first head.
     ("repos", "preview_rules", "TEXT"),
     // Databases from before queue entries kept a failure's output apart from its reason.
@@ -689,11 +716,14 @@ impl Db {
 
     // ── repos ──
 
-    /// Insert a repo; `false` when the owner already has one by that name.
-    pub fn insert_repo(&self, r: &RepoRow) -> Result<bool> {
+    /// Insert a repo, unless the owner already has one by that name or it is a held old name.
+    pub fn insert_repo(&self, r: &RepoRow) -> Result<NameClaim> {
         let (name_lower, required, github, remote, import) =
             (r.name.to_ascii_lowercase(), json(&r.required_checks), r.github.as_ref().map(json), r.remote.as_ref().map(json), r.import.as_ref().map(json));
         self.write(|c| {
+            if let Some(held) = held_by_old_name(c, &r.owner_id, &name_lower, &r.id)? {
+                return Ok(NameClaim::Held(held));
+            }
             let n = c.execute(
                 "INSERT OR IGNORE INTO repos (id, owner_id, name, name_lower, description, visibility, source, default_branch, \
                  land_policy, required_checks, github, remote, import, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -719,7 +749,7 @@ impl Db {
                 // The name now belongs to this repo, not to whatever was renamed away from it.
                 c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![r.owner_id, name_lower])?;
             }
-            Ok(n == 1)
+            Ok(if n == 1 { NameClaim::Claimed } else { NameClaim::Taken })
         })
     }
 
@@ -764,8 +794,8 @@ impl Db {
         Ok(self.sql.query_row("SELECT COUNT(*) FROM repos", (), |r| r.get::<_, i64>(0))? as u64)
     }
 
-    /// Rename, keeping a redirect from the old name. `false` when the new name is taken.
-    pub fn rename_repo(&self, r: &RepoRow, new_name: &str) -> Result<bool> {
+    /// Rename, keeping a redirect from the old name.
+    pub fn rename_repo(&self, r: &RepoRow, new_name: &str) -> Result<NameClaim> {
         let (new_lower, old_lower) = (new_name.to_ascii_lowercase(), r.name.to_ascii_lowercase());
         self.write(|c| {
             let taken = c
@@ -773,7 +803,10 @@ impl Db {
                 .optional()?
                 .is_some();
             if taken {
-                return Ok(false);
+                return Ok(NameClaim::Taken);
+            }
+            if let Some(held) = held_by_old_name(c, &r.owner_id, &new_lower, &r.id)? {
+                return Ok(NameClaim::Held(held));
             }
             c.execute("UPDATE repos SET name = ?, name_lower = ?, updated_at = ? WHERE id = ?", params![new_name, new_lower, now(), r.id])?;
             c.execute("DELETE FROM repo_redirects WHERE owner_id = ? AND name_lower = ?", params![r.owner_id, new_lower])?;
@@ -784,7 +817,7 @@ impl Db {
                     params![r.owner_id, old_lower, r.id],
                 )?;
             }
-            Ok(true)
+            Ok(NameClaim::Claimed)
         })
     }
 

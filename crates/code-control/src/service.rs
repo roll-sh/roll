@@ -43,6 +43,12 @@ const MAX_WRITE_FILE: usize = 32 << 20;
 const MAX_WRITE_FILES: usize = 10_000;
 const DEFAULT_LEASE_S: i64 = 900;
 
+/// The 409 for taking `name`, an old name of `held` that a project's required previews rules hold
+/// (a canvas follows the old name to `held`; [`crate::db::NameClaim::Held`]).
+fn old_name_held(name: &str, held: &str) -> String {
+    format!("{name} is {held}'s old name, and a project's required previews rules hold {held}: a canvas may still name it {name}, so the name can't be taken while those rules stand")
+}
+
 pub(crate) fn short_ref(name: &str) -> String {
     name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
@@ -368,9 +374,15 @@ impl Code {
             preview_rules: Default::default(),
         };
         self.store.create_repo(&row.id)?;
-        if !self.db.insert_repo(&row)? {
-            self.store.delete_repo(&row.id).await?;
-            return Err(Error::Conflict(format!("{} already exists", row.full_name())));
+        match self.db.insert_repo(&row)? {
+            crate::db::NameClaim::Claimed => {}
+            claim => {
+                self.store.delete_repo(&row.id).await?;
+                return Err(Error::Conflict(match claim {
+                    crate::db::NameClaim::Held(held) => old_name_held(&row.full_name(), &held),
+                    _ => format!("{} already exists", row.full_name()),
+                }));
+            }
         }
         if github.is_some() {
             crate::github::connected(self, &row.id);
@@ -389,8 +401,10 @@ impl Code {
         if let Some(n) = s("name") {
             let n = names::repo(n).map_err(Error::Unprocessable)?;
             if n != r.name {
-                if !self.db.rename_repo(&r, &n)? {
-                    return Err(Error::Conflict(format!("{}/{n} already exists", r.owner)));
+                match self.db.rename_repo(&r, &n)? {
+                    crate::db::NameClaim::Claimed => {}
+                    crate::db::NameClaim::Taken => return Err(Error::Conflict(format!("{}/{n} already exists", r.owner))),
+                    crate::db::NameClaim::Held(held) => return Err(Error::Conflict(old_name_held(&format!("{}/{n}", r.owner), &held))),
                 }
                 r.name = n;
                 if r.github.is_some() {

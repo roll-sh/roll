@@ -1132,6 +1132,12 @@ pub struct Change {
     /// What holds it under its project's previews rules while it has no preview environment.
     #[serde(skip)]
     pub preview_hold: Option<PreviewHold>,
+    /// The account the host says opened its merge request (GitHub's `user.login`, never roll's own
+    /// App; another host's as `hosts::ingest::Side::opener` says): the only author host-checked. `author` is whatever the change was made with (an API body's
+    /// `author`, a pushed commit's author name), so roll previews' `skip_authors` releases a
+    /// project's `required` rules only for this one.
+    #[serde(skip)]
+    pub github_author: Option<String>,
     pub landed_as: Option<String>,
     pub conflict: Option<ConflictInfo>,
     pub queue: Option<QueueInfo>,

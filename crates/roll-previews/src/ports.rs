@@ -314,6 +314,10 @@ pub struct ChangeInfo {
     pub approved: bool,
     /// Who opened it (roll code's `author`): not the one to accept its visual change.
     pub author: String,
+    /// Who opened it as its host checked: a GitHub pull request's `user.login` (roll code's
+    /// `github_author`; never roll's own App). `author` is the change's own word (an API body, a
+    /// pushed commit's author name), so only this one lets `skip_authors` release `required` rules.
+    pub verified_author: Option<String>,
     pub github_pr: Option<i64>,
     /// Its repo's roll code owner (`own_…`): who may write to it (roll code's bar for a landing
     /// decision, as accepting regressions is).
