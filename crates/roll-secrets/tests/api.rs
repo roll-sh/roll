@@ -10093,6 +10093,8 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 
     fn order(&self, o: roll_secrets::public_certs::Order<'_>) -> Result<roll_secrets::public_certs::Ordered, String> {
+        // Any order, held where a test armed `order` (claimed, nothing asked of the CA yet).
+        Pause::reach(&self.pause, "order");
         let zone = Self::zone(o.dns);
         if matches!(o.dns, roll_secrets::public_certs::DnsCredential::Route53 { .. }) {
             Pause::reach(&self.pause, &zone);
@@ -10448,6 +10450,38 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "TLS_CERT"), "{health}");
     assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
     assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use);
+
+    // A renewal asked for that failed is tried again after the hour (not at the schedule, weeks
+    // away), and stays failing until one succeeds.
+    let failed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!(failed["renews_at"].as_i64(), Some(failed["failed_at"].as_i64().unwrap() + 3_600_000), "{failed}");
+    let orders = ca.orders.lock().unwrap().len();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders, "not within the hour");
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE public_certs SET failed_at = failed_at - ? WHERE project_id = ?", code_sql::params![3_600_000i64, p])).unwrap();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders + 1, "tried again after the hour");
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
+
+    // The names change while an order is in flight: the certificate it brings names the old ones,
+    // so it isn't kept, and the change's renewal stays asked for: the next pass orders the new names.
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": ["www.roll-fake.test"] }))).await;
+    let (held, go) = Pause::arm(&ca.pause, "order");
+    let ordering = tokio::spawn(sweep());
+    Pause::reached(held).await;
+    let names = vec!["www.roll-fake.test".to_string(), "api.roll-fake.test".to_string()];
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": names }))).await;
+    go.send(()).unwrap();
+    ordering.await.unwrap();
+    let listed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!((listed["domains"].clone(), listed["renews_at"].as_i64()), (json!(names), Some(0)), "still asked for: {listed}");
+    assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the old names' certificate wasn't kept");
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().last().unwrap().0, names);
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "issued");
+    assert_ne!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the new names' certificate, on every linked key");
+
     // Linked keys hold it.
     assert_eq!(api.call(Method::DELETE, &format!("/public-certs/{id}"), None).await.0, StatusCode::CONFLICT);
 
