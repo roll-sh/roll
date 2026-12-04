@@ -18,7 +18,8 @@
 use super::{Hub, link_of, mark, set_mark, sync};
 use crate::model::{ChangeState, RepoRow};
 use crate::{Code, Result};
-use code_github::{ChangeDraft, PrState, PushDraft, mapping};
+use code_forge::{ChangeDraft, ChangeState as MrState, PushDraft};
+use code_github::mapping;
 use code_store::Oid;
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,7 +127,7 @@ pub(super) async fn reconcile(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Res
         }
         match sync::upsert_pr(code, hub, &r, &link, &d).await {
             Ok(()) => done.pulls += 1,
-            Err(e) => tracing::warn!(repo = %r.full_name(), pr = d.github_pr, error = %e, "reconciling a pull request with GitHub"),
+            Err(e) => tracing::warn!(repo = %r.full_name(), pr = d.number, error = %e, "reconciling a pull request with GitHub"),
         }
     }
     set_mark(code, &key(repo_id), &started.to_string())?;
@@ -145,12 +146,12 @@ fn default_in_sync(code: &Code, r: &RepoRow, remote: &str) -> Result<bool> {
 
 /// The pull request's change already says what GitHub says.
 fn pr_in_sync(code: &Code, r: &RepoRow, d: &ChangeDraft) -> Result<bool> {
-    let Some(id) = sync::change_by_pr(code, &r.id, d.github_pr)? else { return Ok(false) };
+    let Some(id) = sync::change_by_pr(code, &r.id, d.number)? else { return Ok(false) };
     let c = code.change_or_404(&id)?;
     Ok(match d.state {
-        PrState::Merged => c.state == ChangeState::Landed,
-        PrState::Closed => matches!(c.state, ChangeState::Closed | ChangeState::Landed),
-        PrState::Open => {
+        MrState::Merged => c.state == ChangeState::Landed,
+        MrState::Closed => matches!(c.state, ChangeState::Closed | ChangeState::Landed),
+        MrState::Open => {
             let head = code.store.resolve(&r.id, &c.head)?.and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(g, _)| g.hex());
             !matches!(c.state, ChangeState::Closed)
                 && (c.state == ChangeState::Landed || head.as_deref() == Some(d.head_sha.as_str()))

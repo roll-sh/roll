@@ -9,7 +9,8 @@ use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use code_git::{Credentials, FetchArgs, ObjectId};
 use code_github::webhook::{InstallationAction, IssueAction, RepositoriesAction};
-use code_github::{ChangeDraft, DraftState, Event, PrState, PushDraft, WorkItemDraft, mapping};
+use code_forge::{ChangeDraft, ChangeState as MrState, DraftState, PushDraft, WorkItemDraft};
+use code_github::{Event, mapping};
 use code_store::{ChangesetId, Edit, Expect, Kind, Mode, NewChangeset, Oid, Signature};
 use code_sql::{OptionalExtension, params};
 use serde_json::json;
@@ -133,7 +134,7 @@ async fn import(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Result<()> {
     let _ = ensure_commits(code, hub, &r, &link, &missing).await?;
     for d in &drafts {
         if let Err(e) = upsert_pr(code, hub, &r, &link, d).await {
-            tracing::warn!(repo = %r.full_name(), pr = d.github_pr, error = %e, "importing pull request");
+            tracing::warn!(repo = %r.full_name(), pr = d.number, error = %e, "importing pull request");
         }
     }
     Ok(())
@@ -357,14 +358,14 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
         return Ok(());
     }
     let same_repo = d.fork.is_none();
-    let existing = match change_by_pr(code, &r.id, d.github_pr)? {
+    let existing = match change_by_pr(code, &r.id, d.number)? {
         Some(id) => code.db.change(&id)?,
         None if same_repo => code.db.change_by_branch(&r.id, &d.head_ref)?,
         None => None,
     };
     let title: String = d.title.chars().take(300).collect();
     let id = match (d.state, existing) {
-        (PrState::Open, None) => {
+        (MrState::Open, None) => {
             let cs = fork_changeset(code, hub, r, link, &d.head_sha, !same_repo).await?;
             let input = json!({
                 "title": title,
@@ -377,7 +378,7 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
             // A fork's PR is code from outside the repo: no automatic checks or previews.
             code.create_change_as(r, &Caller::Admin, &input, branch, same_repo).await?.id
         }
-        (PrState::Open, Some(c)) => {
+        (MrState::Open, Some(c)) => {
             let cs = fork_changeset(code, hub, r, link, &d.head_sha, !same_repo).await?;
             if c.state == ChangeState::Closed {
                 code.db.set_change_state(&c.id, ChangeState::Open, None, None)?;
@@ -392,7 +393,7 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
             }
             c.id
         }
-        (PrState::Closed, Some(c)) => {
+        (MrState::Closed, Some(c)) => {
             if !matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
                 // Through close_change, so a queued change leaves the queue (and its batch).
                 code.close_change(&c)?;
@@ -400,7 +401,7 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
             c.id
         }
         // Merged on GitHub: the push to the default branch brings the commits.
-        (PrState::Merged, Some(c)) => {
+        (MrState::Merged, Some(c)) => {
             if c.state != ChangeState::Landed {
                 // It mustn't land a second time from the merge queue.
                 code.queued_change_moved(r, &c, false)?;
@@ -418,7 +419,7 @@ pub(crate) async fn upsert_pr(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, 
     labels.truncate(20);
     code.db.sql().execute(
         "UPDATE changes SET github_pr = ?, github_url = ?, title = ?, body = ?, labels = ?, updated_at = ? WHERE id = ?",
-        params![d.github_pr as i64, d.url, title, d.body, serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()), now(), id],
+        params![d.number as i64, d.url, title, d.body, serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into()), now(), id],
     )?;
     let c = code.change_or_404(&id)?;
     code.emit(&r.id, "change", serde_json::to_value(&c).unwrap_or_default());

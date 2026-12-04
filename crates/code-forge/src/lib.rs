@@ -7,6 +7,8 @@
 //! - [`Forge`]: what roll asks of a host, one implementation per host.
 //! - [`draft`]: a host's issues, merge requests and pushes as plain drafts.
 //! - [`event`]: a webhook delivery, verified and read into an [`Event`].
+//! - [`Mirror`]: when to push roll's landed head to a host, so thousands of landings become one
+//!   fast-forward push.
 //! - [`gitlab`], [`bitbucket`], [`gitea`] (Forgejo and Codeberg too), [`azure`]: the hosts.
 //!
 //! Rules every host follows:
@@ -27,10 +29,12 @@ pub mod event;
 pub mod forge;
 pub mod gitea;
 pub mod gitlab;
+pub mod mirror;
 
 pub use draft::{ChangeDraft, ChangeState, DraftState, PushCommit, PushDraft, WorkItemDraft};
 pub use error::ForgeError;
 pub use event::{Event, Headers};
+pub use mirror::{Ancestry, Blocked, BlockedKind, Mirror, MirrorAction, MirrorConfig, MirrorStatus, PushFailure};
 pub use forge::{
     CommitState, CommitStatus, Features, Forge, GitCredentials, HookSpec, HostKind, NewChange, Page, PageRequest, RemoteRepo, RepoPath, Secret,
     Thread,

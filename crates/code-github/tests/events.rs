@@ -4,7 +4,8 @@
 use code_github::mapping::{issue_draft, pull_request_draft, push_draft};
 use code_github::webhook::{CommentAction, InstallationAction, IssueAction, PullRequestAction, RepositoriesAction};
 use code_github::webhook::sign;
-use code_github::{AppConfig, DraftState, Event, PrState, verify_signature};
+use code_forge::{ChangeState, DraftState};
+use code_github::{AppConfig, Event, verify_signature};
 use serde_json::Value;
 
 fn fixture(name: &str) -> Value {
@@ -36,7 +37,7 @@ fn every_pull_request_action() {
         };
         assert_eq!(pr.action, want);
         let d = pull_request_draft(&pr.pull_request);
-        assert_eq!(d.github_pr, pr.number);
+        assert_eq!(d.number, pr.number);
         assert!(!d.head_sha.is_empty() && !d.head_ref.is_empty());
     }
     for ignored in ["assigned", "locked", "auto_merge_enabled", "enqueued"] {
@@ -137,15 +138,15 @@ fn states_and_accessors() {
         e
     };
     let open = pr(&|_| {});
-    assert_eq!((pull_request_draft(&open.pull_request).state, pull_request_draft(&open.pull_request).draft), (PrState::Open, false));
+    assert_eq!((pull_request_draft(&open.pull_request).state, pull_request_draft(&open.pull_request).draft), (ChangeState::Open, false));
     let closed = pull_request_draft(&pr(&|v| v["pull_request"]["state"] = "closed".into()).pull_request);
-    assert_eq!(closed.state, PrState::Closed, "closed without merging");
+    assert_eq!(closed.state, ChangeState::Closed, "closed without merging");
     let merged = pull_request_draft(&pr(&|v| {
         v["pull_request"]["state"] = "closed".into();
         v["pull_request"]["merged"] = Value::Null;
         v["pull_request"]["merged_at"] = "2026-01-01T00:00:00Z".into();
     }).pull_request);
-    assert_eq!(merged.state, PrState::Merged, "merged_at alone means merged");
+    assert_eq!(merged.state, ChangeState::Merged, "merged_at alone means merged");
     let draft = pull_request_draft(&pr(&|v| v["pull_request"]["draft"] = true.into()).pull_request);
     assert!(draft.draft);
     let gone_fork = pull_request_draft(&pr(&|v| v["pull_request"]["head"]["repo"] = Value::Null).pull_request);

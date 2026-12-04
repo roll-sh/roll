@@ -32,7 +32,8 @@ pub use sync::webhook;
 
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use code_github::{AppConfig, ClientOptions, GitHub, MirrorConfig};
+use code_forge::MirrorConfig;
+use code_github::{AppConfig, ClientOptions, GitHub};
 use parking_lot::Mutex;
 use code_sql::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};

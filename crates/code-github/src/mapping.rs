@@ -1,98 +1,13 @@
-//! GitHub records as plain drafts. code-control turns these into work items, changes and
-//! landed history; nothing here knows roll's ids.
+//! GitHub records as `code_forge`'s plain drafts. code-control turns these into work items,
+//! changes and landed history; nothing here knows roll's ids.
 
 use crate::model::{Issue, PullRequest};
 use crate::webhook::PushEvent;
+use code_forge::draft::sha_side;
+use code_forge::{ChangeDraft, ChangeState, DraftState, PushCommit, PushDraft, WorkItemDraft};
 
-/// Where a GitHub issue stands, in work-item terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DraftState {
-    Open,
-    /// Closed as completed (or closed with no reason, which GitHub treats as completed).
-    Completed,
-    /// Closed as not planned (won't fix, duplicate).
-    NotPlanned,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkItemDraft {
-    /// `github#<number>`: unique within the connected repository.
-    pub external_id: String,
-    pub number: u64,
-    pub title: String,
-    pub body: String,
-    pub labels: Vec<String>,
-    pub state: DraftState,
-    pub url: Option<String>,
-    pub author: Option<String>,
-    /// The author can't push to the repo (GitHub's `author_association` isn't `OWNER`, `MEMBER`
-    /// or `COLLABORATOR`, or is missing): anyone can open an issue on a public repo.
-    pub outside: bool,
-    pub updated_at: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrState {
-    Open,
-    Closed,
-    /// Merged on GitHub (not by roll).
-    Merged,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeDraft {
-    pub github_pr: u64,
-    pub title: String,
-    pub body: String,
-    pub head_ref: String,
-    pub head_sha: String,
-    pub base_ref: String,
-    pub base_sha: String,
-    pub state: PrState,
-    pub draft: bool,
-    pub url: Option<String>,
-    pub author: Option<String>,
-    /// `owner/name` of the head repository when it isn't the base repository (a fork). `None`
-    /// for same-repo PRs, and for forks that were deleted.
-    pub fork: Option<String>,
-    /// Clone URL for fetching `head_sha` from a fork.
-    pub head_clone_url: Option<String>,
-    /// The pull request's labels, by name.
-    pub labels: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PushCommit {
-    pub id: String,
-    pub message: String,
-    pub author_name: Option<String>,
-    pub author_email: Option<String>,
-    pub timestamp: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PushDraft {
-    /// Full ref, `refs/heads/main`.
-    pub ref_name: String,
-    /// `None` for a created ref.
-    pub before: Option<String>,
-    /// `None` for a deleted ref.
-    pub after: Option<String>,
-    pub forced: bool,
-    /// The ref is the repository's default branch.
-    pub default_branch: bool,
-    /// Up to 20 commits as GitHub reports them; the full set comes over git.
-    pub commits: Vec<PushCommit>,
-    pub sender: Option<String>,
-}
-
-impl PushDraft {
-    /// The branch name for `refs/heads/*` pushes (tags and other refs return `None`).
-    pub fn branch(&self) -> Option<&str> {
-        self.ref_name.strip_prefix("refs/heads/")
-    }
-}
-
+/// An issue: its author counts as inside only when GitHub's `author_association` says they can
+/// push ([`can_push`]); anyone can open an issue on a public repo.
 pub fn issue_draft(issue: &Issue) -> WorkItemDraft {
     let state = match (issue.state.as_str(), issue.state_reason.as_deref()) {
         ("closed", Some("not_planned")) => DraftState::NotPlanned,
@@ -120,11 +35,11 @@ pub fn can_push(association: Option<&str>) -> bool {
 
 pub fn pull_request_draft(pr: &PullRequest) -> ChangeDraft {
     let state = if pr.merged == Some(true) || pr.merged_at.is_some() {
-        PrState::Merged
+        ChangeState::Merged
     } else if pr.state == "closed" {
-        PrState::Closed
+        ChangeState::Closed
     } else {
-        PrState::Open
+        ChangeState::Open
     };
     let base_repo = pr.base.repo.as_ref().map(|r| r.full_name.as_str());
     let head_repo = pr.head.repo.as_ref();
@@ -132,7 +47,7 @@ pub fn pull_request_draft(pr: &PullRequest) -> ChangeDraft {
         .filter(|r| Some(r.full_name.as_str()) != base_repo)
         .map(|r| r.full_name.clone());
     ChangeDraft {
-        github_pr: pr.number,
+        number: pr.number,
         title: pr.title.clone(),
         body: pr.body.clone().unwrap_or_default(),
         head_ref: pr.head.ref_name.clone(),
@@ -149,11 +64,7 @@ pub fn pull_request_draft(pr: &PullRequest) -> ChangeDraft {
     }
 }
 
-/// The all-zero sha GitHub sends for the missing side of a created or deleted ref.
-const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
-
 pub fn push_draft(push: &PushEvent) -> PushDraft {
-    let side = |sha: &str| (!sha.is_empty() && sha != ZERO_SHA).then(|| sha.to_owned());
     let default_branch = push
         .repository
         .default_branch
@@ -164,12 +75,12 @@ pub fn push_draft(push: &PushEvent) -> PushDraft {
         before: if push.created {
             None
         } else {
-            side(&push.before)
+            sha_side(&push.before)
         },
         after: if push.deleted {
             None
         } else {
-            side(&push.after)
+            sha_side(&push.after)
         },
         forced: push.forced,
         default_branch,

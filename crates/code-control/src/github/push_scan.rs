@@ -24,7 +24,7 @@ use super::outbox::{self, Job};
 use super::{Hub, link_of, mark, set_mark};
 use crate::model::RepoRow;
 use crate::{Code, Error, Result};
-use code_github::PushDraft;
+use code_forge::PushDraft;
 use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
 use code_store::{ChangesetId, Mode, Oid};
 use serde::{Deserialize, Serialize};

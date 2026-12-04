@@ -1,11 +1,11 @@
 //! roll → GitHub: the default branch, pushed as one fast-forward that carries every landing
-//! since the last push. `code_github::Mirror` decides when; this task does the pushing.
+//! since the last push. `code_forge::Mirror` decides when; this task does the pushing.
 
 use super::{Hub, link_of, update_link};
 use crate::Code;
 use crate::db::now;
 use code_git::{Credentials, Object, ObjectId, RefUpdate};
-use code_github::{Mirror, MirrorAction, PushFailure};
+use code_forge::{BlockedKind, Mirror, MirrorAction, PushFailure};
 use code_store::Oid;
 use futures::StreamExt;
 use std::sync::Arc;
@@ -247,8 +247,8 @@ impl Status {
         };
         let (state, error) = if let Some(b) = &s.blocked {
             let why = match b.kind {
-                code_github::BlockedKind::RemoteAhead => "GitHub has commits roll hasn't ingested yet".to_string(),
-                code_github::BlockedKind::Diverged => "GitHub and roll diverged".to_string(),
+                BlockedKind::RemoteAhead => "GitHub has commits roll hasn't ingested yet".to_string(),
+                BlockedKind::Diverged => "GitHub and roll diverged".to_string(),
             };
             ("paused", Some(why))
         } else if s.failures > 0 {
