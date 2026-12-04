@@ -6423,7 +6423,20 @@ certificate):
   libsodium sealed box (`crypto_box_seal`: X25519, XSalsa20-Poly1305, nonce BLAKE2b-24(epk ‖ pk);
   `code_github::seal_secret`), then `PUT …/actions/secrets/{name}` or
   `PUT …/environments/{environment}/secrets/{name}`. Removed names are deleted (a 404 counts as
-  done).
+  done), if the sync made them.
+- **Only secrets roll made.** A sync records the names it created at the target (`made`, kept
+  whatever a push's outcome; a sync from before the record counts the names it had pushed). Only
+  those are updated, narrowed or deleted (`keep_removed` still applies). Before its first write of
+  a name it looks it up: a secret of that name the sync didn't make (an org owner's `NPM_TOKEN`) is
+  left alone, the key is named under "not synced" ("an org secret of that name exists and roll
+  didn't make it"; for a repo or environment, "a secret of that name exists in owner/name…") and
+  shows on Health, and the other keys still push. It's tried again at the next push, so it syncs
+  once that secret is gone there. Repo, environment, Dependabot and organization secrets alike.
+- **The App's permissions:** repository "Secrets" (read and write) for a repo's and an
+  environment's, "Dependabot secrets" for Dependabot's, and for an organization's, the
+  organization permissions "Secrets" (`organization_secrets: write`) or "Dependabot secrets"
+  (`organization_dependabot_secrets: write`): without them GitHub answers 403 and the push fails
+  with it.
 - GitHub's names are `[A-Za-z_][A-Za-z0-9_]*` and may not start with `GITHUB_`; a key that would is
   an error naming it (rename it or use `keys`/`prefix`), when the sync is made and at each push.
 - `secrets: "dependabot"` writes a repository's Dependabot secrets (`PUT …/dependabot/secrets/{name}`,
