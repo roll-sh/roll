@@ -2282,6 +2282,10 @@ impl Accum for UserAccum {
 
 // ── per-group state ──
 
+/// How many of a hashed aggregation's first rows are tried against the last row's group
+/// before the try is kept or given up (`AggNode::run`'s `last`).
+const LAST_TRIED: u32 = 1024;
+
 /// One aggregate's state within a group: DISTINCT / ORDER BY inputs are buffered.
 pub struct AggState {
     acc: Box<dyn Accum>,
@@ -2531,12 +2535,12 @@ pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> 
     };
     if let Some(seen) = &mut x.seen {
         let v = eval(&call.args[0], row, ctx)?;
-        if (call.def.skip_nulls && v.is_null()) || seen.contains(&v) {
+        // (One lookup a row: the value goes into the set, and is fed when it was not there.
+        // A failing transition ends the statement, so the set's state then doesn't show.)
+        if (call.def.skip_nulls && v.is_null()) || !seen.insert(v.clone()) {
             return Ok(());
         }
-        st.acc.add(std::slice::from_ref(&v), ctx)?;
-        seen.insert(v);
-        return Ok(());
+        return st.acc.add(std::slice::from_ref(&v), ctx);
     }
     // (One argument straight to the transition: no vector per row; a column not even
     // copied.)
@@ -2948,6 +2952,13 @@ impl AggNode {
                     using: None,
                 })
                 .collect();
+            // (By the keys' order-preserving bytes where every key encodes (`fastsort`, as a
+            // Sort node's rows): the quicksort's order below, without `compare_values` for
+            // each of its comparisons. No two groups are told the same: with keys that
+            // compare equal the quicksort itself runs there, over the bytes.)
+            if let Some(order) = super::fastsort::order_with(n, &sk, |i, k| &keys[i].0[k], |_, _| false, None) {
+                return Ok(order);
+            }
             let mut idx: Vec<usize> = (0..n).collect();
             let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
                 for (i, k) in sk.iter().enumerate() {
@@ -3241,9 +3252,21 @@ impl AggNode {
             // its arguments; ORDER BY: by that) and runs on it as it comes.
             // (With a FILTER, only over plain columns and constants: presorting happens before
             // the filter, which might keep rows whose sort keys fail to evaluate.)
+            // (Whether a group shows which of its rows came first: a key whose equal values
+            // can look different, `shows_alike`.)
+            let shown = self
+                .groups
+                .iter()
+                .zip(&colls)
+                .any(|(g, c)| !shows_alike(g, c.as_ref(), input.projection()));
+            // (A DISTINCT aggregate whose result is the same in any order is fed unsorted,
+            // `hash_distinct`, unless a group shows its first row: PostgreSQL's Sort below the
+            // GroupAggregate is by the keys and then that aggregate's arguments, and the
+            // group's key is its first row's in that order. By the keys alone, 1.00 came
+            // before 1 where PostgreSQL 18.6 shows 1.)
             let presortable = |a: &AggCall| {
                 (a.distinct || !a.order_by.is_empty())
-                    && !hash_distinct(a)
+                    && !(hash_distinct(a) && !shown)
                     && (a.filter.is_none()
                         || a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).all(|e| {
                             let mut e = e;
@@ -3315,11 +3338,6 @@ impl AggNode {
             // 0, under a nondeterministic collation) show.
             let presort = presort.or_else(|| {
                 // (Estimated only when it can matter: a plain aggregate has one group.)
-                let shown = self
-                    .groups
-                    .iter()
-                    .zip(&colls)
-                    .any(|(g, c)| !shows_alike(g, c.as_ref(), input.projection()));
                 if self.groups.is_empty() || (!shown && self.aggs.iter().all(order_insensitive)) {
                     return None;
                 }
@@ -3464,6 +3482,15 @@ impl AggNode {
             // (A part's group: its key and states, `GroupsIter::next`.)
             let (mut part_key, mut part_states) = (Vec::new(), Vec::new());
             loop {
+            // (The group the row before went to, in this table: a row with that group's own
+            // key values is of it, with no normalised key, hash or lookup made. Rows come so
+            // from a sorted input and from a join's rows of one outer row: TPC-H q16's
+            // 118,568 joined rows come by part, 6.5 a group. Tried on the input's first rows and
+            // then kept only where one row in eight or more is such a one (`LAST_TRIED` rows
+            // counted): a hash join's rows in its probe side's order, TPC-H q13's 1.5 million
+            // by customer in orders' order, paid a key comparison a row for nothing, +1%.)
+            let mut last: Option<usize> = None;
+            let (mut last_on, mut last_tried, mut last_hit) = (true, 0u32, 0u32);
             loop {
                 let row = match parts {
                     true => match input.next_item(ctx)? {
@@ -3546,9 +3573,23 @@ impl AggNode {
                 for g in &self.groups {
                     key.push(eval(g, &row, ctx)?);
                 }
-                let hkey = if nondet { Some(group_key(&key, &colls)) } else { None };
-                let h = index.hash(hkey.as_ref().unwrap_or(&key));
-                let found = find_group!(h, hkey.as_ref().unwrap_or(&key));
+                let again = match last_on {
+                    true => last.filter(|&g| !key.is_empty() && groups[g].0 == key),
+                    false => None,
+                };
+                if last_on {
+                    last_tried += 1;
+                    last_hit += again.is_some() as u32;
+                    if last_tried == LAST_TRIED {
+                        last_on = last_hit >= LAST_TRIED / 8;
+                    }
+                }
+                let hkey = if nondet && again.is_none() { Some(group_key(&key, &colls)) } else { None };
+                let h = if again.is_none() { index.hash(hkey.as_ref().unwrap_or(&key)) } else { 0 };
+                let found = match again {
+                    Some(g) => Some(g),
+                    None => find_group!(h, hkey.as_ref().unwrap_or(&key)),
+                };
                 let gi = match found {
                     Some(i) => i,
                     None if spill.as_ref().is_some_and(|s| s.spilling) => {
@@ -3578,6 +3619,7 @@ impl AggNode {
                     let len = super::workmem::minimal_tuple_len(&groups[gi].0, &group_types, ctx);
                     sp.new_group(len, hashed.slots());
                 }
+                last = Some(gi);
                 let states = &mut groups[gi].1;
                 for ((a, st), sh) in self.aggs.iter().zip(states.iter_mut()).zip(&share) {
                     if sh.is_none() {

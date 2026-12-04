@@ -2357,7 +2357,9 @@ impl Decode {
     /// `row_with` (`need`'s columns) of row `row` of column block `blk` (storage format 5),
     /// decoded from the block's columns (`ColDir::decoded`) into `out`, never made into a row's
     /// bytes: a column the row was stored without as its `missing` value.
-    /// `leave`: columns left NULL, not decoded.
+    /// `leave`: columns left NULL, not decoded. (Inlined in each of its format 5 callers: out of
+    /// line once it had two, TPC-H q14 +0.5% with column blocks.)
+    #[inline(always)]
     fn row_cols(&self, key: &[u8], blk: &crate::storage::sst::Block, row: u32, out: &mut Row, scratch: &mut Vec<u8>, leave: Option<&[bool]>) -> Result<()> {
         let dir = blk.col_dir().expect("a column block");
         let data = &blk.data()[..];

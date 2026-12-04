@@ -442,6 +442,9 @@ impl PointReader {
         let mut found: Vec<(usize, usize, (u32, u32))> = Vec::with_capacity(sorted.len());
         // (Rows of column blocks: the key's place, its block in `blocks`, its row.)
         let mut colrows: Vec<(usize, usize, u32)> = Vec::new();
+        // (The block of the last key found in a key column and the row found: the next key in
+        // that block is at or after it, `Block::key_seek_from`.)
+        let mut last_col: Option<(usize, u32)> = None;
         for st in sorted.iter() {
             let key = keys[st.i].as_ref();
             let sk = &seek[st.seek.clone()];
@@ -464,9 +467,10 @@ impl PointReader {
                     match r {
                         usize::MAX if pos_in == Some(b) => block.seek_on(sk, pos),
                         usize::MAX => block.seek(sk, pos),
-                        KEYS if C => match block.key_seek(sk) {
+                        KEYS if C => match block.key_seek_from(sk, last_col.filter(|l| l.0 == b).map_or(0, |l| l.1 as usize)) {
                             Some((row, same, vts)) => {
                                 pos_in = None;
+                                last_col = Some((b, row));
                                 if same && (view.rdels.is_empty() || view.rdels.covering(key, vts, ts).is_none()) {
                                     colrows.push((st.i, b, row));
                                 }

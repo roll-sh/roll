@@ -3064,7 +3064,7 @@ impl TxnState {
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let r = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
         let mut run = r.fresh_run(cid, ts, true)?;
-        fill(&mut |k, tail| run.push(k, [table, &k[k.len() - tail..]]))?;
+        fill(&mut |k, tail| run.push_index(k, table, tail))?;
         r.add_fresh_run(run)?;
         self.wrote = true;
         self.cur_xid();

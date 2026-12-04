@@ -311,6 +311,9 @@ pub struct Lookup {
     /// (`stored`), the columns they read: a block's row is compared over those alone
     /// (`add_found`).
     cols: Option<Arc<[bool]>>,
+    /// Where `cols` is: `stored` over a row of the columns it compares alone, and those
+    /// (`StoredCmps::compact`, `ColDir::cmp_cols_into`).
+    compact: Option<(StoredCmps, Vec<usize>)>,
     /// The outer rows' width.
     nleft: usize,
 }
@@ -459,9 +462,11 @@ impl Lookup {
             None => reads.clone(),
         }
         .filter(|_| store.colblocks());
+        let compact = stored.as_ref().filter(|_| cols.is_some()).map(|(c, _)| c.compact());
         Ok(Some(Lookup {
             nleft,
             cols,
+            compact,
             reads,
             store,
             ts,
@@ -663,7 +668,7 @@ impl Lookup {
     /// `add` of a row `get_found_with` found: a column block's row decoded from its columns,
     /// then the filter and the join condition. With comparisons over stored values
     /// (`stored`, which pass most rows over before they're decoded) those first, over the
-    /// values of the columns they compare alone (`ColDir::cmp_into`); a row they leave to the
+    /// values of the columns they compare alone (`ColDir::cmp_cols_into`); a row they leave to the
     /// kernel is made of the columns read (`reads`) and taken as `add` takes a stored row.
     fn add_found(&self, l: &[Value], f: &Found, out: &mut Vec<Value>, buf: &mut Vec<u8>) -> Add {
         let (blk, row) = match f {
@@ -672,10 +677,10 @@ impl Lookup {
         };
         // (Over the stored values first, as `add`: the columns compared alone, from the block.)
         let mut checked = false;
-        if let (Some((c, whole)), Some(m)) = (&self.stored, &self.cols) {
+        if let (Some((_, whole)), Some((c, cols))) = (&self.stored, &self.compact) {
             let dir = blk.col_dir().expect("a column block");
             buf.clear();
-            dir.cmp_into(&blk.data()[..], row as usize, m, buf);
+            dir.cmp_cols_into(&blk.data()[..], row as usize, cols, buf);
             match c.passes_with(buf, l) {
                 Some(false) => return Add::Out,
                 Some(true) => checked = *whole,
@@ -1542,7 +1547,7 @@ impl Lookup {
     }
 
     /// `ahead` in a store writing column blocks (`batch_cols`): the same probes, the stored
-    /// comparisons read from a column block's columns (`ColDir::cmp_into`). (A copy: `ahead`
+    /// comparisons read from a column block's columns (`ColDir::cmp_cols_into`). (A copy: `ahead`
     /// keeps its text.)
     fn ahead_cols(&self, next: &Stage) -> Option<Ahead> {
         let Stage::Hash(p) = next else { return None };
@@ -1578,7 +1583,7 @@ impl Lookup {
 
     /// `unmatched` of row `row` of column block `blk` (`Found::Col`): the probe's key made of
     /// the outer row's values and the block's columns (`ColDir::decoded`), the stored
-    /// comparisons over the values of the columns they compare (`ColDir::cmp_into`). None: not
+    /// comparisons over the values of the columns they compare (`ColDir::cmp_cols_into`). None: not
     /// decided here (`add_found` takes the row).
     #[allow(clippy::too_many_arguments)]
     fn unmatched_col(&self, a: &mut Ahead, p: &Probe, l: &[Value], blk: &crate::storage::sst::Block, row: u32, buf: &mut Vec<u8>) -> Option<bool> {
@@ -1586,10 +1591,10 @@ impl Lookup {
         let dir = blk.col_dir()?;
         let d = &blk.data()[..];
         let cmps = |buf: &mut Vec<u8>| -> Option<bool> {
-            match (&self.stored, &self.cols) {
-                (Some((c, _)), Some(m)) => {
+            match &self.compact {
+                Some((c, cols)) => {
                     buf.clear();
-                    dir.cmp_into(d, row as usize, m, buf);
+                    dir.cmp_cols_into(d, row as usize, cols, buf);
                     c.passes_with(buf, l)
                 }
                 _ => Some(true),

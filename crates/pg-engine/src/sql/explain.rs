@@ -19431,9 +19431,12 @@ impl Render<'_> {
         saved
     }
 
-    fn removed(&self, n: &ExNode, list: &[Removed]) -> f64 {
+    /// A node's rows removed by a qual, per loop (rounded), and whether any were at all:
+    /// show_instrumentation_count prints the line for a count above zero, though it rounds
+    /// to 0 a loop.
+    fn removed(&self, n: &ExNode, list: &[Removed]) -> (f64, bool) {
         let Some(st) = self.stats(n.key) else {
-            return 0.0;
+            return (0.0, false);
         };
         let total: u64 = list
             .iter()
@@ -19448,7 +19451,7 @@ impl Render<'_> {
                     .map_or(0, |s| s.rows.saturating_sub(st.rows)),
             })
             .sum();
-        (total as f64 / st.loops as f64).round()
+        ((total as f64 / st.loops as f64).round(), total > 0)
     }
 
     /// Memory a node's rows take, in kB, with Postgres's small-set minimums.
@@ -19648,8 +19651,8 @@ impl Render<'_> {
                 Detail::List(k, v) => self.w.list(k, v),
                 Detail::Removed(k, list) => {
                     if executed {
-                        let r = self.removed(n, list);
-                        if r > 0.0 || !text {
+                        let (r, any) = self.removed(n, list);
+                        if any || !text {
                             self.w.prop(k, &format!("{r:.0}"), true);
                         }
                     }
@@ -19713,7 +19716,10 @@ impl Render<'_> {
                         // each average over every group.)
                         let mem_groups = st.groups[g] - st.disk_groups[g];
                         let mut spaces: Vec<(&str, u64, u64)> = Vec::new();
-                        if mem_groups > 0 {
+                        if mem_groups > 0 && st.mem_total[g] > 0 {
+                            // (As the executor's tuplesorts counted it: pgsort::IncrMem.)
+                            spaces.push(("Memory", st.mem_total[g] / st.groups[g], st.mem_max[g]));
+                        } else if mem_groups > 0 {
                             spaces.push(("Memory", kb(st.kept_total[g], mem_groups) / st.groups[g], kb(st.kept_max[g], 1)));
                         }
                         if st.disk_groups[g] > 0 {

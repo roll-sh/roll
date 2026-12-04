@@ -1321,6 +1321,24 @@ impl Store {
         Ok(w)
     }
 
+    /// `sst_writer` for a bulk DELETE's rewrite of the rows it kept (`storage::rewrite`): its
+    /// blocks compressed with LZ4 where the store compresses, no dictionary. The rewrite takes
+    /// the place of a compaction the statement's deletions made due, writing every row the
+    /// table keeps, and zstd's compression was most of it (HANDOFF "Bulk writes, round 33").
+    /// The file is larger (about half again: 17.3 against 11.7 MB of the bulk script's
+    /// 750,000 rows) and its blocks are cheaper to read. No compaction copies its blocks (a
+    /// file without a dictionary isn't one a compressing store's outputs copy from:
+    /// `Copies::new`, `SstWriter::can_copy_from`), so whichever compaction next takes it
+    /// writes its rows with zstd again.
+    pub(super) fn rewrite_writer(&self, id: u64) -> Result<SstWriter> {
+        let codec = if self.opts.compress { sst::Codec::Lz4 } else { sst::Codec::None };
+        let mut w = SstWriter::create_with(&self.dir, id, codec, self.opts.format >= 2)?;
+        if self.opts.colblocks {
+            w.colblocks();
+        }
+        Ok(w)
+    }
+
     /// `sst_writer` for an L0 file (a flush, an ingested commit): its blocks as before small
     /// blocks and dictionaries (`SstWriter::plain_blocks`), as a compaction to L1 writes them
     /// again.
