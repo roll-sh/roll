@@ -352,19 +352,100 @@ and a protected environment's type-the-name delete.
 
 ## The project page
 
-- **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
-  "What can we help with?"):
-  - search;
-  - "Deploy your code": a service, or a template;
-  - "Databases and storage";
-  - "Secrets and variables", with its three environments.
-
-  A folder dropped below the list deploys it. "Add" in the header opens the same list as a menu,
-  which also offers resources that are in no project yet.
-- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Secrets,
-  Previews, Logs, Metrics and Members. They show the same on the canvas and on the secrets page,
-  so secrets are always one click away. Below `md` they're one native select, so the header's
-  buttons stay in reach on a phone.
+- **An empty project is still the canvas.** It sketches a start on it (`project-page.tsx`,
+  `GhostCard`): a repository, the service that runs it, a database and the project's secrets, as
+  dashed cards joined the way they would be, on the grid's own cells. A click on one makes it (or
+  opens its sheet) where the sketch was, and the sketch is gone once anything real is there.
+  Everything else is the dock's (below), which the sketch's line points at, and a folder dropped
+  under the sketch deploys. The question and that foot are drawn on the canvas, so they pan and
+  zoom with the cards. On a phone, where the canvas is a list, the empty project is that list
+  instead.
+- **Adding is on the canvas, and always in sight** (2026-12-03). An established canvas showed no
+  way to add: the button was in the header among the tabs, and right-click had to be known.
+  Three ways now, each one step:
+  - **The dock** (`workspace/dock.tsx`), a bar at the canvas's foot. "Add" (or the `A` key)
+    opens the whole list over it (`workspace/add-list.tsx`: search, templates, every database,
+    what's in no project yet); beside it Service, Postgres, Redis, Bucket and Secret are one
+    click each. The header has no Add. What's added lands in the middle of what's in view, in
+    the nearest clear cell of the grid the cards keep (`spotNear`), never under the dock.
+  - **A card's "+"** (`workspace/connect-list.tsx`), on its right edge on hover, focus or when
+    it's open. A service's offers the project's databases and buckets it doesn't use yet (one
+    click links it) and a new one of each kind, made beside it and linked as soon as it exists
+    (`Staged.link`), joined by a dashed line until then. A database's or bucket's offers the
+    services that don't use it, and a new service that starts with it linked. A repository's
+    opens New service on its second step, the repository picked.
+  - **Right-click or double-click** on open canvas still opens the list there.
+  A card that isn't made yet says so and carries its own **Create**; its sheet is a name and
+  Create (Enter). The header's button reads Create too ("Review and deploy" only when services'
+  changes are in it). A line between two cards in one column runs from the upper's foot to the
+  lower's head (`board-field.ts`), not around their sides.
+- **New service is two steps, not one form** (2026-12-03; `apps/new-service.tsx`,
+  `new-service-source.tsx`). It was four tabs over one long column that asked for everything at
+  once (type, port, health path, root, variables, the build plan) in a 340px sheet, with a red
+  "roll code didn't answer" on top when there were no repositories to list. Now, as Railway's
+  and Vercel's imports do:
+  1. **Where is the code?** One searched list: roll code's repositories (the project's first),
+     GitHub's that roll's App can see (imported on the way in), then the other ways (an image, a
+     folder from this computer, a starter, a template or a file). A Git URL or an image pasted
+     into the search is offered as what it is. Nothing is picked for the person, and roll code
+     not answering is one quiet line, since a URL, an image and a folder still deploy.
+  2. **Check it over, then deploy.** What rolld read from the tree in one line (framework,
+     start command, port), the whole plan and the Dockerfile a click away; the name and branch;
+     a monorepo's folders; the databases the code uses, ticked. Everything roll has a default
+     for is folded under a line that says the default ("Settings: Web · port 3000 · checks
+     /api/health", "Variables: none yet"). Back keeps what was filled in for the same source; a
+     different source starts clean (a login typed for one host never follows to another).
+  The sheet is 460px for it (`Inspector`'s `roomy`). **Deploy stays on the canvas**: the new
+  card is there, open, following its first build, and its sheet leads to the log ("Follow the
+  build"); it used to throw the page over to the service's own. A folder dropped on the canvas
+  does the same. An empty project's sketch fades its words while a sheet is open over them.
+- **No Secrets row under a project in the sidebar** (2026-12-03). Secrets are the card on the
+  canvas, opened and edited there; the sidebar lists projects and nothing inside them.
+- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Previews,
+  Logs, Metrics and Members. Secrets aren't a tab: they're a card on the canvas (below). Below
+  `xl` the tabs are one native select, so the header's buttons stay in reach on a phone.
+- **The canvas** (`workspace/board.tsx`, `cards.tsx`) pans (drag the background, or scroll) and
+  zooms (pinch, ⌘/ctrl and scroll, or the buttons in its corner; one of them shows every card).
+  A right-click or a double-click on empty canvas opens the Add list there, and what's picked
+  lands on that spot. A card says what a glance should answer: the resource's address, three
+  figures of its kind (`ResourceView.stats`), its state, and this month's spend so far.
+  A card that's opened slides out from under the panel that opens beside it.
+- **The canvas's ground** (`workspace/board-field.ts`) is the agents canvas's dot field, drawn on
+  one canvas under the cards and in their world: the dots swell, glow and lean away around the
+  pointer (the answer trails it a beat), a click on open canvas and a card arriving send a ripple,
+  and the field sweeps while something is being made. It draws the lines between joined cards
+  too: lit for the card under the pointer, carrying a dot for the one that's open or busy, and
+  following a card while it's dragged. Nothing is drawn again while nothing moves (the resting
+  field is one pattern fill); it pauses offscreen and holds a still frame under reduced motion.
+  A button's zoom and a fit move the cards and the field on one clock, in script: a CSS
+  transition on the cards left the dots behind.
+- **Secrets on the canvas.** The project's secrets are a card (`SecretsCard`): each environment
+  with its count, what Health has open, and Add. It shows once the project holds a secret, has
+  anything else on its canvas, or was asked for from the Add list ("Secret or variable", "Paste
+  a .env"). Opening it (or one of its environments) slides the editor in over the canvas
+  (`secrets/canvas-panel.tsx`): the same `EnvView` the Secrets page has, where it is kept in the
+  panel instead of the URL (`useSecretsScope`). Health, compare, access and the rest stay on the
+  page, behind the panel's "Everything". The card's spot is kept in this browser
+  (`lib/workspace-secrets-card.ts`): the workspace stores a spot per product resource, and a
+  project's secrets aren't one.
+  The panel is the editor in its `compact` mode (2026-12-03), not the page squeezed into a
+  sheet. The page's five stacked bars (the panel's head, the environments, "Staging staging"
+  with six buttons, Secrets/Requests/Activity with the folder tools, the filter) are two: one
+  row with the environments beside "Secrets", and one bar with the filter, Paste .env, Link a
+  resource and New secret. History, activity, change requests, export, folders and imports,
+  request a value and decoys are under More; the folders' line shows by itself where there are
+  folders, imports or unread keys, and a protected environment says so in one line. The add
+  form is a key and a value ("Comment, tags" opens the rest; the personal override isn't
+  offered where nobody is signed in). A row's checkbox shows when the row is pointed at. The
+  panel is 760px wide, so the cards beside it stay in view.
+- **A resource's sheet** (`ResourceSheet`, 2026-12-03) was a column of boxes: three figures each
+  in its own, a table repeating them, two more boxes and a paragraph for the month, a footer for
+  one rare button, and half the canvas's height left empty under it. Now its address, then one
+  strip of figures, the month in one line (so far, the projection, a meter of how far the month
+  is), the facts the figures don't already say as a plain list, and what it's joined to on the
+  canvas ("Uses" for a service, "Used by" for a database: a click opens that card). Remove from
+  project is under More in its head. A summary's sheet ends where its content does
+  (`Inspector`'s `hug`) instead of running to the canvas's foot.
 - **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
   settings gear. It no longer has a separate Secrets button or a second "Previews" button.
 - **No footer strip.** Its counts and spend repeated the sidebar.
@@ -447,15 +528,23 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
-   (#1658) and search's cost that follows use (#1604) once they land. Then, in the files #1604
-   edits: search's cluster list's id line, cut on a phone like storage's was (#1689), and the
-   cluster page's `<pre>` that scrolls sideways but takes no focus (axe `scrollable-region-focusable`).
-2. **Other threads' open pull requests, read for what they undo.** One (#1690, since fixed) carried
-   214 deleted lines in 28 dashboard files it never meant to touch: a merge of main had kept its
-   older copies. Diffing each open PR's `apps/dashboard` against its merge base takes a minute
-   (`git diff --stat $(git merge-base origin/main <head>) <head> -- apps/dashboard`); do it at each
-   fresh look, before their land.
+1. **What blocks the main thread while a page starts.** At rest it's done, and Home renders a
+   third less while it loads (both below). Next is the project canvas, which re-renders whole as
+   each card's data arrives. Today's work took 100 KiB minified off every page (839 → 739; Home
+   958 → 850), but bytes are only half of it: what a person feels is the time before the first
+   click answers. Measure the long tasks (`PerformanceObserver` `longtask`, Chromium at 4× CPU
+   slowdown) from navigation to idle on Home, a product page and the agents popup's first open,
+   name the code in each (a profile's bottom-up view; `review-1204/commits.mjs` counts React's
+   commits and what each one rendered), and cut the largest.
+2. **Search's clients off every page**, once #1683 lands (it edits `search-api.ts`):
+   `workspace-resources` lists clusters through `searchApi` (7 KiB) and brings its relevance
+   tooling (`search-analytics` → `search-relevance`, 5). Same split as `storage-buckets.ts`; add the
+   file to `SHELL_PARTS_ONLY`.
+3. Left as they are, with the reasons: `agents-api` on every page (21 KiB, mostly the stream
+   decoders the agents row needs; the agents thread's file, regenerated with its fixtures),
+   `queues-api` (4; its call layer would move with its two calls), `provider-logos` on Home (12;
+   the three marks shown are 5 of it, and the file is generated). Measure with `tools/srctop.cjs`
+   over the chunks the manifest says the shell and Home load (`review-1204/closure.mjs`).
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -552,6 +641,109 @@ Looked at and fixed on 2026-12-02:
 - The keyboard on this week's new forms: all submit on Enter. Escape did nothing in secrets'
   Kubernetes add and edit forms or the access page's add-a-server form, where secrets' other inline
   forms close on it; now it closes them (#1703).
+- Other threads' open pull requests, read for what they undo, is a check now:
+  `node scripts/pr-reverts.mjs <number>` fails when a branch leaves a file as an older main had it
+  or deletes a file someone just added, and lists the lines it deletes that others landed lately.
+  #1690's broken head trips it on 79 files; every open pull request that day passed. AGENTS.md
+  asks for it before a land (#1708).
+- Secrets' leak alerts (#1658): Rotate on a leaked key, in Health, ran on one click, where a
+  secret's own Rotate asks (the old value stops working); it asks now. Dismissed findings were drawn
+  at 60% opacity, under AA; they keep full text, sorted last and marked by their dismissal (#1712).
+- Every page downloaded the server-function client: the public repo pages defined their server
+  functions in their route files, and a route module outside its component is in the entry. They
+  live in `lib/repo-server.ts` now and loaders import them with `await import()`; a test fails on
+  `createServerFn` in a route. 4 KiB a page (Home 416 KiB); seroval stays, the router's hydration
+  needs it (#1717).
+- The agents client every page needs built the model gateway's relay API from `agents-gateway.ts`,
+  whose other 650 lines (settings presets, checks, usage maths) serve only the gateway's screens:
+  the 19-line factory has a module of its own now (`agents-gateway-api.ts`). Home 418 KiB (#1722).
+- The motion library rode on every page (126 KiB minified, second only to React): the agents
+  popup's frame lived in the header button, and the shared Dialog, which the shell mounts, imported
+  its title crossfade and its height glides from one module. The frame loads with the surface, the
+  crossfade with the first dialog that opens, and the glides never needed motion (the browser's
+  own animations). 41 KiB less on every page: Home 425 → 383 KiB, storage 412 → 370. A test walks
+  the shell's static imports and names the path if motion comes back (#1733).
+- Other threads' pages since the morning look (apps' audit log, SSH keys and notifications,
+  secrets' time-boxed elevation, access's step-up on approvals, the MCP gateway's hooks,
+  constraints and poisoning scan), on a rolld built from them: the sweep at 390 and 1440 px and axe
+  in both themes found nothing new. A project's notification targets offered 44 events as one
+  run of checkboxes; they're in nine groups now (Deploys, Alerts, Errors, Instances, Jobs and
+  uptime, Domains, Data, Spend, Security and access), each heading ticking or clearing its group,
+  and an event no group lists yet shows under Other (#1747).
+- What the dashboard's own server answers with, against Vercel's and Linear's: only `/oauth/`
+  refused framing, so any site could overlay an approval's Allow, a token's Revoke or a secret's
+  reveal in an invisible iframe and steal a click (shown: a page on another origin rendered
+  `/dashboard/access` inside its frame). Every answer now says `frame-ancestors 'none'` and
+  `X-Frame-Options: DENY` (the same page is refused), `nosniff`, and a referrer policy that keeps
+  a page's path from the sites it links to (#1752).
+- A full Content-Security-Policy, reported but not enforced yet: scripts only with a nonce made per
+  request (TanStack puts it on its inline scripts through the router's `ssr.nonce`, and
+  'strict-dynamic' lets what they load run), `connect-src` this origin, rolld's API and the product
+  endpoints it hands out next to it, `object-src 'none'`, `base-uri` and `form-action 'self'`. Every
+  main page, the agents popup and New project, dark and light: no violation, and with the policy
+  enforced through a proxy every page rendered (#1784).
+- Search's cost that follows use (#1604): its usage table, the cluster's Usage tab and the spend
+  cap read well and pass the sweep and axe. The same tiny cost read "$0.0000" in the list (free)
+  and "<$0.0001" on the cluster's page; the shared `formatUsd` says "<$0.0001" for anything under
+  four places now, everywhere. The cluster list's id line wraps on a phone, and the cluster's
+  Quickstart `<pre>`, which scrolls sideways, takes focus so a keyboard can scroll it (#1786).
+- The access client was on every page for the shell's waiting approvals and elevations: a bundle
+  keeps a module whole, so their seven calls brought all 27 KiB of `access-api.ts`. They're
+  `access-approvals.ts` now (re-exported from `access-api`), and Home's "Connect an agent" loads its
+  choices with the client on the first hover or open. Every page is 25 KiB minified lighter (10
+  gzipped), Home 33 (12); the shell-imports test covers Home too and names the access client.
+- The apps client was on every page too, for the services and usage the sidebar, Home and the
+  canvas list (`workspace-resources.ts`) and the link a staged card makes on Deploy: those three
+  calls and the cards' labels are `apps-services.ts` now (re-exported from `apps-api`, and still in
+  `appsApi`). 22 KiB minified less on every page (7 gzipped); the shell-imports test names the apps
+  client as well.
+- `workspace-resources.ts` lists every product's resources for the sidebar, Home and the canvas,
+  so it brought storage's, NoSQL's, Redis's and the MCP gateway's clients whole for a list, a
+  create and a usage each. Those calls are `storage-buckets.ts`, `nosql-databases.ts`,
+  `redis-databases.ts` and `mcp-upstreams.ts` (re-exported, and still in each client's object).
+  33 KiB minified less on every page (11 gzipped): since the morning, 839 → 759 KiB on every page
+  and 958 → 870 on Home. The shell-imports test reads the clients from one list, `WHOLE_CLIENTS`.
+- The sidebar carried a project's whole elevation panel (its request sheet and policy form) for
+  two small notes, and the shell the whole accounts client for who's signed in and the re-auth
+  dialog. The notes are `elevation-notes.tsx`; the session store, `useSession` and signing out are
+  `accounts-session.ts`; the re-auth dialog loads the client when a change first asks for a proof.
+  20 KiB minified less on every page (7 gzipped): 739 KiB on every page, 850 on Home. The list is
+  `SHELL_PARTS_ONLY` now (it holds the elevation panel too).
+- The Content-Security-Policy is enforced (it was reported since #1784; `ROLL_DASHBOARD_CSP=report-only`
+  steps back, read per request), with `frame-ancestors 'none'` in it. Previews' session replays
+  were the one thing it would have broken: their frame loaded the preview's stylesheets and fonts
+  by URL. Since #1797 a replay carries its styles and fonts inline, and a note's replay plays
+  styled under the enforced policy (a recording stubbed in the browser: its `<style>` rules, a
+  `data:` font, an `https:` picture). The 26 page runs, the extra pages (Redis's data browser,
+  OAuth consent, sign-in, shares, a blob, the previews tab) and the replay showed no violation
+  against the server enforcing it. The player's own `<base>` is refused by `base-uri 'self'`
+  (one console line per replay; the player makes every URL absolute itself, so nothing changes).
+- The end-of-phase look (2026-12-04, a rolld from main at #1788 with today's access, MCP gateway,
+  previews and secrets UI): the sweep at 390 and 1440 px and axe in both themes over 30 pages found
+  nothing new. The MCP connect panel gave Claude Code all 680 tools (~93k tokens of an agent's
+  context) by default, against what the user asked for on 2026-11-30 ("we need search tools"); the
+  MCP thread is making every client start in search mode (feat/mcp-connect-search). A test now
+  runs start.ts's middleware: every answer refuses framing, a page holds to its enforced policy.
+- Every tab kept a core busy for nothing: the Horizon mark queued its next frame whatever it
+  showed, so each one on a page (the sidebar's, Home's prompt) redrew 60 times a second forever,
+  solid, still and offscreen; DotField did the same behind heroes and empty states, and a chart
+  that isn't live (queue depth, connections) after it had eased to its data. They stop once
+  still now and wake on what changes them (a state, the pointer near, a click, new samples, a
+  resize, a theme switch), and the mark and the field wait offscreen (#1814). Main-thread time
+  over 10 s at rest: Home 966 → 6 ms, storage 581 → 25, a project 1,048 → 34, tasks 1,471 → 138,
+  queues 3,009 → 1,157 (its live rates chart pulses its newest point on purpose). The globe
+  (`RollMark`) keeps breathing at rest, by design, and already waits offscreen.
+- With #1810 and previews' #1812 on main, a note's replay plays styled under the enforced policy
+  with nothing in the console.
+- Loading Home was 21 React commits and 5,600 component renders (counted through the devtools
+  hook on an unminified build, `review-1204/commits.mjs`). Two causes were ours: the shell read the
+  marks' state to hand it to a 15 px logo, so each "thinking" hold and release re-rendered the whole
+  shell, and every `useMarkBusy` read the same context; and each placed resource's spend set the
+  store on its own, eight renders of Home for eight resources. The state and the actions are two
+  contexts now and only `MarkLogo`/`MarkHorizon` read the state; spend that arrives within 50 ms
+  is shown together. 15 commits and 3,700-3,900 renders. Left: TanStack's `Link`s re-render on
+  the router's own state changes during load, and the canvas re-renders whole as its cards' data
+  arrives.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

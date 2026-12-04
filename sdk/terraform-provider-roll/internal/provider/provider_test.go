@@ -56,6 +56,8 @@ type fakeRolld struct {
 	accessPolicy map[string]any
 	upstreams    map[string]map[string]any
 	upstreamSeq  int
+	// What the gateway pins, curates, hooks and records (mcp_gateway_test.go); nil: none of it.
+	gw *fakeGateway
 }
 
 // tokenPolicy serves GET and PUT /v1/access/policy: a PUT replaces it, and the settings roll
@@ -106,6 +108,10 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1/mcp/upstreams"), "/")
 	var b map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&b)
+	if up, sub, ok := strings.Cut(id, "/"); ok && f.gw != nil {
+		f.gatewaySub(r, up, sub, b, write)
+		return
+	}
 	limits := func(u map[string]any) {
 		now, _ := u["limits"].(map[string]any)
 		if now == nil {
@@ -121,8 +127,15 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	case r.Method == http.MethodPost && id == "":
 		origin := strings.Join(strings.SplitN(fmt.Sprint(b["url"]), "/", 4)[:3], "/")
 		f.upstreamSeq++
-		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"]}
-		if c, ok := b["credential"].(map[string]any); ok {
+		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"], "hook": nil, "recording": nil, "mask": []any{}}
+		if s, ok := b["stdio"].(map[string]any); ok {
+			// As roll's: on roll apps in its project, its credential in the variable stdio.env.
+			service := fmt.Sprintf("svc_%d", f.upstreamSeq)
+			u["origin"], u["stdio"] = "apps://"+service+"/mcp", stdioView(s, service)
+			if c, ok := b["credential"].(map[string]any); ok {
+				f.received = append(f.received, fmt.Sprint(c["value"]))
+			}
+		} else if c, ok := b["credential"].(map[string]any); ok {
 			f.received = append(f.received, fmt.Sprint(c["value"]))
 			view := map[string]any{"header": "Authorization", "scheme": "Bearer"}
 			if h, ok := c["header"].(string); ok {
@@ -139,6 +152,8 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 		}
 		f.upstreams[u["id"].(string)] = u
 		write(201, u)
+	case r.Method == http.MethodGet && id != "" && f.gw != nil && f.upstreams[id] != nil:
+		write(200, f.gatewayView(id))
 	case r.Method == http.MethodGet && id == "":
 		list := []any{}
 		for _, u := range f.upstreams {
@@ -148,7 +163,20 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	case f.upstreams[id] == nil:
 		write(404, map[string]string{"error": "no upstream " + id})
 	case r.Method == http.MethodPatch:
-		limits(f.upstreams[id])
+		if s, ok := b["stdio"].(map[string]any); ok {
+			was, _ := f.upstreams[id]["stdio"].(map[string]any)
+			f.upstreams[id]["stdio"] = stdioView(s, fmt.Sprint(was["service"]))
+		}
+		if _, ok := b["limits"]; ok {
+			limits(f.upstreams[id])
+		}
+		if m, ok := b["mask"]; ok {
+			kinds, _ := m.([]any)
+			if kinds == nil {
+				kinds = []any{}
+			}
+			f.upstreams[id]["mask"] = kinds
+		}
 		write(200, f.upstreams[id])
 	case r.Method == http.MethodDelete:
 		delete(f.upstreams, id)
@@ -504,6 +532,27 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.check(r, write)
 		return
 	}
+	// The what-if: a guardrail on delete would refuse the one delete the fake's log has.
+	if r.URL.Path == "/v1/access/simulate" {
+		var b struct {
+			Policy struct {
+				Never []map[string]any `json:"never"`
+			} `json:"policy"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		lost := 0
+		for _, n := range b.Policy.Never {
+			if fmt.Sprint(n["actions"]) == "[delete]" {
+				lost = 1
+			}
+		}
+		rows := []map[string]any{}
+		if lost == 1 {
+			rows = append(rows, map[string]any{"audit_id": "aud_1", "route": "DELETE /v1/projects/{id}", "resource": "prj_a", "action": "delete", "was": "allow", "would_be": "deny"})
+		}
+		write(200, map[string]any{"days": 7, "rows": rows, "totals": map[string]any{"replayed": 3, "changed": lost, "gained": 0, "lost": lost, "may": 0, "skipped": 0}, "capped": false})
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/v1/mcp/upstreams") {
 		f.mcpUpstreams(r, write)
 		return
@@ -718,9 +767,11 @@ resource "roll_secrets_token" "deploy" {
   expires_at   = "2030-01-01T00:00:00Z"
 }
 resource "roll_secrets_sync" "deploys" {
-  environment = roll_secrets_environment.production.slug
-  kind        = "webhook"
-  target      = { url = "https://hooks.example/roll" }
+  environment  = roll_secrets_environment.production.slug
+  kind         = "webhook"
+  target       = { url = "https://hooks.example/roll" }
+  template     = "{{ENVIRONMENT}}__{{key}}"
+  keep_removed = true
 }
 `, srv.URL, srv.URL)
 	set := func(id, value string) {
@@ -746,6 +797,11 @@ resource "roll_secrets_sync" "deploys" {
 					func(*terraform.State) error {
 						f.mu.Lock()
 						defer f.mu.Unlock()
+						for _, s := range f.syncs {
+							if s["template"] != "{{ENVIRONMENT}}__{{key}}" || s["keep_removed"] != true {
+								return fmt.Errorf("the sync: %v", s)
+							}
+						}
 						rule := f.tokens["tok_1"]["rules"].([]any)[0].(map[string]any)
 						if fmt.Sprint(rule["resources"], rule["environments"], rule["paths"], rule["keys"], rule["actions"]) != "[map[project:prj_a]] [production] [/api] [STRIPE_KEY] map[read:allow reveal:allow]" || f.tokens["tok_1"]["expires_at"] != float64(1893456000000) {
 							return fmt.Errorf("the token's rule: %v", f.tokens["tok_1"])

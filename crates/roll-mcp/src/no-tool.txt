@@ -18,12 +18,18 @@ POST /v1/access/tokens/{id}/deny                                               a
 POST /v1/access/tokens/{id}/rotate                                             answers or sets a credential
 DELETE /v1/access/tokens/{id}/temporary/{approval}                             a person's call (approving, accepting, cutting off)
 POST /v1/access/tokens/{id}/tighten                                            a person's call (approving, accepting, cutting off)
+POST /v1/access/tokens/{id}/resume                                             a person's call (what was suspended works again only on a person's say, never an agent's)
+PUT /v1/access/tokens/{id}/sponsor                                             a person's call (an admin names who answers for a token)
+POST /v1/access/tokens/{id}/confirm                                            a person's call (an access review is its sponsor's own word, never a token's)
 GET /v1/access/tokens/{id}/tools                                               the dashboard's (what a token's connection lists)
+GET /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
+PUT /v1/apps/projects/{project}/notifications/me                               a person's own notification settings
 PUT /v1/apps/projects/{project}/status-page                                    a person's call (it makes the project's service names public)
 POST /v1/apps/projects/{project}/chat                                          a person's call (it binds a chat install to the project: whoever administers both, never a token)
 POST /v1/apps/services                                                         covered by apps_create_service (POST /v1/apps/projects/{project}/services)
 POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a person's call (a second person's approval; a token's never counts)
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
+GET /v1/apps/ssh                                                               the dashboard's and `roll apps ssh-keyscan` (the SSH listener's address and host key, for a person's own known_hosts)
 GET /v1/apps/services/{id}/changes                                             the dashboard's (a server-sent change stream)
 GET /v1/apps/services/{id}/transfers                                           covered by apps_list_transfers (GET /v1/apps/projects/{project}/transfers, both sides)
 GET /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
@@ -31,6 +37,7 @@ PUT /v1/apps/services/{id}/environments/{env}/files                            i
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
 GET /v1/apps/services/{id}/environments/{env}/shell                            interactive (a shell, files, a forward): an admin's, live
+GET /v1/apps/services/{id}/environments/{env}/exec                             interactive (a shell, files, a forward): an admin's, live (the SSH listener's ssh, scp, sftp and rsync)
 POST /v1/apps/services/{id}/environments/{env}/shell/sessions                  interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}           interactive (a shell, files, a forward): an admin's, live
 POST /v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/keys        answers or sets a credential
@@ -52,6 +59,9 @@ POST /v1/nosql/databases/{id}/flush                                            t
 POST /v1/nosql/databases/{id}/imports                                          the operator's (an SSTable backup import from storage the operator holds)
 POST /v1/nosql/databases/{id}/password                                         answers or sets a credential
 POST /v1/nosql/databases/{id}/unload                                           the operator's (health, migrations, process control)
+GET /v1/previews/mail/me                                                       a person's own notification settings
+PUT /v1/previews/mail/me                                                       a person's own notification settings
+POST /v1/previews/unsubscribe                                                  a mail's one-click unsubscribe link (its signed token, no session)
 GET /v1/previews/events                                                        an MCP Events feed (previews.event): events/poll, events/stream and webhooks read it; a tool answers once
 DELETE /v1/previews/projects/{project}/bypass                                  answers or sets a credential
 GET /v1/previews/projects/{project}/bypass                                     answers or sets a credential
@@ -154,7 +164,7 @@ PUT /v1/secrets/projects/{project}/environments/{env}/folder-policies          a
 PUT /v1/secrets/projects/{project}/environments/{env}/policy                   a person's call: an environment's protection and approvers
 DELETE /v1/secrets/projects/{project}/environments/{env}/reach/cut-off         a person's call (approving, accepting, cutting off)
 POST /v1/secrets/projects/{project}/environments/{env}/reach/cut-off           a person's call (approving, accepting, cutting off)
-POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent)
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/review    a person's call (reviewing what someone sent): only their signed-in session, every token gets needs_session
 GET /v1/secrets/projects/{project}/environments/{env}/requests/{id}/values     answers or sets a credential (a request's values)
 POST /v1/secrets/projects/{project}/environments/{env}/resolve                 answers or sets a credential (resolved values)
 DELETE /v1/secrets/projects/{project}/environments/{env}/secrets/{name}/hosts  a person's call: the hosts a key's value may go to through a placeholder (#520)
@@ -242,9 +252,8 @@ POST /v1/tasks/keys/rotate                                                     a
 POST /v1/tasks/publish/{*destination}                                          the data plane (clients' own protocol)
 DELETE /v1/tasks/topics/{name}/endpoints                                       covered by tasks_set_topic (a topic's endpoints, whole)
 POST /v1/tasks/topics/{name}/endpoints                                         covered by tasks_set_topic (a topic's endpoints, whole)
-GET /v1/access/elevations                                                      no tool yet: access_list_elevations (members v1.1 part 4, docs/members-v1-1.md)
-GET /v1/access/elevations/{id}                                                 no tool yet: read through access_list_elevations (members v1.1 part 4)
-DELETE /v1/access/elevations/{id}                                              no tool yet: access_end_elevation (members v1.1 part 4; ending only narrows)
+POST /v1/access/approvals/{id}/approve                                         a person's call (deciding an elevation or a token's ask takes a signed-in approver, never a token)
+GET /v1/access/elevations/{id}                                                 one elevation: access_elevations lists them, with the same fields
 GET /v1/workspace/projects/{id}/elevation-policy                               the dashboard's (a project's elevation policy, in its settings)
 PUT /v1/workspace/projects/{id}/elevation-policy                               a person's call: who may elevate in a project, and who approves, is its admins' (members v1.1)
 GET /v1/workspace/projects/{id}/events                                         an MCP Events feed (workspace.event), mapped by roll MCP's feed table
@@ -253,16 +262,24 @@ GET /v1/workspace/projects/{id}/invites                                        a
 DELETE /v1/workspace/projects/{id}/invites/{invite}                            a person's call: invites are a signed-in person's (#501)
 DELETE /v1/workspace/projects/{id}/members/me                                  a person's call: leaving a project is the person's own (#501)
 POST /v1/apps/services/{id}/environments/{env}/data/copy                       a person's call: moving a database's data in (which source, into which database and when is theirs)
+GET /v1/apps/services/{id}/environments/{env}/data/copy/{copy}                 goes with the copy, which has no tool: a person follows the copy they started
+DELETE /v1/apps/services/{id}/environments/{env}/data/copy/{copy}              a person's call: stopping a copy that follows its source (the copy has no tool)
+POST /v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover        a person's call: moving production onto another database, with downtime
 GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
 GET /v1/apps/services/{id}/environments/{env}/checks/{check}/trace             a Playwright trace archive, not JSON: for `npx playwright show-trace`
 PUT /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files            raw bytes, not JSON: apps_sandbox_exec reads and writes files (cat, a heredoc)
 GET /v1/apps/services/{id}/environments/{env}/deploys/{dep}/image              an image archive, not JSON: for `docker load` on a person's own machine
 POST /v1/mcp/upstreams                                                         a person's call (it decides what every agent is offered), and it sets a credential (the upstream's)
 GET /v1/mcp/upstreams/{id}                                                     the operator's (an upstream's definitions, read to review them: text from outside roll)
-PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets is the operator's to say)
+PATCH /v1/mcp/upstreams/{id}                                                   a person's call (how many calls of an upstream every caller gets, and what's masked in its answers, is the operator's to say)
 DELETE /v1/mcp/upstreams/{id}                                                  a person's call (it decides what every agent is offered)
 POST /v1/mcp/upstreams/{id}/review                                             a person's call (pinning what an upstream lists is the review itself)
+PUT /v1/mcp/upstreams/{id}/hook                                                a person's call (where roll sends every call of an upstream), and it answers a secret (the hook's)
+DELETE /v1/mcp/upstreams/{id}/hook                                             a person's call (taking a safeguard off every call of an upstream)
 GET /v1/mcp/upstreams/{id}/connections                                         the operator's (who signed in to an upstream: other people's names)
+PUT /v1/mcp/upstreams/{id}/recording                                           a person's call (keeping what every call of an upstream sent and answered: the operator's, or a project admin's in their own session)
+DELETE /v1/mcp/upstreams/{id}/recording                                        a person's call (taking a record of every call of an upstream off)
+GET /v1/mcp/upstreams/{id}/recordings/{rec}                                    a credential-like value: a person's call (a record holds whatever an upstream answered anyone; read as reveal, in the dashboard or the CLI)
 DELETE /v1/mcp/upstreams/{id}/connections/{user}                               a person's call (dropping someone's own sign-in to an upstream is the operator's)
 PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation                               a person's call (it decides what every agent is offered, under what name, in whose words and at what action)
 POST /v1/mcp/upstreams/{id}/tools/{tool}/call                                  each pinned tool is a tool of its own, <upstream>__<tool> (gateway.rs)

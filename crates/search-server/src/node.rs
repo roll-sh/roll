@@ -46,8 +46,9 @@
 //!   wake): a cluster past its own `max_resident_bytes` is committed (buffers become segment
 //!   files); past the node's `memory_budget`, the least recently used clusters with nothing in
 //!   flight are unloaded.
-//! - **Metering** ([`Node::take_request_counts`], [`Node::take_tokens`]): requests admitted per
-//!   cluster since the last call, and completions' provider tokens, counted per instance and
+//! - **Metering** ([`Node::take_request_counts`], [`Node::take_request_cpu`], [`Node::take_tokens`]):
+//!   requests admitted per cluster since the last call, the CPU time they took on every thread
+//!   they ran on (`search_index::cpu`), and completions' provider tokens, counted per instance and
 //!   carried over when an instance unloads. Counts and
 //!   observations are keyed by the cluster's catalog id ([`Loaded::id`]), never its name: a
 //!   name freed by a delete may be taken again before the next pass, and what the old cluster
@@ -152,6 +153,10 @@ pub struct NodeConfig {
     /// (`search_index::buffer::AnalysisBudget`); past it a document is refused with a 429
     /// `circuit_breaking_exception`. `None`: a quarter of `memory_budget`, or 1 GiB without one.
     pub max_analysis_bytes: Option<usize>,
+    /// Pool merge threads the node lends its persistent shards beside each merging shard's own
+    /// (`search_index::merge::budget`). `None`: half the processors; 0: every shard merges on one
+    /// thread, with no fan-out.
+    pub merge_threads: Option<usize>,
     /// Let idle and memory-budget unloads drop clusters whose documents live only in memory
     /// (a [`StoreProvider`] without [`StoreProvider::data`]): they lose every document and keep
     /// only their metadata. For tests and throwaway nodes. Off: such a cluster stays loaded
@@ -230,6 +235,7 @@ impl Default for NodeConfig {
             memory_budget: None,
             cache_memory: None,
             max_analysis_bytes: None,
+            merge_threads: None,
             unload_memory_only: false,
             snapshot_leftover_grace: search_es::api::snapshots::LEFTOVER_GRACE,
             sealer: None,
@@ -289,6 +295,11 @@ pub struct Loaded {
     requests: AtomicU64,
     /// `requests` as last reported by [`Node::take_request_counts`].
     metered: AtomicU64,
+    /// CPU nanoseconds its requests took on this node, on every thread they ran on
+    /// (`search_index::cpu`: polls, blocking searches, search pool slices).
+    cpu: search_index::cpu::Sink,
+    /// `cpu` as last reported by [`Node::take_request_cpu`].
+    cpu_metered: AtomicU64,
     /// Request metrics not handed on yet ([`Node::take_observations`]).
     pub metrics: crate::metrics::Recorder,
     lease: Option<HeldLease>,
@@ -330,7 +341,15 @@ impl Loaded {
     /// Requests not reported yet (each is reported once, by whoever swaps `metered` past it).
     fn unmetered(&self) -> u64 {
         let now = self.requests.load(Ordering::SeqCst);
-        now.saturating_sub(self.metered.swap(now, Ordering::SeqCst))
+        // `fetch_max`: of two reporters that raced, the one that read less reports nothing, and
+        // the mark never moves back (a `swap` could store the smaller value and report again).
+        now.saturating_sub(self.metered.fetch_max(now, Ordering::SeqCst))
+    }
+
+    /// CPU nanoseconds of its requests not reported yet (as [`Loaded::unmetered`]).
+    fn unmetered_cpu(&self) -> u64 {
+        let now = self.cpu.load(Ordering::SeqCst);
+        now.saturating_sub(self.cpu_metered.fetch_max(now, Ordering::SeqCst))
     }
 
     /// The lease epoch the cluster is written under (0: no leases).
@@ -351,6 +370,7 @@ impl Loaded {
             || self.cluster.jobs.busy()
             || self.cluster.xpack.connector_syncs.busy()
             || self.cluster.xpack.alerting_runs.busy()
+            || self.cluster.xpack.watcher_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
             // and so does one whose follower hasn't finished stopping.
             || self.data.as_ref().is_some_and(|d| d.follow_busy(&self.cluster))
@@ -459,6 +479,17 @@ pub struct Node {
     /// Provider tokens of unloaded instances not reported yet ([`Node::take_tokens`]), by
     /// [`Loaded::id`].
     unmetered_tokens: Mutex<HashMap<String, (u64, u64)>>,
+    /// Request CPU nanoseconds of unloaded instances not reported yet ([`Node::take_request_cpu`]),
+    /// by [`Loaded::id`].
+    unmetered_cpu: Mutex<HashMap<String, u64>>,
+    /// What verifies the own API keys of clusters unloaded here at their spend cap
+    /// (`search_es::xpack::security::api_keys::KeyRecords`), by name with the catalog id they
+    /// belong to: a key of the cluster's gets the cap's 429 while it sleeps, anyone else a missing
+    /// cluster's 401. Kept only for a capped cluster that sleeps here: from its unload until it
+    /// loads again (its keys change only while it's loaded), and never past its delete or a hand
+    /// over (the next owner keeps its own). Consulted only for the same catalog id, so a name
+    /// taken again after a delete never meets the old cluster's keys.
+    capped_keys: Mutex<HashMap<String, (Option<String>, search_es::xpack::security::api_keys::KeyRecords)>>,
     /// Observations of unloaded instances not handed on yet ([`Node::take_observations`]), by
     /// [`Loaded::id`].
     unobserved: Mutex<HashMap<String, Observed>>,
@@ -486,6 +517,9 @@ pub struct Node {
     /// Memory documents being inverted may add to every cluster's buffers at once
     /// (`NodeConfig::max_analysis_bytes`).
     analysis: Arc<search_index::buffer::AnalysisBudget>,
+    /// The extra merge threads every cluster's shards share, fairly by owner, then cluster, then
+    /// shard ([`search_index::merge::budget`]).
+    merges: Arc<search_index::merge::budget::MergeBudget>,
 }
 
 /// Holds a cluster's transition lock; drops the map entry when nobody else wants it.
@@ -758,7 +792,13 @@ impl Lease {
         }
     }
 
+    /// [`Lease::run_charged`], its CPU charged to the cluster's requests on every thread it
+    /// runs on ([`Node::take_request_cpu`]).
     async fn run(&self, req: EsRequest) -> EsResponse {
+        search_index::cpu::Charged::new(Some(self.loaded.cpu.clone()), self.run_charged(req)).await
+    }
+
+    async fn run_charged(&self, req: EsRequest) -> EsResponse {
         let loaded = &self.loaded;
         loaded.requests.fetch_add(1, Ordering::Relaxed);
         let admitted = self.admitted.lock().take();
@@ -1148,6 +1188,46 @@ fn authenticated_user(c: &auth::Claim) -> Arc<str> {
     Arc::from(c.user.as_deref().unwrap_or("elastic"))
 }
 
+/// Marks an in-process request of roll's control plane that only manages a cluster (its keys,
+/// roles, users, settings, remotes): it runs past the cluster's spend cap. Honoured only from
+/// [`Origin::Internal`] and never from a linked cluster; the control plane strips it from what a
+/// person sends.
+pub const UNBILLED_HEADER: &str = "X-Roll-Search-Unbilled";
+
+/// Whether `resp` is a refusal of [`spend_cap`] (the cap lasts: sending it again won't help).
+pub fn is_spend_cap(resp: &EsResponse) -> bool {
+    resp.status == 429 && names_spend_cap(&resp.body)
+}
+
+fn names_spend_cap(body: &[u8]) -> bool {
+    body.windows(b"\"spend_cap\"".len()).any(|w| w == b"\"spend_cap\"")
+}
+
+/// Whether a request is billable work refused at a spend cap when roll itself sends it: anything
+/// but a read that runs nothing its caller sizes ([`search_es::rest::reads_only`]: a listed
+/// read, so a GET that executes a script or simulates a pipeline is billable), or a delete (which
+/// only lowers what the cluster stores).
+pub fn billable(dialect: Dialect, method: &str, uri: &str) -> bool {
+    !(method.eq_ignore_ascii_case("DELETE") || search_es::rest::reads_only(dialect, method, uri))
+}
+
+/// A cluster at its spend cap takes no billable work ([`ClusterSpec::spend_capped`]), checked
+/// before it wakes: every request of its clients and of clusters linked to it is refused with 429
+/// and why, and roll's own in-process requests are refused when [`billable`] unless they only
+/// manage it ([`UNBILLED_HEADER`]). `verified`: the request's credentials were checked; one whose
+/// weren't (a key a sleeping cluster would check once loaded) is refused as for a cluster that
+/// doesn't exist, so nobody learns of a cluster, its cap or its id without its secret.
+fn spend_cap(spec: &ClusterSpec, req: &EsRequest, origin: Origin, linked: bool, verified: bool, failed: impl FnOnce() -> Rejected) -> Result<(), Refused> {
+    let Some(why) = &spec.spend_capped else { return Ok(()) };
+    if matches!(origin, Origin::Internal) && !linked && (req.header(UNBILLED_HEADER).is_some() || !billable(spec.dialect, &req.method, &req.uri)) {
+        return Ok(());
+    }
+    if !verified {
+        return Err(failed().into());
+    }
+    Err(Rejected { error: EsError::too_many_requests(why.clone()).with_meta("reason_code", "spend_cap"), dialect: spec.dialect }.into())
+}
+
 fn unauthorized(reason: String) -> EsError {
     EsError::security(401, reason).with_header_values("WWW-Authenticate", WWW_AUTHENTICATE.iter().map(|s| s.to_string()).collect())
 }
@@ -1224,6 +1304,14 @@ impl Node {
             cache_memory,
             body_bytes: ByteBudget::new(cfg.max_in_flight_bytes.unwrap_or(usize::MAX)),
             analysis: search_index::buffer::AnalysisBudget::new(cfg.analysis_limit()),
+            merges: {
+                // Merges' memory: an eighth of the node's budget before extra merges wait (own
+                // and forced ones count, and are charged to their cluster's resident memory).
+                let mut l = search_index::merge::budget::MergeLimits::for_node();
+                l.pool = cfg.merge_threads.unwrap_or(l.pool);
+                l.memory = usize::try_from(node_limit / 8).unwrap_or(usize::MAX);
+                search_index::merge::budget::MergeBudget::new(l)
+            },
             reindex,
             catalog,
             stores,
@@ -1241,6 +1329,8 @@ impl Node {
             pending_specs: Mutex::new(HashMap::new()),
             unmetered: Mutex::new(HashMap::new()),
             unmetered_tokens: Mutex::new(HashMap::new()),
+            unmetered_cpu: Mutex::new(HashMap::new()),
+            capped_keys: Mutex::new(HashMap::new()),
             unobserved: Mutex::new(HashMap::new()),
             reaper_kick: Arc::new(tokio::sync::Notify::new()),
             tasks: Arc::new(TaskCount::default()),
@@ -1293,6 +1383,11 @@ impl Node {
     }
 
     /// Names of the loaded clusters.
+    /// The merge budget the node's persistent shards share.
+    pub fn merge_budget(&self) -> &Arc<search_index::merge::budget::MergeBudget> {
+        &self.merges
+    }
+
     pub fn loaded(&self) -> Vec<String> {
         let map = self.clusters.read();
         map.iter().filter(|(_, s)| s.initialized()).map(|(k, _)| k.clone()).collect()
@@ -1479,6 +1574,8 @@ impl Node {
                 return Err(e);
             }
         };
+        // Loaded: its keys are the live cluster's again.
+        self.capped_keys.lock().remove(&name);
         self.hooks.loaded(&cluster).await;
         *cluster.config.http_settings.write() = http_settings(&spec);
         let permits = spec.max_in_flight.max(1);
@@ -1509,6 +1606,8 @@ impl Node {
             bytes,
             requests: AtomicU64::new(0),
             metered: AtomicU64::new(0),
+            cpu: search_index::cpu::Sink::default(),
+            cpu_metered: AtomicU64::new(0),
             metrics: Default::default(),
             lease: held,
             kept_volatile: AtomicBool::new(false),
@@ -1620,6 +1719,10 @@ impl Node {
                 data.set_lease_check(self.leases.get().and_then(|l| l.validity(&spec.name)));
                 data.set_verify_owner(verify_owner);
                 data.set_analysis_budget(self.analysis.clone());
+                // A cluster with no tenant (the operator's) is a tenant of its own; one with no
+                // payer counts toward its tenant.
+                let tenant = spec.owner.clone().unwrap_or_else(|| format!("cluster:{}", spec.name));
+                data.set_merge_budget(self.merges.clone(), spec.payer.clone().unwrap_or_else(|| tenant.clone()), tenant);
                 data.set_follow_config(self.cfg.follow);
                 cluster.engine = search_es::engine::Engine::with_storage(data.clone());
                 stats = data.recover(&cluster).await?;
@@ -1766,6 +1869,11 @@ impl Node {
         // Tasks still running (the cluster was unloaded on purpose: deleted, handed over, put to
         // sleep) would vanish with it: they end now as cancelled, which `_tasks` reports.
         let cancelled = search_es::api::tasks::cancel_all(&loaded.cluster, why);
+        // Watch and monitor runs end too: none keeps sending, or holds the cluster, once it's gone.
+        let ended = search_es::xpack::abort_runs(&loaded.cluster).await;
+        if ended > 0 {
+            tracing::info!(cluster = name, runs = ended, "ended the watch and monitor runs of a cluster being unloaded");
+        }
         if !cancelled.is_empty() {
             // They stop between documents; a few seconds at most, so a stuck one can't hold the
             // unload (its writes find the cluster closed below).
@@ -1783,6 +1891,13 @@ impl Node {
         self.hooks.unloading(&loaded.cluster).await;
         // Failed logins the node refuses while it sleeps are recorded as it last asked.
         self.audit.remember(name, loaded.spec().catalog_id.as_deref(), search_es::xpack::security::audit::snapshot(&loaded.cluster));
+        // At its spend cap, its own keys are still told why it refuses them while it sleeps here
+        // (not when it's handed to another node, which keeps its own).
+        let spec = loaded.spec();
+        match (spec.spend_capped.is_some() && why != HANDED_OVER).then(|| search_es::xpack::security::api_keys::KeyRecords::of(&loaded.cluster)).flatten() {
+            Some(k) => self.capped_keys.lock().insert(name.to_string(), (spec.catalog_id.clone(), k)),
+            None => self.capped_keys.lock().remove(name),
+        };
         if flush
             && loaded.data.is_some()
             && let Err(e) = loaded.cluster.sync_async_results().await
@@ -1822,6 +1937,12 @@ impl Node {
         let left = loaded.unmetered();
         if left > 0 {
             *self.unmetered.lock().entry(loaded.id().to_string()).or_default() += left;
+        }
+        let cpu = loaded.unmetered_cpu();
+        if cpu > 0 {
+            let mut m = self.unmetered_cpu.lock();
+            let e = m.entry(loaded.id().to_string()).or_default();
+            *e = e.saturating_add(cpu);
         }
         // Streams ended before their lease came back, so they've counted theirs.
         let (i, o) = loaded.cluster.xpack.tokens.take();
@@ -1963,6 +2084,7 @@ impl Node {
     /// Deletes a cluster's data (unloading it first, without flushing).
     pub async fn delete_cluster(&self, name: &str) -> anyhow::Result<()> {
         self.force_unload(name).await;
+        self.capped_keys.lock().remove(name);
         self.audit.forget(name).await;
         self.stores.delete(name).await
     }
@@ -2015,6 +2137,25 @@ impl Node {
             }
         }
         let mut v: Vec<(String, u64)> = out.into_iter().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The CPU time each cluster's requests took on this node since the previous call (metered
+    /// as request CPU): every thread a request ran on, from admission to its answer being
+    /// durable (`search_index::cpu`); loaded clusters and those unloaded meanwhile, each
+    /// nanosecond reported once. Keyed by [`Loaded::id`].
+    pub fn take_request_cpu(&self) -> Vec<(String, Duration)> {
+        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
+        let mut out: HashMap<String, u64> = std::mem::take(&mut *self.unmetered_cpu.lock());
+        for l in loaded {
+            let n = l.unmetered_cpu();
+            if n > 0 {
+                let e = out.entry(l.id().to_string()).or_default();
+                *e = e.saturating_add(n);
+            }
+        }
+        let mut v: Vec<(String, Duration)> = out.into_iter().map(|(k, n)| (k, Duration::from_nanos(n))).collect();
         v.sort_unstable();
         v
     }
@@ -2095,7 +2236,14 @@ impl Node {
     pub fn forget_cluster(&self, id: &str) {
         self.unmetered.lock().remove(id);
         self.unmetered_tokens.lock().remove(id);
+        self.unmetered_cpu.lock().remove(id);
         self.unobserved.lock().remove(id);
+        self.capped_keys.lock().retain(|_, (cid, _)| cid.as_deref() != Some(id));
+    }
+
+    /// How many capped clusters' keys this node keeps (`capped_keys`): tests.
+    pub fn capped_keys_held(&self) -> usize {
+        self.capped_keys.lock().len()
     }
 
     /// Applies memory budgets: commits clusters over their own `max_resident_bytes` (moving
@@ -2132,6 +2280,10 @@ impl Node {
                 }
             }
         }
+        // Their running merges' memory counts too, and an unload gives it back (it stops them).
+        for (l, r) in sizes.iter_mut() {
+            *r += persist::merge_bytes(&l.cluster);
+        }
         let mut evicted = Vec::new();
         // One budget: what the clusters and the node's embedding model (its batches included)
         // hold resident leaves the rest to requests.
@@ -2154,7 +2306,7 @@ impl Node {
             // A running task (a reindex from remote, a by-query run in the background) would be
             // lost with the cluster: it stays. So does a running connector sync: unloaded, it's
             // suspended, and its job is due at once, which would load the cluster straight back.
-            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || l.cluster.xpack.alerting_runs.busy() || !self.may_drop(&l, "memory budget") {
+            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || !self.may_drop(&l, "memory budget") {
                 continue;
             }
             if self.unload_with(&l.name, true, Some(&l)).await {
@@ -2474,7 +2626,7 @@ impl Node {
                         None
                     }
                 },
-                (None, _) => search_es::xpack::security::authenticate_native(&loaded.cluster, h),
+                (None, _) => search_es::xpack::security::authenticate_native(&loaded.cluster, h, req.header(search_es::xpack::security::jwt::CLIENT_AUTH_HEADER)),
             })
         };
         // Fast path: a loaded cluster checks against its shared description, no catalog read.
@@ -2489,6 +2641,8 @@ impl Node {
             if let Some(c) = &claim
                 && !auth::verify(&spec, c)
             {
+                // A `jwt` realm's keys, fetched first if due (authentication never fetches).
+                search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
                 let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {
@@ -2506,6 +2660,7 @@ impl Node {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(Rejected { error: EsError::new(503, "node_closed_exception", "node is shutting down"), dialect: spec.dialect }.into());
             }
+            spend_cap(&spec, req, origin, link.is_some(), true, failed)?;
             // Otherwise it is being unloaded: wake it again below.
             if let Ok(mut lease) = self.pin(loaded, spec.dialect) {
                 lease.own_address = own_address;
@@ -2538,6 +2693,17 @@ impl Node {
             }
             via_native = true;
         }
+        // Never woken past its cap: a refused request costs nothing. Credentials only a loaded
+        // cluster checks are verified against its own API keys as it was unloaded at the cap
+        // (`capped_keys`); any other is unverified here.
+        let verified = !via_native
+            || (spec.spend_capped.is_some()
+                && native.as_deref().is_some_and(|h| {
+                    // Cloned out of the lock (two `Arc`s): the hash is checked without holding it.
+                    let kept = self.capped_keys.lock().get(name).filter(|(cid, _)| *cid == spec.catalog_id).map(|(_, k)| k.clone());
+                    kept.is_some_and(|k| k.verifies(h))
+                }));
+        spend_cap(&spec, req, origin, link.is_some(), verified, failed)?;
         let dialect = spec.dialect;
         loop {
             let loaded = self.open(spec.clone()).await.map_err(|e| {
@@ -2552,6 +2718,7 @@ impl Node {
             })?;
             let mut key_limit = None;
             if via_native {
+                search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
                 let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {

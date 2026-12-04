@@ -1,17 +1,15 @@
-import { RollLogo } from "@roll/brand";
-import { Bot, House, KeyRound, Plus, Search } from "lucide-react";
+import { Bot, House, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
-import { toFix } from "@/lib/secrets-health";
-import { cachedHealth } from "@/lib/secrets-health-cache";
 import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
-import { useMarkState } from "../mark-state";
+import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
+import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
 import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
@@ -28,7 +26,6 @@ const row =
  */
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const ws = useWorkspace();
-  const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const { open: agentsOpen } = useAgentsSurface();
   const month = monthOf(new Date());
@@ -39,7 +36,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5">
       <div className="flex items-center gap-2 px-1.5 pb-2.5">
         <Link href="/dashboard" aria-label="roll home" className="py-0.5">
-          <RollLogo state={state} size={17} />
+          <MarkLogo size={17} />
         </Link>
       </div>
 
@@ -81,6 +78,8 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         </div>
         <MonthMeter elapsed={month.elapsed} days={month.days} />
       </Link>
+      <ElevationOfferNote />
+      <ActiveElevations />
       <AccountMenu />
     </div>
   );
@@ -182,14 +181,13 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
           const base = `/dashboard/projects/${p.id}`;
           const inside = pathname === base || pathname.startsWith(`${base}/`);
           const active = !covered && pathname === base;
-          const secrets = pathname === `${base}/secrets`;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];
           const repos = new Set(p.resources.filter((r) => r.kind === "repo").map((r) => r.ref));
           const working = agents && repos.size ? threadsOf(agents, repos).filter((t) => t.status !== "idle").length : 0;
           return (
-            <div key={p.id}>
             <Link
+              key={p.id}
               href={base}
               onClick={() => hideAgents()}
               className={`group/proj ${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
@@ -216,20 +214,6 @@ function Projects({ pathname, covered }: { pathname: string; covered: boolean })
               </span>
               <span className={`font-mono text-[10.5px] ${inside ? "text-muted" : "text-subtle group-hover/proj:text-muted"}`}>{p.resources.length ? usd(spend.usd) : ""}</span>
             </Link>
-            {inside && (
-              <Link
-                href={`${base}/secrets`}
-                onClick={() => hideAgents()}
-                className={`fade-in mt-px ml-[1.375rem] flex h-6 items-center gap-1.5 rounded-md border-l border-line-2 pl-3 text-[12px] transition-colors ${
-                  secrets ? "text-fg" : "text-muted hover:text-fg"
-                }`}
-              >
-                <KeyRound className={`size-3.5 ${secrets ? "text-accent" : ""}`} />
-                Secrets
-                <SecretsToFix project={p.id} at={pathname} />
-              </Link>
-            )}
-            </div>
           );
         })}
         {ws.status === "ready" && !ws.projects.length && (
@@ -259,27 +243,5 @@ function ProjectRowsSkeleton() {
         </div>
       ))}
     </div>
-  );
-}
-
-/** How many of a project's secrets findings need fixing now (open critical and serious ones), looked at
- *  again as the page changes (at most every 30 seconds); nothing while it's none or can't be read. */
-function SecretsToFix({ project, at }: { project: string; at: string }) {
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    let live = true;
-    cachedHealth(project).then(
-        (found) => live && setN(toFix(found).length),
-        () => live && setN(0),
-      );
-    return () => {
-      live = false;
-    };
-  }, [project, at]);
-  if (!n) return null;
-  return (
-    <span className="ml-auto mr-1 grid h-4 min-w-4 place-items-center rounded-full bg-danger/15 px-1 font-mono text-[10px] text-danger tabular-nums" title={`${n} to fix now: open Health`}>
-      {n}
-    </span>
   );
 }

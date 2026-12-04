@@ -256,6 +256,33 @@ export interface SubsetRule {
   children?: Record<string, string[]>;
 }
 
+/** What a subset would keep (`POST …/subset-estimate`, docs/previews.md "A subset's size before it
+ * runs"): from the parent's statistics alone, never its rows, so an estimate that leans high. */
+export interface SubsetEstimate {
+  /** The most kept first. `own`: kept for its own rule (null: a `where` the planner couldn't
+   * estimate, counted whole); `whole`: every row (copied without a list). */
+  tables: { table: string; rows: number; own: number | null; kept: number; whole: boolean; rule: string }[];
+  total: number;
+  max_rows: number;
+  /** `total` over `max_rows` (1 is the cap). */
+  of_cap: number;
+  seconds: number;
+  deadline_s: number;
+  over_cap: boolean;
+  over_deadline: boolean;
+  estimated: true;
+  warnings: string[];
+}
+
+/** A subset's estimate in one line: its rows against the cap and its time against the deadline. */
+export function subsetEstimateLine(e: SubsetEstimate): string {
+  const n = (x: number) => x.toLocaleString("en-US");
+  const share = e.of_cap * 100;
+  const pct = share > 0 && share < 0.1 ? "under 0.1" : share.toFixed(share < 10 ? 1 : 0);
+  const time = e.seconds < 120 ? `${e.seconds} s` : `${Math.round(e.seconds / 60)} min`;
+  return `About ${n(e.total)} rows, ${pct}% of the ${n(e.max_rows)}-row cap; about ${time} of its ${Math.round(e.deadline_s / 60)} min.`;
+}
+
 /** A subset's rules as the settings' lines: `* = 10%` (the default share), `schema.table = rule`
  * and `schema.table = with schema.parent, schema.other` (its children). */
 export function subsetLines(rule: SubsetRule | undefined): string {
@@ -285,6 +312,92 @@ export function parseSubset(text: string): { rule: SubsetRule | null; bad: strin
     else rule.tables = { ...rule.tables, [table]: value };
   }
   return { rule: Object.keys(rule).length ? rule : null, bad };
+}
+
+/** A key the database doesn't declare: `from`'s columns hold values of `to`'s, pair by pair, each side
+ * `"schema.table(column[, column…])"`. */
+export interface Relation {
+  from: string;
+  to: string;
+}
+
+/** Relations as the settings' lines, `schema.table(column) -> schema.table(column)`. */
+export function relationLines(relations: Relation[] | undefined): string {
+  return (relations ?? []).map((r) => `${r.from} -> ${r.to}`).join("\n");
+}
+
+/** [`relationLines`] back to relations, and the lines that aren't one (`bad`, said back rather than dropped); the
+ * server checks each side's names and columns. */
+export function parseRelations(text: string): { relations: Relation[]; bad: string[] } {
+  const relations: Relation[] = [];
+  const bad: string[] = [];
+  const side = /^[^\s()]+\.[^\s()]+\s*\([^()]+\)$/;
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const [from, to, ...more] = line.split(/\s*(?:->|→)\s*/);
+    if (from && to && !more.length && side.test(from) && side.test(to)) relations.push({ from, to });
+    else bad.push(line);
+  }
+  return { relations, bad };
+}
+
+/** One of `bypass_issuers`: an issuer whose CI tokens open the project's private previews. */
+export type BypassIssuer = NonNullable<PreviewSettings["bypass_issuers"]>[number];
+
+/** GitHub Actions' issuer: left without a subject, its rule opens a preview to its own repo's jobs. */
+export const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com";
+
+/** The audience a rule has when it names none (`@roll/previews` asks for it by default). */
+export const PREVIEW_OIDC_AUDIENCE = "roll-previews";
+
+/** An "Other issuer" row as typed: `claims` is `name = pattern` pairs separated by commas. */
+export interface IssuerRow {
+  issuer: string;
+  audience: string;
+  subject: string;
+  claims: string;
+}
+
+/** The switch's rule: GitHub's issuer, the default audience, no subject (each preview's own repo). */
+const ownRepos = (r: BypassIssuer) => r.issuer === GITHUB_ACTIONS_ISSUER && !r.subject && (r.audience ?? PREVIEW_OIDC_AUDIENCE) === PREVIEW_OIDC_AUDIENCE && !Object.keys(r.claims ?? {}).length;
+
+/** The rules as the form shows them: the switch ("GitHub Actions in this project's repos"), and every other rule as a row. */
+export function issuerForm(rules: BypassIssuer[] | undefined): { ownRepos: boolean; rows: IssuerRow[] } {
+  const all = rules ?? [];
+  return {
+    ownRepos: all.some(ownRepos),
+    rows: all
+      .filter((r) => !ownRepos(r))
+      .map((r) => ({ issuer: r.issuer, audience: r.audience ?? PREVIEW_OIDC_AUDIENCE, subject: r.subject ?? "", claims: Object.entries(r.claims ?? {}).map(([k, v]) => `${k} = ${v}`).join(", ") })),
+  };
+}
+
+/** A rule's meaning, whatever its order or defaults: two lists that agree are the same rules. */
+const ruleKey = (r: BypassIssuer) => JSON.stringify([r.issuer, r.audience ?? PREVIEW_OIDC_AUDIENCE, r.subject ?? "", Object.entries(r.claims ?? {}).sort()]);
+
+/** [`issuerForm`] back to `bypass_issuers` (`saved` itself when they mean the same, so nothing is
+ *  saved for a form left as it was), and the claim pairs that aren't one (`bad`, said back rather
+ *  than dropped). A row with no issuer is left out; the server checks the rest. */
+export function issuerRules(saved: BypassIssuer[] | undefined, own: boolean, rows: IssuerRow[]): { rules: BypassIssuer[] | undefined; bad: string[] } {
+  const bad: string[] = [];
+  const rules: BypassIssuer[] = own ? [{ issuer: GITHUB_ACTIONS_ISSUER }] : [];
+  for (const row of rows) {
+    if (!row.issuer.trim()) continue;
+    const claims: Record<string, string> = {};
+    for (const pair of row.claims.split(",").map((p) => p.trim()).filter(Boolean)) {
+      const at = pair.indexOf("=");
+      const [k, v] = at < 0 ? ["", ""] : [pair.slice(0, at).trim(), pair.slice(at + 1).trim()];
+      if (!k || !v) bad.push(pair);
+      else claims[k] = v;
+    }
+    rules.push({
+      issuer: row.issuer.trim(),
+      ...(row.audience.trim() && row.audience.trim() !== PREVIEW_OIDC_AUDIENCE ? { audience: row.audience.trim() } : {}),
+      ...(row.subject.trim() ? { subject: row.subject.trim() } : {}),
+      ...(Object.keys(claims).length ? { claims } : {}),
+    });
+  }
+  const same = (a: BypassIssuer[], b: BypassIssuer[]) => JSON.stringify(a.map(ruleKey).sort()) === JSON.stringify(b.map(ruleKey).sort());
+  return { rules: same(saved ?? [], rules) ? saved : rules, bad };
 }
 
 /** A command on the change's tree: the seed, or the release. */
@@ -584,6 +697,8 @@ export interface PreviewSettings {
   /** `check` posts `roll/regressions`, failing while a change has routes slower than main's preview or errors main's doesn't have. */
   regressions?: "off" | "check" | "required";
   browser_checks?: "report" | "check" | "required";
+  /** Open notes on a change's preview: `check` posts `roll/notes`, pending while any is open; `required` also keeps the change from landing in roll. */
+  notes?: "off" | "check" | "required";
   /** `catch` (default): services send mail to roll's catcher, listed on the preview, never delivered; `deliver`: the project's own mail settings. */
   mail?: "catch" | "deliver";
   /** Its `roll.toml` services get the OpenTelemetry SDK's variables, their spans kept on the preview a few hours. */
@@ -637,6 +752,9 @@ export interface PreviewSettings {
   masking: Record<string, Record<string, string>>;
   /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
   subset?: Record<string, SubsetRule>;
+  /** Keys the database doesn't declare (an ORM's): `"postgres:<ref>"` → its relations, at most 100. Subsets follow them
+   * and masks are carried along them as along foreign keys. A patch replaces the whole map. */
+  relations?: Record<string, Relation[]>;
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */
@@ -770,6 +888,10 @@ export async function screenshotUrl(id: string, previous = false, phone = false,
   return URL.createObjectURL(await res.blob());
 }
 
+/** A person's own setting for the mail about notes: `all` that the project's `note_mail` sends,
+ * `threads` only threads they're in and mentions (no new notes on their previews), or `off`. */
+export type NoteMail = "all" | "threads" | "off";
+
 export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
@@ -897,11 +1019,18 @@ export const previewsApi = {
   /** Newest first. */
   activity: (id: string) => call<PreviewActivity[]>("GET", `${one(id)}/activity`),
   visitors: (id: string) => call<PreviewVisitor[]>("GET", `${one(id)}/visitors`),
+  /** Your own setting for previews' mail about notes, in every project (a signed-in person's; the operator has none). */
+  myMail: () => call<{ note_mail: NoteMail }>("GET", "/v1/previews/mail/me"),
+  setMyMail: (note_mail: NoteMail) => call<{ note_mail: NoteMail }>("PUT", "/v1/previews/mail/me", { note_mail }),
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
   putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),
+  /** What a subset of `resource` (`postgres:<ref>`) would keep under `rules` (a draft; without
+   * it, the saved ones). Reads the parent's statistics: only when asked. */
+  subsetEstimate: (projectId: string, resource: string, rules?: SubsetRule) =>
+    call<SubsetEstimate>("POST", `${project(projectId)}/subset-estimate`, rules ? { resource, rules } : { resource }),
   bypass: (projectId: string) => call<PreviewBypass>("GET", `${project(projectId)}/bypass`),
   /** A new secret (the old one stops working), shown only in this answer. */
   rotateBypass: (projectId: string) => call<PreviewBypass>("POST", `${project(projectId)}/bypass`),
@@ -940,8 +1069,8 @@ export type ErrorGroup = { service: string; fingerprint: string; kind: string; t
 /** A running service's use right now: cores of CPU, resident bytes (an instance's, on roll apps), and the MB it runs with. */
 /** Something that happened to a preview (`GET /v1/previews/events`). */
 export type PreviewEvent = { seq: number; at: number; kind: "created" | "ready" | "failed" | "visual_change" | "browser_checks_passed" | "browser_checks_failed" | "note" | "deleted"; project: string; preview: string; change: string | null; data: { head?: string } & Partial<PreviewNoteEventData> };
-/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters). */
-export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string };
+/** A `note` event's data: a note or a reply said on a preview (`note`: its first 280 characters; `mentions`: the handles it mentions of people who can open the project's previews). */
+export type PreviewNoteEventData = { id: string; reply_to: string | null; path: string | null; branch: string | null; by: string; outside: boolean; note: string; mentions: string[] };
 export type ServiceMetrics = { service: string; cpu: number; memory_bytes: number; memory_mb: number };
 
 /** One of a preview's recent traces: its root span's name and service, when (ms), how long, how many spans, whether any failed. */

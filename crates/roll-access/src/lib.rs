@@ -16,7 +16,10 @@ pub mod audit_chain;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
+pub mod constraints;
+pub mod decide;
 pub mod decided;
+pub mod dpop;
 pub mod elevation;
 pub mod evaluate;
 pub mod flow;
@@ -26,8 +29,10 @@ pub mod event_subs;
 pub mod oauth;
 pub mod rate;
 pub mod reach;
+pub mod simulate;
 pub mod sinks;
 pub mod client_credentials;
+pub mod client_change;
 pub mod enterprise;
 pub mod exchange;
 pub mod guardrails;
@@ -41,8 +46,11 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+pub mod sponsors;
 pub mod tighten;
+pub mod recordings;
 pub mod upstreams;
+pub mod unusual;
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -78,6 +86,10 @@ pub enum Error {
     /// An OAuth error (RFC 6749 §5.2): its code and description.
     #[error("{1}")]
     OAuth(&'static str, String),
+    /// An OAuth connection held because its client changed since its person consented (the
+    /// connection's id): the token endpoint answers it with the approval it waits on.
+    #[error("the connection {0} is held: its client changed since its person consented")]
+    ClientChanged(String),
     #[error("access database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
@@ -98,6 +110,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Error::TooMany(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many"),
             Error::ReauthRequired(_) => (StatusCode::FORBIDDEN, "reauth_required"),
+            Error::ClientChanged(_) => (StatusCode::BAD_REQUEST, "client_changed"),
             Error::OAuth(code, desc) => {
                 let status = if *code == "invalid_client" { StatusCode::UNAUTHORIZED } else { StatusCode::BAD_REQUEST };
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
@@ -107,6 +120,19 @@ impl IntoResponse for Error {
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
+}
+
+/// An approval decided over the approvals as they were read (a token's or an elevation's): one
+/// landing in between makes the write answer "moved" (409), and it's counted again, so two people
+/// approving at once never leave it short. At most 5 tries.
+pub(crate) fn counted_again<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..5 {
+        match once() {
+            Err(Error::Code(_, "moved", _)) => continue,
+            r => return r,
+        }
+    }
+    Err(Error::Conflict("the approvals kept changing: try again".into()))
 }
 
 /// `prefix_` and 16 random characters of lowercase base32.
@@ -186,8 +212,13 @@ mod policy_tests {
                 temporary: vec![],
                 ask_otherwise: false,
                 mcp_only: false,
+                dpop_jkt: None,
                 consented: false,
                 taint: Default::default(),
+                client_changed: None,
+                sponsor: None,
+                suspended: None,
+                reviewed_at: None,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -205,6 +236,7 @@ mod policy_tests {
                 redirect_uris: redirects.iter().map(|s| s.to_string()).collect(),
                 created_at: 0,
                 last_used_at: None,
+                facts: None,
             };
             let doc = c("https://claude.ai/oauth/mcp-client.json", &["https://claude.ai/api/mcp/auth_callback"]);
             let local = c("rlc_x.sig", &["http://127.0.0.1:43111/callback"]);
@@ -305,6 +337,9 @@ pub struct Config {
     /// Fetch MCP clients' metadata documents from private addresses and over http (local
     /// development and tests only; `ROLL_ACCESS_METADATA_ALLOW_PRIVATE`).
     pub metadata_allow_private: bool,
+    /// How long a client's metadata document is kept before it's read again (an hour; tests
+    /// shorten it).
+    pub metadata_ttl: std::time::Duration,
     /// Where GitHub's secret scanning keys are fetched from (tests point it elsewhere).
     pub github_keys_url: String,
     /// How often a device signing in may poll (RFC 8628's `interval`; tests shorten it).
@@ -327,6 +362,7 @@ impl Default for Config {
             approval_wait: std::time::Duration::from_secs(55),
             refresh_grace: std::time::Duration::from_millis(store::REFRESH_GRACE_MS as u64),
             metadata_allow_private: false,
+            metadata_ttl: std::time::Duration::from_millis(oauth::METADATA_TTL_MS as u64),
             github_keys_url: leaks::GITHUB_KEYS.into(),
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
@@ -542,6 +578,9 @@ pub struct DecoyUse {
 }
 
 type DecoyHook = Box<dyn Fn(&DecoyUse) + Send + Sync>;
+/// What follows an elevation's start (`false`) or end (`true`), from its outbox
+/// ([`Access::on_elevation`]); an error has it told again.
+type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
 type EnvFn = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// A name a person or a client chose, fit for a chat message: letters, digits, spaces and plain
@@ -561,6 +600,37 @@ pub fn mail_name(name: &str) -> String {
     let kept: String = kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
     if kept.is_empty() { "(unnamed)".into() } else { kept }
 }
+
+/// Who is mailed about a new approval: the people who can decide it, at most
+/// [`MAX_DECIDERS_MAILED`], never the token's person when someone else must decide.
+/// - No gate (two-person rules, "Two-person approvals"): the token's person, who decides their own
+///   token's; a token with no person (the operator's, a workload's, a machine client's): `admins`.
+/// - Gates: each gate's named approvers that are people (`usr_…`), or `admins` for a gate naming
+///   nobody (it counts them); never the token's person, who never counts.
+pub(crate) fn deciders(gates: &[ApprovalRule], user: Option<&str>, admins: &[String]) -> Vec<String> {
+    let mut who: Vec<String> = if gates.is_empty() {
+        match user {
+            Some(u) => vec![u.to_string()],
+            None => admins.to_vec(),
+        }
+    } else {
+        gates
+            .iter()
+            .flat_map(|g| match &g.approvers {
+                Some(named) => named.iter().filter(|x| x.starts_with("usr_")).cloned().collect(),
+                None => admins.to_vec(),
+            })
+            .filter(|u| Some(u.as_str()) != user)
+            .collect()
+    };
+    who.sort();
+    who.dedup();
+    who.truncate(MAX_DECIDERS_MAILED);
+    who
+}
+
+/// The most people one approval's mail goes to, as an elevation's.
+const MAX_DECIDERS_MAILED: usize = 20;
 
 /// How often roll mails one person: `PER_HOUR` mails an hour, and one approval mail per token per
 /// `APPROVAL_EVERY_MS` (more waiting show on the approvals page).
@@ -691,6 +761,7 @@ pub struct Access {
     revokers: std::sync::RwLock<Vec<(&'static str, Revoker)>>,
     /// Who else hears a decoy's use ([`Access::on_decoy`]).
     decoy_hooks: std::sync::RwLock<Vec<DecoyHook>>,
+    pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// Delivers audit sinks, when rolld can (it needs `ROLL_SECRET_KEY`).
@@ -720,8 +791,12 @@ pub struct Access {
     pub(crate) device_starts: std::sync::Mutex<Window>,
     /// Wrong device codes entered lately, per caller: a user code is short, so guessing is bounded.
     pub(crate) device_guesses: std::sync::Mutex<Window>,
+    /// DPoP proofs seen lately, per token, on this node (a `jti` works once).
+    pub(crate) dpop_seen: dpop::Seen,
     /// The token policy as last read (`policy_now`).
     policy_cache: std::sync::Mutex<Option<(std::time::Instant, Policy)>>,
+    /// Grants' months for unusual behaviour, as this node read them last (crate::unusual).
+    pub(crate) patterns: unusual::Patterns,
     /// A product's own cap on the lifetime of tokens whose rules reach it (rolld: roll secrets'
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
@@ -747,7 +822,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -851,6 +926,27 @@ impl Access {
         g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
+    /// Whether who roll acts for in process may make `method path` now, as the gate would decide
+    /// that request: `acting` is a person (`usr_…`, as their session is now: `ActAsPerson`) or a
+    /// grant's id (`ActAs`: a token or a connection, and for a person's own token the person
+    /// too). The catalogue's row for the route says the action and the resource, resolved as the
+    /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
+    /// What a product asks before it acts on another product's resources for someone, so a
+    /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
+    /// database's restore route). `agent`: the request it acts for was an agent's (the gate put
+    /// [`roll_auth::AgentCall`] on it), so the policy's agent rules (`agents_ask`, an agents-only
+    /// `never`) hold this too, as they would the agent calling the route itself. The call itself
+    /// still goes through the gate. Decided by [`Access::decide_as_gate`] (as `/check` and the
+    /// simulator decide); never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
+        // grant with its standing, lineage, temporary rules and the policy's guardrails.
+        let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
+        let headers = axum::http::HeaderMap::new();
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent };
+        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
+    }
+
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
@@ -863,7 +959,7 @@ impl Access {
             return None;
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
     }
 }
 
@@ -886,7 +982,7 @@ impl Access {
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions })
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions })
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -953,6 +1049,14 @@ impl Access {
     /// revoked (`None`: nothing live).
     pub fn on_leaked(&self, prefix: &'static str, revoke: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
         self.revokers.write().unwrap_or_else(|e| e.into_inner()).push((prefix, Box::new(revoke)));
+    }
+
+    /// Run `f` after every elevation's start (`false`) and end (`true`), from a durable outbox
+    /// (rolld: roll secrets' chain rows and its member re-check): at least once each, so `f` is
+    /// idempotent. A row is marked told only after every hook returned `Ok`; an `Err`, or a node
+    /// that stopped first, has it run again (`store::CLAIM_MS`).
+    pub fn on_elevation(&self, f: impl Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync + 'static) {
+        self.elevation_hooks.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
     /// A product that plants decoys of its own (roll secrets' decoy keys) hears each use, after the
@@ -1186,7 +1290,7 @@ impl Access {
         let mut current = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for r in &rows {
-            for f in r["findings"].as_array().into_iter().flatten() {
+            for f in r["findings"].as_array().into_iter().flatten().filter(|f| !checkup::NOT_NEWS.contains(&f["kind"].as_str().unwrap_or_default())) {
                 let key = format!("{}:{}", r["grant"]["id"].as_str().unwrap_or_default(), f["kind"].as_str().unwrap_or_default());
                 current.insert(key.clone());
                 found.push((key, r, f));
@@ -1507,29 +1611,15 @@ impl Access {
         });
     }
 
-    /// A new approval: posted to chat, when approvals go there, and mailed to the token's person
-    /// (they decide their own token's), in the background. The mail names the token, the product
-    /// and the action, never the resource or the request's arguments (a request can name anything,
-    /// and what an agent wrote stays on roll's page); one per token per ten minutes.
+    /// A new approval: posted to chat, when approvals go there, and mailed to whoever can decide it
+    /// ([`deciders`]), in the background. The mail names the token, the product, the action and why
+    /// it asked in roll's fixed words (`AskKind::words`), never the resource, the request's arguments
+    /// or the rule (a request can name anything, and a rule's text is anyone's); one per token per
+    /// ten minutes per person. A link, never a button: deciding stays in a signed-in session.
+    /// Elevations mail their own approvers, and a client's change its own person.
     pub fn announce(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
-        if user.is_some() {
-            let name = mail_name(&a.grant_name);
-            let key = format!("approval:{}", a.grant_id);
-            self.tell(
-                user,
-                Some((&key, APPROVAL_EVERY_MS)),
-                format!("Your roll token \"{name}\" waits on your approval"),
-                format!(
-                    "Your roll token \"{name}\" ({}) asks to {} in {}. See what it asks and approve or deny it at {}/dashboard/access/approvals?id={}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
-                    a.grant_id,
-                    a.action,
-                    a.product,
-                    self.web_url(),
-                    a.id,
-                    self.web_url(),
-                    a.grant_id,
-                ),
-            );
+        if a.method != client_change::CLIENT_CHANGED && a.method != store::ELEVATE {
+            self.mail_deciders(a, user);
         }
         let (Some(chat), Some((install, channel))) = (self.chat.get().cloned(), self.chat_target()) else { return };
         let (me, a) = (self.clone(), self.gated(a.clone()));
@@ -1539,6 +1629,53 @@ impl Access {
                     let _ = tokio::task::spawn_blocking(move || me.store.set_approval_chat(&a.id, &serde_json::json!({ "install": install, "channel": channel, "ts": ts }))).await;
                 }
                 Err(e) => tracing::warn!(error = %e, "posting an approval to chat"),
+            }
+        });
+    }
+
+    /// [`Access::announce`]'s mail: to each of [`deciders`], once per token per ten minutes each.
+    fn mail_deciders(self: &Arc<Self>, a: &store::Approval, user: Option<&str>) {
+        let (Some(people), Ok(rt)) = (self.people.get().cloned(), tokio::runtime::Handle::try_current()) else { return };
+        let gates = self.policy_now().gates(a);
+        let (me, a, user) = (self.clone(), a.clone(), user.map(str::to_string));
+        rt.spawn(async move {
+            // Admins only when they're who decides: a gate naming nobody counts them, and a token
+            // with no person and no gate is the operator's to decide, which the admins act as.
+            let admins = if gates.iter().any(|g| g.approvers.is_none()) || (gates.is_empty() && user.is_none()) {
+                people.admins().await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "listing admins to tell of an approval");
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
+            let name = mail_name(&a.grant_name);
+            let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
+            let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
+            for to in deciders(&gates, user.as_deref(), &admins) {
+                let own = user.as_deref() == Some(to.as_str());
+                let (subject, text) = if own {
+                    (
+                        format!("Your roll token \"{name}\" waits on your approval"),
+                        format!(
+                            "Your roll token \"{name}\" ({}) asks to {} in {}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
+                            a.grant_id,
+                            a.action,
+                            a.product,
+                            me.web_url(),
+                            a.grant_id,
+                        ),
+                    )
+                } else {
+                    (
+                        format!("roll token \"{name}\" waits on your approval"),
+                        format!(
+                            "roll token \"{name}\" ({}) asks to {} in {}.{because} You're one of the people who can decide it. Sign in to see what it asks, and approve or deny it, at {url}; it waits until it expires.\n",
+                            a.grant_id, a.action, a.product,
+                        ),
+                    )
+                };
+                me.tell(Some(&to), Some((&format!("approval:{}:{to}", a.grant_id), APPROVAL_EVERY_MS)), subject, text);
             }
         });
     }
@@ -1557,9 +1694,32 @@ impl Access {
         });
     }
 
+    /// The approval cards a suspend or revoke of `g` ended ([`store::end_approvals`]: its pending
+    /// approvals and its exchanged children's, decided by roll at the moment it stopped), brought
+    /// up to date in chat, in the background.
+    pub fn ended_cards(self: &Arc<Self>, g: &store::Grant) {
+        let Some(at) = g.suspended.as_ref().map(|s| s.at).or(g.revoked_at) else { return };
+        if self.chat.get().is_none() {
+            return;
+        }
+        let (me, id) = (self.clone(), g.id.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut family = me.store.descendants(&id).unwrap_or_default();
+            family.push(id);
+            for a in me.store.approvals(Some("expired"), Some(&family), 500).unwrap_or_default() {
+                if a.decided_by.as_deref() == Some("roll") && a.decided_at == Some(at) {
+                    me.changed(&a);
+                }
+            }
+        });
+    }
+
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
+        if a.method == client_change::CLIENT_CHANGED {
+            return false;
+        }
         if a.method == store::ELEVATE {
             return a.state == "pending" && self.may_approve_elevation(a, user);
         }
@@ -1568,6 +1728,9 @@ impl Access {
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
     pub fn gated(&self, mut a: store::Approval) -> store::Approval {
+        if a.method == client_change::CLIENT_CHANGED {
+            return a;
+        }
         if a.state == "pending" && a.method == store::ELEVATE {
             a.gates = self.elevation_gated(&a);
         } else if a.state == "pending" {
@@ -1575,17 +1738,66 @@ impl Access {
                 .policy_now()
                 .gates(&a)
                 .into_iter()
-                .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| g.may_approve(b)).count(), approvals: g.approvals, approvers: g.approvers })
+                .map(|g| store::Gate { approved: a.approved_by.iter().filter(|b| self.rule_counts(&g, b)).count(), approvals: g.approvals, approvers: g.approvers })
                 .collect();
+            a.fresh_factor_required = self.needs_fresh_factor(&a);
         }
         a
+    }
+
+    /// Whether approving `a` takes a fresh second factor (docs/permissions.md, "A fresh second
+    /// factor"): an `ask` for one of `FRESH_FACTOR_ACTIONS` in a protected environment. Protected
+    /// is what the product says now: an environment it can't say about, or a request naming no
+    /// resource or environment (it reaches every one), counts as protected; a product with no
+    /// protected environments at all has none. An elevation is decided by its own policy.
+    pub fn needs_fresh_factor(&self, a: &store::Approval) -> bool {
+        let risky = roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == a.action);
+        if !risky || a.method == store::ELEVATE || a.method == client_change::CLIENT_CHANGED {
+            return false;
+        }
+        let id = a.resource.as_deref().map(|r| a.scope_index.as_deref().and_then(|ix| r.strip_suffix(&format!("/{ix}"))).unwrap_or(r));
+        if let Some(f) = self.resolvers.protected.get(a.product.as_str()) {
+            return match (id, a.environment.as_deref()) {
+                (Some(id), Some(env)) => f(id, env) != Some(false),
+                _ => true,
+            };
+        }
+        match self.resolvers.protected_whole.get(a.product.as_str()) {
+            Some(f) => id.is_none_or(|id| f(id) != Some(false)),
+            None => false,
+        }
+    }
+
+    /// What a fresh proof for `a` is bound to: its id and the hash of the request it decides, so
+    /// a proof made for one approval never decides another.
+    pub fn fresh_binding(a: &store::Approval) -> String {
+        hash(&format!("roll approval\n{}\n{}", a.id, a.request_hash))
+    }
+
+    /// Where a person approves `a` on the dashboard.
+    pub fn approval_url(&self, id: &str) -> String {
+        format!("{}/dashboard/access/approvals?id={id}", self.web_url())
     }
 
     /// Decide an approval as `by`, under the policy's approval rules: when rules cover it, `by`
     /// must be an approver of one of them and never the person whose token asked, and it's approved
     /// once every rule has its approvals. Without one, one person decides.
-    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<store::Approval> {
+    ///
+    /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
+    /// caller checked it, bound to this approval); without one such an approval isn't approved.
+    pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
+        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+    }
+
+    fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        // A client's change is its connection's person's consent again, not a request.
+        if found.method == client_change::CLIENT_CHANGED {
+            return self.decide_client_change(&found, approve, by, reason);
+        }
+        if approve && factor.is_none() && self.needs_fresh_factor(&found) {
+            return Err(Error::Code(403, "fresh_factor_required", format!("approving this takes a fresh passkey or authenticator code: approve it at {}", self.approval_url(id))));
+        }
         // An elevation is decided by its project's policy and the approval rules covering it.
         if found.method == store::ELEVATE {
             return self.decide_elevation(id, approve, by, reason);
@@ -1596,10 +1808,10 @@ impl Access {
             if owner.as_deref() == Some(by) {
                 return Err(Error::Forbidden("this was asked with your own token: someone else approves it".into()));
             }
-            if !gates.iter().any(|g| g.may_approve(by)) {
+            if !gates.iter().any(|g| self.rule_counts(g, by)) {
                 let names: Vec<&str> = gates.iter().filter_map(|g| g.approvers.as_ref()).flatten().map(String::as_str).collect();
                 return Err(Error::Forbidden(if names.is_empty() {
-                    "roll's policy asks signed-in people to approve this (an admin, or a person it names): the operator's token and chat approvers not linked to an account don't count".into()
+                    "roll's policy asks roll's admin accounts to approve this (it names nobody else): the operator's token and other people don't count".into()
                 } else {
                     format!("roll's policy names who approves this: {}", names.join(", "))
                 }));
@@ -1611,7 +1823,38 @@ impl Access {
             _ => None,
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
-        self.store.decide(id, approve, by, reason, &|who| gates.iter().all(|g| g.met(who)), grants).map(|a| self.gated(a))
+        // Who counts is read now, outside the write (it asks the accounts), for everyone who has
+        // approved and `by`; the write takes them only over the same approvals (else "moved", and
+        // `decide` counts again: 59th review, item 3).
+        let mut known: Vec<String> = found.approved_by.clone();
+        known.push(by.to_string());
+        let counted: std::collections::HashMap<String, Vec<bool>> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
+        let enough = |who: &[String]| gates.iter().enumerate().all(|(i, g)| who.iter().filter(|w| counted.get(*w).is_some_and(|c| c[i])).count() >= usize::from(g.approvals));
+        self.store.decide(id, approve, by, reason, &found.approved_by, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+    }
+
+    /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person
+    /// approvals"): the one decision, for a token's approval and a person's elevation alike. A rule
+    /// that names its approvers counts the names it lists (a person while they can sign in); one
+    /// that names none counts the people the operator chose: roll's admin accounts, and the
+    /// accounts the operator linked to chat approvers (`/v1/access/notify`); never any signed-in
+    /// person, who may be another tenant's. The operator's token and chat ids count only where a
+    /// rule names them: they aren't one person each (anyone may hold the token; a chat id isn't
+    /// tied to an account).
+    pub fn rule_counts(&self, r: &ApprovalRule, by: &str) -> bool {
+        let person = |u: &str| self.people.get().and_then(|p| p.person_now(u).ok().flatten());
+        match &r.approvers {
+            Some(l) => l.iter().any(|x| x == by) && (!by.starts_with("usr_") || person(by).is_some()),
+            None => {
+                let linked = || self.store.setting("notify").ok().flatten().is_some_and(|n| n["chat"]["people"].as_object().is_some_and(|m| m.values().any(|v| v == by)));
+                by.starts_with("usr_") && person(by).is_some_and(|p| p.admin || linked())
+            }
+        }
+    }
+
+    /// Whether `by` are enough for rule `r` ([`Access::rule_counts`] each).
+    pub fn rule_met(&self, r: &ApprovalRule, by: &[String]) -> bool {
+        by.iter().filter(|b| self.rule_counts(r, b)).count() >= usize::from(r.approvals)
     }
 
     /// A press in chat: decide, when it came from the install approvals go to and from one of the
@@ -1631,7 +1874,11 @@ impl Access {
             }
             // An approver the operator linked to their roll account decides as that person.
             let by = notify["chat"]["people"][user].as_str().map_or(by, str::to_string);
-            let r = me.decide(&approval, approve, &by, None);
+            // A press proves no second factor: approving what takes one is the dashboard's.
+            if approve && !roll_auth::roles::decisions::FRESH_FACTOR_FROM_CHAT && me.store.approval(&approval).is_ok_and(|a| a.state == "pending" && me.needs_fresh_factor(&a)) {
+                return Err(Error::Forbidden(format!("approving this takes a fresh passkey or authenticator code, which a chat button can't prove: approve it at {}", me.approval_url(&approval))));
+            }
+            let r = me.decide(&approval, approve, &by, None, None);
             // Already decided or expired: bring the card up to date as well.
             if r.is_err()
                 && let Ok(a) = me.store.approval(&approval)
@@ -1655,11 +1902,15 @@ impl Access {
 /// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
 /// list of grants, `crate::reach`).
 pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
-    if !g.usable(now) {
+    if !g.started(now) {
         return Standing::Unusable;
     }
     if g.decoy {
         return Standing::Decoy;
+    }
+    // Before every rule (docs/permissions.md, "Suspending a grant"): kept whole, refused.
+    if g.suspended.is_some() {
+        return Standing::Suspended;
     }
     let policy = policy();
     let policy = policy.borrow();
@@ -1667,6 +1918,8 @@ pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, no
         Standing::Idle
     } else if !policy.allows_grant(g) {
         Standing::ClientNotAllowed
+    } else if g.client_changed.is_some() {
+        Standing::ClientChanged
     } else {
         Standing::Honoured
     }
@@ -1680,10 +1933,16 @@ pub enum Standing {
     Unusable,
     /// A decoy token: never honoured, and its use is reported.
     Decoy,
+    /// Suspended (by a person, a missed access review, or its sponsor's offboarding): refused with
+    /// 401 `suspended` until someone resumes it.
+    Suspended,
     /// Unused longer than the policy's `max_idle_days`.
     Idle,
     /// An OAuth connection whose client the policy no longer lets connect.
     ClientNotAllowed,
+    /// An OAuth connection held for its person: its client changed since they consented
+    /// (docs/permissions.md, "When a client changes").
+    ClientChanged,
 }
 
 /// The operator's rules for every grant (`PUT /v1/access/policy`): how long one may live, whether
@@ -1747,6 +2006,12 @@ pub struct Policy {
     /// guarded: a script's flow is the code a person wrote.
     #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
     pub flow_guard: flow::FlowGuard,
+    /// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
+    /// in 30 days of a product, an action or an upstream tool, or a spike against its own month, is
+    /// an `unusual` alert (`alert`, the default), and asks a person first (`ask`). People's sessions
+    /// and the operator's own token are never held.
+    #[serde(default, skip_serializing_if = "unusual::Unusual::is_alert")]
+    pub unusual: unusual::Unusual,
     /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
     /// role allows. Checked after the grant's rules on every request the gate decides, admins'
     /// sessions and tokens included; only the operator's own token passes, as break-glass.
@@ -1756,6 +2021,34 @@ pub struct Policy {
     /// Off: guardrails bind admins (decided 2026-12-01, reversible).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exempt_admins: bool,
+    /// Access reviews (docs/permissions.md, "Access reviews"): each sponsor confirms the grants
+    /// they sponsor every `every_days`; one not confirmed within a quarter of that after it's due
+    /// is suspended. Off when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Reviews>,
+}
+
+/// The policy's access reviews ([`Policy::reviews`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reviews {
+    /// 1 to 365 days between confirmations.
+    pub every_days: u32,
+    /// When reviews were turned on (unix ms; set by roll, whatever is sent): no clock starts
+    /// before it, so turning reviews on finds nothing overdue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+}
+
+impl Reviews {
+    pub fn every_ms(&self) -> i64 {
+        i64::from(self.every_days) * 86_400_000
+    }
+
+    /// A review missed: suspended once this long past due (a quarter of the period).
+    pub fn grace_ms(&self) -> i64 {
+        self.every_ms() / 4
+    }
 }
 
 /// The longest a request waits for its people: a day.
@@ -1897,17 +2190,6 @@ impl ApprovalRule {
             }
     }
 
-    /// Whether `by` counts toward it: a name it lists, or, when it lists none, a signed-in person
-    /// (`usr_…`). The operator's token and chat approvers count only where a rule names them: they
-    /// aren't one person each (anyone may hold the token; a chat id isn't tied to an account), so
-    /// one human could otherwise count twice, or approve their own token's request from chat.
-    pub fn may_approve(&self, by: &str) -> bool {
-        match &self.approvers {
-            Some(l) => l.iter().any(|x| x == by),
-            None => by.starts_with("usr_"),
-        }
-    }
-
     /// Whether it covers what `rule` allows (some of its actions, in some of its environments): a
     /// rule an approval remembered for a while that a gate now covers asks again.
     pub fn covers_rule(&self, rule: &roll_auth::scope::Rule) -> bool {
@@ -1917,11 +2199,6 @@ impl ApprovalRule {
                 (Some(gate), Some(envs)) => envs.iter().any(|e| gate.iter().any(|p| roll_auth::scope::env_covers(p, e) || roll_auth::scope::env_covers(e, p))),
                 _ => true,
             }
-    }
-
-    /// Whether these approvers are enough for it.
-    pub fn met(&self, by: &[String]) -> bool {
-        by.iter().filter(|b| self.may_approve(b)).count() >= usize::from(self.approvals)
     }
 
     fn problems(&self, at: &str) -> Option<String> {
@@ -1991,6 +2268,9 @@ impl Policy {
     pub fn problems(&self) -> Option<String> {
         if self.max_days == Some(0) || self.max_idle_days == Some(0) {
             return Some("max_days and max_idle_days are at least 1 (or null for no limit)".into());
+        }
+        if self.reviews.as_ref().is_some_and(|r| !(1..=365).contains(&r.every_days)) {
+            return Some("reviews.every_days is 1 to 365".into());
         }
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
@@ -2133,7 +2413,7 @@ impl Access {
         roll_auth::scope::PRODUCTS
             .iter()
             .filter_map(|p| {
-                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
+                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
                 cap(&roll_auth::scope::Scope(vec![rule])).map(|(d, why)| (*p, d, why))
             })
             .collect()
@@ -2216,6 +2496,34 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] for a person's token (D19): elevated only for `roll
+    /// login`'s connection.
+    fn try_within(&self, grant: &roll_auth::Grant) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(user) = grant.user.as_deref() else { return Ok(None) };
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.within_grant(&grant.id, user).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_elevations`]: `user`'s live elevations now, with their rules.
+    fn try_elevations(&self, user: &str) -> std::result::Result<Vec<roll_auth::Elevated>, String> {
+        let s = self.session(user, None).map_err(|e| e.to_string())?;
+        let mut out: Vec<roll_auth::Elevated> = Vec::new();
+        for t in s.elevations {
+            let Some(id) = t.approval else { continue };
+            match out.iter_mut().find(|e| e.approval == id) {
+                Some(e) => e.rules.push(t.rule),
+                None => {
+                    let by = self.store.elevation_row(&id).ok().flatten().map(|r| r.approved_by).unwrap_or_default();
+                    out.push(roll_auth::Elevated { rules: vec![t.rule], until: t.until, approval: id, by });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).

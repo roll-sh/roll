@@ -33,6 +33,7 @@
 pub mod ask;
 pub mod card;
 pub mod denials;
+pub mod early;
 pub mod events;
 pub mod find;
 pub mod gateway;
@@ -200,7 +201,8 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     let session = match (&m.config.access, grant.user.clone()) {
         (Some(a), Some(u)) if as_user => {
             let a = a.clone();
-            match tokio::task::spawn_blocking(move || a.session_grant(&u, None).ok()).await.ok().flatten() {
+            let id = grant.id.to_string();
+            match tokio::task::spawn_blocking(move || a.within_grant(&id, &u).ok()).await.ok().flatten() {
                 Some(s) => Some(s),
                 None => return Json(json!({ "tools": [], "prompts": [], "live": false })).into_response(),
             }
@@ -229,6 +231,8 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         lockdown: false,
         pick: Default::default(),
         tasks: false,
+        etags: false,
+        resolve: false,
         ui: false,
         client: None,
         connection: None,
@@ -263,7 +267,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     }
     let person = ext.get::<roll_auth::SignedIn>();
     let (upstream, items) = offered(&m, true, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
+    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -290,7 +294,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         }
     }
     // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = search::listed(&ctx.tools()).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
+    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| [search::FIND, search::RUN_READ, search::RUN].contains(&n))).collect();
     meta.push(find::definition());
     let search = json!({
         "tools": meta.len(),
@@ -508,6 +512,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     let (modern_url, modern_name) = if modern { modern::client(&messages[0]) } else { (false, None) };
     // The tasks extension, declared on a 2026-07-28 request itself.
     let tasks = modern && tasks::declared(&messages[0]);
+    // The 2027-03-30 release's early pieces, each declared on a 2026-07-28 request itself.
+    let etags = modern && early::declared(&messages[0], early::ETAGS);
+    let resolve = modern && early::declared(&messages[0], early::RESOLVE);
     // MCP Apps: on a modern request itself, in `initialize`, or carried by the session id since.
     let ui_declared = messages.iter().find(|m| m["method"] == "initialize").map(|m| ui::declared(&m["params"]["capabilities"]));
     let ui = if modern {
@@ -543,7 +550,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // Their prompts and resources likewise, for a request that lists or reads one.
     let upstream_named = |n: Option<&str>| n.is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR));
     let wants_tools = messages.iter().any(|m| match m["method"].as_str() {
-        Some("tools/list" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
+        Some("tools/list" | "tools/resolve" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
         Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
         Some("prompts/get") => upstream_named(m["params"]["name"].as_str()),
         Some("completion/complete") => upstream_named(m["params"]["ref"]["name"].as_str()),
@@ -560,7 +567,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Some(g) if opens => g.any().await,
         _ => !upstream.is_empty(),
     };
-    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, connection: Some(connection.clone()), names: Default::default() });
+    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default() });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -606,7 +613,9 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
             r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
             return r;
         }
-        match responses.pop() {
+        // An experimental ETag (early::ETAGS) goes in the header too, private to this caller.
+        let etag = (!batch && responses.len() == 1).then(|| responses[0]["result"]["_meta"][early::META].as_str().and_then(|t| HeaderValue::from_str(t).ok())).flatten();
+        let mut answered = match responses.pop() {
             // A method the revision doesn't have is a 404 (with its JSON-RPC error), so a client
             // tells it from a server that has no MCP endpoint here.
             Some(r) if modern && r["error"]["code"] == -32601 => (StatusCode::NOT_FOUND, Json(r)).into_response(),
@@ -616,7 +625,12 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
                 responses.extend(last);
                 Json(Value::Array(responses)).into_response()
             }
+        };
+        if let Some(t) = etag {
+            answered.headers_mut().insert(header::ETAG, t);
+            answered.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
         }
+        answered
     };
     if let Some(url) = declared {
         use base64::Engine;
@@ -764,6 +778,10 @@ struct Ctx {
     pick: search::Pick,
     /// The request declares 2026-07-28's tasks extension: a long call may answer with a task.
     tasks: bool,
+    /// The request declares the experimental ETags (`early::ETAGS`): lists and reads are tagged.
+    etags: bool,
+    /// The request declares the experimental `tools/resolve` (`early::RESOLVE`).
+    resolve: bool,
     /// The host renders MCP Apps (`ui`): tools that show rows point at roll's table view.
     ui: bool,
     /// The client's name and version, as it said in `initialize`.
@@ -800,6 +818,8 @@ impl Ctx {
             lockdown: self.lockdown,
             pick: self.pick.clone(),
             tasks: self.tasks,
+            etags: self.etags,
+            resolve: self.resolve,
             ui: self.ui,
             client: self.client.clone(),
             connection: self.connection.clone(),
@@ -954,26 +974,50 @@ impl Ctx {
     /// Every tool this caller can use, as `tools/list` shows it.
     fn tools(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.usable_tools().into_iter().map(std::borrow::Cow::into_owned).collect();
-        // Only a tool whose calls can wait for a person takes the approval argument: a model reads
-        // every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's
-        // tool (roll code's) takes it wherever any of the connection's could.
+        self.drop_approvals(&mut out);
+        out
+    }
+
+    /// What search mode's `tools/list` answers (`?tools=search`, [`search::listed`]), and beside it
+    /// `used` (the tools this token ran lately) that the caller may still use, in that order. Only
+    /// these are copied out of the usable tools and shaped: the other ~600 never are.
+    fn search_tools(&self, used: &[String]) -> Vec<Value> {
+        let usable = self.usable_tools();
+        let mut out = search::listed(usable.iter().map(|t| t.as_ref()));
+        for name in used {
+            if out.iter().any(|t| t["name"].as_str() == Some(name)) {
+                continue;
+            }
+            if let Some(t) = usable.iter().find(|t| t["name"].as_str() == Some(name.as_str())) {
+                out.push(t.as_ref().clone());
+            }
+        }
+        self.drop_approvals(&mut out);
+        out
+    }
+
+    /// Only a tool whose calls can wait for a person takes the approval argument: a model reads
+    /// every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's tool
+    /// (roll code's) takes it wherever any of the connection's could.
+    fn drop_approvals(&self, out: &mut [Value]) {
         let policy = self.m.config.access.as_ref().map(|a| a.policy_now());
-        let roll: std::collections::HashMap<&str, &tools::Tool> = tools::all().iter().map(|t| (t.name, t)).collect();
-        let any = roll.values().any(|t| self.might_ask(t.product, t.ask_scope(), policy.as_ref()));
-        for t in &mut out {
+        let any = std::cell::OnceCell::new();
+        for t in out {
+            if t["inputSchema"]["properties"].get("approval").is_none() {
+                continue;
+            }
             let name = t["name"].as_str().unwrap_or_default();
-            let asks = match (roll.get(name), self.upstream.iter().find(|o| o.name == name)) {
+            let asks = match (tools::by_name(name), self.upstream.iter().find(|o| o.name == name)) {
                 (Some(tool), _) => self.might_ask(tool.product, tool.ask_scope(), policy.as_ref()),
                 // An upstream's tool: an `approval` of its own is its own argument and stays;
                 // roll's is there only where a call of its pinned action can wait.
                 (None, Some(o)) => !o.roll_approval || self.might_ask("mcp", &tools::AskScope { actions: vec![o.action], others: false }, policy.as_ref()),
-                (None, None) => any,
+                (None, None) => *any.get_or_init(|| tools::all().iter().any(|t| self.might_ask(t.product, t.ask_scope(), policy.as_ref()))),
             };
             if !asks && let Some(p) = t["inputSchema"]["properties"].as_object_mut() {
                 p.remove("approval");
             }
         }
-        out
     }
 }
 
@@ -986,6 +1030,15 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
         }
         let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id").cloned()) else { continue };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        // The tags it sends back for an experimental ETag, checked before anything is read.
+        let asked = match (ctx.etags && early::TAGGED.contains(&method)).then(|| early::asked(&ctx.headers, &params)) {
+            Some(Err(why)) => {
+                responses.push(modern::finish(method, rpc_error(id, modern::HEADER_MISMATCH, format!("Header mismatch: {why}"))));
+                continue;
+            }
+            Some(Ok(tags)) => Some(tags),
+            None => None,
+        };
         let resp = match method {
             // 2026-07-28 is stateless: it has neither (removed with the handshake), so a request of
             // that revision asking for them is a method it doesn't have (404).
@@ -996,6 +1049,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 let mut caps = capabilities(tasks_available(ctx));
                 // A listen stream says when the types a connection may poll change (SEP-3415).
                 caps["extensions"][events::EXT] = json!({ "listChanged": true });
+                // The experimental pieces, said only to a request that asked for them.
+                for (on, key) in [(ctx.etags, early::ETAGS), (ctx.resolve, early::RESOLVE)] {
+                    if on {
+                        caps["experimental"][key] = json!({});
+                    }
+                }
                 rpc_result(id, modern::discover(&PROTOCOL_VERSIONS, caps, instructions(ctx)))
             }
             "ping" => rpc_result(id, json!({})),
@@ -1012,21 +1071,9 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 Err((code, message, data)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message, "data": data } }),
             },
             "tools/list" => {
-                let mut tools = if ctx.search { search::listed(&ctx.tools()) } else { ctx.tools() };
                 // Search mode lists the tools this token ran lately too, so its everyday calls take
                 // no search first (each still only if it may use it now).
-                if ctx.search {
-                    let used = used_lately(ctx).await;
-                    if !used.is_empty() {
-                        let have: Vec<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
-                        let all = ctx.tools();
-                        for name in used.iter().filter(|n| !have.contains(n)) {
-                            if let Some(t) = all.iter().find(|t| t["name"].as_str() == Some(name.as_str())) {
-                                tools.push(t.clone());
-                            }
-                        }
-                    }
-                }
+                let mut tools = if ctx.search { ctx.search_tools(&used_lately(ctx).await) } else { ctx.tools() };
                 // In search mode too: finding a resource by name is what a client with few tools needs.
                 if ctx.pick.keeps(find::NAME) {
                     let mut def = find::definition();
@@ -1047,6 +1094,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 }
                 rpc_result(id, json!({ "tools": tools }))
             }
+            // Full definitions by name (the progressive-disclosure WG's proposal), only of tools
+            // this caller's `tools/list` would show: any other name resolves to nothing.
+            "tools/resolve" if ctx.resolve => match early::names(&params) {
+                Ok(names) => rpc_result(id, json!({ "tools": resolve_tools(ctx, &names) })),
+                Err(e) => rpc_error(id, -32602, e),
+            },
             "tools/call" => {
                 let mut name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1236,9 +1289,39 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             },
             other => rpc_error(id, -32601, format!("method not found: {other}")),
         };
+        // Tagged for this caller, or "not modified" when the request sent the tag back.
+        let resp = match &asked {
+            Some(tags) => early::tagged(&caller_key(ctx), resp, tags),
+            None => resp,
+        };
         responses.push(if ctx.modern { modern::finish(method, resp) } else { resp });
     }
     responses
+}
+
+/// Whose an ETag is: the grant, or the operator (never shared across callers).
+fn caller_key(ctx: &Ctx) -> String {
+    match &ctx.principal {
+        Principal::Grant(g) => format!("grant:{}", g.id),
+        Principal::Operator => "operator".into(),
+    }
+}
+
+/// `tools/resolve`: the named tools as `tools/list` would show them to this caller without search
+/// mode (a 2026-07-28 client's: output schemas, routable arguments, the table view for a host that
+/// renders it), in the order asked. A name it can't use is left out, as an unknown one is.
+fn resolve_tools(ctx: &Ctx, names: &[String]) -> Vec<Value> {
+    let mut all = ctx.tools();
+    if ctx.pick.keeps(find::NAME) {
+        all.push(find::definition());
+    }
+    let mut out: Vec<Value> = names.iter().filter_map(|n| all.iter().find(|t| t["name"] == n.as_str()).cloned()).collect();
+    if ctx.ui {
+        ui::attach(&mut out);
+    }
+    output::attach(&mut out);
+    modern::annotate(&mut out);
+    out
 }
 
 /// `completion/complete` for a prompt's argument: the values a list tool answers this connection
@@ -1416,7 +1499,10 @@ async fn listen(ctx: Arc<Ctx>, msg: &Value) -> Response {
         let g = tokio::task::spawn_blocking(move || roll_auth::Grants::grant(&*a, &grant)).await.ok()??;
         // A person's roles as they are now too: a role changed while it listens changes its tools.
         let session = match (&ctx.session, g.user.clone()) {
-            (Some(_), Some(u)) => Some(tokio::task::spawn_blocking(move || a2.session_grant(&u, None).ok()).await.ok()??),
+            (Some(_), Some(u)) => {
+                let id = g.id.to_string();
+                Some(tokio::task::spawn_blocking(move || a2.within_grant(&id, &u).ok()).await.ok()??)
+            }
             _ => None,
         };
         let now = ctx.as_now(g, session);
@@ -1692,6 +1778,12 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
     on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) });
+    // The operator's row is written here, after the call: named now, so the route can say which
+    // row is its call's (a gateway recording's `audit`). A grant's is the gate's to name.
+    let row = operator_row(ctx);
+    if let Some(id) = &row {
+        ext.insert(roll_auth::AuditRow(id.clone()));
+    }
     let started = std::time::Instant::now();
     // A credential headed where people and other agents read it is refused before it's sent
     // (guard.rs): a data-loss check, not a permission (the gate decides those).
@@ -1781,16 +1873,22 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     }
     // The operator's calls don't pass the evaluator: the audit row is written here.
     let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
-    operator_audit(ctx, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
+    operator_audit(ctx, row, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
     Some(result)
+}
+
+/// The id the operator's row of a call will have (`roll_auth::AuditRow`), when it's the
+/// operator's and there's a log to write it to.
+fn operator_row(ctx: &Ctx) -> Option<String> {
+    (matches!(ctx.principal, Principal::Operator) && ctx.m.config.access.is_some()).then(|| roll_access::new_id("aud"))
 }
 
 /// The audit row of an MCP request the operator made: the gate decides (and audits) every
 /// request a grant makes, and the operator's don't pass it.
-async fn operator_audit(ctx: &Arc<Ctx>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
+async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
     if let (Principal::Operator, Some(access)) = (&ctx.principal, &ctx.m.config.access) {
         let e = roll_access::store::AuditEvent {
-            id: roll_access::new_id("aud"),
+            id: row.unwrap_or_else(|| roll_access::new_id("aud")),
             at: code_sql_now(),
             grant_id: None,
             grant_name: None,
@@ -1859,6 +1957,12 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
         AnswerFrom::Fronted => tools::reads_data(name),
     };
+    // An upstream's answer the gateway found sensitive data in is private data, whoever may call
+    // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.
+    let sensitive = match from {
+        AnswerFrom::Upstream(_) => sensitive_read(name, s.get("sensitive")),
+        _ => None,
+    };
     if untrusted {
         let what = match from {
             AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
@@ -1866,7 +1970,9 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
     }
-    if private {
+    if let Some(what) = sensitive {
+        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+    } else if private {
         access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
     }
 }
@@ -2183,7 +2289,9 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
         Err(e) => match e {},
     };
     if !resp.status().is_success() {
-        return outcome(&o.name, None, resp).await;
+        let mut r = outcome(&o.name, None, resp).await;
+        hook_reason(&mut r, ctx.lockdown);
+        return r;
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     match serde_json::from_slice::<Value>(&bytes) {
@@ -2202,6 +2310,20 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
             }),
         },
         _ => tool_error("the gateway's route answered something else".into(), json!({})),
+    }
+}
+
+/// A refusal by an upstream's hook (docs/mcp.md, "Hooks") says the hook's reason after roll's
+/// words, quoted as a JSON string (escaped, its invisible characters written out) and named as
+/// outside text. Under lockdown it's withheld instead: it stays in the structured answer, marked
+/// `outside`, for lockdown to withhold there too.
+fn hook_reason(r: &mut Value, locked: bool) {
+    if locked || r["structuredContent"]["refused"] != "hook" {
+        return;
+    }
+    let Some(reason) = r["structuredContent"]["reason"]["upstream_text"].as_str().map(|t| serde_json::to_string(&visible(t)).unwrap_or_default()) else { return };
+    if let Some(text) = r["content"][0]["text"].as_str() {
+        r["content"][0]["text"] = json!(format!("{text}. The hook's reason, its own words (text from outside roll): {reason}"));
     }
 }
 
@@ -2249,14 +2371,19 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     let mut req = req.body(Body::from(body.to_string())).map_err(|e| fail(e.to_string()))?;
     let redacted = roll_access::redact::value(&body, "mcp");
     on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: false });
+    let row = operator_row(ctx);
+    if let Some(id) = &row {
+        req.extensions_mut().insert(roll_auth::AuditRow(id.clone()));
+    }
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
     };
     let status = resp.status();
-    operator_audit(ctx, label, route, status.as_u16(), redacted, started).await;
+    operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
     if !status.is_success() {
-        let r = outcome(label, None, resp).await;
+        let mut r = outcome(label, None, resp).await;
+        hook_reason(&mut r, ctx.lockdown);
         let mut data = r["structuredContent"].clone();
         if ctx.lockdown {
             lockdown::withhold(&mut data);
@@ -2266,15 +2393,18 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
         return Err(json!({ "code": code, "message": message, "data": data }));
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
-    let envelope = serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))?;
-    mark_upstream_read(ctx, label, private).await;
+    let mut envelope = serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))?;
+    // Sensitive data in what it read is private data, whoever may read the upstream (docs/mcp.md,
+    // "Sensitive data in the gateway"). roll's count, taken out before the result is built.
+    let sensitive = envelope.as_object_mut().and_then(|e| e.remove("sensitive"));
+    mark_upstream_read(ctx, label, private, sensitive.as_ref()).await;
     Ok(envelope)
 }
 
 /// The flow guard's marks an upstream's prompt, resource or completion sets (docs/mcp.md, "Flow
 /// guard"): its words are from outside roll (unless lockdown withholds them), and a resource read
 /// from an upstream roll signs in to isn't public.
-async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool) {
+async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool, sensitive: Option<&Value>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session {
         return;
@@ -2282,9 +2412,18 @@ async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool) {
     if !ctx.lockdown {
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &format!("{label}, an upstream MCP server's answer")).await;
     }
-    if private {
+    if let Some(what) = sensitive_read(label, sensitive) {
+        access.mark(&g.id, roll_access::flow::Mark::Private, &what).await;
+    } else if private {
         access.mark(&g.id, roll_access::flow::Mark::Private, label).await;
     }
+}
+
+/// What a private mark says for an answer the gateway found sensitive data in (`sensitive`, roll's
+/// `{kind: count}`): the tool and the kinds, never a value. `None` when it found none.
+fn sensitive_read(label: &str, sensitive: Option<&Value>) -> Option<String> {
+    let kinds: Vec<&str> = sensitive?.as_object()?.keys().map(String::as_str).collect();
+    (!kinds.is_empty()).then(|| format!("{label}, an answer holding sensitive data ({})", kinds.join(", ")))
 }
 
 /// The approval a call waits on, when roll's gate answered it so ([`outcome`]: a refusal with
@@ -2330,7 +2469,14 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
             return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": data, "isError": false });
         }
         let text = match status {
-            StatusCode::UNAUTHORIZED => format!("{msg}: the token isn't valid any more (reconnect)"),
+            // Each refusal's own advice: reconnecting helps only a token that's gone.
+            StatusCode::UNAUTHORIZED => match code {
+                "suspended" => format!("{msg}. Reconnecting won't help: tell the user, who can resume it"),
+                "not_yet_valid" => format!("{msg}. Reconnecting won't help: wait until then"),
+                "client_changed" => format!("{msg}. Reconnecting won't help: the user decides at that page"),
+                "invalid_dpop_proof" => format!("{msg}. Send a fresh DPoP proof made with the token's key with every request"),
+                _ => format!("{msg}: the token isn't valid any more (reconnect)"),
+            },
             // Where the person can allow it, when roll says (the token's page, the rule proposed).
             // And what the agent can ask for itself, for a while (an access request).
             StatusCode::FORBIDDEN => match body.get("widen").and_then(Value::as_str) {

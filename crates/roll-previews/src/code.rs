@@ -3,7 +3,7 @@
 //! code's GitHub outbox turns into the pull request's comment, commit status and deployment).
 
 use crate::engine::Engine;
-use crate::ports::{ChangeInfo, ServiceSpec, Source};
+use crate::ports::{ChangeInfo, GithubRepo, ServiceSpec, Source};
 use crate::runtime::Trees;
 use crate::settings::Settings;
 use crate::{Kind, Preview, State};
@@ -346,6 +346,10 @@ impl CodeSource {
                 }),
                 visual_change: p.visual_change.as_ref().map(|v| code_control::model::PreviewVisualChange { since: v.since.clone(), percent: v.percent, phone_percent: v.phone_percent }),
                 browser_checks_rule: p.browser_checks_rule.clone(),
+                open_notes: match s.notes {
+                    crate::settings::NotesRule::Off => None,
+                    rule => p.open_notes.map(|(open, outside)| code_control::model::PreviewOpenNotes { required: rule == crate::settings::NotesRule::Required, open, outside }),
+                },
                 browser_checks: p
                     .browser_checks
                     .iter()
@@ -417,7 +421,15 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
 /// note's `at` is milliseconds, as every time of a preview is (the page's button, the dashboard
 /// and the CLI read it so).
 fn comment(r: code_control::review::Review) -> crate::notes::Comment {
-    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside }
+    let person = by_person(&r);
+    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside, person }
+}
+
+/// A review roll recorded as one of its people's: made in roll by a person (their handle). A
+/// review mirrored from GitHub names a GitHub login, and an agent's or an app's names no person,
+/// however much either looks like a handle.
+fn by_person(r: &code_control::review::Review) -> bool {
+    r.source == "roll" && r.reviewer.kind == code_control::review::ReviewerKind::User
 }
 
 #[async_trait]
@@ -439,12 +451,12 @@ impl Source for CodeSource {
         Ok(Some(self.info(&r, &c)))
     }
 
-    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<String>> {
+    async fn github_repo(&self, repo: &str) -> anyhow::Result<Option<GithubRepo>> {
         if repo.starts_with("git:") {
             return Ok(None);
         }
         let link = self.repo(repo)?.github.and_then(|v| serde_json::from_value::<code_control::github::Link>(v).ok());
-        Ok(link.map(|l| l.full_name()))
+        Ok(link.filter(|l| l.connected).map(|l| GithubRepo { full_name: l.full_name(), ids: l.github_ids() }))
     }
 
     async fn head(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -629,6 +641,14 @@ impl Source for CodeSource {
         }
     }
 
+    async fn hold(&self, project: &str, repos: &[String], rules: &[String]) -> anyhow::Result<()> {
+        Ok(self.code.report_preview_rules(project, repos, rules)?)
+    }
+
+    async fn held_projects(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.code.preview_rule_projects()?)
+    }
+
     fn nudges(&self) -> Option<broadcast::Receiver<()>> {
         Some(self.nudge.subscribe())
     }
@@ -713,12 +733,14 @@ impl PreviewBackend for Backend {
         // A reply's note: whose it is.
         let note = code_control::review::preview_note::parse_reply(&review.body).and_then(|(note, _)| self.source.code.db.review(&note).ok().flatten());
         let note_path = note.as_ref().and_then(|n| code_control::review::preview_note::parse(&n.body)).map(|(path, _, _)| path);
-        let note_author = note.map(|n| n.reviewer.name);
-        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, &review.body, note_path.as_deref(), review.outside) {
-            tracing::warn!(change = %change.id, error = %e, "previews: a note's event");
+        // Its author is told only when roll knows them as one of its people (not a GitHub login).
+        let note_author = note.filter(by_person).map(|n| n.reviewer.name);
+        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, review.source != "roll", &review.body, note_path.as_deref(), change_author, note_author.as_deref(), review.outside).await {
+            tracing::warn!(change = %change.id, error = %e, "previews: a note's event and mail");
         }
-        if let Err(e) = engine.tell_on_review(&change.id, &review.id, &review.reviewer.name, &review.body, change_author, note_author.as_deref(), review.outside) {
-            tracing::warn!(change = %change.id, error = %e, "previews: queueing mail about a note");
+        // A note or a reply: the project's `notes` rule counts it now (`roll/notes`, the blocker).
+        if code_control::review::preview_note::parse(&review.body).is_some() || code_control::review::preview_note::parse_reply(&review.body).is_some() {
+            engine.note_said(&change.id).await;
         }
         self.inner.reviewed(change, review).await;
     }

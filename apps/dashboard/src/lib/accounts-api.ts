@@ -5,10 +5,9 @@
  * is an httpOnly cookie the API sets; this side only ever sees its CSRF token. Change both together.
  */
 
-import { useEffect, useSyncExternalStore } from "react";
-import { notifyTokenChanged, setCsrf, withSession } from "./code-token";
-import { ROLL_API } from "./roll-api";
-import { withReauth } from "./reauth";
+import { accountsCall as call, sessionApi } from "./accounts-session";
+
+export { acceptSignIn, AccountsError, refreshSession, sessionApi, signOut, useSession } from "./accounts-session";
 
 export type Provider = "github" | "google";
 
@@ -73,44 +72,7 @@ export type SessionState =
 
 export type SignInAnswer = Exclude<SessionState, { status: "anonymous" }>;
 
-/** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
-export class AccountsError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code?: string,
-  ) {
-    super(message);
-  }
-}
-
 export { onReauthRequired } from "./reauth";
-
-/** A call, asking the person to confirm it's them when sudo mode wants it (`lib/reauth.ts`). */
-function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return withReauth(() => callOnce<T>(method, path, body));
-}
-
-async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(
-    `${ROLL_API}/v1/accounts${path}`,
-    withSession({
-      method,
-      headers: body === undefined ? undefined : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-    }),
-  );
-  const text = await res.text();
-  let data: { error?: string; code?: string } | null = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    // Not the API's JSON (a proxy's page): the status says enough.
-  }
-  if (!res.ok) throw new AccountsError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, data?.code);
-  return data as T;
-}
 
 /** One line of your security log (docs/accounts.md, "Audit"). */
 export interface Activity {
@@ -165,6 +127,7 @@ export function activityText(e: Activity, me: string): string {
   if (e.action.includes("/me/totp")) return verb === "DELETE" ? was("Your authenticator app was turned off", "Turning off your authenticator app") : was("Your authenticator app was set up", "Setting up an authenticator app");
   if (e.action.includes("/me/recovery-codes")) return was("New recovery codes were made", "Making new recovery codes");
   if (e.action.includes("/me/passkeys")) return verb === "DELETE" ? was("A passkey was removed", "Removing a passkey") : verb === "PATCH" ? was("A passkey was renamed", "Renaming a passkey") : was("A passkey was added", "Adding a passkey");
+  if (e.action.includes("/me/ssh-keys")) return verb === "DELETE" ? was("An SSH key was removed", "Removing an SSH key") : was("An SSH key was added", "Adding an SSH key");
   if (e.action.includes("/me/identities")) return was("A sign-in method was unlinked", "Unlinking a sign-in method");
   if (e.action.includes("/me/sessions") || e.action.endsWith("/sessions")) return was(`Sessions were ended by ${by}`, "Ending sessions");
   if (e.action.endsWith("/me/email/confirm")) return was("Your account moved to another address", "Moving your account to another address");
@@ -313,6 +276,20 @@ export interface Passkey {
   model?: string;
 }
 
+/** An SSH public key of yours (docs/accounts.md, "SSH keys"): what roll apps' SSH listener signs you in with. */
+export interface SshKey {
+  id: string;
+  name: string;
+  /** `SHA256:…`, as `ssh-keygen -lf` prints it. */
+  fingerprint: string;
+  /** `ssh-ed25519`, `ssh-rsa`, … */
+  kind: string;
+  /** The `authorized_keys` line, without its comment. */
+  public_key: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
 /** Hardware keys only (docs/accounts.md, "Passkeys"): which authenticator models count. */
 export interface PasskeyPolicy {
   require: boolean;
@@ -367,7 +344,7 @@ export const accountsApi = {
   ssoStart: (email: string, opts: { invite?: string; return_to?: string } = {}) => call<{ url: string }>("POST", "/sso/start", { email, ...opts }),
   /** Link the signed-in account through the SSO connection for its own email. */
   ssoLink: () => call<{ url: string }>("POST", "/sso/start", { intent: "link", return_to: "/dashboard/account" }),
-  session: () => call<SessionState>("GET", "/session"),
+  ...sessionApi,
   peekInvite: (token: string) => call<{ email: string; expires_at: number }>("POST", "/invites/peek", { token }),
   /** Mail a sign-in link and a code to `email` (if it may sign in); `return_to` is where the link lands. */
   emailStart: (email: string, invite?: string, return_to?: string) => call<{ challenge: string }>("POST", "/email/start", { email, invite, return_to }),
@@ -376,7 +353,6 @@ export const accountsApi = {
   emailVerify: (challenge: string, code: string) => call<SignInAnswer>("POST", "/email/verify", { challenge, code }),
   oauthStart: (provider: Provider, opts: { intent?: "signin" | "link"; invite?: string; return_to?: string } = {}) =>
     call<{ url: string }>("POST", `/oauth/${provider}/start`, opts),
-  signout: () => call<null>("POST", "/signout"),
   totpSignin: (code: string) => call<SignInAnswer>("POST", "/signin/totp", { code }),
   recoverySignin: (code: string) => call<SignInAnswer>("POST", "/signin/recovery", { code }),
   passkeySigninOptions: () => call<PasskeyOptions<{ challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[] }>>("POST", "/signin/passkey/options"),
@@ -408,6 +384,10 @@ export const accountsApi = {
   passkeyPolicy: () => call<PasskeyPolicy>("GET", "/passkey-policy"),
   setPasskeyPolicy: (p: PasskeyPolicy) => call<PasskeyPolicy>("PUT", "/passkey-policy", p),
   removePasskey: (id: string) => call<null>("DELETE", `/me/passkeys/${encodeURIComponent(id)}`),
+  sshKeys: () => call<{ ssh_keys: SshKey[] }>("GET", "/me/ssh-keys").then((r) => r.ssh_keys),
+  /** Add the line of an `id_….pub` file (sudo mode); `name` defaults to its comment. */
+  addSshKey: (public_key: string, name?: string) => call<SshKey>("POST", "/me/ssh-keys", { public_key, ...(name ? { name } : {}) }),
+  removeSshKey: (id: string) => call<null>("DELETE", `/me/ssh-keys/${encodeURIComponent(id)}`),
   /** Your data as one JSON document (sudo mode): a file to save. */
   exportData: () => call<Record<string, unknown>>("POST", "/me/export"),
   accountPolicy: () => call<AccountPolicy>("GET", "/policy"),
@@ -456,63 +436,4 @@ export function ssoDomains(text: string): { domains: string[] } | { problem: str
   if (domains.length === 0) return { problem: "Name the email domains it answers for" };
   const bad = domains.find((d) => !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d));
   return bad ? { problem: `${bad} isn't a domain` } : { domains };
-}
-
-// ── the session, for every component ──
-
-type Loaded = SessionState | { status: "loading" } | { status: "offline"; error: string };
-
-let state: Loaded = { status: "loading" };
-let loading: Promise<void> | null = null;
-const listeners = new Set<() => void>();
-
-function set(next: Loaded) {
-  state = next;
-  setCsrf("csrf" in next ? next.csrf : null);
-  for (const l of listeners) l();
-}
-
-/** Ask the API who's signed in (again after a sign-in or out), and tell everything that cares. */
-export function refreshSession(): Promise<void> {
-  loading ??= accountsApi
-    .session()
-    .then(
-      (s) => {
-        const was = state.status === "signed_in" ? state.user.id : state.status;
-        set(s);
-        // The agents, the owner and roll code resolve the caller again when it changed.
-        if (was !== "loading" && (s.status === "signed_in" ? s.user.id : s.status) !== was) notifyTokenChanged();
-      },
-      // A rolld without accounts (older) or out of reach: as signed out, with why.
-      (e) => set(e instanceof AccountsError && e.status === 404 ? { status: "anonymous" } : { status: "offline", error: e instanceof Error ? e.message : String(e) }),
-    )
-    .finally(() => (loading = null));
-  return loading;
-}
-
-/** Take an answer from a sign-in route as the session now. */
-export function acceptSignIn(answer: SignInAnswer) {
-  set(answer);
-  notifyTokenChanged();
-}
-
-export async function signOut() {
-  await accountsApi.signout().catch(() => {});
-  set({ status: "anonymous" });
-  notifyTokenChanged();
-}
-
-const subscribe = (l: () => void) => {
-  listeners.add(l);
-  return () => listeners.delete(l);
-};
-const server: Loaded = { status: "loading" };
-
-/** Who's signed in (loading it the first time anything asks). */
-export function useSession(): Loaded {
-  const s = useSyncExternalStore(subscribe, () => state, () => server);
-  useEffect(() => {
-    if (state.status === "loading" && !loading) void refreshSession();
-  }, []);
-  return s;
 }

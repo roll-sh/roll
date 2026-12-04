@@ -52,7 +52,13 @@ struct FakeInstance {
     /// An app that listens elsewhere: its port held, bound but not listening, so a connection is
     /// refused and no other test's server on this machine can be handed the port and answer.
     reserved: Option<tokio::net::TcpSocket>,
+    /// When its process last started (unix ms), as `docker inspect`'s `State.StartedAt` says;
+    /// [`Fake::age`] moves it back.
+    started_at: Option<i64>,
 }
+
+/// A build's layer cache as the fake saw it: its prefix and the manifests it writes.
+pub type BuiltLayers = (String, Vec<String>);
 
 #[derive(Default)]
 pub struct Counts {
@@ -91,6 +97,8 @@ pub struct Fake {
     pub build_networks: Mutex<Vec<Option<String>>>,
     /// Each build's CPUs and memory (`build.size`), in order.
     pub build_sizes: Mutex<Vec<(f64, u32)>>,
+    /// Each build's layer cache in roll storage, in order.
+    pub build_layers: Mutex<Vec<Option<BuiltLayers>>>,
     /// Each build's context's files (paths under it), in order.
     pub build_trees: Mutex<Vec<Vec<String>>>,
     /// Each build's small files' contents by path (at most 4 KiB each), in order.
@@ -99,6 +107,12 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
+    exits: Arc<Mutex<HashMap<String, i32>>>,
+    /// Signals sent to shells and streamed commands ([`Runtime::exec_signal`]), by exec id.
+    pub signals: Mutex<Vec<(String, super::ExecSignal)>>,
+    /// Streamed `sleep`s, which end only when signalled: what ends them, by exec id.
+    sleepers: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<i32>>>>,
     /// Where a browser check's page is loaded (the apps listener's router; `crate::browser`): its
     /// runner, faked, GETs the check's URL there with the run's token, then fails if the script
     /// says `throw`, saying the rest of that line.
@@ -110,6 +124,15 @@ pub struct Fake {
     pub copies: Mutex<Vec<InstanceSpec>>,
     pub copy_target_tables: AtomicU64,
     pub copy_source_extensions: Mutex<Vec<(String, String, u64)>>,
+    /// A followed copy's source: its `wal_level` (empty: `logical`).
+    pub copy_source_wal: Mutex<String>,
+    /// A followed copy's source moves on after a cutover's drain (something still writes to it).
+    pub copy_source_moves: std::sync::atomic::AtomicBool,
+    /// A followed copy's source's WAL moves after a cutover's drain with nothing writing (the
+    /// server's own records: no transaction id taken).
+    pub copy_source_wal_only: std::sync::atomic::AtomicBool,
+    /// A followed copy's source can't be reached to drop its slot (it's gone).
+    pub copy_source_gone: std::sync::atomic::AtomicBool,
     /// Each closed network's interception: whether its egress proxies have one.
     pub intercepted: Mutex<std::collections::HashMap<String, bool>>,
     /// Each `dial` to another port of an instance: the instance and the port.
@@ -124,6 +147,8 @@ pub struct Fake {
     pub loaded: Mutex<Vec<String>>,
     /// Images removed ([`Builder::remove_image`]).
     pub removed: Mutex<Vec<String>>,
+    /// Projects whose builders went ([`Runtime::remove_build_egress`]).
+    pub builders_removed: Mutex<Vec<String>>,
     /// Images built with roll's MCP bridge: their instances answer MCP ([`serve_mcp`]).
     mcp_images: Mutex<std::collections::HashSet<String>>,
     /// Whether each request to such an instance carried its bearer, in order.
@@ -216,6 +241,16 @@ impl Fake {
         v
     }
 
+    /// Make `service`'s instances' processes look started `d` earlier than they were (what a
+    /// restarted rolld reads when it adopts them).
+    pub fn age(&self, service: &str, d: Duration) {
+        for i in self.instances.lock().values_mut().filter(|i| i.spec.service == service) {
+            if let Some(t) = i.started_at.as_mut() {
+                *t -= d.as_millis() as i64;
+            }
+        }
+    }
+
     /// The app breaks while it runs: every path answers 500 from now on, its port still open.
     pub fn sicken(&self, name: &str) {
         self.sick.lock().insert(name.to_string());
@@ -251,23 +286,25 @@ impl Fake {
         self.crash(name);
     }
 
-    /// The process ends by itself with `code` (0: done with its work).
+    /// The process ends by itself with `code` (0: done with its work). Only `code` is said: a
+    /// waiter never reads a crash's 137 first.
     pub fn exit(&self, name: &str, code: i32) {
-        self.crash(name);
-        if let Some(i) = self.instances.lock().get_mut(name) {
-            i.exited.send_replace(Some(code));
-        }
+        self.end(name, code);
     }
 
     /// The process dies on its own (killed, out of memory): its port stops answering.
     pub fn crash(&self, name: &str) {
+        self.end(name, 137);
+    }
+
+    fn end(&self, name: &str, code: i32) {
         if let Some(i) = self.instances.lock().get_mut(name) {
             if let Some(s) = i.server.take() {
                 s.abort();
             }
             i.killed.cancel();
             i.state = FakeState::Stopped;
-            i.exited.send_replace(Some(137));
+            i.exited.send_replace(Some(code));
         }
     }
 
@@ -546,7 +583,7 @@ impl Runtime for Fake {
         }
         let mut m = self.instances.lock();
         anyhow::ensure!(!m.contains_key(&spec.name), "{} exists", spec.name);
-        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, reserved: None, exited: watch::channel(None).0, killed: Default::default() });
+        m.insert(spec.name.clone(), FakeInstance { spec: spec.clone(), state: FakeState::Created, server: None, addr: None, extra: HashMap::new(), udp: None, reserved: None, exited: watch::channel(None).0, killed: Default::default(), started_at: None });
         Ok(())
     }
 
@@ -627,21 +664,51 @@ impl Runtime for Fake {
             return Ok(None);
         }
         // A data copy's tools: the target's check, then two tables' rows and the totals, as the
-        // script says them.
-        if var(&spec, "ROLL_COPY_DST_HOST").is_some() {
+        // script says them; a follow's steps on the source alone (a cutover's catching up, with
+        // one sequence, and the slot's drop).
+        if var(&spec, "ROLL_COPY_SRC_HOST").is_some() {
             let tables = self.copy_target_tables.load(Ordering::SeqCst);
             let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
             let nonce = var(&spec, "ROLL_COPY_NONCE").unwrap_or_default();
-            let code = if tables > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
+            let step = var(&spec, "ROLL_COPY_STEP").unwrap_or_default();
+            let code = if step == "drain" {
+                log.line(format!("roll-copy: caught {nonce} 0/16B3F48 1"));
+                log.line(format!("roll-copy: xid {nonce} 734"));
+                log.line(format!("roll-copy: seq {nonce} {} {} 42", hex("public"), hex("users_id_seq")));
+                log.line(format!("roll-copy: drained {nonce}"));
+                0
+            } else if step == "lsn" {
+                let (moved, wal_only) = (self.copy_source_moves.load(Ordering::SeqCst), self.copy_source_wal_only.load(Ordering::SeqCst));
+                log.line(format!("roll-copy: lsn {nonce} {} {}", if moved || wal_only { "0/16B4000" } else { "0/16B3F48" }, if moved { 735 } else { 734 }));
+                0
+            } else if step == "drop" && self.copy_source_gone.load(Ordering::SeqCst) {
+                log.line("psql: error: could not translate host name \"old-db\" to address");
+                log.line("roll-copy: failed at=source");
+                66
+            } else if step == "drop" {
+                log.line(format!("roll-copy: dropped {nonce} slot"));
+                if var(&spec, "ROLL_COPY_MAKE_PUBLICATION") == Some("1") {
+                    log.line(format!("roll-copy: dropped {nonce} publication"));
+                }
+                0
+            } else if tables > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
                 log.line(format!("roll-copy: refused tables={tables}"));
                 64
             } else if var(&spec, "ROLL_COPY_STEP") == Some("look") {
                 for (name, schema, shared) in self.copy_source_extensions.lock().iter() {
                     log.line(format!("roll-copy: extension {nonce} {} {} {shared}", hex(name), hex(schema)));
                 }
+                if var(&spec, "ROLL_COPY_FOLLOW") == Some("1") {
+                    let wal = Some(self.copy_source_wal.lock().clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| "logical".into());
+                    let made = if var(&spec, "ROLL_COPY_MAKE_PUBLICATION") == Some("1") { "no" } else { "yes" };
+                    log.line(format!("roll-copy: follow {nonce} {wal} 180001 {made} 0 -"));
+                }
                 log.line(format!("roll-copy: looked {nonce}"));
                 0
             } else {
+                if var(&spec, "ROLL_COPY_FOLLOW") == Some("1") {
+                    log.line(format!("roll-copy: slot {nonce} 0/16B3F00"));
+                }
                 log.line("public.users: 2 rows");
                 log.line("public.orders: 5 rows");
                 log.line("roll-copy: ok tables=2 rows=7");
@@ -740,6 +807,7 @@ impl Runtime for Fake {
         let i = m.get_mut(name).expect("exists");
         i.state = FakeState::Running;
         i.addr = addr;
+        i.started_at = Some(chrono::Utc::now().timestamp_millis());
         i.exited.send_replace(None);
         Ok(addr)
     }
@@ -927,8 +995,8 @@ impl Runtime for Fake {
         let m = self.instances.lock();
         let i = m.get(&spec.name).filter(|i| i.spec.deployment == spec.deployment)?;
         match i.state {
-            FakeState::Running => Some(super::Adopted { addr: i.addr, paused: false }),
-            FakeState::Paused => Some(super::Adopted { addr: i.addr, paused: true }),
+            FakeState::Running => Some(super::Adopted { addr: i.addr, paused: false, started_at: i.started_at }),
+            FakeState::Paused => Some(super::Adopted { addr: i.addr, paused: true, started_at: i.started_at }),
             _ => None,
         }
     }
@@ -994,6 +1062,10 @@ impl Runtime for Fake {
         Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
     }
 
+    async fn remove_build_egress(&self, project: &str) {
+        self.builders_removed.lock().push(project.to_string());
+    }
+
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
         self.refused.lock().clone()
     }
@@ -1037,6 +1109,64 @@ impl Runtime for Fake {
             }
         });
         Ok(super::Shell { id: format!("exec-{name}"), io: Box::new(ours) })
+    }
+
+    /// A command as a shell would take the ones the tests use: `echo <words>` (its stdout),
+    /// `cat` (its stdin back, to its end), `exit <n>`, `sleep <n>` (until it's signalled: 128 and
+    /// the signal's number); anything else isn't found (127, on stderr).
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        anyhow::ensure!(self.state(name) == Some(FakeState::Running), "{name} isn't running");
+        self.commands_run.lock().push((name.to_string(), command.to_string()));
+        let id = format!("exec-{name}-{}", self.commands_run.lock().len());
+        let (stdin, mut theirs) = tokio::io::duplex(64 << 10);
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        let (exits, eid, command) = (self.exits.clone(), id.clone(), command.to_string());
+        let slept = command.starts_with("sleep ").then(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.sleepers.lock().insert(id.clone(), tx);
+            rx
+        });
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let code = match command.split_once(' ').unwrap_or((command.as_str(), "")) {
+                ("echo", words) => {
+                    let _ = tx.send((1, bytes::Bytes::from(format!("{words}\n")))).await;
+                    0
+                }
+                ("cat", "") => {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = theirs.read(&mut buf).await {
+                        if n == 0 || tx.send((1, bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+                ("exit", n) => n.trim().parse().unwrap_or(1),
+                ("sleep", _) => match slept {
+                    Some(rx) => rx.await.unwrap_or(137),
+                    None => 0,
+                },
+                (other, _) => {
+                    let _ = tx.send((2, bytes::Bytes::from(format!("sh: {other}: not found\n")))).await;
+                    127
+                }
+            };
+            exits.lock().insert(eid, code);
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.exits.lock().get(id).copied()
+    }
+
+    async fn exec_signal(&self, id: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        self.signals.lock().push((id.to_string(), signal));
+        if let Some(tx) = self.sleepers.lock().remove(id) {
+            let _ = tx.send(128 + signal.number());
+        }
+        Ok(())
     }
 }
 
@@ -1095,6 +1225,7 @@ impl Builder for Fake {
         self.build_vars.lock().push(job.env.iter().map(|(k, _)| k.clone()).collect());
         self.build_networks.lock().push(job.egress.as_ref().map(|e| e.network.clone()));
         self.build_sizes.lock().push((job.cpu, job.memory_mb));
+        self.build_layers.lock().push(job.remote_layers.as_ref().map(|r| (r.grant.prefix.clone(), r.export.clone())));
         let (mut seen, mut contents) = (Vec::new(), std::collections::HashMap::new());
         let mut stack = vec![job.context.clone()];
         while let Some(d) = stack.pop() {
@@ -1122,6 +1253,10 @@ impl Builder for Fake {
     }
 
     fn shares_caches(&self) -> bool {
+        true
+    }
+
+    fn takes_remote_layers(&self) -> bool {
         true
     }
 }

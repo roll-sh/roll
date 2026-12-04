@@ -1,4 +1,5 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
+import { ROLL_API } from "@/lib/roll-api";
 
 /** `/dashboard/` is `/dashboard`: a permanent redirect without the trailing slash, query kept. */
 const trailingSlash = createMiddleware().server(({ request, next }) => {
@@ -9,21 +10,73 @@ const trailingSlash = createMiddleware().server(({ request, next }) => {
   return next();
 });
 
-/** The OAuth consent screen is never framed: another site can't overlay it and steal a click. */
-const noFraming = createMiddleware().server(async ({ request, next }) => {
+/**
+ * No page is ever framed: another site can't overlay roll (an approval's Allow, a token's Revoke,
+ * the OAuth consent screen, a secret's reveal) and steal a click. Nothing of roll's frames it either:
+ * the desktop app loads it in a window, and previews' recordings play from `srcdoc`. Every answer
+ * also says what it is (no sniffing a JSON body into a script) and keeps its path to itself when a
+ * link leaves for another site.
+ */
+const headers = createMiddleware().server(async ({ next }) => {
   const result = await next();
-  if (new URL(request.url).pathname.startsWith("/oauth/")) {
-    try {
-      result.response.headers.set("x-frame-options", "DENY");
-      result.response.headers.set("content-security-policy", "frame-ancestors 'none'");
-    } catch {
-      // An immutable response (a redirect made elsewhere): nothing of ours to frame.
-    }
+  try {
+    result.response.headers.set("x-frame-options", "DENY");
+    // A page's full policy (below) refuses framing itself; anything else gets this one.
+    if (!result.response.headers.has("content-security-policy")) result.response.headers.set("content-security-policy", "frame-ancestors 'none'");
+    result.response.headers.set("x-content-type-options", "nosniff");
+    result.response.headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  } catch {
+    // An immutable response (a redirect made elsewhere): nothing of ours to frame.
+  }
+  return result;
+});
+
+/**
+ * Where the browser may connect: this origin, rolld's API, and the product endpoints rolld hands
+ * out next to it (a Redis database's REST URL: `https://<id>.redis.<region>.roll.sh` under the
+ * fleet's domain, another port of the API's host on one node).
+ */
+function connectSources(api: string): string {
+  const { protocol, hostname, origin } = new URL(api);
+  const domain = hostname.split(".").slice(1).join(".");
+  const products = protocol === "https:" && domain.includes(".") ? `https://*.${domain}` : `${protocol}//${hostname}:*`;
+  return `'self' ${origin} ${products}`;
+}
+
+/**
+ * The policy every page keeps: scripts only with this response's nonce (TanStack puts it on its own
+ * inline scripts through `getRouter`'s `ssr.nonce`, and what they load inherits it through
+ * 'strict-dynamic'). React's `style=` needs inline styles. Enforced; `ROLL_DASHBOARD_CSP=report-only`
+ * (read per request) only reports it, should a page turn out to need something it doesn't allow.
+ */
+const contentSecurityPolicy = createMiddleware().server(async ({ next, handlerType }) => {
+  if (handlerType !== "router") return next();
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const result = await next({ context: { nonce } });
+  const policy = [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data:",
+    `connect-src ${connectSources(ROLL_API)}`,
+    "frame-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  const header = process.env.ROLL_DASHBOARD_CSP === "report-only" ? "content-security-policy-report-only" : "content-security-policy";
+  try {
+    result.response.headers.set(header, policy);
+  } catch {
+    // An immutable response (a redirect made elsewhere): no page to hold to a policy.
   }
   return result;
 });
 
 export const startInstance = createStart(() => ({
   // Start installs CSRF protection for server functions only when there's no start.ts; keep it.
-  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, noFraming],
+  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }), trailingSlash, headers, contentSecurityPolicy],
 }));

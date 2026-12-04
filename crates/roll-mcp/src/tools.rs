@@ -484,7 +484,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services", "environments", "deploys", "source" | "output"] => "observe",
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
-            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" => "observe",
+            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
             "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" => "deploy",
             "private-network" => "configure",
             "visitors" if read => "observe",
@@ -535,6 +535,9 @@ const IDEMPOTENCY: P = P { name: "idempotency_key", ty: Ty::Str, at: At::Header(
 /// Past an environment's deploy freeze: an admin's call (roll-access makes the request `admin` and
 /// binds the header into its approval), audited by roll apps as `freeze.overridden`.
 const OVERRIDE: P = P { name: "override", ty: Ty::Bool, at: At::Header("x-roll-override"), required: false, desc: "Go past the environment's deploy freeze: an admin's call (a token that may only deploy can't), audited" };
+/// A rollback with its data (roll apps' "The data rolled back with the code").
+const DATA_TOO: P = P { name: "data", ty: Ty::Bool, at: At::Body, required: false, desc: "Also rewind the linked roll Postgres and Redis to before the deploy that replaced it, through their own restore routes with your own rights on each: what was written since is gone from them (kept only as a branch or archive). The environment is stopped meanwhile (maintenance, paused, schedules off) and takes no other deploy. Follow it with apps_data_rollback" };
+const DRY_RUN: P = P { name: "dry_run", ty: Ty::Bool, at: At::Body, required: false, desc: "With data: only list each database, the time it would go back to, and whether you may rewind it; nothing changes" };
 const IN_PROJECT: P = P { name: "workspace_project", ty: Ty::Str, at: At::Header("x-roll-project"), required: false, desc: "Workspace project (prj_…) to put the new resource in" };
 
 /// What a call of a tool could need a person for: the actions its route can be decided as (every
@@ -788,6 +791,8 @@ const DAYS: P = q("days", Ty::Int, "Days of history (default 30)");
 const SECRET_PROJECT: P = req("project", "Workspace project id (prj_…)");
 const ENV: P = req("env", "Environment name (development, staging, production, …)");
 const SERVICE: P = req("service", "App service id");
+const CORS: P = b("cors", Ty::Any, "Which web pages may call its endpoint from a browser: {allow_origin (scheme://host[:port], /regex/ or *), allow_methods?, allow_headers?, max_age?}; null turns CORS off");
+const BROWSER_PER_MINUTE: P = b("browser_per_minute", Ty::Any, "Requests a minute all its browser keys may make together; null: the node's default");
 
 static TOOLS: &[Tool] = &[
     // ── access ──
@@ -801,6 +806,22 @@ static TOOLS: &[Tool] = &[
         "POST",
         "/v1/access/check",
         &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
+    ),
+    t(
+        "access_simulate",
+        "What would change",
+        "Replay the last days' requests against a proposed change (a token's new rules; the policy's guardrails, what agents ask first or its flow guard; an upstream tool's pinned action) and list each request whose decision would differ: was, would_be (may when it turns on a body or path the log didn't keep) and the rules that decide. Changes nothing; admin only.",
+        "access",
+        "POST",
+        "/v1/access/simulate",
+        &[
+            b("token", Ty::Str, "The token whose rules change (tok_…), with rules"),
+            b("rules", Ty::Arr, "The token's new rules"),
+            b("policy", Ty::Obj, "A policy change: any of its never (guardrails), agents ask (what agents ask a person first) and flow guard fields, each replacing the policy's"),
+            b("upstream", Ty::Obj, "An upstream tool's pin: {id, tool, action} or {id, tool, constraints: true}"),
+            b("days", Ty::Int, "Days of requests to replay (1-90; default 7)"),
+            b("max", Ty::Int, "Rows to read at most (default 5,000)"),
+        ],
     ),
     t(
         "access_request_access",
@@ -819,6 +840,23 @@ static TOOLS: &[Tool] = &[
             breq("reason", Ty::Str, "Why: the person deciding reads it"),
         ],
     ),
+    t(
+        "access_request",
+        "Ask for a time-boxed elevation for your person",
+        "Ask for a role (developer or admin) on one of your person's projects, or one environment of it, for a while, saying why: someone other than them approves it under the project's policy. It's named as asked through this connection, and waits (unconfirmed, 15 minutes) for your person to confirm it in their own session: tell them to open the answer's confirm_url. Only then do its approvers see it. It never reaches this connection: their session and roll login use it (D19). For more for this connection itself, use access_request_access.",
+        "access",
+        "POST",
+        "/v1/access/elevations",
+        &[
+            breq("project", Ty::Str, "The project (prj_…), one your person is a member of"),
+            breq("role", Ty::Choice(&["developer", "admin"]), "The role asked for (within the project's policy)"),
+            b("environment", Ty::Str, "Only this environment (every environment when left out)"),
+            breq("for", Ty::Choice(&["15m", "1h", "4h", "8h", "1d"]), "For how long (within the project's policy)"),
+            breq("reason", Ty::Str, "Why: the approvers read it"),
+        ],
+    ),
+    t("access_elevations", "List your person's elevations", "Your person's time-boxed elevations, newest first: unconfirmed (an ask of this connection's, waiting for your person to confirm it at confirm_url), pending, active (until when), ended, denied or expired, with who approved and why.", "access", "GET", "/v1/access/elevations", &[q("project", Ty::Str, "Only this project's (prj_…)"), q("state", Ty::Choice(&["unconfirmed", "pending", "active", "ended", "denied", "expired"]), "Only elevations in this state"), q("limit", Ty::Int, "At most this many (default 100, up to 500)")]),
+    t("access_end", "End an elevation", "End one of your person's elevations now, or withdraw one still waiting: ending only narrows.", "access", "DELETE", "/v1/access/elevations/{id}", &[req("id", "The elevation (apr_…)"), b("why", Ty::Str, "Why it ends (kept with it)")]),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
     t(
         "access_audit_log",
@@ -869,9 +907,11 @@ static TOOLS: &[Tool] = &[
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
+    t("access_suspend_token", "Suspend a token", "Stop a token or connection now, keeping everything about it: from its next request it's refused with 401 suspended, until a person resumes it (its page, or roll token resume; never a tool). For one that looks compromised or misbehaves when revoking is too much. Needs admin on access over a token your rules cover, or a token you own or sponsor; the person who answers for it is told.", "access", "POST", "/v1/access/tokens/{id}/suspend", &[req("id", "Token id (tok_…)"), b("note", Ty::Str, "Why, for whoever resumes it (at most 300 characters)")]),
     t("access_token_networks", "Where a token was used from", "The networks (an IPv4 /24 or IPv6 /48) a token was used from, with the first and last time: a leaked token shows up somewhere new.", "access", "GET", "/v1/access/tokens/{id}/networks", &[req("id", "Token id (tok_…)")]),
     // ── the gateway (gateway.rs): its upstreams' own tools are listed from their pins ──
     t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke, when the operator last reviewed its tools, how many calls a minute the operator lets through to it (limits: calls_per_minute in all, per_caller_per_minute for each caller, null for none; past one a call is a tool error that says when to try again), and the tools pinned for it that this connection's rules reach (tools: each one's name here, listed_as, action, and resource_arg when a call of it is about that argument's value, which a rule can name). For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again. A server registered in a workspace project names it (project): that project's members reach it as their role there allows (a viewer calls its read-only tools, a developer also the ones that write, an admin every one).", "mcp", "GET", "/v1/mcp/upstreams", &[q("project", Ty::Str, "Only the servers at home in this workspace project (prj_…)")]),
+    t("mcp_list_upstream_recordings", "List an MCP server's recorded calls", "The calls of one of the MCP servers roll fronts that roll recorded, newest first, when its manager turned recording on: each record's id, when, who called (grant, person, or the operator), the tool, prompt or resource by its own name, the method, how it went (outcome: answered, tool_error, or roll's refusal such as hook_denied), the HTTP status, how long it took, the id of its row in the audit log, its size, how many bytes were cut to fit, and when it expires. Never what was sent or answered: reading a record's content is reveal, and a person's call in roll's dashboard or CLI. Whoever manages the server or may reveal on it sees every caller's records (whose: all); anyone else only their own calls (whose: own). recording is how long records are kept, or null when it's off.", "mcp", "GET", "/v1/mcp/upstreams/{id}/recordings", &[req("id", "The MCP server's id (mcpu_…) or name"), q("limit", Ty::Int, "At most this many (default 50, up to 200)"), q("before", Ty::Int, "Only records from before this time (unix milliseconds): the page after the last one shown")]),
     // ── workspace ──
     t("workspace_list_projects", "List projects", "Workspace projects, each with the resources on its canvas (kind, ref, position).", "workspace", "GET", "/v1/workspace/projects", &[]),
     t("workspace_get_project", "Get a project", "A workspace project and its resources.", "workspace", "GET", "/v1/workspace/projects/{id}", &[WS]),
@@ -989,7 +1029,7 @@ static TOOLS: &[Tool] = &[
     // ── storage ──
     t("storage_list_buckets", "List buckets", "S3-compatible buckets.", "storage", "GET", "/v1/storage/buckets", &[]),
     t("storage_get_bucket", "Get a bucket", "A bucket's settings.", "storage", "GET", "/v1/storage/buckets/{bucket}", &[BUCKET]),
-    t("storage_create_bucket", "Create a bucket", "A new bucket.", "storage", "POST", "/v1/storage/buckets", &[breq("name", Ty::Str, "Bucket name"), b("versioning", Ty::Bool, "Keep object versions"), IN_PROJECT]),
+    t("storage_create_bucket", "Create a bucket", "A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock).", "storage", "POST", "/v1/storage/buckets", &[breq("name", Ty::Str, "Bucket name"), b("public", Ty::Bool, "Anyone may read its objects"), b("recover_days", Ty::Int, "Days deleted objects stay in the trash"), b("object_lock", Ty::Bool, "Object Lock (and the versioning it needs) from the start; it can't be turned off"), IN_PROJECT]),
     t("storage_delete_bucket", "Delete a bucket", "Delete an empty bucket (force deletes every object too, irreversibly).", "storage", "DELETE", "/v1/storage/buckets/{bucket}", &[BUCKET, q("force", Ty::Bool, "Delete every object and the trash too")]),
     t(
         "storage_list_objects",
@@ -1017,7 +1057,7 @@ static TOOLS: &[Tool] = &[
     t("storage_list_trash", "Deleted objects", "Objects in a bucket's trash, with when each was deleted (they can be restored until it's emptied).", "storage", "GET", "/v1/storage/buckets/{bucket}/trash", &[BUCKET, q("prefix", Ty::Str, "Key prefix"), q("limit", Ty::Int, "At most (default 200)"), q("cursor", Ty::Str, "From a previous page")]),
     t("storage_restore_object", "Restore a deleted object", "Bring an object back from the trash (key and deleted_at from storage_list_trash).", "storage", "POST", "/v1/storage/buckets/{bucket}/trash/restore", &[BUCKET, breq("key", Ty::Str, "Object key"), breq("deleted_at", Ty::Int, "When it was deleted, as listed")]).undoable(),
     t("storage_usage", "Storage usage", "A bucket's usage.", "storage", "GET", "/v1/storage/buckets/{bucket}/usage", &[BUCKET, DAYS]),
-    t("storage_usage_all", "Storage usage, every bucket", "Storage and requests across every bucket.", "storage", "GET", "/v1/storage/usage", &[DAYS]),
+    t("storage_usage_all", "Storage usage, every bucket", "Storage and requests across every bucket.", "storage", "GET", "/v1/storage/usage", &[DAYS, q("accounts", Ty::Bool, "Every account's totals too")]),
     t("storage_list_accounts", "List storage accounts", "Storage's accounts (AWS-style, 12-digit ids): name, alias, and which is the default (creating one is the operator's).", "storage", "GET", "/v1/storage/accounts", &[]),
     t("storage_overview", "roll storage here", "What roll storage offers here: the S3 endpoint and region, and the account's ids.", "storage", "GET", "/v1/storage", &[]),
     t("storage_get_account", "Get a storage account", "One storage account: its name, email, ids (12-digit and canonical) and whether it's the default.", "storage", "GET", "/v1/storage/accounts/{id}", &[req("id", "Account id (12 digits)")]),
@@ -1031,7 +1071,7 @@ static TOOLS: &[Tool] = &[
     t(
         "storage_update_bucket",
         "Change a bucket",
-        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags or whether it's public: what's left out stays.",
+        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's size and type limits: what's left out stays.",
         "storage",
         "PATCH",
         "/v1/storage/buckets/{bucket}",
@@ -1043,6 +1083,13 @@ static TOOLS: &[Tool] = &[
             b("lifecycle", Ty::Arr, "Lifecycle rules (replace the bucket's)"),
             b("cors", Ty::Arr, "CORS rules (replace the bucket's)"),
             b("tags", Ty::Obj, "Tags (replace the bucket's)"),
+            b("notifications", Ty::Obj, "Event notifications: {configurations? (replace the bucket's; [] removes), event_bridge?, skip_destination_validation?, rotate_webhook_secret?}"),
+            b("replication", Ty::Any, "Replication rules, {rules: [...]} replacing the bucket's (each names a destination and its target); null removes them"),
+            b("website", Ty::Any, "Static website: {index_document, error_document?}; null removes it"),
+            b("policy", Ty::Any, "The bucket policy (an IAM policy document with Principal, as JSON or a string); null removes it"),
+            b("public_access_block", Ty::Any, "The bucket's own public access block; null removes it"),
+            b("file_size_limit", Ty::Any, "The developer API's largest object: bytes, or a size such as \"20MB\"; null removes it"),
+            b("allowed_mime_types", Ty::Any, "The developer API's allowed content types (image/* wildcards); null removes them"),
         ],
     )
     .destructive(),
@@ -1089,10 +1136,10 @@ static TOOLS: &[Tool] = &[
     t("nosql_list_databases", "List NoSQL databases", "ScyllaDB/Cassandra-compatible databases.", "nosql", "GET", "/v1/nosql/databases", &[]),
     t("nosql_overview", "roll NoSQL here", "What roll NoSQL offers here: the dialects (ScyllaDB, Cassandra) and their versions, and the CQL and other endpoints.", "nosql", "GET", "/v1/nosql", &[]),
     t("nosql_get_database", "Get a NoSQL database", "A database's settings and endpoints (credentials need reveal).", "nosql", "GET", "/v1/nosql/databases/{database}", &[NOSQL]),
-    t("nosql_create_database", "Create a NoSQL database", "A new database.", "nosql", "POST", "/v1/nosql/databases", &[breq("name", Ty::Str, "Database name"), b("dialect", Ty::Choice(&["scylla", "cassandra"]), "Which database it behaves as"), IN_PROJECT]),
+    t("nosql_create_database", "Create a NoSQL database", "A new database.", "nosql", "POST", "/v1/nosql/databases", &[breq("name", Ty::Str, "Database name"), b("dialect", Ty::Choice(&["scylla", "cassandra"]), "Which database it behaves as"), b("datacenter", Ty::Str, "The datacenter name clients see"), b("rack", Ty::Str, "The rack name clients see"), b("cluster_name", Ty::Str, "The cluster name clients see"), b("settings", Ty::Obj, "Database settings"), b("durability", Ty::Str, "How writes are kept"), b("idle_timeout", Ty::Int, "Seconds idle before it sleeps"), b("history_retention", Ty::Int, "Seconds of history for restores"), b("read_only", Ty::Bool, "Refuse writes"), b("expires_at", Ty::Int, "Unix seconds it's deleted at"), b("masking", Ty::Obj, "Masking policy: {\"ks.table.column\": \"mask_inner(1, 1)\"}"), IN_PROJECT]),
     t("nosql_delete_database", "Delete a NoSQL database", "Delete a database and its data. Irreversible.", "nosql", "DELETE", "/v1/nosql/databases/{database}", &[NOSQL]),
-    t("nosql_create_branch", "Branch a NoSQL database", "A branch database, now or at a point in time.", "nosql", "POST", "/v1/nosql/databases/{database}/branches", &[NOSQL, breq("name", Ty::Str, "Branch name"), b("at", Ty::Str, "Point in time"), b("schema_only", Ty::Bool, "Schema without data")]),
-    t("nosql_cql", "Run CQL", "Run a CQL statement. SELECT reads; DROP and TRUNCATE delete; the rest write.", "nosql", "POST", "/v1/nosql/databases/{database}/cql", &[NOSQL, breq("query", Ty::Str, "CQL"), b("keyspace", Ty::Str, "Keyspace"), b("page_state", Ty::Str, "From the last page")]),
+    t("nosql_create_branch", "Branch a NoSQL database", "A branch database, now or at a point in time.", "nosql", "POST", "/v1/nosql/databases/{database}/branches", &[NOSQL, breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds (default now)"), b("schema_only", Ty::Bool, "Schema without data"), b("expires_at", Ty::Int, "Unix seconds it's deleted at"), b("read_only", Ty::Bool, "Refuse writes (a safe branch to debug on)")]),
+    t("nosql_cql", "Run CQL", "Run a CQL statement. SELECT reads; DROP and TRUNCATE delete; the rest write.", "nosql", "POST", "/v1/nosql/databases/{database}/cql", &[NOSQL, breq("query", Ty::Str, "CQL"), b("keyspace", Ty::Str, "Keyspace"), b("page_state", Ty::Str, "From the last page"), b("page_size", Ty::Int, "Rows a page"), b("trace", Ty::Bool, "Trace the statement (the answer's trace)")]),
     t("nosql_schema", "NoSQL schema", "Keyspaces, tables and their columns.", "nosql", "GET", "/v1/nosql/databases/{database}/schema", &[NOSQL]),
     t("nosql_usage", "NoSQL usage", "A database's usage report.", "nosql", "GET", "/v1/nosql/databases/{database}/usage", &[NOSQL, DAYS]),
     t("nosql_reset", "Reset a NoSQL branch", "Put a branch back to its parent's state (now, or at a time), in place: the same endpoint and credentials.", "nosql", "POST", "/v1/nosql/databases/{database}/reset", &[NOSQL, b("at", Ty::Int, "Unix seconds")]),
@@ -1108,6 +1155,7 @@ static TOOLS: &[Tool] = &[
         &[
             NOSQL,
             b("name", Ty::Str, "Name"),
+            b("settings", Ty::Obj, "Database settings, merged (null removes a key)"),
             b("idle_timeout", Ty::Int, "Seconds idle before it sleeps"),
             b("durability", Ty::Str, "How writes are kept"),
             b("history_retention", Ty::Int, "Seconds of history for restores"),
@@ -1247,7 +1295,7 @@ static TOOLS: &[Tool] = &[
         "search",
         "POST",
         "/v1/search/clusters",
-        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), b("history_s", Ty::Int, "How far back it can be reset or branched, seconds (up to the node's history_max_s; default the node's)"), b("backups", Ty::Bool, "false: without the daily snapshot policy new clusters get"), IN_PROJECT],
+        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), b("history_s", Ty::Int, "How far back it can be reset or branched, seconds (up to the node's history_max_s; default the node's)"), b("backups", Ty::Bool, "false: without the daily snapshot policy new clusters get"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (up to 64, strings or {cidr, description}; a branch keeps its parent's unless you may change it)"), b("spend_cap_usd", Ty::Num, "The most a UTC month may cost, in USD, before its endpoint answers 429 (off unless set)"), CORS, BROWSER_PER_MINUTE, IN_PROJECT],
     ),
     t("search_list_branches", "List a cluster's branches", "A search cluster's copy-on-write branches: names, when each was taken, and their state.", "search", "GET", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name")]),
     t("search_list_remotes", "List a cluster's remotes", "The clusters this one searches across (cross-cluster search, alias:index): each remote's alias, cluster, the cross-cluster key's id and whether it still connects (never the key). Linking one is the cluster admin's.", "search", "GET", "/v1/search/clusters/{cluster}/remotes", &[req("cluster", "Cluster id or name")]),
@@ -1266,7 +1314,7 @@ static TOOLS: &[Tool] = &[
     t("search_list_inference_secrets", "Inference endpoints keyed by a roll secret", "A cluster's inference endpoints whose API key comes from a roll secret, with the project and key each follows (a rotated value reaches the endpoint within seconds; never the value), and the projects whose secrets it could use.", "search", "GET", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name")]),
     t("search_branch_cluster", "Branch a search cluster", "A copy-on-write branch of a cluster, now or at a time within its history.", "search", "POST", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name"), breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
     t("search_reset_branch", "Reset a search cluster in place", "Put a search cluster's indices, data streams and their aliases back, in place, to a moment inside its history window (at, Unix seconds: undoes a bad _delete_by_query or migration) or to a copy of it (from: the undo copy a reset to a moment kept, or a branch of it made without at, with search_branch_cluster). Its id, name, URL, password, users, API keys, roles and settings stay as they are now, so a key made since keeps working; whatever was written after the moment or the copy is gone from it. A reset with at keeps what the cluster held as an undo copy (the answer's undo: {id, name, expires_at}; reset from it to undo; it is deleted at expires_at unless updated with expires_at null). Open scrolls and points in time are dropped. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the cluster was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The cluster's id or name"), b("at", Ty::Int, "Unix seconds inside its history window (history_window_s back)"), b("from", Ty::Str, "Or the copy to put back: its id or name")]).destructive(),
-    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb, history_s (its point-in-time window) at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("history_s", Ty::Any, "How far back it can be reset or branched: seconds (up to the node's history_max_s), or null for the node's default"), b("expires_at", Ty::Any, "Only null: keep a reset's undo copy instead of deleting it when it expires")]),
+    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb, history_s (its point-in-time window) at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("history_s", Ty::Any, "How far back it can be reset or branched: seconds (up to the node's history_max_s), or null for the node's default"), b("expires_at", Ty::Any, "Only null: keep a reset's undo copy instead of deleting it when it expires"), b("spend_cap_usd", Ty::Any, "The most a UTC month may cost, in USD, before its endpoint answers 429; null: no cap"), CORS, BROWSER_PER_MINUTE]),
     t("search_delete_cluster", "Delete a search cluster", "Delete a cluster and its indices (its branches keep working). It's kept for the deployment's restore window (7 days by default) and search_restore_cluster brings it back until then.", "search", "DELETE", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name")]),
     t("search_restore_cluster", "Restore a deleted search cluster", "Bring a deleted cluster back as it was (data, snapshots, settings, password, API keys) within its restore window, by its id (search_list_clusters with deleted=true). Its name, or name if that's taken.", "search", "POST", "/v1/search/clusters/{cluster}/restore", &[req("cluster", "The deleted cluster's id"), b("name", Ty::Str, "Another name, if its own is taken")]).undoable(),
     t("search_cluster_metrics", "Search cluster metrics", "A cluster's request rate, latency (p50, p95, p99), and 2xx/4xx/5xx/429 answers by kind of request, over range 1h (default), 24h or 14d.", "search", "GET", "/v1/search/clusters/{cluster}/metrics", &[req("cluster", "Cluster id or name"), q("range", Ty::Choice(&["1h", "24h", "14d"]), "How far back")]),
@@ -1280,7 +1328,8 @@ static TOOLS: &[Tool] = &[
     t("search_delete_saved_search", "Delete a saved search", "Delete a saved Discover search of a cluster (its view only; no documents).", "search", "DELETE", "/v1/search/clusters/{cluster}/saved-searches/{saved}", &[req("cluster", "Cluster id or name"), req("saved", "Saved search id")]).destructive(),
     t("search_suggestions", "Query suggestions", "An index's query suggestions built from its search analytics: its settings (index.roll.suggestions.*), its last build (when, how many, any error) and its heaviest suggestions.", "search", "GET", "/v1/search/clusters/{cluster}/indices/{index}/suggestions", &[req("cluster", "Cluster id or name"), req("index", "Index whose analytics the suggestions come from")]).outside(&["query"]),
     t("search_rebuild_suggestions", "Rebuild query suggestions", "Rebuild an index's suggestions index from its search analytics now (it is rebuilt on its schedule anyway); the alias moves to the new build at once. Needs index.roll.analytics.enabled and index.roll.suggestions.enabled.", "search", "POST", "/v1/search/clusters/{cluster}/indices/{index}/suggestions/rebuild", &[req("cluster", "Cluster id or name"), req("index", "Index whose analytics the suggestions come from")]),
-    t("search_usage", "Search usage", "A cluster's metering and cost, against the same workload on Elastic Cloud and Amazon OpenSearch.", "search", "GET", "/v1/search/clusters/{cluster}/usage", &[req("cluster", "Cluster id or name"), q("days", Ty::Int, "Days back (default 30)")]),
+    t("search_usage", "Search usage", "A cluster's metering (request and inference CPU, memory, storage) and roll's cost estimate, against the same workload on Elastic Cloud and Amazon OpenSearch, with this month so far.", "search", "GET", "/v1/search/clusters/{cluster}/usage", &[req("cluster", "Cluster id or name"), q("days", Ty::Int, "Days back (default 30)")]),
+    t("search_usage_all", "Search usage across clusters", "Usage and roll's cost estimate summed over every search cluster you reach (your own and your projects'), with each cluster's own, its month so far and its spend cap.", "search", "GET", "/v1/search/usage", &[q("days", Ty::Int, "Days back (default 30)")]),
     t("search_list_indices", "List indices", "A cluster's indices.", "search", "GET", "/v1/search/clusters/{cluster}/indices", &[req("cluster", "Cluster id or name")]),
     t("search_get_index", "Get an index", "An index's mappings, settings and aliases.", "search", "GET", "/v1/search/clusters/{cluster}/indices/{index}", &[req("cluster", "Cluster"), req("index", "Index")]),
     t(
@@ -1292,6 +1341,7 @@ static TOOLS: &[Tool] = &[
         "/v1/search/clusters/{cluster}/indices/{index}",
         &[req("cluster", "Cluster"), req("index", "Index"), b("mappings", Ty::Obj, "Mappings"), b("settings", Ty::Obj, "Settings"), b("aliases", Ty::Obj, "Aliases")],
     ),
+    t("search_create_app_index", "Create an app search index", "Create an index that makes any JSON pushed to it searchable, with no mapping written (the app preset): strings get a keyword subfield for facets and sorting and a prefix subfield (search as you type), every number is a double, and numbers, booleans and dates get a keyword subfield. Also puts the search application <index>-search, which takes {params: {q, filters (one Query DSL query), facets (field names, up to 20), highlight (field names, up to 10), sort, from, size}} and answers hits with highlights and facet counts, typo-tolerant (fuzziness AUTO:4,8) with the last word a prefix. Running it again answers the same and finishes a half-made preset. A page calls that application's _search on the cluster's endpoint with a browser key made for it (in the dashboard or roll search browser-keys; making one answers a credential).", "search", "POST", "/v1/search/clusters/{cluster}/indices/{index}/preset", &[req("cluster", "Cluster"), req("index", "Index (new, or one this preset made)"), breq("preset", Ty::Str, "The preset: app (the only one)")]),
     t("search_delete_index", "Delete an index", "Delete an index and its documents.", "search", "DELETE", "/v1/search/clusters/{cluster}/indices/{index}", &[req("cluster", "Cluster"), req("index", "Index")]),
     t("search_put_mapping", "Update a mapping", "Add fields to an index's mapping, or change what can change (Elasticsearch's PUT /<index>/_mapping): new fields, a field's copy_to and other updatable parameters, runtime fields, dynamic templates. A field can't be taken out again. A field's copy_to and the mapping's _meta are replaced, not added to: read them first (search_get_mapping) and keep what's there.", "search", "PUT", "/v1/search/clusters/{cluster}/indices/{index}/mapping", &[
         req("cluster", "Cluster"),
@@ -1533,11 +1583,11 @@ static TOOLS: &[Tool] = &[
     t(
         "apps_create_service",
         "Create a service",
-        "A new service in a workspace project, from a roll code repo ({kind: \"repo\", repo: \"owner/name\", root?}), a public Git URL ({kind: \"git\", url: \"https://github.com/owner/name\", root?}, with branch? to follow), an image ({kind: \"image\", image}) or an upload ({kind: \"upload\"}, deployed with roll up). A repo, Git or image service deploys to production at once (a \"deploy\" action).",
+        "A new service in a workspace project, from a roll code repo ({kind: \"repo\", repo: \"owner/name\", root?}), a public Git URL ({kind: \"git\", url: \"https://github.com/owner/name\", root?}, with branch? to follow), an image ({kind: \"image\", image}) or an upload ({kind: \"upload\"}, deployed with roll up); or template mysql with no source (MySQL 8.4 on a volume, private to the project, passwords generated and sealed; a service link to it gives DATABASE_URL). A repo, Git, image or template service deploys to production at once (a \"deploy\" action).",
         "apps",
         "POST",
         "/v1/apps/projects/{project}/services",
-        &[req("project", "Workspace project"), breq("name", Ty::Str, "Service name"), breq("source", Ty::Obj, "Where the code comes from"), b("branch", Ty::Str, "A repo source's branch for production (default: the repo's default)"), b("variables", Ty::Obj, "{NAME: value}, set before the first deploy"), b("run", Ty::Obj, "Run settings: start, port, scale, size"), b("links", Ty::Arr, "[{kind: postgres|redis|bucket|stream|queue|nosql, ref, prefix?}]: connection variables, before the first deploy (reveal on each)"), b("build", Ty::Obj, "Build settings: {builder: auto|dockerfile|functions|buildpacks, dockerfile?, builder_image?, run_image?, …} (default: detected)"), b("sealed", Ty::Arr, "Which of variables are sealed from the start (a generated secret nobody reads back)")],
+        &[req("project", "Workspace project"), breq("name", Ty::Str, "Service name"), b("source", Ty::Obj, "Where the code comes from (left out with template)"), b("template", Ty::Str, "mysql: a MySQL database run as a service"), b("branch", Ty::Str, "A repo source's branch for production (default: the repo's default)"), b("variables", Ty::Obj, "{NAME: value}, set before the first deploy"), b("run", Ty::Obj, "Run settings: start, port, scale, size"), b("links", Ty::Arr, "[{kind: postgres|redis|bucket|stream|queue|nosql, ref, prefix?}]: connection variables, before the first deploy (reveal on each)"), b("build", Ty::Obj, "Build settings: {builder: auto|dockerfile|functions|buildpacks, dockerfile?, builder_image?, run_image?, …} (default: detected)"), b("sealed", Ty::Arr, "Which of variables are sealed from the start (a generated secret nobody reads back)")],
     ).open_world(),
     t("apps_list_environments", "List environments", "A service's environments.", "apps", "GET", "/v1/apps/services/{service}/environments", &[SERVICE]),
     t("apps_get_service", "Get a service", "A service with its environments' summaries (apps_list_deploys lists an environment's deploys).", "apps", "GET", "/v1/apps/services/{service}", &[SERVICE]),
@@ -1725,6 +1775,15 @@ static TOOLS: &[Tool] = &[
         "/v1/apps/services/{service}/environments/{env}/variables",
         &[SERVICE, ENV, b("set", Ty::Obj, "{NAME: value}"), b("unset", Ty::Arr, "Names to remove"), b("copy_from", Ty::Str, "Another environment to copy values from"), b("copy", Ty::Arr, "Names to copy from copy_from"), b("seal", Ty::Arr, "Names to seal (set here or already set): their values are never shown again, not even to reveal; nothing unseals"), b("files", Ty::Obj, "{NAME: absolute path, or null to put it back}: kept as a read-only file at that path in its instances from the next deploy, not in their environment (at most 20; not under /proc, /sys or /dev)"), b("runtime_only", Ty::Obj, "{NAME: true}: only its instances get it, never a build's steps, from the next deploy (false: builds get it again)")],
     ),
+    t(
+        "apps_move_variables",
+        "Move variables to roll secrets",
+        "Move an environment's plain variables into the service's own roll secrets folder (/services/<service id>), as you: one change of yours there (a change request where the environment or folder needs approval; the variables stay until it's applied). Sealed ones become sensitive keys; references, ones kept as a path or out of builds, and ones another service reads stay. Refused, nothing changes. Deploys made by a person or token do this on their own. Production is a \"deploy\" action.",
+        "apps",
+        "POST",
+        "/v1/apps/services/{service}/environments/{env}/variables/move",
+        &[SERVICE, ENV],
+    ),
     t("apps_diff_environments", "Compare environments", "How an environment differs from another (Railway's environment sync): variables missing, extra or with another value (names only; which differ needs reveal on both), and settings with the body that makes each match. Read on both environments.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/diff", &[SERVICE, ENV, qreq("from", "The environment to compare with")]),
     t("apps_fetch", "Read a page", "One of an environment's pages as roll reads it, past its sign-in, password or token (to check what was just deployed): status, a few headers, and the body as text (at most 256 KiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/fetch", &[SERVICE, ENV, q("path", Ty::Str, "The page's path, / by default"), q("head", Ty::Bool, "HEAD instead of GET"), q("deployment", Ty::Str, "That deployment's own answer (dep_…) instead of what's live")]),
     t("apps_advice", "Right-sizing advice", "What an environment's last week says about its settings: memory near its limit, CPU at its limit, requests turned away at max_instances, warm instances idle (with the month's saving), each with the settings body that acts on it.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/advice", &[SERVICE, ENV]),
@@ -1735,7 +1794,7 @@ static TOOLS: &[Tool] = &[
     t("apps_export_project", "Export a project file", "A project as a roll.toml: its services (source, branch, run settings that differ from defaults) and the postgres and redis databases they link, variables by name only, never a value. Write it to the repo, check it with apps_import, deploy it with roll up --all.", "apps", "POST", "/v1/apps/projects/{project}/export", &[req("project", "Workspace project"), b("databases", Ty::Obj, "Names for the linked databases, as {\"postgres:<ref>\": \"db\"}")]),
     t("apps_get_environment", "Get an environment", "One environment: its URL, state (running, asleep), live deploy, branch and size; build_closed (its builds get no secret value) and base_updated (base images that moved since its build).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}", &[SERVICE, ENV]),
     t("apps_delete_environment", "Delete an environment", "Delete an environment with its deploys, instances and domains. Irreversible.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}", &[SERVICE, ENV]),
-    t("apps_link", "Link a resource", "Give a service a roll resource's connection variables (DATABASE_URL and the like, with prefix if given): kind is postgres, redis, bucket, stream, queue, nosql, service (another service of the project: its private and public URLs), tasks (a roll tasks tenant: an API key of the link's own and the tenant's signing keys) or search (a search cluster: a data-only key of the link's own, narrowed with indices and access: a SaaS's tenants' indices, a frontend's read-only key, a log shipper's append-only one; changing them makes a new key and revokes the old). Needs reveal on the resource; the next deploy picks it up.", "apps", "PUT", "/v1/apps/services/{service}/links/{kind}/{ref}", &[SERVICE, req_choice("kind", &["postgres", "redis", "bucket", "stream", "queue", "nosql", "search", "service", "tasks"], "Resource kind (service: another service of the project)"), req("ref", "The resource's id or name"), b("prefix", Ty::Str, "Variable name prefix"), b("indices", Ty::Arr, "Search only: the key's index names or patterns (tenant-*)"), b("access", Ty::Str, "Search only: read, or append (create documents on exact names); none: read and write documents")]),
+    t("apps_link", "Link a resource", "Give a service a roll resource's connection variables (DATABASE_URL and the like, with prefix if given): kind is postgres, redis, bucket, stream, queue, nosql, service (another service of the project: its private and public URLs; a MySQL template service's DATABASE_URL and MYSQL_*), tasks (a roll tasks tenant: an API key of the link's own and the tenant's signing keys) or search (a search cluster: a data-only key of the link's own, narrowed with indices and access: a SaaS's tenants' indices, a frontend's read-only key, a log shipper's append-only one; changing them makes a new key and revokes the old). Needs reveal on the resource; the next deploy picks it up.", "apps", "PUT", "/v1/apps/services/{service}/links/{kind}/{ref}", &[SERVICE, req_choice("kind", &["postgres", "redis", "bucket", "stream", "queue", "nosql", "search", "service", "tasks"], "Resource kind (service: another service of the project)"), req("ref", "The resource's id or name"), b("prefix", Ty::Str, "Variable name prefix"), b("indices", Ty::Arr, "Search only: the key's index names or patterns (tenant-*)"), b("access", Ty::Str, "Search only: read, or append (create documents on exact names); none: read and write documents")]),
     t("apps_unlink", "Unlink a resource", "Stop giving a service a linked resource's variables (from the next deploy).", "apps", "DELETE", "/v1/apps/services/{service}/links/{kind}/{ref}", &[SERVICE, req_choice("kind", &["postgres", "redis", "bucket", "stream", "queue", "nosql", "search", "service", "tasks"], "Link kind"), req("ref", "The resource's id or name")]),
     t("apps_list_silences", "Alert silences", "An environment's alert silences open now: until when, which alerts (none listed: all), and why.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/silences", &[SERVICE, ENV]),
     t("apps_silence_alerts", "Silence alerts", "Quiet an environment's alerts until a time (unix ms, at most 30 days ahead), or every week in its windows (every): they reach no notification target, on-call included, while events are still kept and resolves still go out. alerts narrows it to some kinds (check.down, check.slow, heartbeat.missed, crash_loop, alert.memory, alert.cpu, alert.metric, alert.errors, alert.latency, alert.capacity, alert.log, alert.route, alert.slo, alert.anomaly, alert.csp, cron.failed, deploy.failed).", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/silences", &[SERVICE, ENV, b("until", Ty::Int, "When it ends, unix ms (a one-off's, required: within 30 days; a repeating one's within a year, a year by default)"), breq("reason", Ty::Str, "Why (shown with it)"), b("alerts", Ty::Arr, "The alert kinds it quiets (none: all)"), b("every", Ty::Obj, "A repeating one, quiet only inside its weekly windows: {windows: [{from: \"sat 02:00\", to: \"sat 04:00\"}], timezone? (IANA, default UTC)}")]),
@@ -1883,7 +1942,9 @@ static TOOLS: &[Tool] = &[
     t("apps_list_forms", "List a site's forms", "A static site's forms with their submission counts and the last one's time (never what people sent; apps_form_submissions reads that).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms", &[SERVICE, ENV]),
     t("apps_form_submissions", "Read form submissions", "What people sent through a site's form, newest first: each submission's id, time and fields. People's own data: every read is audited.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions", &[SERVICE, ENV, req("form", "Form name"), q("limit", Ty::Int, "At most (1-200, default 50)"), q("before", Ty::Str, "A submission's id: the page after it")]).outside(&["fields"]),
     t("apps_delete_form_submission", "Delete a form submission", "Delete one submission for good (someone asked to be forgotten, or spam). Audited.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions/{submission}", &[SERVICE, ENV, req("form", "Form name"), req("submission", "Submission id")]),
-    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), OVERRIDE]),
+    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
+    // With data it drops what the databases held since (not only because its action is deploy).
+    .destructive(),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),
     t("apps_deploy_output", "A static build's files", "What a static build serves (its output), from its site's index: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the output")]),
     t("apps_pin_deploy", "Pin a deployment", "Keep a deployment from pruning (its image stays, so rolling back to it stays instant), until unpinned.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
@@ -1893,7 +1954,11 @@ static TOOLS: &[Tool] = &[
         ENV,
         b("keep_variables", Ty::Bool, "Keep the variables as they are now"),
         b("from", Ty::Str, "Only while this deploy (the one you saw live) is still what's live and no rollback is on its way: a 409 otherwise, so asking twice walks back once"),
-    ]),
+        DATA_TOO,
+        DRY_RUN,
+    ])
+    .destructive(),
+    t("apps_data_rollback", "Rollback with data: progress", "The environment's newest rollback with its data (apps_rollback with data: true): its state (maintenance, rewinding, deploying, done, failed), each database with the time it went back to and what keeps what it held, and the rollback's deployment.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/data-rollback", &[SERVICE, ENV]),
     t("apps_logs", "Service logs", "Recent logs of a service's environment, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
         SERVICE,
         ENV,
@@ -1963,6 +2028,7 @@ static TOOLS: &[Tool] = &[
     t("previews_routes", "Preview route times against main", "Each route's p50 and p95 in a preview (from its traces, 5-360 minutes back, default 60) against the same route on main's preview, the slower ones first: `slower` when both sides have 5 traces and the preview's p50 is half again main's and 100 ms more. A slower route's `grew` names the span whose time grew most against main's (span, ms, main_ms): where to look. Which request got slower before it merges. Names are masked as its traces are.", "previews", "GET", "/v1/previews/{id}/routes", &[req("id", "Preview id"), q("minutes", Ty::Int, "How far back, 5-360 (default 60)")]),
     t("previews_get_trace", "A preview trace's spans", "One trace's spans, oldest first: where a slow or failing request spent its time across the preview's services (names and attributes masked).", "previews", "GET", "/v1/previews/{id}/traces/{trace}", &[req("id", "Preview id"), req("trace", "Trace id (from previews_traces)")]),
     t("previews_mask_suggestions", "Unmasked personal data", "Columns in a project's databases and indices that look like people's data (emails, names, phone numbers…) and aren't masked in its previews yet, with the masking rule each would take and why; only resources this token can read.", "previews", "GET", "/v1/previews/projects/{project}/mask-suggestions", &[req("project", "Workspace project")]),
+    t("previews_subset_estimate", "A subset's size before it runs", "How many rows a subset of one of a project's Postgres databases would keep, table by table (whole or not) and in all, against the 10,000,000-row cap and the 15-minute deadline, with warnings (a where the planner couldn't estimate, a foreign key followed down without an index). From the parent's statistics alone, never its rows: an estimate that leans high. rules is a draft, as the settings' subset holds one (a person saves them, in the dashboard); without it, the saved ones. A 409 while the database sleeps; an admin's, as the rules are.", "previews", "POST", "/v1/previews/projects/{project}/subset-estimate", &[req("project", "Workspace project"), breq("resource", Ty::Str, "postgres:<ref>, the database as the settings' subset names it"), b("rules", Ty::Obj, "Draft rules: {percent?, tables?: {\"schema.table\": \"all\" | \"none\" | \"5%\" | \"where …\"}, children?: {\"schema.table\": [\"schema.table\"]}}")]),
     t("previews_metrics", "Preview metrics", "Each of a preview's services' CPU and memory now: which one is slow or about to run out.", "previews", "GET", "/v1/previews/{id}/metrics", &[req("id", "Preview id")]),
     t("previews_logs", "Preview logs", "A preview's deploy and service logs.", "previews", "GET", "/v1/previews/{id}/logs", &[req("id", "Preview id"), q("service", Ty::Str, "One service's logs (default: the first)"), q("lines", Ty::Int, "Last lines")]),
     t("previews_requests", "A preview's requests", "A preview's latest 200 requests through roll, newest first: service, method, path (never its query), status and time. Start here to find the request that failed.", "previews", "GET", "/v1/previews/{id}/requests", &[req("id", "Preview id")]),
@@ -2102,6 +2168,12 @@ pub fn all() -> &'static [Tool] {
     TOOLS
 }
 
+/// The tool named `name`.
+pub fn by_name(name: &str) -> Option<&'static Tool> {
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static Tool>> = std::sync::LazyLock::new(|| TOOLS.iter().map(|t| (t.name, t)).collect());
+    BY_NAME.get(name).copied()
+}
+
 /// What each tool's route is, worked out once: matching a path against every catalogue row, for
 /// every tool, on every `tools/list`, cost ~43 ms a call with every product on.
 struct Prepared {
@@ -2181,6 +2253,9 @@ mod tests {
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
+                ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),
+                ("access_request", "for", roll_workspace::elevation::LENGTHS.iter().map(|(n, _)| n.to_string()).collect()),
+                ("access_elevations", "state", roll_access::store::ELEVATION_STATES.iter().map(|s| s.to_string()).collect()),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };
@@ -2525,17 +2600,161 @@ mod tests {
         out
     }
 
+    /// One route a contract writes down: its method, its path (a query's names included) and the
+    /// text that says what its body takes.
+    struct ContractRoute {
+        method: String,
+        path: String,
+        body: String,
+        /// Whether the body may be a bare list of field names (`a`, `b` (…), `c` and `d`).
+        lists: bool,
+    }
+
+    /// The routes a contract lists, in any of the three ways roll's docs write them:
+    /// `` | `METHOD path` | body | `` table rows (apps, workspace, previews, queues, secrets),
+    /// `` | METHOD[, METHOD] | `path` | body | `` rows (search), and lines in a fenced block,
+    /// `METHOD /v1/path body → answer`, whose body may run on over indented lines (nosql, storage).
+    /// A body stops at its answer (`→`); comments (`/* … */`) are dropped.
+    fn contract_routes(doc: &str, prefix: &str) -> Vec<ContractRoute> {
+        const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+        // A table cell: up to the next `|` that isn't escaped.
+        let cell = |rest: &str| {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.extend(chars.next()),
+                    '|' => break,
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let uncomment = |s: &str| {
+            let mut out = String::new();
+            let mut rest = s;
+            while let Some(i) = rest.find("/*") {
+                out.push_str(&rest[..i]);
+                rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+            }
+            out.push_str(rest);
+            without_answers(&out)
+        };
+        let full = |path: &str| if path.starts_with("/v1") { path.to_string() } else { format!("{prefix}{path}") };
+        let lines: Vec<&str> = doc.lines().collect();
+        let mut out = Vec::new();
+        let mut fenced = false;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                let mut w = line.splitn(2, char::is_whitespace);
+                let (Some(method), Some(rest)) = (w.next(), w.next()) else { continue };
+                let rest = rest.trim_start();
+                if !METHODS.contains(&method) || !(rest.starts_with("/v1/") || rest == "/v1" || rest.starts_with("/v1 ")) {
+                    continue;
+                }
+                let (path, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let mut body = body.to_string();
+                for more in lines[i + 1..].iter().take_while(|l| l.starts_with(char::is_whitespace) && !l.trim().is_empty() && !l.trim_start().starts_with("```")) {
+                    if body.contains('→') {
+                        break;
+                    }
+                    body.push(' ');
+                    body.push_str(more.trim());
+                }
+                out.push(ContractRoute { method: method.to_string(), path: path.to_string(), body: uncomment(&body), lists: true });
+            } else if let Some(rest) = line.strip_prefix("| `") {
+                let Some((route, rest)) = rest.split_once('`') else { continue };
+                let Some((method, path)) = route.split_once(' ') else { continue };
+                if !METHODS.contains(&method) || !path.starts_with('/') {
+                    continue;
+                }
+                let body = cell(rest.trim_start().trim_start_matches('|'));
+                out.push(ContractRoute { method: method.to_string(), path: full(path), body, lists: false });
+            } else if let Some(rest) = line.strip_prefix("| ") {
+                let Some((methods, rest)) = rest.split_once(" | `") else { continue };
+                let Some((path, rest)) = rest.split_once('`') else { continue };
+                let methods: Vec<&str> = methods.split(',').map(str::trim).collect();
+                if !methods.iter().all(|m| METHODS.contains(m)) || !path.starts_with('/') {
+                    continue;
+                }
+                // The last cell runs to the row's end (`\|` inside it is text).
+                let body = rest.trim_start().trim_start_matches('|').trim().trim_end_matches('|').replace("\\|", "|");
+                for m in methods {
+                    out.push(ContractRoute { method: m.to_string(), path: full(path), body: uncomment(&body), lists: true });
+                }
+            }
+        }
+        out
+    }
+
+    /// A route's text without what it answers: each `→ …`, `Answers …` or `answered as …` up to the
+    /// next `;` or sentence end outside brackets, so an answer's shape isn't read as the body's.
+    fn without_answers(text: &str) -> String {
+        let (mut out, mut depth, mut skipping) = (String::new(), 0usize, false);
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            let c = rest.chars().next().unwrap_or(' ');
+            if !skipping && depth == 0 && ["→", "Answers ", "answers ", "answered as "].iter().any(|w| rest.starts_with(w)) {
+                skipping = true;
+            }
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => skipping = false,
+                '.' if depth == 0 && (rest.len() == 1 || rest[1..].starts_with(' ')) => skipping = false,
+                _ => {}
+            }
+            if !skipping {
+                out.push(c);
+            }
+            i += c.len_utf8();
+        }
+        out
+    }
+
+    /// The field names a body written as a list of names gives (`` `a`, `b` (what it does), `c` and
+    /// `d`; prose after `` or `a, b, c`): each item one name, prose in parentheses skipped, up to the
+    /// first `;`. Nothing when an item isn't a name (it's prose), or for one bare word.
+    fn name_list(body: &str) -> Vec<String> {
+        let mut flat = String::new();
+        let mut depth = 0usize;
+        for c in body.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => break,
+                c if depth == 0 => flat.push(c),
+                _ => {}
+            }
+        }
+        let items: Vec<&str> = flat.split(',').flat_map(|s| s.split(" and ")).map(str::trim).filter(|s| !s.is_empty()).collect();
+        let name = |s: &str| !s.is_empty() && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        let ticked = items.iter().all(|s| s.len() > 2 && s.starts_with('`') && s.ends_with('`') && name(&s[1..s.len() - 1]));
+        let bare = items.len() > 1 && items.iter().all(|s| name(s));
+        if ticked || bare { items.iter().map(|s| s.trim_matches('`').to_string()).collect() } else { Vec::new() }
+    }
+
     /// A tool takes every body field and query parameter its route's contract lists, or
     /// no-field.txt says why not: one a product adds later (S3 log drains, a promotion's
     /// `expect`, a log filter) can't go unmentioned.
     #[test]
     fn tools_take_their_routes_body_fields() {
+        // Every product with a written route contract. Redis, Postgres, streams, tasks and queues
+        // have none (docs/queues/http-api.md is the broker's own `/v1/vhosts` API, which no tool
+        // calls, not roll's `/v1/queues`), so nothing here reads theirs.
         const CONTRACTS: &[(&str, &str)] = &[
             (include_str!("../../../docs/apps/http-api.md"), ""),
             (include_str!("../../../docs/workspace.md"), ""),
             (include_str!("../../../docs/previews.md"), ""),
-            (include_str!("../../../docs/queues/http-api.md"), ""),
             (include_str!("../../../docs/secrets.md"), "/v1/secrets/projects/{project}"),
+            (include_str!("../../../docs/search/README.md"), ""),
+            (include_str!("../../../docs/nosql/contracts.md"), ""),
+            (include_str!("../../../docs/storage/architecture.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")
@@ -2547,34 +2766,20 @@ mod tests {
             })
             .collect();
         let (mut missing, mut taken, mut vague, mut unresolved) = (Vec::new(), std::collections::HashSet::new(), Vec::new(), Vec::new());
-        for (doc, prefix) in CONTRACTS {
-            for line in doc.lines() {
-                let Some(rest) = line.strip_prefix("| `") else { continue };
-                let Some((route, rest)) = rest.split_once('`') else { continue };
-                let Some((method, path)) = route.split_once(' ') else { continue };
-                if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") || !path.starts_with('/') {
-                    continue;
-                }
-                let path = if path.starts_with("/v1") { path.to_string() } else { format!("{prefix}{path}") };
+        for (n, (doc, prefix)) in CONTRACTS.iter().enumerate() {
+            let mut matched = 0;
+            for route in contract_routes(doc, prefix) {
+                let (method, path, body) = (route.method.as_str(), route.path, route.body);
                 let queries: Vec<String> = path.split_once('?').map(|(_, q)| q.split('&').filter_map(|kv| kv.split('=').next()).filter(|k| !k.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-                // The body column: up to the next `|` that isn't escaped.
-                let rest = rest.trim_start().trim_start_matches('|');
-                let mut body = String::new();
-                let mut chars = rest.chars();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => body.extend(chars.next()),
-                        '|' => break,
-                        c => body.push(c),
-                    }
-                }
                 // A route several tools share (secrets_set's values, secrets_link's references): a
                 // field counts once any of them takes it.
                 let tools: Vec<&Tool> = all().iter().filter(|t| t.method == method && norm(t.path) == norm(&path) && !t.params.iter().any(|p| p.at == At::RawJson)).collect();
                 if tools.is_empty() {
                     continue;
                 }
-                let named = match named_body(doc, &body) {
+                matched += 1;
+                // Bodies named by a TypeScript type are the table contracts'; search's `` `GET` `` isn't one.
+                let named = match if route.lists { Ok(None) } else { named_body(doc, &body) } {
                     Ok(n) => n,
                     Err(name) => {
                         unresolved.push(format!("{method} {path}: `{name}`"));
@@ -2582,6 +2787,8 @@ mod tests {
                     }
                 };
                 let shapes = if matches!(method, "POST" | "PUT" | "PATCH") { body_shapes(&named.unwrap_or_else(|| body.clone())) } else { Vec::new() };
+                // A settings route written as a list of names (`flavor`, `idle_timeout_s` (0: …), …).
+                let shapes = if shapes.is_empty() && route.lists && matches!(method, "POST" | "PUT" | "PATCH") { name_list(&body).into_iter().map(|n| (n, String::new())).collect() } else { shapes };
                 // An object a tool takes names each of its keys in the argument's description, so a
                 // key the product adds inside it (a firewall rule's `attacks`) isn't unknown to agents.
                 // Objects written out in the field's own type, every alternative of a union; a named
@@ -2606,6 +2813,8 @@ mod tests {
                     }
                 }
             }
+            // A contract whose routes stopped parsing (a new table layout) checks nothing.
+            assert!(matched > 3, "contract #{n} in CONTRACTS matched only {matched} tools' routes: does contract_routes still read its layout?");
         }
         assert!(missing.is_empty(), "body fields and query parameters a route's contract lists that its tool doesn't take: add each to the tool in tools.rs, or `METHOD route field  why` to crates/roll-mcp/src/no-field.txt:\n{}", missing.join("\n"));
         assert!(unresolved.is_empty(), "bodies named by a type their contract doesn't define (`type X = …`), so nothing in them was checked:\n{}", unresolved.join("\n"));
@@ -2620,6 +2829,13 @@ mod tests {
         assert_eq!(body_fields(&named_body(doc, "`C`").unwrap().unwrap()), ["y", "w", "v"]);
         assert_eq!(body_fields(&expand(doc, "Patch<B>", 0)), ["z"]);
         assert_eq!(named_body(doc, "`Missing`"), Err("Missing".to_string()));
+        assert_eq!(name_list("`a`, `b_c` (0: off; x), `d` and `e` (f); prose, `g`"), ["a", "b_c", "d", "e"]);
+        assert_eq!(name_list("settings, idle_timeout, read_only"), ["settings", "idle_timeout", "read_only"]);
+        assert!(name_list("rotate; the new password").is_empty() && name_list("sleep now (`{}`)").is_empty());
+        assert_eq!(body_fields(&without_answers("`{a, b?}` → `{c}` (d; e); `{f}`. Answers `{g}`, then `{h}`. `{i}` answered as `{j}` (k)")), ["a", "b", "f", "i"]);
+        let doc = "| GET, PUT | `/v1/x/{id}?days=` | `PUT {a?, b}` → `{c}` |\n```\nPATCH  /v1/y  { d?, /* e: no */\n        f? }  → Y\n  g: no\n```";
+        let got: Vec<(String, String, Vec<String>)> = contract_routes(doc, "").into_iter().map(|r| (r.method, r.path, body_fields(&r.body))).collect();
+        assert_eq!(got, [("GET".into(), "/v1/x/{id}?days=".into(), vec!["a".to_string(), "b".into()]), ("PUT".into(), "/v1/x/{id}?days=".into(), vec!["a".into(), "b".into()]), ("PATCH".into(), "/v1/y".into(), vec!["d".into(), "f".into()])]);
     }
 
     #[test]
@@ -2739,7 +2955,7 @@ mod tests {
         // regressions' gates, real mail and the jobs (which run with the preview's secrets) stay a
         // person's, so the closed schema refuses them (no-field.txt says so per field).
         let rules = all().iter().find(|t| t.name == "previews_set_rules").unwrap();
-        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "mail", "github", "seed", "release", "teardown"] {
+        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "mail", "github", "seed", "release", "teardown"] {
             assert!(rules.request(&json!({ "project": "prj_a", field: "x" })).is_err(), "previews_set_rules takes {field}");
         }
         assert!(rules.request(&json!({ "project": "prj_a", "ttl_hours": 24 })).is_ok());
@@ -2895,6 +3111,7 @@ mod tests {
             ("previews_metrics", "numbers"),
             ("previews_usage", "costs"),
             ("previews_mask_suggestions", "the project's own databases, not a branch"),
+            ("previews_subset_estimate", "the project's own database's statistics, not a branch"),
             ("previews_list_shares", "links people made"),
             ("previews_revoke_share", "a link people made"),
             ("previews_list_webhooks", "webhook URLs people made"),

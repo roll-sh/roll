@@ -4,7 +4,10 @@
  * and reviews. Change both together.
  */
 
+import { upstreamsApi } from "./mcp-upstreams";
 import { call } from "./roll-api";
+
+export { upstreamsApi } from "./mcp-upstreams";
 
 export type UpstreamAuth = "shared" | "oauth";
 /**
@@ -70,9 +73,50 @@ export interface Curation {
    * a token may call it for. Absent from a rolld that didn't narrow by argument yet.
    */
   resource_arg?: string | null;
+  /**
+   * Named sets of constraints on its top-level arguments (docs/mcp.md, "Argument constraints"):
+   * a token's rule `within` a set reaches only calls that meet it. Absent from a rolld that
+   * didn't constrain arguments yet.
+   */
+  constraints?: Constraints;
 }
 
-export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null };
+/** One argument's constraint: every field given must hold; `absent` stands alone. */
+export interface ArgumentConstraint {
+  one_of?: (string | number)[];
+  min?: number;
+  max?: number;
+  glob?: string;
+  absent?: boolean;
+}
+
+/** A tool's constraint sets: set name → argument → its constraint. */
+export type Constraints = Record<string, Record<string, ArgumentConstraint>>;
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null, resource_arg: null, constraints: {} };
+
+/** A constraints field's text as sets: empty is none. `undefined`: not a JSON object (roll checks the rest). */
+export function constraintsField(text: string): Constraints | undefined {
+  if (!text.trim()) return {};
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Constraints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Sets as a constraints field shows them: empty when there are none. */
+export function constraintsText(c: Constraints | undefined): string {
+  return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
+}
+
+/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
 
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
@@ -117,7 +161,110 @@ export interface UpstreamStats {
   /** People's enterprise sign-ins that got no token there since the node started, and the last (they got the Connect prompt). Absent from a rolld before it. */
   ema_refusals?: number;
   last_ema_refusal?: { at: number; text: string } | null;
+  /** What its hook decided since the node started: calls it refused, calls refused because it failed, answers it redacted; and its last failure, in roll's words. Absent from a rolld before hooks. */
+  hook_denied?: number;
+  hook_failed?: number;
+  hook_redacted?: number;
+  last_hook_failure?: { at: number; text: string } | null;
 }
+
+/**
+ * An upstream's hook (docs/mcp.md, "Hooks"): an https endpoint roll asks before each call is sent
+ * and about its answer, which may only allow, refuse or redact. Its origin alone (a path can hold
+ * a key), never its secret.
+ */
+export interface UpstreamHook {
+  origin: string;
+  set_at: number;
+  set_by: string;
+}
+
+/** Setting a hook answers its signing secret, this once. */
+export interface HookSet {
+  upstream: string;
+  name: string;
+  hook: UpstreamHook;
+  secret: string;
+}
+
+/** Why `url` can't be a hook, before it's sent (rolld checks it again, and refuses private addresses). `null`: it can. */
+export function hookUrlProblem(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    return "A hook is an https URL.";
+  }
+  if (u.protocol !== "https:") return "A hook is an https URL.";
+  if (u.username || u.password) return "A hook's URL holds no credentials: roll signs what it sends.";
+  return null;
+}
+
+/**
+ * An upstream's recording (docs/mcp.md, "Recording an upstream's calls"): on, keeping each call
+ * `retention_days`, since when and by whom. Off is `null`.
+ */
+export interface UpstreamRecording {
+  retention_days: number;
+  set_at: number;
+  set_by: string;
+}
+
+/** One recorded call as a list shows it: never what it sent or answered. */
+export interface RecordedCall {
+  id: string;
+  upstream: string;
+  at: number;
+  expires_at: number;
+  kind: ReviewKind;
+  /** The tool's, prompt's or resource's own name at the upstream. */
+  name: string;
+  method: string;
+  caller: { grant: string | null; person: string | null; operator: boolean };
+  /** `answered`, `tool_error`, or roll's refusal (`hook_denied`, `upstream_unreachable`, …). */
+  outcome: string;
+  status: number;
+  duration_ms: number;
+  /** Its call's row in the audit log, when one was written. */
+  audit: string | null;
+  bytes: number;
+  /** Bytes cut past what a record keeps (256 KiB). */
+  cut_bytes: number;
+}
+
+export interface RecordingList {
+  upstream: string;
+  name: string;
+  recording: UpstreamRecording | null;
+  /** `all`: every caller's (you manage it, or may reveal on it); `own`: your own calls. */
+  whose: "all" | "own";
+  records: RecordedCall[];
+}
+
+/** One record read with its content: a reveal, audited. The answer is the upstream's words, outside roll. */
+export interface RecordedContent extends RecordedCall {
+  outside: true;
+  content: { arguments: unknown; answer: unknown };
+}
+
+export const RETENTION_DEFAULT = 30;
+export const RETENTION_MAX = 365;
+
+/** Why `text` can't be a retention in days, before it's sent (rolld checks it again). `null`: it can. */
+export function retentionProblem(text: string): string | null {
+  const n = Number(text.trim());
+  return text.trim() !== "" && Number.isInteger(n) && n >= 1 && n <= RETENTION_MAX ? null : `Kept 1 to ${RETENTION_MAX} days.`;
+}
+
+/** Who made a recorded call, in a few words. */
+export function recordedCaller(c: RecordedCall["caller"]): string {
+  if (c.operator) return "operator";
+  if (c.person && c.grant) return `${c.person} (${c.grant})`;
+  return c.person ?? c.grant ?? "-";
+}
+
+/** A record's content as text to read: JSON, with what a reader can't see written out. */
+export const recordedText = (v: unknown): string => seen(JSON.stringify(v, null, 2) ?? "null");
 
 export interface Upstream {
   id: string;
@@ -145,7 +292,30 @@ export interface Upstream {
   resources?: OfferedItem[];
   /** The workspace project it's at home in (`prj_…`): its members reach it as their roles there allow. `null`: the deployment's. Absent from a rolld before projects. */
   project?: string | null;
+  /** Its hook, or `null`: off. Absent from a rolld before hooks. */
+  hook?: UpstreamHook | null;
+  /** Its calls recorded, or `null`: off. Absent from a rolld before recordings. */
+  recording?: UpstreamRecording | null;
+  /** The kinds of sensitive data masked in its answers (`[]`: none). Absent from a rolld before masking. */
+  mask?: SensitiveKind[];
 }
+
+/**
+ * The kinds of sensitive data roll's gateway finds in an upstream's calls (docs/mcp.md, "Sensitive
+ * data in the gateway"): each one found marks the token private for the flow guard and is counted
+ * in the audit log; the ones an upstream masks are written as roll's words before its hook, its
+ * recording or a model reads them.
+ */
+export type SensitiveKind = "card" | "iban" | "email" | "ssn" | "national_id";
+
+/** Each kind as the masking form names it, with what a masked value reads as. */
+export const SENSITIVE_KINDS: readonly { kind: SensitiveKind; label: string; masked: string }[] = [
+  { kind: "card", label: "Card numbers", masked: "[card ••••1234]" },
+  { kind: "iban", label: "IBANs", masked: "[iban ••••]" },
+  { kind: "email", label: "Email addresses, 20 or more", masked: "[email ••••]" },
+  { kind: "ssn", label: "US SSNs", masked: "[ssn ••••]" },
+  { kind: "national_id", label: "National ids", masked: "[national id ••••]" },
+];
 
 /** A pinned prompt or resource, as the list names it. */
 export interface OfferedItem {
@@ -260,11 +430,7 @@ export interface NewUpstream {
 const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
 
 export const gatewayApi = {
-  /** The upstreams the caller reaches: every one for the operator; for a person, the deployment's
-   *  `oauth` ones and their projects' (only `project`'s, when it's given).
-   *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
-  upstreams: async (project?: string) =>
-    (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
+  ...upstreamsApi,
   /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
   register: async (u: NewUpstream): Promise<Upstream> => {
     const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
@@ -282,6 +448,20 @@ export const gatewayApi = {
   limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
   /** Turns an `oauth` upstream's enterprise-managed authorization on through an SSO connection, or off (`null`): the operator's. Off drops every token it made. */
   setEma: (id: string, connection: string | null) => call<Upstream>("PATCH", at(id), { ema: connection === null ? null : { connection } }),
+  /** Sets its hook (or replaces it, with a new secret): the operator's, or a project admin's in their session, never a token's. The secret is answered this once. */
+  setHook: (id: string, url: string) => call<HookSet>("PUT", `${at(id)}/hook`, { url }),
+  /** Sets the kinds of sensitive data masked in its answers (`[]`: none): the operator's, or a project admin's in their session, never a token's. */
+  setMask: (id: string, mask: SensitiveKind[]) => call<Upstream>("PATCH", at(id), { mask: mask.length ? mask : null }),
+  /** Takes its hook off: calls go unhooked from the next one. */
+  removeHook: (id: string) => call<null>("DELETE", `${at(id)}/hook`),
+  /** Records its calls from the next one, kept `days`: the operator's, or a project admin's in their session, never a token's. */
+  setRecording: (id: string, days: number) => call<Upstream>("PUT", `${at(id)}/recording`, { retention_days: days }),
+  /** Records nothing more; what was kept stays until it expires. */
+  stopRecording: (id: string) => call<null>("DELETE", `${at(id)}/recording`),
+  /** Its records, newest first, never their content. */
+  recordings: (id: string) => call<RecordingList>("GET", `${at(id)}/recordings`),
+  /** One record with what it sent and answered: a reveal on the upstream, and audited. */
+  recording: (id: string, rec: string) => call<RecordedContent>("GET", `${at(id)}/recordings/${encodeURIComponent(rec)}`),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -435,7 +615,7 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
  * What a curation form changes, as the body the route takes: only the fields that moved, an
  * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
  */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null }): Partial<Curation> | null {
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
   const change: Partial<Curation> = {};
   const alias = form.alias.trim() || null;
   const description = form.description.trim() || null;
@@ -444,6 +624,7 @@ export function curationChange(was: Curation, form: { alias: string; description
   if (form.hidden !== was.hidden) change.hidden = form.hidden;
   if (form.action !== (was.action ?? null)) change.action = form.action;
   if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
+  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
   return Object.keys(change).length ? change : null;
 }
 

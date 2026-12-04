@@ -13,6 +13,8 @@ import {
   mcpConfig,
   byConcern,
   FIX_LABEL,
+  SUSPENDED_WHY,
+  sponsorOf,
   type Checkup,
   type Activity,
   type Alert,
@@ -43,6 +45,7 @@ import {
   type Grant,
   type Policy,
   type FlowGuard,
+  type Unusual,
   type McpClient,
   type Rule,
 } from "@/lib/access-api";
@@ -50,6 +53,7 @@ import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
+import { WhatWouldChange } from "./what-would-change";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
 import { McpServers } from "./mcp-servers";
@@ -79,7 +83,7 @@ export function AccessOverview() {
         )}
         <ConnectPanel />
         <McpServers admin={me?.kind === "operator"} />
-        {me?.kind === "operator" && <PolicyPanel />}
+        {me?.kind === "operator" && <PolicyPanel removesGuardrails={!me.user} />}
         {me?.kind === "user" && (
           <p className="text-[12px] text-muted">
             Your tokens and connections act as you: they reach what your account does (roll code, agents, your projects and your search clusters), never
@@ -137,11 +141,11 @@ export function ConnectPanel({ token }: { token?: string }) {
   }, []);
   const cost = toolsetCost(costs.products, picked, readonly, search ? costs.search : undefined, costs.areas);
   const limit = CLIENT_TOOL_LIMIT[client];
-  // A client that can't take the whole list (VS Code, Cursor) gets search mode to start with,
-  // whenever the client is picked or the counts arrive; the checkbox still turns it off.
-  const whole = toolsetCost(costs.products, picked, readonly, undefined, costs.areas).tools;
+  // Every client starts in search mode (a tool that finds the others and tools that run them),
+  // whenever the client is picked or the counts arrive: the whole list costs an agent tens of
+  // thousands of tokens of its context before it does anything. The checkbox still turns it off.
   useEffect(() => {
-    if (costs.search) setSearch(Boolean(limit && whole > limit.tools));
+    if (costs.search) setSearch(true);
     // Only on a new client or new counts: a person's own choice of products stays theirs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, costs]);
@@ -527,9 +531,9 @@ const REACH_TONE: Record<ReturnType<typeof reach>, string> = {
 };
 
 /** A token in a list (its name links to its page) or at the top of its own page. */
-/** Who's looking, asked once for every row that needs it (a pending token's Approve and Deny). */
-let me: Promise<{ kind: string }> | null = null;
-const meOnce = () => (me ??= accessApi.me().catch(() => ({ kind: "unknown" })));
+/** Who's looking, asked once for every row (a pending token's Approve and Deny, a sponsor's Confirm). */
+let me: Promise<{ kind: string; user?: { id: string } }> | null = null;
+const meOnce = () => (me ??= Promise.resolve().then(() => accessApi.me()).catch(() => ({ kind: "unknown" })));
 
 export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; refresh: () => Promise<void>; linked?: boolean; kindLabel?: string }) {
   const ws = useWorkspace();
@@ -543,11 +547,33 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
   const { copied, copy } = useCopy();
   const status = statusOf(g);
   const r = reach(g);
-  // A pending token: an admin decides it here (a person sees that it waits).
+  // A pending token: an admin decides it here (a person sees that it waits). Its sponsor confirms
+  // it (an access review) and an admin names a sponsor (docs/permissions.md, "Sponsors").
   const [admin, setAdmin] = useState(false);
+  const [sponsoring, setSponsoring] = useState(false);
+  const [sponsorId, setSponsorId] = useState("");
+  const [isSponsor, setIsSponsor] = useState(false);
   useEffect(() => {
-    if (g.pending) void meOnce().then((m) => setAdmin(m.kind === "operator"));
-  }, [g.pending]);
+    void meOnce().then((m) => {
+      setAdmin(m.kind === "operator");
+      setIsSponsor(!!g.sponsor && "user" in m && m.user?.id === g.sponsor);
+    });
+  }, [g.sponsor]);
+  const sponsor = sponsorOf(g);
+  // Suspend, resume, confirm and name a sponsor: each the grant as it is now, then the list again.
+  const act = async (f: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+      setSponsoring(false);
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const decide = async (approve: boolean) => {
     setBusy(true);
     setError(null);
@@ -607,6 +633,17 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             )}
             <span className="rounded border border-line px-1.5 text-[11px] text-subtle">{kindLabel ?? (g.kind === "oauth" ? (g.client?.name ?? "OAuth") : g.kind)}</span>
             {g.pending && status === "active" && <span className="rounded border border-accent/50 px-1.5 text-[11px] text-accent">waits for an admin</span>}
+            {g.suspended && status === "active" && (
+              <span title={`${SUSPENDED_WHY[g.suspended.why] ?? g.suspended.why}${g.suspended.note ? `: ${g.suspended.note}` : ""}`} className="rounded border border-danger/50 px-1.5 text-[11px] text-danger">
+                suspended
+              </span>
+            )}
+            {sponsor === "no sponsor" && status === "active" && <span className="rounded border border-line px-1.5 text-[11px] text-subtle">no sponsor</span>}
+            {g.client_changed && status === "active" && (
+              <span title={`Held until you decide: ${g.client_changed.fields.join(", ")} changed`} className="rounded border border-accent/50 px-1.5 text-[11px] text-accent">
+                changed since you consented
+              </span>
+            )}
             {g.pending && admin && status === "active" && (
               <span className="flex items-center gap-1.5">
                 <button onClick={() => void decide(true)} disabled={busy} className={`${btn} h-6 px-2 text-[11px]`}>
@@ -633,6 +670,8 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
             {g.ask_otherwise ? " · asks for anything else" : ""}
             {g.decoy ? (g.last_used_at ? " · a decoy: it was used" : " · a decoy, never used") : ""}
             {g.approved_at ? ` · approved ${relative(g.approved_at)}${g.decided_by && g.decided_by !== "operator" ? ` by ${g.decided_by}` : ""}` : ""}
+            {g.sponsor ? ` · sponsored by ${g.sponsor}` : ""}
+            {g.suspended ? ` · suspended ${relative(g.suspended.at)}: ${SUSPENDED_WHY[g.suspended.why] ?? g.suspended.why}` : ""}
           </p>
           {g.revoked_why && <p className="mt-0.5 text-[12px] text-danger">Revoked by roll: its secret was {g.revoked_why}.</p>}
           {g.activity && g.activity.allowed + g.activity.denied + g.activity.asked > 0 && (
@@ -656,6 +695,25 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
                 Rotate
               </button>
             )}
+            {(admin || isSponsor) && g.sponsor && !g.pending && (!g.suspended || g.suspended.why === "review_missed") && (
+              <button onClick={() => void act(() => accessApi.confirmReview(g.id))} disabled={busy} className={btn} title="Its access review: it still needs what it has">
+                Confirm
+              </button>
+            )}
+            {admin && sponsor !== null && (
+              <button onClick={() => setSponsoring((v) => !v)} className={btn} aria-expanded={sponsoring} title="Who answers for it">
+                Sponsor
+              </button>
+            )}
+            {g.suspended ? (
+              <button onClick={() => void act(() => accessApi.resume(g.id))} disabled={busy} className={btn} title="It works again from its next request">
+                Resume
+              </button>
+            ) : (
+              <button onClick={() => void act(() => accessApi.suspend(g.id))} disabled={busy} className={btn} title="Stop it now, keeping everything; resume it later">
+                Suspend
+              </button>
+            )}
             <button onClick={() => setConfirm(true)} className={btn}>
               Revoke
             </button>
@@ -672,6 +730,18 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
           </span>
         )}
       </div>
+      {sponsoring && (
+        <div className="rise mt-3 ml-6 flex flex-wrap items-center gap-2 text-[12px] text-muted">
+          The person who answers for it (someone who can sign in)
+          <input value={sponsorId} onChange={(e) => setSponsorId(e.target.value)} placeholder="usr_…" className={`${input} h-7 w-48 font-mono text-[12px]`} aria-label="Sponsor's id" />
+          <button onClick={() => void act(() => accessApi.setSponsor(g.id, sponsorId.trim()))} disabled={busy || !sponsorId.trim().startsWith("usr_")} className={btn}>
+            Save
+          </button>
+          <button onClick={() => setSponsoring(false)} className="text-subtle hover:text-fg">
+            Cancel
+          </button>
+        </div>
+      )}
       {rotating && !secret && (
         <div className="rise mt-3 ml-6 flex flex-wrap items-center gap-2 text-[12px] text-muted">
           A new secret, the same rules. The old one
@@ -739,11 +809,14 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
   const [name, setName] = useState(g.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // What the new rules would change is an admin's to see: it replays every token's requests.
+  const [admin, setAdmin] = useState(false);
   useEffect(() => {
     accessApi
       .catalog()
       .then(setCatalog)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    void meOnce().then((m) => setAdmin(m.kind === "operator"));
   }, []);
   const save = async () => {
     setBusy(true);
@@ -764,6 +837,7 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
       {catalog ? <Builder catalog={catalog} rules={rules} onChange={(r) => setRules(r)} /> : !error && <Connecting shape="lines" />}
+      {admin && <WhatWouldChange change={{ token: g.id, rules }} disabled={rules.length === 0 || JSON.stringify(rules) === JSON.stringify(g.rules)} />}
       <ErrorNote error={error} />
       <div className="flex gap-2">
         <button onClick={save} disabled={busy || !name.trim() || rules.length === 0} className={primary}>
@@ -819,7 +893,7 @@ const commitOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
   if (e.key === "Enter") e.currentTarget.blur();
 };
 
-function PolicyPanel() {
+function PolicyPanel({ removesGuardrails }: { removesGuardrails: boolean }) {
   const [p, setP] = useState<Policy | null>(null);
   const [days, setDays] = useState("");
   const [idle, setIdle] = useState("");
@@ -917,10 +991,16 @@ function PolicyPanel() {
             <option value="off">let it through</option>
           </select>
         </PolicyRow>
+        <PolicyRow title="Unusual behaviour" note="A token's first use in 30 days of a product, an action or an upstream tool, or a spike against its own month (after its first week). Always an alert.">
+          <select value={p.unusual ?? "alert"} onChange={(e) => void save({ ...p, unusual: e.target.value as Unusual })} aria-label="Unusual behaviour" className={input}>
+            <option value="alert">alert only</option>
+            <option value="ask">alert and ask a person</option>
+          </select>
+        </PolicyRow>
         <div className="space-y-2 px-5 py-3">
           <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
           <AgentAsks rules={p.agents_ask ?? []} save={(agents_ask) => save({ ...p, agents_ask })} />
-          <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} />
+          <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} removes={removesGuardrails} />
           <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
         </div>
         {error && (
@@ -1018,20 +1098,23 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
 /**
  * Guardrails (the policy's never): what nobody may do, whatever their token or role allows, as
  * AWS's control policies say it. Admins add them; only the operator's own token removes one, so
- * roll's answer (a 403) is shown when an admin tries.
+ * a signed-in admin isn't offered a Remove that would only be refused (`removes`).
  */
-function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Promise<void> }) {
+function Guardrails({ list, save, removes }: { list: Never[]; save: (next: Never[]) => Promise<void>; removes: boolean }) {
   const [adding, setAdding] = useState(false);
   const [product, setProduct] = useState("postgres");
   const [action, setAction] = useState<Action>("delete");
   const [env, setEnv] = useState("production");
   const [agents, setAgents] = useState(false);
-  const add = async () => {
+  const draft = (): Never => {
     const envs = env.split(",").map((x) => x.trim()).filter(Boolean);
     const entry: Never = { product, actions: [action] };
     if (envs.length) entry.environments = envs;
     if (agents) entry.agents_only = true;
-    await save([...list, entry]);
+    return entry;
+  };
+  const add = async () => {
+    await save([...list, draft()]);
     setAdding(false);
   };
   return (
@@ -1041,9 +1124,11 @@ function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Pr
       {list.map((n, i) => (
         <span key={i} className="flex items-center gap-1 rounded-md border border-line px-2 py-0.5" title={n.reason}>
           {describeNever(n)}
-          <button onClick={() => void save(list.filter((_, j) => j !== i))} className="text-subtle hover:text-fg" aria-label={`Remove ${describeNever(n)}`}>
-            ×
-          </button>
+          {removes && (
+            <button onClick={() => void save(list.filter((_, j) => j !== i))} className="text-subtle hover:text-fg" aria-label={`Remove ${describeNever(n)}`}>
+              ×
+            </button>
+          )}
         </span>
       ))}
       {adding ? (
@@ -1074,6 +1159,9 @@ function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Pr
           <button onClick={() => setAdding(false)} className="text-subtle hover:text-fg">
             Cancel
           </button>
+          <span className="w-full">
+            <WhatWouldChange change={{ policy: { never: [...list, draft()] } }} />
+          </span>
         </span>
       ) : (
         <button onClick={() => setAdding(true)} className="text-accent hover:underline">

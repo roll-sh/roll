@@ -23,7 +23,7 @@ pub const RULES: &[Rule] = &[
     // OAuth for MCP clients (docs/mcp.md, "Authorization"): discovery, registration, the token
     // endpoint and revocation are public by the spec; they're merged in front of the gate.
     Rule { route: "/.well-known", access: Access::Public("OAuth discovery for MCP clients, and the AI Catalog naming MCP's server card") },
-    Rule { route: "/v1/access/oauth/register", access: Access::Public("OAuth dynamic client registration (public clients, PKCE)") },
+    Rule { route: "/v1/access/oauth/register", access: Access::Public("OAuth dynamic client registration (public clients, PKCE), and a registered client's own registration (RFC 7592: its registration access token is the credential)") },
     Rule { route: "/v1/access/oauth/token", access: Access::Public("OAuth token endpoint: codes and refresh tokens are the credentials") },
     Rule { route: "/v1/access/oauth/revoke", access: Access::Public("OAuth token revocation") },
     Rule { route: "/v1/access/oauth/device_authorization", access: Access::Public("OAuth device authorization (RFC 8628): a device asks for the code its person enters") },
@@ -70,6 +70,9 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/previews/hooks", access: Access::Public("previews' deploy hooks: the secret in the URL (`rlb_`, a hash kept); anything but a live hook is a 404") },
     Rule { route: "/v1/previews/{id}/oidc", access: Access::Public("roll's word for a preview's own service (its OIDC token): the address is the service's own (derived per preview and service, masked in what it shows); anything but a live trusted preview's is a 404 or 403") },
     Rule { route: "/v1/previews/{id}/otlp", access: Access::Public("a preview's OpenTelemetry intake: its services' SDKs post spans with the token in the path (derived per preview, masked in what it shows); anything but a live preview's token is a 404") },
+    // A note mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
+    // Its token is signed for one person and only stops their mail about notes (HMAC, 90 days).
+    Rule { route: "/v1/previews/unsubscribe", access: Access::Public("previews' one-click unsubscribe links: the signed token in the URL is the credential") },
     Rule { route: "/v1/previews/{id}/screenshot.png", access: Access::Public("a public preview's screenshot behind a signed, expiring link (GitHub fetches the pull request comment's image anonymously)") },
     // roll code has owners and tokens of its own (docs/code/http-api.md "Auth"): public repos and
     // pages read anonymously, git per its own rules, GitHub/Slack/Discord/Linear webhooks verify
@@ -81,6 +84,12 @@ pub const RULES: &[Rule] = &[
     // and registries' webhooks that send no header; anything but a live hook is a 404, and each
     // deploy is in the service's activity with the caller's address (docs/apps/README.md).
     Rule { route: "/v1/apps/hooks", access: Access::Product("roll apps' deploy hooks: the secret in the URL") },
+    // A mail's one-click unsubscribe link (RFC 8058): a mail program POSTs it with no session.
+    // Its token is signed for one person and project (HMAC, 90 days); a bad one says only that.
+    // A person's own email from a project they're a member of (roll apps is otherwise the
+    // operator's for now): their session's grant decides it, read on the project, as members.md says.
+    Rule { route: "/v1/apps/projects/{project}/notifications/me", access: Access::User("roll apps: a person's own notification settings in the projects they're a member of") },
+    Rule { route: "/v1/apps/unsubscribe", access: Access::Public("roll apps' one-click unsubscribe links: the signed token in the URL is the credential") },
     // Accounts: sign-in is public; the rest checks the session, an admin's, or the operator's
     // token (docs/accounts.md).
     Rule { route: "/v1/accounts", access: Access::Product("accounts: sign-in, then the session decides") },
@@ -111,8 +120,10 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/secrets/audit/key", access: Access::Operator },
     Rule { route: "/v1/secrets/audit/jwks", access: Access::Public("the audit log's digest keys: public, as an export is checked against them offline") },
     // A gateway's link (docs/secrets.md, "Gateways"): only its own token or a workload identity's
-    // login opens it, never a person's session (a WebSocket upgrade is a GET with no CSRF check).
-    Rule { route: "/v1/secrets/gateways/{id}/connect", access: Access::Credential("a gateway's own roll token (rlt_…) or a workload identity's login; the operator's token is refused (403)") },
+    // login opens it, never a person's session (a WebSocket upgrade is a GET with no CSRF check):
+    // the link refuses a session there. A person's token passes the gate (the gateway's token a
+    // project admin made is theirs), checked within their session on the gateway's project.
+    Rule { route: "/v1/secrets/gateways/{id}/connect", access: Access::UserOrCredential("a gateway's own roll token (rlt_…) or a workload identity's login; a session or the operator's token is refused (403)") },
     // A one-time share's link: the value is encrypted with a key only the link holds, and opens
     // a few times at most (docs/secrets.md, "Sharing a value once").
     // A sealed node's unseal (docs/secrets.md, "Starting sealed"): nothing exists to authenticate
@@ -301,6 +312,9 @@ fn listeners(a: &Args) -> Vec<SocketAddr> {
     l.extend([n.nosql_cql, n.nosql_cql_shard_aware, n.nosql_alternator, n.nosql_rest]);
     l.extend([n.nosql_alternator_https, n.nosql_cql_tls, n.nosql_cql_shard_aware_tls, n.nosql_metrics].into_iter().flatten());
     l.push(a.search.search_http);
+    // roll apps' SSH listener signs people in as the gate would: an open gate would make every
+    // key on an account the operator's shell.
+    l.extend(a.apps.ssh_listen);
     l
 }
 

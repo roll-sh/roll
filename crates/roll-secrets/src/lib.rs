@@ -15,6 +15,8 @@ pub mod access;
 pub mod acme;
 mod alerts;
 pub mod decoys;
+pub mod elevations;
+pub use elevations::{ElevationChange, Ended};
 pub mod dismissals;
 pub mod deleted;
 pub mod api;
@@ -181,6 +183,18 @@ CREATE TABLE IF NOT EXISTS secrets (
     UNIQUE (env_id, path, key, owner)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS secrets_project ON secrets (project_id);
+-- The keys linked to something, by project (public certificates' keys and their checks).
+CREATE INDEX IF NOT EXISTS secrets_linked ON secrets (project_id) WHERE link IS NOT NULL;
+-- The projects with a key linked to a product's resource, by link kind and ref: a product's
+-- change to it (a password reset, a restore) marks their syncs due (syncs::due_for_source) by key,
+-- not by scanning every project's secrets. Written in each link's write; gone only at the
+-- project's purge, so a row it no longer needs only marks its syncs due once more.
+CREATE TABLE IF NOT EXISTS link_refs (
+    link_kind TEXT NOT NULL,
+    link_ref TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    PRIMARY KEY (link_kind, link_ref, project_id)
+) WITHOUT ROWID;
 -- The same value elsewhere in a project (insights' exposed_in), and a key in every project (find).
 CREATE INDEX IF NOT EXISTS secrets_fp ON secrets (project_id, fp);
 CREATE INDEX IF NOT EXISTS secrets_key ON secrets (key, project_id);
@@ -373,6 +387,10 @@ impl From<crypto::CryptoError> for Error {
     }
 }
 
+/// Whether this is a FIPS build (docs/secrets.md, "A FIPS build"): the deployment key's, data keys'
+/// and values' cryptography on aws-lc's FIPS module, and rolld started only once it was in FIPS mode.
+pub const FIPS: bool = cfg!(feature = "fips");
+
 /// Where the deployment key came from (`/v1/secrets/health`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -383,6 +401,14 @@ pub enum KeySource {
     /// `ROLL_SECRET_KEY_GCP_KMS`: decrypted by Google Cloud KMS at startup.
     #[serde(rename = "gcp-kms")]
     GcpKms,
+    /// `ROLL_SECRET_KEY_AZURE_KV`: unwrapped by Azure Key Vault (or a Managed HSM) at startup.
+    #[serde(rename = "azure-kv")]
+    AzureKv,
+    /// `ROLL_SECRET_KEY_VAULT_TRANSIT`: decrypted by Vault's (or OpenBao's) Transit at startup.
+    #[serde(rename = "vault-transit")]
+    VaultTransit,
+    /// `ROLL_SECRET_KEY_PKCS11`: unwrapped by a PKCS#11 HSM at startup.
+    Pkcs11,
     File,
     /// `ROLL_SECRET_KEY_SEALED`: combined from shares posted to a sealed node (unseal.rs).
     Shares,
@@ -546,6 +572,7 @@ impl Secrets {
         db.ensure_schema(syncs::SCHEMA)?;
         db.ensure_schema(sinks::SCHEMA)?;
         db.ensure_schema(folder_policy::SCHEMA)?;
+        db.ensure_schema(elevations::SCHEMA)?;
         // The references in a value (`staging.DB_URL`), so listings decrypt nothing; NULL for rows
         // written before it, which are decrypted to find them.
         db.add_column("secrets", "refs", "TEXT")?;
@@ -561,6 +588,16 @@ impl Secrets {
         db.add_column("syncs", "checked_at", "INTEGER")?;
         // What a certificate sync's target calls what it pushed (syncs.rs).
         db.add_column("syncs", "remote_id", "TEXT")?;
+        // A push's claim (syncs.rs, `Claim`): its generation fences what it records; a push that
+        // lost its claim after sending counts in `lost`, and the next push sends everything again
+        // until one records having seen it (`lost_seen`).
+        db.add_column("syncs", "generation", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("syncs", "lost_seen", "INTEGER NOT NULL DEFAULT 0")?;
+        // A sync's names at the target (`{{prefix}}{{key}}` when NULL), and whether a key removed
+        // in roll stays at the target (syncs.rs).
+        db.add_column("syncs", "template", "TEXT")?;
+        db.add_column("syncs", "keep_removed", "INTEGER NOT NULL DEFAULT 0")?;
         // Syncs a change marked due (checked_at NULL), found every couple of seconds (syncs.rs).
         db.ensure_schema("CREATE INDEX IF NOT EXISTS syncs_due ON syncs (retry_at) WHERE checked_at IS NULL;")?;
         db.add_column("leases", "path", "TEXT")?;
@@ -624,6 +661,21 @@ impl Secrets {
         // Scheduled rotations and revocations that fail, for health (health.rs).
         db.add_column("secrets", "rotation_error", "TEXT")?;
         db.add_column("secrets", "rotation_failed_at", "INTEGER")?;
+        // Who wrote a key's link (write.rs): whose rights a CA's link issues under, through later
+        // changes and rotations that keep it. Rows from before it take their last writer, as
+        // `updated_by` was read until then (readers fall back to it too, for an older node's write).
+        db.add_column("secrets", "linked_by", "TEXT")?;
+        db.migrate("secrets-linked-by", |c| c.execute_batch("UPDATE secrets SET linked_by = updated_by WHERE link IS NOT NULL AND linked_by IS NULL"))?;
+        // link_refs from the links made before it (syncs::due_for_source).
+        db.migrate("secrets-link-refs", |c| {
+            let links: Vec<(String, String)> = c.query("SELECT project_id, link FROM secrets WHERE link IS NOT NULL", code_sql::params![], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (project, link) in links {
+                if let Some((kind, r#ref)) = write::link_ref(&link) {
+                    c.execute("INSERT INTO link_refs (link_kind, link_ref, project_id) VALUES (?, ?, ?) ON CONFLICT (link_kind, link_ref, project_id) DO NOTHING", code_sql::params![kind, r#ref, project])?;
+                }
+            }
+            Ok(())
+        })?;
         db.add_column("leases", "revoke_error", "TEXT")?;
         // Who a dynamic lease was issued to (the caller's principal; `consumer` is a name it chose):
         // a reader may end its own leases, not another's.
@@ -719,6 +771,8 @@ impl Secrets {
         db.add_column("saas_rotators", "retire_original", "INTEGER NOT NULL DEFAULT 0")?;
         db.ensure_schema(transit::SCHEMA)?;
         db.ensure_schema(pki::SCHEMA)?;
+        // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
+        db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
         db.add_column("cas", "csr", "TEXT")?;
         db.add_column("cas", "chain", "TEXT")?;
@@ -729,11 +783,14 @@ impl Secrets {
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
+        // A leak's revocation held for an admin (public_certs.rs): why; the job doesn't send it.
+        db.add_column("public_cert_revocations", "held", "TEXT")?;
         // The certificate a renewal replaced, the renewals asked for, and the sweep's marks
         // (public_certs.rs).
         for (column, decl) in public_certs::ADDED {
             db.add_column("public_certs", column, decl)?;
         }
+        db.ensure_schema(public_certs::INDEXES)?;
         // Route 53 claims are by hosted zone and name: a same-named zone in another account is
         // another record set (public_certs.rs).
         db.migrate("secrets-public-cert-dns-claims-by-zone", |c| c.execute_batch("DROP TABLE IF EXISTS public_cert_dns_claims"))?;
@@ -783,6 +840,9 @@ impl Secrets {
         db.add_column("identities", "disabled_why", "TEXT")?;
         db.add_column("syncs", "paused_at", "INTEGER")?;
         db.add_column("syncs", "paused_why", "TEXT")?;
+        // A target's URLs (deploy hooks', chats'), sealed (syncs.rs, `open_urls`): `target` keeps
+        // them by host only.
+        db.add_column("syncs", "urls", "BLOB")?;
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;
@@ -1023,7 +1083,7 @@ impl Secrets {
             .into_iter()
             .map(|(kid, at)| serde_json::json!({ "kid": kid, "pulled_at": at, "detail": format!("roll's issuer key {kid} was pulled: tokens it signed no longer verify, and a cloud trust or verifier that pinned it (not roll's JWKS) needs the new key") }))
             .collect();
-        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "key": self.key_source, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
+        Ok(serde_json::json!({ "ok": self.keys.is_ok(), "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() }))
     }
 }
 

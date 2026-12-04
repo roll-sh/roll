@@ -713,7 +713,7 @@ where
         if let Some(cluster) = ctx.cluster.handle() {
             let id = guard.detach();
             let req = ctx.request.clone();
-            tokio::spawn(background(cluster, req, id));
+            crate::rest::spawn_charged(background(cluster, req, id));
             return Reply::ok(obj! { "task" => format!("{}:{id}", ctx.cluster.node.id) });
         }
         let r = f(id, live.clone()).await;

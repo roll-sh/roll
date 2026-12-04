@@ -35,6 +35,10 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         let e = slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok()?;
         (e.kind == roll_secrets::EnvironmentKind::Ephemeral).then(|| "preview".to_string())
     });
+    // A gateway (its link's route names only it) is in its project: a project admin's gateway
+    // token is theirs and acts within their session, whose rules are on projects.
+    let gw = p.secrets.0.clone();
+    r.in_projects_fn("gateway", move |id: &str| gw.get()?.gateway_project(id).ok().flatten().map(|p| (id.to_string(), vec![p])));
     // A developer's default reaches every environment that isn't protected (docs/members.md, D3).
     let slot = p.secrets.0;
     r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
@@ -242,6 +246,12 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a3.checkup_alerts()).await {
                 tracing::warn!(error = %e, "looking for the checkup's new findings");
             }
+            // Access reviews (the policy's `reviews`): sponsors told of what's due, missed ones
+            // suspended. One write decides, so every node may look.
+            let a4 = a.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a4.review_scan()).await {
+                tracing::warn!(error = %e, "running access reviews");
+            }
             // Tokens about to expire, once a day, where approvals go.
             if let Err(e) = a.expiry_digest().await {
                 tracing::warn!(error = %e, "posting tokens about to expire");
@@ -339,7 +349,7 @@ impl roll_access::sinks::SinkTransport for SinkPost {
         self.sealer.open(&sink_aad(self.aad, id), sealed).map_err(|e| e.to_string())
     }
 
-    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         let client = self.client.clone();
         let check = self.check(&url);
         Box::pin(async move {
@@ -352,14 +362,14 @@ impl roll_access::sinks::SinkTransport for SinkPost {
             // Errors without the URL: its path or query may hold a token of the receiver's.
             let mut resp = req.send().await.map_err(|e| format!("{host}: {}", e.without_url()))?;
             let status = resp.status();
-            let mut read = 0;
-            while read < 64 << 10 {
+            let mut answer = Vec::new();
+            while answer.len() < 64 << 10 {
                 match resp.chunk().await {
-                    Ok(Some(c)) => read += c.len(),
+                    Ok(Some(c)) => answer.extend_from_slice(&c[..c.len().min((64 << 10) - answer.len())]),
                     _ => break,
                 }
             }
-            if status.is_success() { Ok(()) } else { Err(format!("{host} answered {status}")) }
+            if status.is_success() { Ok(answer) } else { Err(format!("{host} answered {status}")) }
         })
     }
 

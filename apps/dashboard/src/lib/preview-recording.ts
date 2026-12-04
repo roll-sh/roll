@@ -8,6 +8,12 @@
  * parsed from markup), everything active is left out again here, and a URL stays only when it is
  * the preview's own origin's, so nothing is asked of any other host. The document they go in is
  * the player's (`shell`): a sandboxed frame without scripts, under a policy that allows none.
+ *
+ * Styles come only from the recording: the recorder inlines each stylesheet with its fonts as
+ * `data:` URLs, so the frame loads no stylesheet and no font (the dashboard's own policy, which
+ * an `about:srcdoc` frame inherits, allows neither from a preview's host). A recording made
+ * before the recorder inlined them names its stylesheets by `<link>`: never made, so it plays
+ * unstyled.
  */
 
 export interface RecordedNode {
@@ -57,8 +63,9 @@ export const PAST_MS = 60_000;
 
 const SVG = "http://www.w3.org/2000/svg";
 
-/** Never made: what runs, what redirects or re-bases the document, what animates an attribute. */
-const DROPPED = new Set(["script", "noscript", "base", "meta", "applet", "frame", "frameset", "portal", "fencedframe", "param", "animate", "set", "animatemotion", "animatetransform", "discard"]);
+/** Never made: what runs, what redirects or re-bases the document, what loads a stylesheet or
+ * anything else by link (a replay's styles are in it), what animates an attribute. */
+const DROPPED = new Set(["script", "noscript", "base", "meta", "link", "applet", "frame", "frameset", "portal", "fencedframe", "param", "animate", "set", "animatemotion", "animatetransform", "discard"]);
 /** Made as an empty box of their size: what would load a document or play something. */
 const REPLACED = new Set(["iframe", "object", "embed", "video", "audio", "canvas"]);
 /** Never set (with every `on…`): what runs, submits, navigates, or changes how something loads. */
@@ -71,12 +78,13 @@ export function originOk(origin: string): boolean {
   return /^https?:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(origin);
 }
 
-/** The frame's policy: no script, nothing loaded but images, styles and fonts from the
- * preview's own origin (so the viewer's address reaches no other host), no form sent. */
+/** The frame's policy: no script, nothing loaded but images from the preview's own origin (so
+ * the viewer's address reaches no other host), styles only inline and fonts only as `data:`
+ * (the recording carries both), no form sent. */
 export function policy(origin: string): string {
   const own = originOk(origin) ? origin : "";
   const list = (...more: string[]) => [own, ...more].filter(Boolean).join(" ") || "'none'";
-  return `default-src 'none'; script-src 'none'; img-src ${list("data:")}; style-src ${list("'unsafe-inline'")}; font-src ${list("data:")}; base-uri ${list()}; form-action 'none'`;
+  return `default-src 'none'; script-src 'none'; img-src ${list("data:")}; style-src 'unsafe-inline'; font-src data:; base-uri ${list()}; form-action 'none'`;
 }
 
 /** The player's empty document (the frame's `srcdoc`): its policy first, then nothing. */
@@ -120,9 +128,6 @@ export class Stage {
   private scrolls: [Element, number, number][] = [];
   /** The recorded `<html>`'s id, once the frame's own element stands for it. */
   private root = 0;
-  /** The player's own `<base>`: made once and kept through every rebuild (taking one out counts
-   * as setting the base again, which the frame's policy reports). */
-  private baseEl: Element | null = null;
   /** How many events are applied, and the moment they bring the stage to. */
   private applied = 0;
   private now = -1;
@@ -203,7 +208,7 @@ export class Stage {
 
   private build(snap: Extract<RecordedEvent, { k: "snap" }>): void {
     const root = this.doc.documentElement;
-    for (const c of [...root.childNodes]) if (c !== this.baseEl) root.removeChild(c);
+    for (const c of [...root.childNodes]) root.removeChild(c);
     for (const a of [...root.attributes]) root.removeAttribute(a.name);
     this.nodes.clear();
     this.root = 0;
@@ -212,14 +217,10 @@ export class Stage {
     this.width = clamp(snap.w, 200, 4000);
     this.height = clamp(snap.h, 200, 4000);
     for (const n of Array.isArray(snap.nodes) ? snap.nodes : []) this.add(n);
-    // The player's own: where the page's relative URLs point (its own origin, which the policy
-    // allows; the document's first `<base>`, wherever it sits), and how a box that holds nothing
-    // looks.
-    if (this.base && !this.baseEl) {
-      this.baseEl = this.doc.createElement("base");
-      this.baseEl.setAttribute("href", this.base);
-      root.insertBefore(this.baseEl, root.firstChild);
-    }
+    // No `<base>`: the frame inherits the dashboard's `base-uri 'self'`, which refuses one, and
+    // nothing needs it. An attribute's URL is resolved against the page's own address as it's set
+    // (`url`), and the recording's CSS comes with its URLs absolute (#1797). The player's own: how
+    // a box that holds nothing looks.
     const head = this.doc.head ?? root.appendChild(this.doc.createElement("head"));
     const style = this.doc.createElement("style");
     style.textContent = "[data-roll-gone]{background:rgba(127,127,127,.16);outline:1px solid rgba(127,127,127,.3);outline-offset:-1px}[data-roll-gone]:not(img){display:inline-block}";
@@ -258,12 +259,6 @@ export class Stage {
     // An SVG element's name keeps its case (`linearGradient`); what it's checked by doesn't.
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(tag) || DROPPED.has(tag)) return null;
     const attrs = Object.entries(n.a ?? {}).filter((kv): kv is [string, string] => typeof kv[1] === "string");
-    if (tag === "link") {
-      // A stylesheet from the preview's own origin, and no other link (preloads, icons, manifests).
-      const rel = attrs.find(([k]) => k.toLowerCase() === "rel")?.[1] ?? "";
-      const href = attrs.find(([k]) => k.toLowerCase() === "href")?.[1] ?? "";
-      if (!/(^|\s)stylesheet(\s|$)/i.test(rel) || this.url(href, tag) === null) return null;
-    }
     const gone = REPLACED.has(tag);
     const el = gone ? this.doc.createElement("div") : n.s === 1 ? this.doc.createElementNS(SVG, name) : this.doc.createElement(tag);
     this.tags.set(el, tag);

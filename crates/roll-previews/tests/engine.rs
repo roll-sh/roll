@@ -160,6 +160,227 @@ async fn a_branch_moved_with_no_change_wakes_its_preview_not_the_sweep() {
     assert_eq!(engine.store.row(&p.id).unwrap().head, second.to_string(), "the branch's preview follows it on the next pass, not the sweep");
 }
 
+/// With the project's `notes` rule `required`, open notes on a change's preview keep it from
+/// landing in roll (a guest's too, said as from outside the team), and resolving them frees it at
+/// once, with no poll: real roll code in process, each note a review through roll code's own path,
+/// the preview reporting through the real `CodeSource` and `Backend`.
+#[tokio::test]
+async fn open_notes_hold_a_change_until_they_are_resolved() {
+    struct NoPreviews;
+    #[async_trait::async_trait]
+    impl code_control::ext::PreviewBackend for NoPreviews {
+        async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+            anyhow::bail!("no container previews here")
+        }
+        async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "notes": "required" })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source);
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    let (p, _) = engine.create(&shop.id, "acme/web", None, Some(&c.id), "roll").await.unwrap();
+
+    // What would keep the change from landing now, as roll's queue asks.
+    let held = || async {
+        let c = code.change_or_404(&c.id).unwrap();
+        code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| (b.kind, b.message)).collect::<Vec<_>>()
+    };
+    let now = held().await;
+    assert!(now.is_empty(), "no note, nothing holds it: {now:?}");
+    let note = |by: &str, outside: bool| {
+        let (code, repo, c) = (code.clone(), repo.clone(), code.change_or_404(&c.id).unwrap());
+        let by = by.to_string();
+        async move {
+            let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+            let origin = code_control::review::Origin { outside, ..code_control::review::Origin::ROLL };
+            code.submit_review(&repo, &c, &code_control::review::Reviewer::user(&by), &body, &origin).await.unwrap().id
+        }
+    };
+    let team = note("bob", false).await;
+    assert_eq!(held().await, [("notes".to_string(), "1 open note on its preview: resolve them there".to_string())], "held as soon as it's said");
+    let guest = note("guest:Eve", true).await;
+    assert_eq!(held().await, [("notes".to_string(), "2 open notes (1 from outside the team) on its preview: resolve them there".to_string())]);
+    engine.resolve_note(&p.id, &team, "bob").await.unwrap();
+    assert_eq!(held().await.len(), 1, "one still open");
+    engine.resolve_note(&p.id, &guest, "bob").await.unwrap();
+    let now = held().await;
+    assert!(now.is_empty(), "every note resolved frees it at once: {now:?}");
+}
+
+struct NoPreviews;
+#[async_trait::async_trait]
+impl code_control::ext::PreviewBackend for NoPreviews {
+    async fn create(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change, _: &std::path::Path) -> anyhow::Result<code_control::model::Preview> {
+        anyhow::bail!("no container previews here")
+    }
+    async fn delete(&self, _: &code_control::model::RepoRow, _: &code_control::model::Change) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Real roll code in process with `acme/web` and one landing on it.
+async fn code_with_web(dir: &std::path::Path) -> (std::sync::Arc<code_control::Code>, code_control::model::RepoRow) {
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { "index.html": { "content": "one" } } })).unwrap(), None, false).await.unwrap();
+    (code, repo)
+}
+
+/// The kinds of what keeps change `id` from landing (its repo read now, as a request does).
+async fn held_by(code: &code_control::Code, repo: &code_control::model::RepoRow, id: &str) -> Vec<String> {
+    let c = code.change_or_404(id).unwrap();
+    code.mergeable(&code.repo_by_id(&repo.id).unwrap(), &c).await.err().unwrap_or_default().into_iter().map(|b| b.kind).collect()
+}
+
+/// A `required` previews rule is the project's, not the change's: it holds a change from its
+/// first head (a visual review and notes not in yet hold it too), and its author taking the
+/// preview away (`[skip preview]` in its title) leaves the change held by what its preview last
+/// said (an open note; a visual review that never came). A change that never had a preview waits
+/// for one. A project that turns its rules or its previews off frees them, also when the engine
+/// that held them is gone. Real roll code in process, as above.
+#[tokio::test]
+async fn a_required_rule_holds_a_change_whose_preview_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let admin = code_control::Caller::Admin;
+    let c = code.create_change(&repo, &admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let never = code.create_change(&repo, &admin, &json!({ "title": "three [skip preview]", "message": "three", "author": "ada", "files": { "three.html": { "content": "three" } } }), None).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let rules = json!({ "enabled": true, "notes": "required", "visual_review": "required", "github": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config.clone(), store.clone(), ws.clone(), source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let backend = roll_previews::code::Backend::new(Arc::new(NoPreviews), source.clone());
+    backend.attach(&engine);
+    code.set_preview_backend(backend);
+    engine.pass().await.unwrap();
+    let p = store.rows(Some(&shop.id)).unwrap().into_iter().find(|r| r.change_id.as_deref() == Some(c.id.as_str())).expect("its preview");
+
+    let held = |id: String| {
+        let (code, repo) = (code.clone(), repo.clone());
+        async move { held_by(&code, &repo, &id).await }
+    };
+    assert_eq!(held(never.id.clone()).await, ["visual", "notes"], "skipped from the start, it waits for a preview to pass");
+    let body = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+    code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &body, &code_control::review::Origin::ROLL).await.unwrap();
+    assert!(code.change_or_404(&c.id).unwrap().preview.and_then(|p| p.environment).is_some_and(|e| e.visual_review.is_none()), "its preview stands, not compared with main's");
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"], "a note holds it while its preview stands, and so do its pages not compared yet");
+
+    // Its author takes the preview away: it goes, and the rules still hold the change.
+    code.update_change(&repo, &code.change_or_404(&c.id).unwrap(), &json!({ "title": "two [skip preview]" })).unwrap();
+    for _ in 0..3 {
+        engine.pass().await.unwrap();
+    }
+    assert!(store.row(&p.id).is_err(), "its preview went");
+    let now = code.change_or_404(&c.id).unwrap();
+    assert!(now.preview.is_none(), "no preview on the change: {:?}", now.preview);
+    let repo = code.repo_by_id(&repo.id).unwrap();
+    let blockers = code.mergeable(&repo, &now).await.unwrap_err();
+    assert_eq!(blockers.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(), ["visual", "notes"], "{blockers:?}");
+    assert!(blockers[1].message.starts_with("1 open note on its preview: resolve them there; it has no preview: wait for its preview, take `[skip preview]` out of its title"), "{}", blockers[1].message);
+
+    // Only an admin lands over the rules, and nothing else does.
+    let writer = code_control::Caller::Owner { id: repo.owner_id.clone(), name: "acme".into(), token: "t".into() };
+    let refused = code.land_change(&repo, &writer, &now, true, code_control::model::Lane::Normal).await.unwrap_err();
+    assert!(matches!(refused, code_control::Error::Forbidden(_)), "{refused:?}");
+    code.land_change(&repo, &admin, &code.change_or_404(&never.id).unwrap(), true, code_control::model::Lane::Normal).await.expect("an admin lands it over the rules");
+
+    // The project turns its rules off: nothing holds either change any more.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    engine.want(&shop.id);
+    engine.pass().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "off, the rules hold nothing");
+
+    // Previews turned off for the project free it as well.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    engine.pass().await.unwrap();
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"], "on again, they hold it again");
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": false })).unwrap()).unwrap();
+    engine.want(&shop.id);
+    engine.tick().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "previews off, the rules hold nothing");
+
+    // And so when they're turned off while no engine runs: the next one lets go.
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    engine.pass().await.unwrap();
+    assert_eq!(held(c.id.clone()).await, ["visual", "notes"]);
+    drop(engine);
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": false })).unwrap()).unwrap();
+    let restarted = roll_previews::Engine::new(config, store.clone(), ws, source, Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    restarted.pass().await.unwrap();
+    assert!(held(c.id.clone()).await.is_empty(), "previews off before a restart, the rules hold nothing after it");
+}
+
+/// A repo on two projects' canvases: each project's `required` rules hold its changes, by the
+/// union of them, and passes that change nothing say nothing (no change event each time).
+#[tokio::test]
+async fn two_projects_on_one_repo_hold_its_changes_by_both_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let c = code.create_change(&repo, &code_control::Caller::Admin, &json!({ "title": "two [skip preview]", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    // The operator's project, and Ada's (a project of the same owner would take the repo off the
+    // other's canvas).
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "acme/web"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    ws.set_owners(Arc::new(Ada));
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    for (owner, name, rules) in [("", "shop", json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })), ("usr_ada", "blog", json!({ "enabled": true, "notes": "required" }))] {
+        let p = ws.create(owner, name, "", None).unwrap();
+        ws.place(roll_workspace::Scope::All, &p.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+        store.put_settings(&p.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    }
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    roll_previews::code::Backend::new(Arc::new(NoPreviews), source).attach(&engine);
+    engine.pass().await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"], "held by both projects' rules");
+    let mut events = code.subscribe();
+    for _ in 0..3 {
+        engine.pass().await.unwrap();
+    }
+    let mut said = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        said.push(e.kind);
+    }
+    assert!(!said.contains(&"change"), "passes that change nothing emit no change event: {said:?}");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes"]);
+}
+
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
 /// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
 /// projects that are due by that. Nothing waits for the sweep.
@@ -1980,7 +2201,10 @@ async fn a_notes_people_are_told_by_mail() {
         fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
             false
         }
-        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str) -> anyhow::Result<bool> {
+        fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(handle.into()))
+        }
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
             // The first one fails: tried again.
             if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
                 anyhow::bail!("SES is down");
@@ -1998,14 +2222,14 @@ async fn a_notes_people_are_told_by_mail() {
     let reply = |text: &str| format!("**Reply on the preview** · `rv_n`\n\n{text}");
     // A reader who can't push (a public repo's) mails nobody, however many notes they write.
     let p = e.engine.store.row_by_change("chg_m").unwrap().unwrap();
-    e.engine.tell_on_review("chg_m", "rv_o", "mallory", note, "carol", None, true).unwrap();
+    e.engine.heard_review("chg_m", "rv_o", "mallory", false, note, None, "carol", None, true).await.unwrap();
     assert!(e.engine.store.pending_tells(&p.id).unwrap().is_empty(), "nothing for an outside reader's note");
-    e.engine.tell_on_review("chg_m", "rv_n", "bob", note, "carol", None, false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_n", "bob", note, "carol", None, false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r1", "carol", &reply("Fixed in the next push"), "carol", Some("bob"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r2", "bob", &reply("Thanks"), "carol", Some("bob"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_r3", "carol", &reply("Resolved."), "carol", Some("guest:Ada"), false).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_x", "bob", "LGTM", "carol", None, false).unwrap();
+    e.engine.heard_review("chg_m", "rv_n", "bob", false, note, None, "carol", None, false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_n", "bob", false, note, None, "carol", None, false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r1", "carol", false, &reply("Fixed in the next push"), None, "carol", Some("bob"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r2", "bob", false, &reply("Thanks"), None, "carol", Some("bob"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_r3", "carol", false, &reply("Resolved."), None, "carol", Some("guest:Ada"), false).await.unwrap();
+    e.engine.heard_review("chg_m", "rv_x", "bob", false, "LGTM", None, "carol", None, false).await.unwrap();
     e.engine.tend_tells().await;
     // One went; the other couldn't, and waits for its retry, one attempt counted.
     let (sent, waiting) = (mailbox.0.lock().clone(), e.engine.store.pending_tells(&p.id).unwrap());
@@ -2019,7 +2243,7 @@ async fn a_notes_people_are_told_by_mail() {
     let mut s = e.engine.store.settings(&e.project).unwrap();
     s.note_mail = false;
     e.engine.store.put_settings(&e.project, &s).unwrap();
-    e.engine.tell_on_review("chg_m", "rv_y", "dan", note, "carol", None, false).unwrap();
+    e.engine.heard_review("chg_m", "rv_y", "dan", false, note, None, "carol", None, false).await.unwrap();
     assert_eq!(e.engine.store.pending_tells(&p.id).unwrap().len(), 1, "nothing more queued");
 }
 
@@ -2034,7 +2258,10 @@ async fn a_note_on_a_branch_preview_reaches_someone() {
         fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
             false
         }
-        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str) -> anyhow::Result<bool> {
+        fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(handle.into()))
+        }
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
             self.0.lock().push((handle.into(), subject.into()));
             Ok(true)
         }
@@ -2089,6 +2316,159 @@ async fn a_note_on_a_branch_preview_reaches_someone() {
     assert!(sent.iter().all(|(_, subject)| subject.contains("operator left a note")), "{sent:?}");
 }
 
+/// `@mentions` and the whole thread (Vercel's comments): a note mails whom it mentions when they
+/// can open the project's previews (never a viewer, never a handle nobody has, and the `note`
+/// event names only them); a reply mails the note's author, everyone who replied and everyone
+/// mentioned under it, each once and never the replier; a guest's words mention nobody.
+#[tokio::test]
+async fn mentions_and_replies_mail_the_thread() {
+    use tower::ServiceExt;
+    // The project's people who open its previews; `vic` is a viewer, `nobody` has no account.
+    const OPEN: [&str; 6] = ["ada", "bob", "carol", "dan", "erin", "fay"];
+    struct Mailbox(parking_lot::Mutex<Vec<(String, String)>>);
+    impl roll_previews::ports::Visitors for Mailbox {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn mentionable(&self, handle: &str, _project: &str) -> bool {
+            OPEN.contains(&handle)
+        }
+        // As rolld's: only to someone who can open the project's previews when it goes.
+        fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(handle.into()))
+        }
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str, _unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+            if !OPEN.contains(&handle) {
+                return Ok(false);
+            }
+            self.0.lock().push((handle.into(), subject.into()));
+            Ok(true)
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let mailbox = Arc::new(Mailbox(Default::default()));
+    let _ = e.engine.visitors.set(mailbox.clone());
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let sent = || async {
+        e.engine.tend_tells().await;
+        let mut sent = std::mem::take(&mut *mailbox.0.lock());
+        sent.sort();
+        sent
+    };
+    let to = |sent: &[(String, String)]| sent.iter().map(|(to, _)| to.clone()).collect::<Vec<_>>();
+
+    let note = e.engine.post_note(&x.id, "**Feedback on the preview** · `/cart`\n\n@bob @vic @nobody the total is cut off (ada@example.com saw it too)", "carol").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["ada", "bob"], "the preview's maker and the member mentioned: {mail:?}");
+    assert!(mail[1].1.contains("carol mentioned you in a note"), "{mail:?}");
+    let router = roll_previews::api::router(e.engine.clone());
+    let resp = router.oneshot(axum::http::Request::get("/v1/previews/events").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let feed: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let ev = feed["events"].as_array().unwrap().iter().find(|ev| ev["data"]["id"] == note.as_str()).unwrap();
+    assert_eq!(ev["data"]["mentions"], json!(["bob"]), "{ev}");
+
+    let reply = |text: &str| format!("**Reply on the preview** · `{note}`\n\n{text}");
+    e.engine.post_note(&x.id, &reply("On it, @erin can check"), "dan").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["bob", "carol", "erin"], "the note's author, the reply's mention, the note's mention; not the replier: {mail:?}");
+    e.engine.post_note(&x.id, &reply("Thanks @dan"), "bob").await.unwrap();
+    assert_eq!(to(&sent().await), ["carol", "dan", "erin"], "dan replied and is mentioned, mailed once; bob wrote it");
+
+    // A guest's note on a change mentions nobody (they aren't the project's); its author still hears.
+    e.code.open(change("chg_m", 3));
+    e.engine.pass().await.unwrap();
+    let guest = "**Feedback on the preview** · `/`\n\n@fay this is broken";
+    e.engine.heard_review("chg_m", "rv_g", "guest:Eve", false, guest, None, "carol", None, true).await.unwrap();
+    assert_eq!(to(&sent().await), ["carol"]);
+}
+
+/// A person's own previews mail setting (`PUT /v1/previews/mail/me`) narrows what reaches them,
+/// whatever the project sends: `threads` drops new notes on their previews, `off` drops replies
+/// and mentions too. Every mail carries their own one-click unsubscribe link (RFC 8058's
+/// `List-Unsubscribe`): a GET only asks, a POST with no session turns their mail off, and a link
+/// roll didn't sign does nothing.
+#[tokio::test]
+async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
+    use base64::Engine as _;
+    use tower::ServiceExt;
+    struct Mailbox(parking_lot::Mutex<Vec<(String, Option<String>)>>);
+    impl roll_previews::ports::Visitors for Mailbox {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn mentionable(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some(format!("usr_{handle}")))
+        }
+        fn mail(&self, user: &str, _project: &str, _subject: &str, _text: &str, unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+            self.0.lock().push((user.into(), unsubscribe.map(str::to_string)));
+            Ok(true)
+        }
+    }
+    let e = env_with_config(json!({ "enabled": true }), |c| c.api_url = Some("https://roll.example".into()));
+    let mailbox = Arc::new(Mailbox(Default::default()));
+    let _ = e.engine.visitors.set(mailbox.clone());
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let call = |method: &str, uri: &str, body: &str, who: Option<&str>| {
+        let mut req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if let Some(h) = who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{h}"), handle: h.into(), admin: false, code_owner: None, session: "ses_1".into() });
+        }
+        roll_previews::api::router(e.engine.clone()).oneshot(req)
+    };
+    let sent = || async {
+        e.engine.tend_tells().await;
+        let mut sent = std::mem::take(&mut *mailbox.0.lock());
+        sent.sort();
+        sent
+    };
+    let to = |sent: &[(String, Option<String>)]| sent.iter().map(|(to, _)| to.clone()).collect::<Vec<_>>();
+    // ada (the preview's maker) keeps threads only; bob turns his off; the operator has none.
+    for (who, mail) in [("ada", "threads"), ("bob", "off")] {
+        let resp = call("PUT", "/v1/previews/mail/me", &format!(r#"{{"note_mail":"{mail}"}}"#), Some(who)).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(call("GET", "/v1/previews/mail/me", "", None).await.unwrap().status(), 400, "the operator has no settings of their own");
+
+    let note = e.engine.post_note(&x.id, "**Feedback on the preview** · `/cart`\n\n@bob @dan the total is cut off", "carol").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["usr_dan"], "not ada (a new note on her preview), not bob (off): {mail:?}");
+    let link = mail[0].1.clone().expect("a one-click link");
+    let path = link.strip_prefix("https://roll.example").expect("under the public API");
+    assert!(path.starts_with("/v1/previews/unsubscribe?t="), "{link}");
+
+    let reply = |text: &str| format!("**Reply on the preview** · `{note}`\n\n{text}");
+    e.engine.post_note(&x.id, &reply("@bob @ada can you look"), "dan").await.unwrap();
+    assert_eq!(to(&sent().await), ["usr_ada", "usr_carol"], "ada is mentioned; bob's off, however he's named");
+
+    // dan's link: a GET only asks; a forged one (another person in a body roll didn't sign) does
+    // nothing; a POST with no session turns his mail off.
+    assert_eq!(call("GET", path, "", None).await.unwrap().status(), 200);
+    let token = path.split_once("t=").unwrap().1;
+    let (body, mac) = token.split_once('.').unwrap();
+    let theirs = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap().replace("usr_dan", "usr_carol");
+    let forged = format!("/v1/previews/unsubscribe?t={}.{mac}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(theirs));
+    assert_eq!(call("POST", &forged, "List-Unsubscribe=One-Click", None).await.unwrap().status(), 400);
+    assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
+    e.engine.post_note(&x.id, &reply("@dan thanks"), "ada").await.unwrap();
+    assert_eq!(to(&sent().await), ["usr_carol"], "dan unsubscribed; carol, untouched by his link, still hears");
+
+    // dan turns his mail back on: the link, made before that, stops (a forwarded mail can't turn
+    // it off again), and the next mail carries a new one.
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"note_mail":"all"}"#, Some("dan")).await.unwrap().status(), 200);
+    assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", None).await.unwrap().status(), 400, "a link from before his change");
+    e.engine.post_note(&x.id, &reply("@dan back on?"), "ada").await.unwrap();
+    let mail = sent().await;
+    assert_eq!(to(&mail), ["usr_carol", "usr_dan"], "his mail is still on: {mail:?}");
+    let fresh = mail[1].1.clone().unwrap();
+    assert_ne!(fresh, link);
+    assert_eq!(call("POST", fresh.strip_prefix("https://roll.example").unwrap(), "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
+}
+
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
 /// words inert for a pull request, the link's label said; a link that takes none refuses; ten an
 /// hour per link; a guest sees only their link's notes.
@@ -2118,7 +2498,7 @@ async fn a_share_links_guest_leaves_notes_as_a_guest() {
     }
     assert!(matches!(e.engine.guest_note(&p.id, &open, &note).await, Err(roll_previews::Error::Conflict(_))), "ten an hour per link");
     // What a guest sees: their link's notes only.
-    let theirs = roll_previews::notes::Note { id: "rv_c1".into(), path: "/pricing".into(), selector: "button.buy".into(), note: "Too small".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
+    let theirs = roll_previews::notes::Note { id: "rv_c1".into(), path: "/pricing".into(), selector: "button.buy".into(), note: "Too small".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
     let team = roll_previews::notes::Note { id: "rv_team".into(), by: "bob".into(), ..theirs.clone() };
     e.code.feedback.lock().insert("chg_g".into(), vec![theirs, team]);
     let seen: Vec<String> = e.engine.guest_notes_of(&p.id, &open.id, "/pricing").await.unwrap().into_iter().map(|n| n.id).collect();
@@ -2148,7 +2528,7 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
         assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
     }
     let token = e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await.unwrap();
-    let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
+    let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
     e.code.feedback.lock().insert("chg_os".into(), vec![note]);
     let ada = ["ada".to_string()];
     assert!(matches!(e.engine.attach_screen(&p.id, "rv_own", &token, Some(&["bob".to_string()])).await, Err(roll_previews::Error::Forbidden(_))), "someone else's note");
@@ -2190,7 +2570,7 @@ async fn a_note_becomes_a_work_item_once() {
     e.code.open(change("chg_nw", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_nw").unwrap().unwrap();
-    let note = roll_previews::notes::Note { id: "rv_n1".into(), path: "/cart".into(), selector: "button.pay".into(), note: "The Pay button is cut off\non a phone".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: true, work: None };
+    let note = roll_previews::notes::Note { id: "rv_n1".into(), path: "/cart".into(), selector: "button.pay".into(), note: "The Pay button is cut off\non a phone".into(), by: "guest:Ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: true, work: None, person: true };
     e.code.feedback.lock().insert("chg_nw".into(), vec![note]);
     assert!(matches!(e.engine.note_to_work(&p.id, "rv_none", "bob").await, Err(roll_previews::Error::NotFound(_))));
     // Two at once (two clicks, the sheet and the CLI): one item.
@@ -2220,7 +2600,7 @@ async fn a_note_becomes_a_work_item_once() {
     // A note its automation sent to Jira has no work item: Jira's own word that its issue is done
     // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
     // resolves it the same way, once, and is told back so it isn't read again.
-    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
+    let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None, person: true };
     e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent.clone());
     let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
     for _ in 0..2 {
@@ -2265,13 +2645,14 @@ async fn a_projects_open_notes_across_its_previews() {
         note: format!("note {id}"),
         by: by.into(),
         at,
-        replies: answered_by.map(|who| roll_previews::notes::Reply { id: format!("{id}r"), note: "On it".into(), by: who.into(), at: at + 1, outside: false }).into_iter().collect(),
+        replies: answered_by.map(|who| roll_previews::notes::Reply { id: format!("{id}r"), note: "On it".into(), by: who.into(), at: at + 1, outside: false, person: true }).into_iter().collect(),
         crop: false,
         crop_as: None,
         crop_own: false,
         seen: Default::default(),
         outside: false,
         work: None,
+        person: true,
     };
     e.code.feedback.lock().insert("chg_pa".into(), vec![note("rv_p1", "ada", 10, Some("bob")), note("rv_p2", "ada", 30, None)]);
     e.code.feedback.lock().insert("chg_pb".into(), vec![note("rv_p3", "guest:Eve", 20, None), note("rv_p4", "ada", 40, None)]);

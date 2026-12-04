@@ -1582,6 +1582,10 @@ struct Gate {
     /// People's live time-boxed elevations' rules, as roll-access adds them to their session grant
     /// (docs/members-v1-1.md); `Grants::try_standing` leaves them out.
     elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
+    /// When the faked elevations end (Unix ms; 0: in a day), as `Grants::try_elevations` says.
+    elevation_until: std::sync::atomic::AtomicI64,
+    /// More live elevations, for anyone `elevated` names (their own approvals and ends).
+    more_elevations: Mutex<Vec<roll_auth::Elevated>>,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1727,6 +1731,18 @@ impl roll_auth::Grants for Granted {
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
         Some(self.gate.elevate(session_of(&self.ws, user)))
+    }
+
+    fn try_elevations(&self, user: &str) -> Result<Vec<roll_auth::Elevated>, String> {
+        let until = match self.gate.elevation_until.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 86_400_000,
+            u => u,
+        };
+        let mut live: Vec<roll_auth::Elevated> = self.gate.elevated.lock().unwrap().get(user).map(|rules| vec![roll_auth::Elevated { rules: rules.clone(), until, approval: "apr_fakeelevation".into(), by: vec!["usr_cy".into()] }]).unwrap_or_default();
+        if !live.is_empty() {
+            live.extend(self.gate.more_elevations.lock().unwrap().iter().cloned());
+        }
+        Ok(live)
     }
 
     fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -2842,6 +2858,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             keys: None,
             hours: None,
             quota: None,
+            within: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -3450,14 +3467,53 @@ async fn a_sync_pushes_each_change_once_removes_deleted_keys_and_is_audited() {
     assert_eq!(audit.as_array().unwrap().len(), 2);
     assert!(!audit.to_string().contains("sk_live_123") && !audit.to_string().contains("postgres://"));
 
+    // Names by a template beyond `prefix` (checked when it's made, the platform's own names too),
+    // and a key removed in roll kept at the target.
+    let templated = |template: &str| json!({ "environment": "staging", "kind": "fake", "target": { "name": "y", "token_key": "PLATFORM_TOKEN" }, "keys": ["DB_URL", "GONE"], "template": template, "keep_removed": true });
+    for bad in ["{{key}}{{key}}", "{{env}}_{{key}}", "{{prefix}} {{key}}", "FAKE_{{key}}"] {
+        assert_eq!(api.call(Method::POST, "/syncs", Some(templated(bad))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    api.set("staging", "GONE", "fake-gone").await;
+    let p = api.ok(Method::POST, "/syncs/preview", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!(p["names"], json!(["STAGING__DB_URL", "STAGING__GONE"]));
+    let kept = api.ok(Method::POST, "/syncs", Some(templated("{{ENVIRONMENT}}__{{key}}"))).await;
+    assert_eq!((&kept["template"], &kept["keep_removed"]), (&json!("{{ENVIRONMENT}}__{{key}}"), &json!(true)));
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.secrets.sweep().unwrap();
+    let mine = |from: usize| api.sync.pushes.lock().unwrap()[from..].iter().find(|(v, ..)| v.keys().any(|k| k.starts_with("STAGING__"))).cloned().unwrap();
+    assert_eq!(mine(before).1, vec!["STAGING__DB_URL".to_string(), "STAGING__GONE".into()]);
+    let before = api.sync.pushes.lock().unwrap().len();
+    api.ok(Method::DELETE, "/environments/staging/secrets/GONE", None).await;
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.iter().any(|r| r == "STAGING__GONE")), "kept at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let shown = listed["syncs"].as_array().unwrap().iter().find(|x| x["id"] == kept["id"]).unwrap().clone();
+    assert_eq!(shown["synced"], 1, "its stamps forget it, so it's pushed again if it comes back: {shown}");
+    api.ok(Method::DELETE, &format!("/syncs/{}", kept["id"].as_str().unwrap()), None).await;
+
     // A change that only comes through a reference is pushed too.
     api.set("production", "HOST", "db.one").await;
     api.set("staging", "REF", "${production.HOST}/x").await;
     api.secrets.sweep().unwrap();
     api.set("production", "HOST", "db.two").await;
     api.secrets.sweep().unwrap();
-    let (values, changed, _) = pushes(3);
+    let (values, changed, _) = api.sync.pushes.lock().unwrap().last().cloned().unwrap();
     assert_eq!((values["REF"].as_str(), changed), ("db.two/x", vec!["REF".to_string()]));
+
+    // Deleting a sync's folder stops the sync: what it pushed stays at the target (an empty folder
+    // would otherwise remove every name it pushed there), and it says why.
+    api.ok(Method::PUT, "/environments/staging/secrets/WEB_KEY?path=/services/web", Some(json!({ "value": "fake-web-value" }))).await;
+    let web = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "path": "/services/web", "kind": "fake", "target": { "name": "web" } }))).await;
+    api.secrets.sweep().unwrap();
+    let before = api.sync.pushes.lock().unwrap().len();
+    assert!(api.sync.pushes.lock().unwrap()[before - 1].0.contains_key("WEB_KEY"), "pushed once");
+    api.ok(Method::DELETE, "/environments/staging/folders?path=/services/web", None).await;
+    api.secrets.sweep_due_syncs().unwrap();
+    api.secrets.sweep().unwrap();
+    assert!(api.sync.pushes.lock().unwrap()[before..].iter().all(|(_, _, removed)| !removed.contains(&"WEB_KEY".to_string())), "nothing removed at the target");
+    let listed = api.ok(Method::GET, "/syncs", None).await;
+    let paused = listed["syncs"].as_array().unwrap().iter().find(|s| s["id"] == web["id"]).unwrap().clone();
+    assert!(paused["paused_why"].as_str().is_some_and(|w| w.contains("its folder /services/web was deleted")), "{paused}");
 }
 
 #[tokio::test]
@@ -3509,6 +3565,21 @@ async fn a_certificate_sync_pushes_a_pki_keys_certificate_on_issue_and_each_rota
         let line = key.lines().nth(1).unwrap();
         assert!(!everything.contains(line), "a private key in the audit or events");
     }
+
+    // A sensitive key's private key never leaves through a certificate sync: not through a sibling
+    // that shares its credential, nor through a forced run of a sync on the key itself.
+    let key_link = json!({ "kind": "pki", "ref": ca["id"], "field": "private_key", "mode": "managed", "options": { "names": "api.svc.internal", "rotate_days": 7 } });
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "link": key_link }))).await;
+    let on_key = api.ok(Method::POST, "/syncs", Some(sync("production", json!(["TLS_KEY"])))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_KEY", Some(json!({ "tags": ["sensitive"] }))).await;
+    let (s, e) = api.call(Method::POST, "/syncs", Some(sync("production", json!(["TLS_CERT"])))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("TLS_KEY, which is sensitive"), "{s} {e}");
+    let pushed = pushes().len();
+    for sync in [id.as_str(), on_key["id"].as_str().unwrap()] {
+        api.call(Method::POST, &format!("/syncs/{sync}/run"), None).await;
+    }
+    assert_eq!(pushes().len(), pushed, "neither run sent the certificate");
+    api.ok(Method::DELETE, &format!("/syncs/{}", on_key["id"].as_str().unwrap()), None).await;
 
     // Deleting it with remove=true deletes the certificate at the target first; while the target
     // refuses (in use), the sync stays with its error.
@@ -5708,6 +5779,18 @@ async fn a_projects_ca_signs_short_lived_certificates_for_its_names_only() {
     let (_, der) = parse_x509_pem(stored.as_bytes()).unwrap();
     let (_, managed) = parse_x509_certificate(&der.contents).unwrap();
     assert_eq!((managed.validity().not_after.timestamp() - managed.validity().not_before.timestamp()) / 86_400, 14);
+    // A managed certificate re-issues only while whoever linked it may still: once their token is
+    // revoked, a rotation (asked, or the schedule's) issues nothing and stays on Health.
+    use roll_secrets::Action::{Admin, Read, Write};
+    let (linker, linker_id) = api.gate.grant("linker", roll_secrets::access::rule(&api.project, None, None, &[Read, Write, Admin]), None);
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/DEV_CERT", Some(json!({ "link": link("certificate", "managed", json!("dev.svc.internal")) })), Some(&linker)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    api.ok(Method::POST, "/environments/development/secrets/DEV_CERT/rotate", None).await;
+    roll_secrets::Workloads::revoke(&*api.gate, &linker_id).unwrap();
+    let (s, e) = api.call(Method::POST, "/environments/development/secrets/DEV_CERT/rotate", None).await;
+    assert!(s == StatusCode::CONFLICT && e["error"].as_str().unwrap().contains("may no longer link it"), "{s} {e}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "DEV_CERT"), "{health}");
     // A CSR: its key stays with the device; only its key and names are taken, never what else it
     // asks for (here, to be a CA itself and to sign code).
     let device = rcgen::KeyPair::generate().unwrap();
@@ -6040,10 +6123,14 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "ops", "principals": ["deploy", "ubuntu"], "max_hours": 8 }))).await;
     let ca_pub = ca["public_key"].as_str().unwrap();
     assert!(ca_pub.starts_with("ssh-ed25519 AAAA"), "{ca_pub}");
-    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30 } });
-    // A login the CA doesn't sign for is refused when it's linked.
+    // Critical options too (as Vault's roles take them): where it logs in from, and the one command.
+    let link = |field: &str, principals: &str| json!({ "kind": "ssh", "ref": ca["id"], "field": field, "mode": "dynamic", "options": { "principals": principals, "ttl_minutes": 30, "source_address": "10.0.0.0/8", "force_command": "/usr/local/bin/deploy" } });
+    // A login the CA doesn't sign for is refused when it's linked, and so is an address that isn't one.
     let (s, e) = api.call(Method::PUT, "/environments/production/secrets/ROOT_CERT", Some(json!({ "link": link("certificate", "root") }))).await;
     assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("doesn't sign for root"), "{e}");
+    let mut anywhere = link("certificate", "deploy");
+    anywhere["options"]["source_address"] = json!("everywhere");
+    assert_eq!(api.call(Method::PUT, "/environments/production/secrets/ANY_CERT", Some(json!({ "link": anywhere }))).await.0, StatusCode::BAD_REQUEST);
     api.ok(Method::POST, "/environments/production/changes", Some(json!({ "ops": [{ "op": "set", "key": "SSH_CERT", "link": link("certificate", "deploy") }, { "op": "set", "key": "SSH_KEY", "link": link("private_key", "deploy") }] }))).await;
     let r = api.ok(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "job:release" }))).await;
     let (cert, key) = (r["values"]["SSH_CERT"].as_str().unwrap(), r["values"]["SSH_KEY"].as_str().unwrap());
@@ -6067,8 +6154,16 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let (after, before) = (u64::from_be_bytes(blob[p..p + 8].try_into().unwrap()), u64::from_be_bytes(blob[p + 8..p + 16].try_into().unwrap()));
     assert_eq!(before - after, 36 * 60, "the lease's TTL plus five minutes, and a minute of skew");
     p += 16;
-    for _ in 0..3 {
-        take(&blob, &mut p); // critical options, extensions, reserved
+    let mut critical = vec![];
+    for (name, value) in [("force-command", "/usr/local/bin/deploy"), ("source-address", "10.0.0.0/8")] {
+        for part in [name.as_bytes().to_vec(), [&(value.len() as u32).to_be_bytes()[..], value.as_bytes()].concat()] {
+            critical.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            critical.extend_from_slice(&part);
+        }
+    }
+    assert_eq!(take(&blob, &mut p), critical, "the link's critical options");
+    for _ in 0..2 {
+        take(&blob, &mut p); // extensions, reserved
     }
     let signer = take(&blob, &mut p);
     let signed_to = p;
@@ -6078,6 +6173,21 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     let public = ed25519_dalek::VerifyingKey::from_bytes(ca_key[ca_key.len() - 32..].try_into().unwrap()).unwrap();
     public.verify(&blob[..signed_to], &ed25519_dalek::Signature::from_slice(&sig[sig.len() - 64..]).unwrap()).expect("the CA's signature");
     assert_eq!(api.call(Method::DELETE, &format!("/ssh-cas/{}", ca["id"].as_str().unwrap()), None).await.0, StatusCode::CONFLICT);
+    // Linking the CA asks what sign-user does, on the whole project: an admin of development alone
+    // (a token, an elevation to one environment) can't mint production's logins through a link of
+    // their own, nor take over the project admin's link by editing its key.
+    let dev = api.token(json!({ "name": "dev", "environments": ["development"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") })), Some(&dev)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
+    api.ok(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "link": link("private_key", "deploy") }))).await;
+    assert_eq!(api.req(Method::PUT, "/environments/development/secrets/SSH_KEY", Some(json!({ "comment": "mine now" })), Some(&dev)).await.0, StatusCode::FORBIDDEN);
+    // A CA its admin names development for: linked there by development's writers, and nowhere else.
+    let dev_ca = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "dev-boxes", "principals": ["ubuntu"], "environments": ["development"] }))).await;
+    let dev_link = json!({ "kind": "ssh", "ref": dev_ca["id"], "field": "private_key", "mode": "dynamic", "options": { "principals": ["ubuntu"] } });
+    let (s, e) = api.req(Method::PUT, "/environments/development/secrets/BOX_KEY", Some(json!({ "link": dev_link })), Some(&dev)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = api.call(Method::PUT, "/environments/production/secrets/BOX_KEY", Some(json!({ "link": dev_link }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("links only in development"), "{e}");
     // Host certificates: a server's own key signed for names under the CA's host domains, and the
     // known_hosts line that trusts them.
     for public in ["com", "co.uk"] {
@@ -6129,6 +6239,22 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     assert_eq!(take(&blob, &mut p), server.verifying_key().to_bytes(), "the person's own key");
     p += 8;
     assert_eq!(u32::from_be_bytes(blob[p..p + 4].try_into().unwrap()), 1, "a user certificate");
+    // A CA for CI insists on its critical options: what doesn't give them gets the CA's, an
+    // address may only narrow them, and another command is refused.
+    let ci = api.ok(Method::POST, "/ssh-cas", Some(json!({ "name": "ci", "principals": ["deploy"], "source_address": ["10.0.0.0/8"], "force_command": "/usr/local/bin/deploy" }))).await;
+    let ci_at = format!("/ssh-cas/{}/sign-user", ci["id"].as_str().unwrap());
+    let sign = |extra: Value| {
+        let mut body = json!({ "public_key": line, "principals": ["deploy"] });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        api.call(Method::POST, &ci_at, Some(body))
+    };
+    let (s, plain) = sign(json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{plain}");
+    let blob = base64::engine::general_purpose::STANDARD.decode(plain["certificate"].as_str().unwrap().split(' ').nth(1).unwrap()).unwrap();
+    assert!(blob.windows(10).any(|w| w == b"10.0.0.0/8") && blob.windows(21).any(|w| w == b"/usr/local/bin/deploy"), "the CA's own options");
+    assert_eq!(sign(json!({ "source_address": ["10.1.0.0/16"] })).await.0, StatusCode::OK);
+    assert_eq!(sign(json!({ "source_address": ["192.168.0.0/16"] })).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(sign(json!({ "force_command": "/bin/sh" })).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -6580,6 +6706,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6621,6 +6748,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         keys: Some(vec!["STRIPE_KEY".into()]),
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6668,6 +6796,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6690,7 +6819,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6739,6 +6868,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -7044,6 +7174,9 @@ async fn a_workload_logs_in_with_its_oidc_token_for_a_short_lived_scoped_token()
 
     let i = api.ok(Method::POST, "/identities", Some(identity("repo:acme/web:*"))).await;
     let id = i["id"].as_str().unwrap().to_string();
+    // It trusts acme/web by name only (no repository_owner_id): a warning naming the claim, not a refusal.
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "identity_by_name" && f["key"] == id.as_str() && f["level"] == "warning" && f["detail"].as_str().unwrap().contains("repository_owner_id")), "{health}");
 
     let claims = |sub: &str, git_ref: &str, exp: i64| json!({ "iss": ISSUER, "aud": "roll", "sub": sub, "ref": git_ref, "exp": exp, "iat": now });
     let login = |token: String| api.call(Method::POST, "/v1/secrets/login", Some(json!({ "identity": id, "token": token })));
@@ -7891,7 +8024,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");
@@ -8228,6 +8361,7 @@ async fn a_sync_made_from_an_admins_session_acts_as_them_and_stops_when_theyre_d
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: std::collections::BTreeSet<&str> = found.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made").map(|f| f["key"].as_str().unwrap()).collect();
     assert_eq!(flagged, std::collections::BTreeSet::from([old["id"].as_str().unwrap(), old_share["id"].as_str().unwrap()]), "{found}");
+
 }
 
 /// An answer as the request's page makes it: each value sealed to the request's public key.
@@ -9240,9 +9374,9 @@ async fn a_removed_group_members_token_sync_and_identity_stop() {
 }
 
 /// docs/members.md: what a member made runs at their rights as they are now. Demoted from admin to
-/// developer, their backup schedule and gateway stop (they're an admin's) while their identity and
-/// sync narrow to a developer's reach; demoted to viewer, the identity's logins and the sync stop
-/// too.
+/// developer, their backup schedule, gateway and sync stop (they're an admin's to make; the sync
+/// shows on Health) while their identity narrows to a developer's reach; demoted to viewer, the
+/// identity's logins stop too.
 #[tokio::test]
 async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     let api = Api::new().await;
@@ -9313,7 +9447,9 @@ async fn a_demoted_members_backup_gateway_identity_and_sync_stop_or_narrow() {
     assert_eq!(s, StatusCode::OK, "staging reveal is a developer's: {l}");
     let narrowed = l["token"].as_str().unwrap().to_string();
     assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&narrowed)).await.0, StatusCode::OK);
-    assert!(api.sync.pushes.lock().unwrap().len() > pushed, "development is a developer's");
+    assert_eq!(api.sync.pushes.lock().unwrap().len(), pushed, "her sync stopped: making one is an admin's");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "sync_stopped" && f["detail"].as_str().unwrap().contains("may no longer admin")), "{health}");
 
     // A viewer: no values anywhere, so the identity doesn't log in, the token it gave reaches
     // nothing it can't, and the sync stops.
@@ -10017,6 +10153,8 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
     }
 
     fn order(&self, o: roll_secrets::public_certs::Order<'_>) -> Result<roll_secrets::public_certs::Ordered, String> {
+        // Any order, held where a test armed `order` (claimed, nothing asked of the CA yet).
+        Pause::reach(&self.pause, "order");
         let zone = Self::zone(o.dns);
         if matches!(o.dns, roll_secrets::public_certs::DnsCredential::Route53 { .. }) {
             Pause::reach(&self.pause, &zone);
@@ -10308,7 +10446,8 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     // Renewal at rotate_days: the job orders again (the same account) and every linked key rotates.
     let start = api.ok(Method::GET, "/events?latest=1", None).await["next"].as_i64().unwrap();
     let p = api.project.clone();
-    api.db.write(move |c| c.execute("UPDATE public_certs SET issued_at = issued_at - ? WHERE project_id = ?", code_sql::params![61 * 86_400_000i64, p])).unwrap();
+    // (61 days on: its issue and its schedule, as the clock would move them.)
+    api.db.write(move |c| c.execute("UPDATE public_certs SET issued_at = issued_at - ?, renew_at = renew_at - ? WHERE project_id = ?", code_sql::params![61 * 86_400_000i64, 61 * 86_400_000i64, p])).unwrap();
     sweep().await;
     let v = api.values("production", "/").await["values"].clone();
     assert_ne!(v["TLS_CERT"].as_str().unwrap(), first, "renewed");
@@ -10372,6 +10511,38 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "rotation_failing" && f["key"] == "TLS_CERT"), "{health}");
     assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
     assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use);
+
+    // A renewal asked for that failed is tried again after the hour (not at the schedule, weeks
+    // away), and stays failing until one succeeds.
+    let failed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!(failed["renews_at"].as_i64(), Some(failed["failed_at"].as_i64().unwrap() + 3_600_000), "{failed}");
+    let orders = ca.orders.lock().unwrap().len();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders, "not within the hour");
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE public_certs SET failed_at = failed_at - ? WHERE project_id = ?", code_sql::params![3_600_000i64, p])).unwrap();
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().len(), orders + 1, "tried again after the hour");
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "failing");
+
+    // The names change while an order is in flight: the certificate it brings names the old ones,
+    // so it isn't kept, and the change's renewal stays asked for: the next pass orders the new names.
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": ["www.roll-fake.test"] }))).await;
+    let (held, go) = Pause::arm(&ca.pause, "order");
+    let ordering = tokio::spawn(sweep());
+    Pause::reached(held).await;
+    let names = vec!["www.roll-fake.test".to_string(), "api.roll-fake.test".to_string()];
+    api.ok(Method::PATCH, &format!("/public-certs/{id}"), Some(json!({ "domains": names }))).await;
+    go.send(()).unwrap();
+    ordering.await.unwrap();
+    let listed = api.ok(Method::GET, "/public-certs", None).await[0].clone();
+    assert_eq!((listed["domains"].clone(), listed["renews_at"].as_i64()), (json!(names), Some(0)), "still asked for: {listed}");
+    assert_eq!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the old names' certificate wasn't kept");
+    sweep().await;
+    assert_eq!(ca.orders.lock().unwrap().last().unwrap().0, names);
+    assert_eq!(api.ok(Method::GET, "/public-certs", None).await[0]["status"], "issued");
+    assert_ne!(api.values("production", "/").await["values"]["TLS_CERT"], in_use, "the new names' certificate, on every linked key");
+
     // Linked keys hold it.
     assert_eq!(api.call(Method::DELETE, &format!("/public-certs/{id}"), None).await.0, StatusCode::CONFLICT);
 
@@ -10381,9 +10552,28 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert!(s == StatusCode::CONFLICT && e.to_string().contains("confirm_required"), "{s} {e}");
     let mut confirmed = link("private_key");
     confirmed["confirm"] = json!(id);
+    // Linking it takes reveal and write on the whole project, as a CA's link does: an admin of
+    // staging alone never reads production's key, whatever it confirms.
+    let staging_admin = api.token(json!({ "name": "staging", "environments": ["staging"], "actions": ["read", "reveal", "write", "admin"] }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed.clone()), Some(&staging_admin)).await;
+    assert!(s == StatusCode::FORBIDDEN && e.to_string().contains("on the whole project"), "{s} {e}");
     api.ok(Method::PUT, "/environments/staging/secrets/TLS_KEY", Some(confirmed)).await;
     let health = api.ok(Method::GET, "/health", None).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "exposed" && f["environment"] == "production" && f["key"] == "TLS_KEY" && f["detail"].as_str().unwrap().contains("staging")), "{health}");
+    // Nor revokes it at the CA by reporting staging's copy leaked: it renews, and the revocation
+    // of the certificate production serves waits for an admin, who sends it.
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    let revoked = ca.revoked.lock().unwrap().len();
+    let key = api.values("staging", "/").await["values"]["TLS_KEY"].clone();
+    api.req(Method::POST, "/leaks", Some(json!({ "candidates": [key], "leaked": true })), Some(&staging_admin)).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked, "held, not sent");
+    let held = api.ok(Method::GET, "/public-certs", None).await[0]["revocations"][0].clone();
+    assert_eq!(held["state"], "held", "{held}");
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "revoke_failing" && f["detail"].as_str().unwrap().contains("an admin revokes it")), "{health}");
+    // Sent before the renewal it asks for (which the week's cap may refuse).
+    api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
+    assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");
 }
 
 /// Route 53 proves a public certificate's names as one of the project's AWS roles (#945: a session
@@ -10862,4 +11052,97 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
     api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
+}
+
+/// docs/members-v1-1.md, "Ending" and "Audit": what roll secrets issues under an approval that ends
+/// (a time-boxed elevation's `until`) ends by then: a dynamic lease (and its renewal) and a one-time
+/// share. Each elevation's start and end is a row in the project's chain, with who asked, who
+/// approved, the role, the environment and why.
+#[tokio::test]
+async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained() {
+    use base64::Engine as _;
+    let api = Api::new().await;
+    let p = api.project.clone();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{p}/resources/bucket/assets"), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 120 } } }))).await;
+    let token = api.token(json!({ "actions": ["read", "reveal", "write"] }));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 30 * 60_000;
+    let approved = |path: String, body: Value| {
+        let (api, token) = (&api, token.clone());
+        async move {
+            let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/json").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(roll_auth::Approved { id: "apr_fakeelevation".into(), by: vec!["usr_cy".into()], until: Some(until) });
+            let resp = api.router.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let (s, got) = approved(format!("/v1/secrets/projects/{p}/environments/staging/resolve"), json!({ "consumer": "app:laptop" })).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let lease = got["leases"][0].as_str().unwrap().to_string();
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let expires = leases.as_array().unwrap().iter().find(|l| l["id"] == lease.as_str()).unwrap()["expires_at"].as_i64().unwrap();
+    assert!(expires <= until, "a 2-hour lease ends with the elevation: {expires} > {until}");
+    let (s, renewed) = approved(format!("/v1/secrets/projects/{p}/leases/{lease}/renew"), json!({ "ttl_minutes": 120 })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "never renewed past it: {renewed}");
+    let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 40]);
+    let (s, share) = approved(format!("/v1/secrets/projects/{p}/shares"), json!({ "ciphertext": blob })).await;
+    assert_eq!(s, StatusCode::CREATED, "{share}");
+    assert!(share["expires_at"].as_i64().unwrap() <= until, "{share}");
+
+    // 58th review, item 3: a production credential reached through a reference from development
+    // (which the person's own role reads) ends with the elevation that let production be read, and
+    // its row names that elevation.
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": false }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/PROD_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic", "options": { "ttl_minutes": 120 } } }))).await;
+    api.ok(Method::PUT, "/environments/development/secrets/VIA", Some(json!({ "value": "${production.PROD_KEY}" }))).await;
+    api.gate.elevation_until.store(until, std::sync::atomic::Ordering::SeqCst);
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Developer, Some("production")));
+    let (s, got) = api.signed_in("vic", false, Method::GET, &format!("/v1/secrets/projects/{p}/environments/development/values"), None).await;
+    assert!(s.is_success() && got["values"]["VIA"].is_string(), "{s} {got}");
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let theirs: Vec<&Value> = leases.as_array().unwrap().iter().filter(|l| l["key"] == "PROD_KEY").collect();
+    assert!(!theirs.is_empty() && theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "a 2-hour credential ends with the 30-minute elevation: {leases}");
+    let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
+    assert_eq!(issued[0]["approval"]["id"], "apr_fakeelevation", "{issued}");
+    // 59th review, item 2: the request itself let through by a second, longer elevation (on
+    // development) still clamps production's credential to production's elevation, and names it.
+    let longer = until + 8 * 3_600_000;
+    let dev = roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Developer, Some("development"));
+    api.gate.more_elevations.lock().unwrap().push(roll_auth::Elevated { rules: dev.clone(), until: longer, approval: "apr_longerdev".into(), by: vec!["usr_cy".into()] });
+    api.gate.elevated.lock().unwrap().get_mut("usr_vic").unwrap().extend(dev);
+    let mut req = Request::builder().uri(format!("/v1/secrets/projects/{p}/environments/development/values")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
+    req.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
+    req.extensions_mut().insert(roll_auth::Approved { id: "apr_longerdev".into(), by: vec!["usr_cy".into()], until: Some(longer) });
+    let before = issued.as_array().unwrap().len();
+    assert!(api.router.clone().oneshot(req).await.unwrap().status().is_success());
+    let leases = api.ok(Method::GET, "/leases", None).await;
+    let theirs: Vec<&Value> = leases.as_array().unwrap().iter().filter(|l| l["key"] == "PROD_KEY").collect();
+    assert!(theirs.iter().all(|l| l["expires_at"].as_i64().unwrap() <= until), "never the development elevation's end: {leases}");
+    let issued = api.ok(Method::GET, "/audit?action=lease.issue", None).await;
+    assert!(issued.as_array().unwrap().len() > before && issued.as_array().unwrap().iter().all(|r| r["approval"]["id"] == "apr_fakeelevation"), "{issued}");
+    api.gate.more_elevations.lock().unwrap().clear();
+    api.gate.elevated.lock().unwrap().clear();
+
+    let by = vec!["usr_cy".to_string()];
+    // 59th review, item 1: another elevation whose reason quotes this one's id doesn't keep this
+    // one's start out of the chain; telling it twice writes it once.
+    let quoting = roll_secrets::ElevationChange { id: "apr_quoting", user: "usr_bob", project: &p, role: "developer", environment: Some("staging"), reason: "follow-up to (apr_fakeelevation)", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&quoting).unwrap();
+    let mut e = roll_secrets::ElevationChange { id: "apr_fakeelevation", user: "usr_bob", project: &p, role: "admin", environment: Some("production"), reason: "rotate the leaked key", approved_by: &by, until, ended: None };
+    api.secrets.elevation_changed(&e).unwrap();
+    api.secrets.elevation_changed(&e).unwrap();
+    let starts = api.ok(Method::GET, "/audit?action=elevation.start", None).await;
+    assert_eq!(starts.as_array().unwrap().iter().filter(|r| r["summary"].as_str().is_some_and(|s| s.contains("usr_bob elevated to admin in production"))).count(), 1, "{starts}");
+    e.ended = Some(roll_secrets::Ended { by: Some("usr_bob"), why: Some("done") });
+    api.secrets.elevation_changed(&e).unwrap();
+    let audit = api.ok(Method::GET, "/audit?action=elevation", None).await;
+    let rows: Vec<(&str, &str)> = audit.as_array().unwrap().iter().map(|r| (r["action"].as_str().unwrap(), r["summary"].as_str().unwrap())).collect();
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.start" && s.contains("usr_bob elevated to admin in production") && s.contains("approved by usr_cy") && s.contains("rotate the leaked key")), "{audit}");
+    assert!(rows.iter().any(|(a, s)| *a == "elevation.end" && s.contains("by usr_bob: done")), "{audit}");
 }

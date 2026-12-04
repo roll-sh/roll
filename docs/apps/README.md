@@ -310,8 +310,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     removed at the next build.
   - **A closed environment's builds keep their own builder and network**
     (`roll-apps-build-<project>`), so a fork's code never shares a cache or a network with
-    trusted builds. Both builders go, with their caches, when the project's last service does.
-    The node's network stays.
+    trusted builds. Both builders go, with their caches, when the project's last service is
+    purged or moves away; on other nodes, the ten-minute sweep removes a project's builder once
+    it is ten minutes old and the project has no service. The node's network stays.
+  - **A builder's cache is bounded**: BuildKit's garbage collection keeps it under 5 GB
+    (`maxUsedSpace`, its `buildkitd.toml`). A builder made before the bound is made again at its
+    next build.
   - **What it costs** (ai-server, load 45–50, 2026-12-02): a warm build of python:3.13-slim with
     one `RUN pip install` (its download through the proxy) takes 5.4–6.4 s against 4.7–5.7 s on
     the daemon's BuildKit, about 0.75 s more in each of three interleaved rounds (the image is
@@ -330,6 +334,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
       `roll-link-<port>` relay isn't on a build's network), and still isn't.
     - The remote build cache reaches a build only at a public `ROLL_APPS_OTLP_URL` on 443 or 80.
       The loopback default never reached one.
+    - With the layer cache on, the build network has its relay to this node's S3 listener
+      ("A layer cache every node reads"), so a step reaches roll storage's S3 API there. It
+      answers only signed requests, and no step holds a session.
     - Docker without egress proxies (a remote daemon, macOS, `ROLL_APPS_LINK_RELAY=0`) builds on
       the daemon's BuildKit as before. rolld warns at start, and it can't build a closed
       environment.
@@ -419,6 +426,57 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   are), shared by the services that build from it, each node metering the services it owns, each
   hour once (marked in the same write, so a restart or a takeover never counts it twice).
   `api.rs::builds_share_a_remote_cache_for_turborepo_and_nx`.
+- **A layer cache every node reads** (Railway's and Render's shared build caches, Cloud Build's
+  cache; `layer_cache.rs`): a Docker build reads and writes its project's BuildKit layers in roll
+  storage (`--cache-from` and `--cache-to type=s3,mode=max`). A project's first build on another
+  node, after a takeover or on a builder made again then starts from what its builds made on any
+  node. `ROLL_APPS_BUILD_LAYERS` decides: `auto` (the default) turns it on for a fleet whose nodes
+  run roll storage, `remote` turns it on whenever this node runs storage, and `local` turns it
+  off. A single node keeps only its builders' own caches, as before. CodeBuild already shares its
+  layers in the service's registry.
+  - **Where the layers are**: in one bucket roll owns, `roll-apps-build-layers`, in the
+    operator's account. It's made once; a tenant's bucket of that name is never used. Each
+    project has its own prefix (`<project>/blobs/`, `<project>/manifests/`) and never shares
+    layers with another project, so a poisoned layer can't reach another tenant. A build reads
+    its environment's manifest, then its service's. A lasting environment's build writes both; a
+    preview's writes only its own.
+  - **Who can read them**: each build gets its own session from roll storage's role sessions. The
+    role, `roll-apps-build-layers`, can write that bucket only. A session policy narrows each
+    session to its project's prefix: read, write, multipart uploads, and listing under the
+    prefix (so a missing layer is a 404, not a 403). The session lasts the node's build timeout
+    plus 15 minutes. BuildKit reads it from a 0600 AWS credentials file in the builder's
+    container, written through `docker exec`'s stdin before each build. The CLI reads no AWS
+    credentials of its own (buildx would add them to the cache's attributes). So the session is
+    never in argv, a build argument, a log or those attributes: BuildKit keeps the attributes in
+    every build's history (`history.db`), where the first version's session turned up. A closed
+    environment's build (a fork's) gets no session: its code would write layers that trusted
+    builds run, and could read what trusted builds made with their secrets.
+  - **How a build reaches them**: the builders' network has no route out. The endpoint is this
+    node's S3 listener on loopback. A relay on the build network answers for it
+    (`roll-layers-<home>`, one per rolld, through a link's socket as links reach loopback), and
+    BuildKit dials the relay directly (`NO_PROXY`), not through the proxy. A public endpoint
+    would go through the proxy.
+  - **Bounds**: once an hour, on the node that owns the project's first service:
+    1. What no build wrote or touched for a week goes. BuildKit touches every layer it exports.
+    2. Past 5 GiB (the local cache's bound), everything older than two hours before the newest
+       manifest goes.
+    3. If that's still too much, the whole prefix goes.
+
+    Manifests go before layers, so a build never reads a manifest whose layers are gone. A
+    project's prefix goes with its last service (purged or moved away), through storage's own
+    delete path, and the hourly pass empties the prefix of any project with no service left.
+    What a cache holds is metered hourly as `stored_gb_hours` (`layers`), shared by the
+    project's services.
+  - BuildKit's S3 cache works with roll storage as it is: path-style requests, SigV4 with a
+    session token, HEAD, multipart uploads and its touch of what exists. Nothing was missing, so
+    no registry fallback was needed.
+  - **When storage is down**, builds go on without the cache. BuildKit skips a cache it can't
+    read, a failed write is ignored (`ignore-error`), and a build whose session can't be minted
+    or handed over leaves the cache out. Tried with an endpoint that refuses: the build exited 0.
+
+  `api.rs::a_layer_caches_session_reaches_only_its_own_projects_prefix`,
+  `api.rs::a_closed_build_never_gets_the_layer_cache`,
+  `docker.rs::a_fresh_builder_reads_the_projects_layers_from_roll_storage`.
 - **Next.js across instances and after sleep** (Vercel's ISR and Data Cache, OpenNext's on
   Netlify): a Next 16 server's generated image gets roll's adapter in `/opt/roll-next` and
   `NEXT_ADAPTER_PATH` in every stage (`apps_build::next_cache`; Next runs an adapter's
@@ -667,7 +725,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   service has none (a job does that). It needs Docker on a local socket. The dashboard's Shell
   tab is the same shell over HTTP sessions (a browser can't send the token on a WebSocket): the
   screen over SSE with its scrollback, keys and resizes as POSTs, at most 8 open per
-  environment, closed on leaving the page or after 10 idle minutes.
+  environment, closed on leaving the page or after 10 idle minutes. Plain `ssh`, `scp`, `sftp`
+  and `rsync -e ssh` with a key on the person's account are the same shell ("Plain SSH, scp and
+  rsync").
 - **Sidecars** (`run.sidecars`, roll.toml's `[[app.run.sidecars]]`, Settings → Sidecars), as Cloud
   Run's sidecars and Fly's multi-container machines: up to four containers beside each instance
   of a web service or a worker (a database proxy, an agent, a collector), in its network
@@ -751,8 +811,9 @@ whole. The environment's log
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
   its project as its leader, so a worker never goes live on new code before web's migration ran.
-  When one landing or Git push deploys both, the follower's deploy (a push's, made for the same
-  commit in the same environment as one of the leader's) builds as before, then waits at `ready`
+  When one landing or Git push deploys both, the follower's deploy (a push's) waits for the
+  leader's newest deployment of that commit in the same environment, whatever made it (the push,
+  or a manual or API deploy of the same commit the landing matched). It builds as before, then waits at `ready`
   (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
   deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
   live; only then does it switch, through the same compare-and-swap, with the image it built (no
@@ -1201,7 +1262,22 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   remembers it, so a removed one stays removed; `roll apps notifications --email` adds it back,
   `--to members` for the team's); an operator's project has no owner (`admins` or `members`
   mail its members), and a deployment without mail has no email targets
-  (`api.rs::a_failed_deploy_emails_the_projects_people_as_they_are_now`). One node (the singleton `apps:notify`) follows the event log after a
+  (`api.rs::a_failed_deploy_emails_the_projects_people_as_they_are_now`). Each person narrows
+  their own (Vercel's, Netlify's, Render's and Railway's per-person settings): `PUT
+  …/notifications/me` (Project settings → Notifications → Your notifications, `roll apps
+  notifications me`) takes `none`, or only some `events` and `environments`, and applies at each
+  send to every email target that reaches them; it never widens what a target sends, and `{}` is
+  everything again. "Me" is the signed-in person or the person whose own token it is: the operator
+  and a token that's no one's get a 400 (they get no project email to narrow). It's the one roll
+  apps route a member who isn't an admin reaches with their session (rolld's `RULES`), decided by
+  their memberships' grant: read on the project. Every mail carries
+  its person's own one-click unsubscribe (RFC 8058: `List-Unsubscribe` with
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and the link in its text): a token signed
+  for that person and project (HMAC-SHA256 under a key derived from the sealing key, 90 days, any
+  node checks it) that a mail program POSTs with no session to `/v1/apps/unsubscribe`, which sets
+  their `none`. The link is there only when `ROLL_CODE_PUBLIC_URL` is `https://` (RFC 8058). A GET of the link shows a button and never acts (mail scanners open links), and a
+  bad or expired token says only that, before anything is looked up
+  (`api.rs::each_person_narrows_their_own_email_and_unsubscribes_in_one_click`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
   an event is queued once and never skipped. A delivery is tried at once, then after 30 s, 2 min,
   10 min, 30 min and 1 h, then marked failed; each target keeps its delivery log, and Test sends
@@ -1620,7 +1696,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   when it's public there. They're read at each deploy (a renamed service's new name, a new
   port), checked to be the same project each time, and the links to a deleted service go with
   it. The canvas draws them like a database's. A scoped token needs `reveal` on the linked
-  service, as on any linked resource.
+  service, as on any linked resource. A service made from the MySQL template gives
+  `DATABASE_URL` and `MYSQL_*` instead, with no prefix unless one is asked for ("MySQL").
 - **Credentials per link**: a kind whose product can make a credential per consumer does so
   once, when the link is made (`Resources::link`: a roll search API key, a native user for
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
@@ -1688,9 +1765,51 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   and roll secrets' workload logins) come from roll secrets' issuer through
   `SecretSource::issue(project, service, env, aud, ttl)`: docs/secrets.md, "roll's tokens for
   other products".
-- Service variables per environment (Railway's service variables), sealed at rest, are roll
-  apps' own: a service's config (`PORT`, `NODE_ENV`) belongs to the service; project secrets
-  come from roll secrets and service variables win on a clash.
+- Service variables per environment (Railway's service variables), sealed at rest, were roll
+  apps' own; they move into roll secrets, below. Project secrets come from roll secrets, and a
+  service's own win on a clash.
+- **roll secrets as the env store** (Vercel's and Railway's shared variables). Each service has a
+  folder of its own in every environment of its project's roll secrets: `/services/<service id>`
+  (`model::service_folder`). It's keyed by id, never the name (the UI shows the name): access
+  rules, folder policies and remembered approvals narrow by path, so a rename never moves it and a
+  new service with an old name inherits nothing granted for the old one. roll apps owns that path
+  in every environment (docs/secrets.md, "Folders").
+  - **What a deploy reads**: the environment's root (`/`) and the service's folder, nothing else
+    under `/services` (`ForApps`'s `service_paths`: two folder reads, each that path's keys
+    alone, so a sibling's folder never reaches another service's resolve). The folder wins over
+    the root on a clash; whatever stays roll apps' own wins over both. The digest that says
+    "needs a deploy" covers both folders, and stays the root's alone while the folder is empty,
+    so a service that never used one keeps the digest its deployments went live with. A reveal
+    asks roll secrets about each key in the folder it came from; the listing says which (`path`).
+    Reading a folder's listing needs the environment's `read` (a rule's `paths` narrows it).
+  - **The move**: one change per environment, made as whoever deploys (their grant, never the
+    operator's for them), so roll secrets audits it as theirs and asks for approval wherever a
+    protected environment or a folder policy does (then a change request opened as them, and the
+    variables stay roll apps' until it's applied; a request that ends unapplied isn't asked again
+    by deploys). A deploy started by a person or a token does it on the way (`variables_move` in
+    its answer, a line in the environment's log), and so does `POST …/variables/move` (the
+    variables panel's "Move to roll secrets", `roll apps vars --move`, `apps_move_variables`). A
+    deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder),
+    the deploy says so and goes on with roll apps' sealed copies, untouched. Sealed variables
+    become `sensitive` keys. What stays roll apps' own, with why: `${{ … }}` references (roll apps
+    fills them), `roll://` ones (they read roll secrets already), files, runtime-only ones, and one
+    another service's `${{ <this>.NAME }}` reads (it never reads this folder). No value goes
+    through a log, an error or an audit row: names only.
+  - **After it**: the moved variables are read from the folder at once; roll apps' sealed copies
+    stay (read by nothing) until an instance's variables next resolve from the folder, then
+    they're deleted (`Store::confirm_move`). From then a plain variable set through roll apps (a
+    new one, or one only the folder has) is written into the folder as the setter, and an unset
+    deletes it there; references, files and runtime-only ones stay roll apps'. A rollback to a
+    deployment from before the move brings its variables back as roll apps' own (they win over
+    the folder until unset); the folder has roll secrets' own history and rollback. A service
+    moved to another project leaves its folders in the old one (named with the old project's
+    secrets it was using). Deleting a service leaves its folder in every environment as it is:
+    nothing in roll apps deletes a `/services/<id>` folder, because deleting a folder a sync
+    pushes makes that sync delete what it pushed at its target (a Vercel project, AWS Secrets
+    Manager). Deletion comes once roll secrets stops a deleted folder's syncs and keeps the
+    target's values. `rolld/tests/secrets.rs::each_service_reads_its_own_folder_and_its_variables_move_there_as_the_caller`.
+  - **Links** (`DATABASE_URL` and the rest) are still roll apps' own links: they're next to become
+    per-environment keys in the service's folder, as roll secrets' links are.
 - Reference variables (Railway's): a variable's value may hold `${{ VAR }}` (another of the
   environment's variables as it resolves: roll's, a link's, a secret, its own) or `${{ api.VAR }}`
   (another service of the project in the same environment: its own variables, `PORT`,
@@ -1809,7 +1928,8 @@ copy would read them, and that can take less than deploying where they are). A s
   tree had local changes (never its remote, which can carry a credential); and in each container
   `ROLL_INSTANCE`, its name as roll's log lines give it: Railway's `RAILWAY_GIT_COMMIT_SHA` and
   `RAILWAY_REPLICA_ID`, Heroku's `DYNO`, for an error tracker's release and a log's source),
-  links, the environment's project secrets, the service's variables. The commit and branch never
+  links, the environment's project secrets (`/`), the service's folder (`/services/<id>`), the
+  service's variables roll apps still holds. The commit and branch never
   mark an environment "needs deploy", and the commit stays out of the build's steps and their
   hash (or no build would keep the cache past a push); a tree's own Dockerfile gets it as an
   `ARG ROLL_GIT_COMMIT` it declares, which Docker caches by its value.
@@ -2008,7 +2128,7 @@ The product name is `apps`; the actions are `read`, `write`, `deploy`, `delete`,
   | memory | $0.000004 per GB-second resident ($10.4 per GB-month) |
   | egress | $0.05 per GB |
   | builds | $0.005 per build minute (×2 medium, ×4 large on the fleet) |
-  | stored | $0.10 per GB-month: logs past a week (an environment keeping them 30 or 90 days) and build and Next.js caches, metered hourly as `stored_gb_hours` |
+  | stored | $0.10 per GB-month: logs past a week (an environment keeping them 30 or 90 days) and build, layer and Next.js caches, metered hourly as `stored_gb_hours` |
   | requests | free |
 
   An idle service costs $0.00: it is stopped, and a stopped instance meters nothing. A
@@ -2791,7 +2911,9 @@ kind = "redis"
 kind = "bucket"            # postgres, redis, bucket, stream, nosql or search
 ```
 
-`[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
+An app may be `template = "mysql"` in place of a source (`[apps.db]`, "MySQL" below): its image,
+run settings and sealed passwords are filled in when it's made, and an app that links it gets
+`DATABASE_URL` and `MYSQL_*`. `[databases]` declares what a service links by name: Postgres and Redis give their URLs, a
 bucket and a stream credentials of their own, a NoSQL database its login. A link may also name
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
@@ -2833,10 +2955,11 @@ product-only rolld's own Postgres through `roll up --all` and answered through t
 Mattermost's `/api/v4/system/ping`, Listmonk's login page, Umami's heartbeat, and Directus's and
 Metabase's health. That run is why Metabase stays up too: its JVM took minutes to start again
 after a sleep, and its heap now has three quarters of its memory (`JAVA_OPTS`). Plausible isn't one yet: its
-Elixir driver takes no `options` parameter from a URL, which a local endpoint needs, and Ghost and
-WordPress need MySQL, which roll doesn't have. Their variables point
+Elixir driver takes no `options` parameter from a URL, which a local endpoint needs. MySQL is in
+the gallery too (`mysql.toml`, a template service: "MySQL"), which is what Ghost and WordPress
+run on (that section has WordPress's file). Their variables point
 at what roll gives them (`${{ DATABASE_URL }}`, `${{ ROLL_PUBLIC_URL }}`). They're offered on an
-empty project's canvas and in New service's File tab, and listed at `/dashboard/deploy`.
+empty project's canvas and in New service's "A template or a file", and listed at `/dashboard/deploy`.
 `/dashboard/deploy?template=umami` makes a new project from one, and `&project=<id>` applies it to
 a project you have. The page shows the file before anything is made, and applies it with the same
 import as a repo's (`ImportPane`), so the generated secrets and asked values work the same way.
@@ -2846,7 +2969,7 @@ up (`min_instances = 1`): n8n's schedules, Uptime Kuma's checks and Metabase's a
 while it's awake.
 
 **Code starters** (Vercel's Clone, Render's and Railway's starter repos) are for code of your
-own rather than someone's image: New service's repository tab has "Or start from code". It
+own rather than someone's image: New service's sources have "Start from a starter". It
 offers Next.js, Astro, Hono, FastAPI and Go. Pick one, an owner and a name, and the dashboard
 makes a private roll code repo and lands the starter's files as its first commit (`POST …/land`
 with no base). The repo is then picked like any other, so the service follows its default branch
@@ -2887,7 +3010,7 @@ platform"; `import-compose` is the same command), with the converters the API's 
 (Railway's Compose import): image and build services become `[apps]` (the container's port,
 its environment as variables), Postgres and Redis containers become roll databases linked from
 what `depends_on` them, and what isn't carried over (volumes, networks, commands, health checks)
-is said. The dashboard does the same from New service's "A file" (Railway's templates, Render's
+is said. The dashboard does the same from New service's "A template or a file" (Railway's templates, Render's
 Blueprints): rolld reads the file (`POST /v1/apps/import`, the parser `roll up --all` uses, in
 `apps_build::project`; nothing is made), the dashboard plans it against the project with the
 same lines (`+`, `=`, `~`, `↑`, and `!` for a service of another kind of source, which stops it),
@@ -3626,6 +3749,76 @@ uploaded; names that read as secrets, and URLs with a password in them, sealed; 
 roll sets, like `DATABASE_URL` and `PORT`, left out and said), and each name `.env.example` lists that's still
 missing. Without a terminal (CI, a script) it asks nothing and does what it always did.
 
+## The data rolled back with the code
+
+Heroku Postgres' rollback, Render's and Railway's point-in-time restores, with the code:
+`roll apps rollback --data` (`POST …/rollback {data: true}`; the rollback confirm's "Also rewind
+the data") rewinds the environment's linked roll Postgres and Redis too.
+
+- **Restore points.** Before a deployment's pre-deploy command runs (`deploy.rs`, the step before
+  `pre_deploy`), each roll Postgres and Redis the environment links is asked where it is, all at
+  once: a Postgres branch's WAL position (`pg_current_wal_lsn()` from a running compute as the
+  project's superuser through `SqlAs::Internal`, else where its WAL in object storage ends) and
+  timeline; a Redis' time now (roll Redis restores to a second). An environment with data of its
+  own records its own branches. Nothing is copied, at most a round trip each. A point that can't
+  be read is kept with why, the deploy goes on, and a rollback to before it says that database
+  can't be rewound to that deployment. They're kept with the deployment (`restore_points` on its
+  GET, its log says each) and go when the service does.
+- **Which points.** A rollback to deployment A goes back to the restore points of the first
+  deployment after A that recorded them: the data before anything after A could change it (a
+  failed deploy's migration included).
+- **Checked first.** Before anything changes, every database must be rewindable (recorded, still
+  linked, inside its product's history window) and the caller must be allowed each product's
+  restore route: roll-access decides it as it would the caller's own request
+  (`Access::acting_may`: the catalogue's row for the route, the caller's grant or session now).
+  The restore routes are `delete` on the database (a rewind drops what came since), so a rule
+  that only writes doesn't reach them. A database another environment or service uses too (its
+  main branch, linked by one without data of its own; previews aside) can't be rewound: the 409
+  names who, since rewinding it would rewind their data and stop none of their writers. Give the
+  environment data of its own (`data: "branch"`) first. Otherwise it's refused (403 naming what the caller lacks,
+  409 naming what can't be rewound), and `dry_run: true` lists the same without asking: each
+  database, the time it goes back to, whether the caller may. A preview's data is roll previews'
+  (400), and one never live has no data of its time (400).
+- **The steps**, each kept before the next (`data_rollbacks`) and each in the audit log
+  (`audit.data_rollback.started`, `.maintenance`, `.rewound` per database with what keeps its
+  state, `.deploying`, then `.done` or `.failed`):
+  1. Nothing of the environment's writes to its databases, as a data copy's cutover stops it:
+     maintenance on ("Maintenance and draining"), paused (its instances scaled to zero: workers,
+     in-process jobs, callers on its private network) and its schedules off. What it stopped is
+     kept in its record before any of it is, so a resumed one puts back exactly that; one in
+     maintenance already keeps its note, and is left so.
+  2. Each database is rewound through its own product's restore route, as the caller: through
+     rolld's gate with `ActAsPerson` or `ActAs` (`secrets::Api::post_as`), never roll apps'
+     rights, so the product audits it as them (a request that is neither a person's, a token's
+     nor the operator's is refused). Each call is waited for 20 minutes at most: past that the
+     rollback fails, and the call may still finish. roll Postgres keeps what the branch held as a
+     branch (`before-<rollback>`), roll Redis as an archive to branch from
+     (`<database>.before-<rollback>`).
+  3. The image is rolled back as any rollback is: a new deployment that goes live through
+     `Store::switch_active`, with the variables as they were (or `keep_variables`), within 30
+     minutes of its being made. The
+     environment is resumed first (a paused one deploys nothing) on the image it rolls back to,
+     so the code the data was rewound from never starts again.
+  4. Once it's live, what it stopped starts again: maintenance lifted, its schedules on.
+- **A crash midway** resumes on the service's owner from the last kept step: when a node takes
+  the service (`resume_service`), and from the keeper, which gives a service with an unfinished
+  one an owner and drives it there. A rewind that may have run before the crash is asked again:
+  the same point twice leaves the same data. Each backup's name (`before-<rollback>`) is kept in
+  the record before its product is first asked (`backup_name` on Postgres' restore, `archive` on
+  Redis'), and a product asked again with a name it made keeps that first backup, the only copy of
+  what came since, rather than making another of already-rewound data. Ownership is checked again
+  before each database. A rollback deployment a
+  crash left made is found again, never made twice. One at a time per environment (409 `stale`).
+- **Nothing else deploys meanwhile.** Until it's done or failed, every new deploy of the
+  environment is refused with 409 (a push, auto-deploy, a landing, a person's or the API's:
+  `Store::queue_deployment`, which every deployment is made through; only its own image's
+  rollback is let through), and so are resuming it and turning its schedules on.
+- **A failure** ends it as `failed`, in the log and the audit log. Before any database was
+  rewound, what it stopped starts again; after, it stays stopped (in maintenance, paused, its
+  schedules off), since the live code would meet data from before it: a person ends it (`roll
+  apps env --serve` and `--resume`, `scheduled: true`) or rolls back again. `GET …/data-rollback` (`apps_data_rollback`) shows where it is.
+- `api.rs::a_rollback_with_its_data_rewinds_each_database_as_the_caller` (fake link providers).
+
 ## Moving a database's data in
 
 Heroku's `pg:copy`, Fly's `fly pg import` and Render's restore from a dump, for moving in:
@@ -3768,8 +3961,9 @@ Redis' keys", below): the source's URL says which.
   copy into which database, and when, is a person's call.
 - **What it doesn't do.** `pg_dump` reads servers as old as 9.2, but not one newer than the
   tools' image. An extension the source uses must be one roll Postgres has, or the copy is
-  refused naming it (above). Subscriptions aren't copied (they would start replicating from the old database's
-  publisher). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
+  refused naming it (above). Subscriptions and publications aren't copied (a subscription would
+  start replicating from the old database's publisher; a publication for all tables is a
+  superuser's to make). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
   `pg_dump`: use the database's direct URL. Volume copies come later.
 
 ### A Redis' keys
@@ -3828,6 +4022,142 @@ move that leaves them behind loses jobs.
   Keys of a Redis Cluster's other shards aren't read: point it at each primary in turn, with
   `--into-existing` after the first. Writes on the source while it runs may or may not be
   copied, as `SCAN` promises: stop the old app's writers first.
+
+### Following the source until a cutover
+
+A copy is one dump, so the old database takes no writes for as long as it runs: an hour for 50
+GB. Neon's logical-replication import, Heroku's follower-then-promote and AWS DMS do it with
+minutes of downtime instead, and so does `roll apps data copy --follow` (`follow: true`): the
+copy as above, then the target keeps taking the source's changes until a cutover
+(`--cutover <copy>`) moves the environment onto it.
+
+- **Lined up.** The copy makes a publication for all tables on the source (`roll_copy_<id>`;
+  `--publication NAME` takes one of the source's own instead, when its role may not make one),
+  then a logical replication slot of the same name with its snapshot exported, over a
+  replication connection it keeps open while `pg_dump --snapshot` reads at that snapshot. After
+  the restore, the target subscribes on that slot copying no rows (`copy_data = false`): every
+  change is in the dump or in the stream, never both, never neither. The job ends `succeeded`
+  with a line that says it follows; the follow itself is `GET …/data/copy/{copy}` (`roll apps
+  data copy --status <copy>`): its state and how far behind the target is, as the target's
+  subscription reads it (what it received, what it applied, the bytes between, its apply
+  errors). The environment's log says when the subscription stops receiving changes, and once an
+  hour how far behind it is.
+- **Refused** (exit code 71), with what to change:
+  - a source whose `wal_level` isn't `logical`: on RDS the parameter group's
+    `rds.logical_replication = 1` (Aurora: the cluster's), on Neon the project's logical
+    replication setting, on Cloud SQL the `cloudsql.logical_decoding` flag, Supabase's projects
+    have it (through their direct connection, not the pooler), and elsewhere `ALTER SYSTEM SET
+    wal_level = logical` and a restart. Heroku Postgres doesn't replicate to a server outside
+    Heroku at all: copy once there, with the old app in maintenance.
+  - a source older than Postgres 10, which has no logical replication.
+  - a table with no primary key or replica identity, named (three at most): under a publication
+    for all tables, an `UPDATE` or `DELETE` on one fails on the source. Give it a primary key, or
+    `ALTER TABLE … REPLICA IDENTITY FULL`. Not checked for a publication of your own.
+  - a role that may not make the publication (it's a superuser's, `rds_superuser`'s on RDS): the
+    copy says the one command to run there as one (`CREATE PUBLICATION roll_copy FOR ALL
+    TABLES`), then `--publication roll_copy`. A role without `REPLICATION` (`rds_replication` on
+    RDS), or a server with no free slot, can't make the slot.
+  - an environment with data of its own (a follow copies into the linked database itself), and a
+    second copy in an environment where one follows (409 `limit_reached`).
+- **The subscription is roll's.** It's made as the target's superuser through pg-control's
+  internal path (`SqlAs::Internal`, starting with `NO_TRIGGERS`), never the app's role: its
+  `CONNECTION` holds the source's password, which `pg_subscription.subconninfo` keeps where only
+  a superuser may read it (checked on 16, 17 and 18), and only its owner may alter or drop it.
+  The session that makes it logs no statement (an error's neither) and `pg_stat_statements`
+  keeps none of it; the connection string is an escape string, so it reads the same whatever
+  `standard_conforming_strings` the database's owner set. It applies as each table's owner
+  (`run_as_owner = false`, which 16 brought), so a trigger the owner set `ENABLE ALWAYS` runs
+  with the owner's rights. The target must be Postgres 18 or later: applying as each table's
+  owner makes a catalog's owner the bootstrap superuser, and on 16 and 17 a source that publishes
+  a table it calls `pg_catalog.pg_authid` would have the subscription write the target's real one
+  (18 refuses a catalog when the subscription is made). So the subscription is made disabled, and
+  dropped (the copy failing with exit code 71) if any table it took is a system one or isn't owned
+  by the roles that own the app's tables; only then is it enabled, and roll never refreshes its
+  publication. A follow into 16 or 17 is refused the same way: copy once instead. The target's compute has no route out (docs/cloud/README.md,
+  "Postgres computes' networks"): it dials the source through a relay roll Postgres makes for this
+  subscription alone, which forwards to the address the copy checked (`hostaddr`, the same SSRF
+  guard) and nowhere else, and goes when the subscription does. While the subscription's worker
+  isn't running, the minute's pass opens its relay again (made anew if it's gone) and, if it came
+  back at another address (a relay keeps its address across restarts, but one made anew may not),
+  points the
+  subscription at it (`ALTER SUBSCRIPTION … CONNECTION`, as quietly as it was made), saying so in
+  the environment's log. A source named by a host name
+  over TLS is checked and named as that host, `verify-ca` and `verify-full` against the server's
+  own roots (`sslrootcert=system`). A source on the host's loopback can't be followed (local
+  development: use an address a container reaches).
+- **The subscription always dials over TLS.** A URL with no `sslmode`, or `prefer` or `allow`
+  (which fall back to plain text), is dialed with `sslmode=require`; `sslmode=disable` is refused
+  before the copy starts (the source's data and password would cross the internet in the clear);
+  `require`, `verify-ca` and `verify-full` are kept as given, and `channel_binding` is libpq's
+  default (`prefer`) unless the URL sets it. `require` stops an eavesdropper but not an active man
+  in the middle, unless the source does SCRAM channel binding (`channel_binding=require` makes
+  sure) or the URL asks for `sslmode=verify-full`. `verify-full` isn't the default because
+  `sslrootcert` can only be `system` (the server's own roots, no file of yours on it): a source
+  whose certificate comes from a private CA (RDS, Supabase, Heroku) couldn't be followed at all.
+  The copy itself (`pg_dump`) uses the URL's `sslmode` as given.
+- **Nothing is left on the source.** What a follow makes is recorded before it's made
+  (`copy_follows`, the source's URL sealed). A copy that fails after the slot was made, a cancel,
+  a cutover and a process that stopped mid-copy all end the same way: the target's subscription
+  dropped without touching the source (disabled, its slot let go, dropped: this works with the
+  source gone), then the source's slot (its sender ended first) and the publication the copy
+  made, from a container on the environment's network as the copy's own (this works with the
+  target gone). A side that couldn't be dropped is tried again every 10 minutes, and the follow
+  names the SQL to run on the source yourself meanwhile (`said`). A follow nobody cuts over is
+  abandoned after 7 days: a `data.copy_expiring` event (notified by default) and a line in the
+  environment's log a day before, then it's ended. A slot that still can't be dropped after
+  three tries (about 20 minutes) is a `data.copy_slot_left` event (notified by default) with the
+  SQL to run on the source. The service, or the environment, isn't deleted while a follow in it
+  isn't ended (409 naming it): only its environment reaches the source to drop the slot. One
+  whose source is gone for good, left with only its slot to drop, is forgotten with
+  `roll apps data copy --cancel <copy> --forget` (`?forget=1`), which answers the SQL to run there
+  should it come back.
+- **The cutover** (`POST …/data/copy/{copy}/cutover`, `roll apps data copy --cutover <copy>
+  [--timeout SECONDS]`) answers each step's outcome, in order, and stops at the first that fails:
+  1. `maintenance`: nothing of the environment's writes to the source any more. A web service's
+     maintenance goes on (roll's 503 on its public names); its instances are scaled to zero
+     (paused), as a worker's or a cron's are, so in-process jobs and callers on its private
+     network stop too; and its schedules (a cron's, `run.schedules`) are paused. One already in
+     maintenance or paused stays so afterwards.
+  2. `caught_up`: the source's current position read, then waited for (60 s, `timeout_s` up to
+     600) until the slot has confirmed it: the target has every change made before the source
+     stopped taking writes.
+  3. `sequences`: each sequence the source used set to its `last_value` in the target (logical
+     replication carries rows, not sequences).
+  4. `source_quiet`: the source's next transaction id and position read again. If a transaction
+     started there since `caught_up` (or, when one was running as `caught_up` began, the
+     position moved), something still writes to it, and what it writes from here would be lost:
+     the cutover stops and puts the environment back. The server's own WAL (a checkpoint, the
+     standby snapshot the background writer logs about 10 s after the last write) takes no
+     transaction id, so it doesn't stop a cutover.
+  5. `ended`: the subscription, slot and publication dropped, as above.
+  6. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
+     with the link's prefix), which pointed at the old database, removed (unless it's this
+     database already), then redeployed and followed until it's live. The paused environment
+     gets a template made again first, so it resumes on the new URL.
+  7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
+
+  A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
+  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`).
+  Each cutover is named in the follow's record, with what it's about to stop written there before
+  it stops it, and every step is a compare-and-swap on that name: a cutover that lost the follow
+  (another process took it over) puts back nothing that's now another cutover's. When the process
+  running a cutover stops, the minute's pass on the service's owner finishes it from the record:
+  before `ended`, what it stopped is put back and the copy follows again; after, it drops what's
+  left, then redeploys and serves the environment as steps 6 and 7 would. Either is a
+  `data.copy_cutover_recovered` event in the timeline
+  (`api.rs::a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot`). The
+  cutover only stops what this environment writes: another app writing to the source (the old
+  platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
+  `source_quiet` refuses. It's
+  `deploy` (it redeploys production), the cancel `deploy` on production and `write` elsewhere (as starting a copy is), the status `read`; both are audited
+  (`audit.data.copy_cutover` with each step's outcome, `audit.data.copy_canceled`). There's no
+  MCP tool: when to move production onto another database is a person's call.
+- **Canceling** (`DELETE …/data/copy/{copy}`, `--cancel <copy>`) ends the follow as above and
+  answers each side's outcome. A copy still copying is canceled as its job is, and its end drops
+  what it made. The rows already copied stay.
+- **What it doesn't do.** Logical replication carries rows, not schema: a migration on the
+  source while it's followed stops the subscription (the environment's log says so) until the
+  target has the same change. Large objects aren't replicated, nor are unlogged tables.
 
 ## Deploy hooks
 
@@ -5399,6 +5729,127 @@ capability, gone with the connection) connects to it on the instance's loopback,
 it's on, a closed one too. Admin, as the tunnel is; the port is in `tunnel.opened`
 (`api.rs::a_tunnel_reaches_a_private_services_port`, `docker.rs::a_tcp_service_and_a_tunnel_reach_a_sleeping_port`).
 
+## Plain SSH, scp and rsync
+
+With `ROLL_APPS_SSH_LISTEN` (`0.0.0.0:2222`; off unless set; off loopback it needs
+`ROLL_ADMIN_TOKEN`, as the API does, since an open gate is everyone's) rolld also speaks SSH (Render's SSH,
+Fly's `fly ssh console` and sftp), so a person's own `ssh`, `scp`, `sftp` and `rsync -e ssh` reach
+an instance, signed in with an SSH key on their roll account. It's the same shell as
+`roll apps ssh`, decided and audited the same way; nothing about it is decided by the listener.
+
+```sh
+roll apps ssh-keyscan >> ~/.ssh/known_hosts          # pin the host key first
+roll apps ssh --native                               # ssh -p 2222 svc_ab12.production@roll.example.com
+ssh -p 2222 shop-prod@roll.example.com               # a shell; or `… 'rails db:migrate:status'`
+rsync -a -e 'ssh -p 2222' ./seed/ shop-prod@roll.example.com:/data/seed/
+scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSSH 9); -O for scp's
+```
+
+- **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA and RSA
+  of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
+  touched), at most 20, each on one account only (a key on two
+  couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
+  connection; a person who can't sign in any more (disabled, deleted, outside the allowed
+  domains) has none. It's looked up again before each session a connection opens and every
+  minute while it lasts: a key removed (or its person gone) ends the connections it signed in,
+  and whatever runs in them, as do two of those minutes' lookups in a row that fail. Public keys only: no passwords, no keyboard-interactive, no certificates.
+- **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
+  (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (read, for anyone
+  with a grant: nothing in it is a secret) answers the listener's host, port, key, fingerprint and `known_hosts` line; the
+  service's Shell tab shows them with the `ssh` command, and `roll apps ssh-keyscan` prints the
+  line. The host is `ROLL_PUBLIC_HOST` and the listener's port, or `ROLL_APPS_SSH_PUBLIC`
+  (`host:port`) behind a load balancer.
+- **Behind a load balancer** every per-address rule (the limits, the sign-in throttle, a
+  company's allowed networks) needs the client's address. Either the balancer keeps it (AWS
+  NLB's client IP preservation), or it sends a PROXY protocol v2 header (HAProxy's
+  `send-proxy-v2`, NLB's proxy protocol v2) and `ROLL_APPS_SSH_PROXY_FROM` lists its addresses
+  (CIDRs, comma separated): a connection from one of them must start with the header, or it's
+  refused, and the header's client address is the one used. rolld warns at start when
+  `ROLL_APPS_SSH_PUBLIC` is set without `ROLL_APPS_SSH_PROXY_FROM`.
+- **The username is the address.** An environment's hostname label (`shop-prod`, the
+  `<slug>` of `<slug>.<ROLL_APPS_DOMAIN>`), or `svc_<id>.<environment>` (a private service has no
+  hostname; `--native` prints this form, which never changes), with `.<instance>` to pick a running
+  instance (`roll apps instances`), else the one a shell would get: a web service asleep is woken
+  and held while the session lasts, a worker's running instance. A name that matches nothing
+  says exactly what one the person can't reach says.
+- **Authorized as the shell, every time.** Each SSH session (a shell, a command, sftp) is a
+  WebSocket to `GET …/environments/{env}/exec` through rolld's gated API, made in process as the
+  key's person (`roll_auth::ActAsPerson`, as a press in chat is) with the client's address:
+  roll-access decides it as their session would be, now (`admin` on the service in that
+  environment, as `…/shell` is; their company's second-factor, passkey and network policies
+  too), never cached. On a fleet the route runs on the service's owner (`Cluster::dispatch`
+  forwards the upgrade there), whichever node took the SSH connection. The route checks roll
+  secrets' reveal rule (a shell reads every variable), takes one of the environment's 8 shell
+  places (shared with `roll apps ssh` and the Shell tab; at most 4 of them a person's sessions
+  through `…/exec`, so one person's scripts can't take them all), and runs the command through the
+  runtime's exec in the instance: Docker's Engine API, the command in the exec's config, never a
+  shell on the host. A refusal is the gate's words on stderr (`roll: your role in project … can't
+  admin apps there…`) and exit status 1.
+- **What runs.** `ssh host` with a terminal is a login shell (`bash -l`, else `sh -l`), resized
+  with the window; `ssh host cmd` runs `sh -c cmd` without one, its stdout and stderr apart and its
+  exit status passed back, so `rsync` (`rsync --server`) and `scp -O` (`scp -t`/`-f`) work when
+  the image has `rsync` or `scp`. The `sftp` subsystem (and OpenSSH 9's `scp`, which speaks it)
+  runs the image's own `sftp-server` from wherever its distribution keeps it
+  (`openssh-sftp-server` on Debian and Alpine), else stderr says to install it and exits 127.
+  The client's environment (`SendEnv`) isn't passed. `signal` requests (`HUP`, `INT`, `TERM`)
+  go to the command, one at a time and at most one every 250 ms a session (each costs an inspect
+  and maybe an exec in the instance): one sent meanwhile waits, and a newer one replaces it.
+- **A session's end is its command's.** When a session ends before its command does (the client
+  went or was killed, 10 idle minutes, 8 hours, the key removed), the command and what it
+  started get SIGHUP, then SIGKILL 5 s later whether or not the command itself has exited by then
+  (what it started may ignore SIGHUP: `nohup`): Docker doesn't end an exec when its connection
+  closes. rolld signals the exec's process group on the host when it may (same pid namespace,
+  allowed to, and the container under runc, crun or youki: under gVisor's `runsc` the exec's
+  pid on the host can be a helper of the sandbox's); otherwise a second exec in the container, as the container's own user, signals
+  every process carrying the session's `ROLL_EXEC_SESSION` (set on each shell and command), and
+  rolld warns when a KILL finds none while the exec still runs. Not root: without
+  `CAP_SYS_PTRACE` root can't read another user's `/proc/<pid>/environ`, so in an image with a
+  `USER` it would find nothing. The SIGKILL always runs that sweep too, after the group's, so a
+  child that left the group (`setsid`) goes with it.
+  Known limits: a process that drops the variable (`env -u ROLL_EXEC_SESSION`) and leaves the
+  group (`setsid`), or runs as another user than the container's, survives; so does one that
+  detaches entirely (`nohup cmd >/dev/null 2>&1 &`, its streams closed), since its command then
+  exits on its own and nothing is hung up, as a daemon started over OpenSSH outlives the
+  session. An image without `sh` and `grep` can't be swept. The Shell tab's and `roll apps ssh`'s
+  shells end the same way.
+- **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
+  OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
+  X11, other subsystems, and every auth method but public keys.
+- **Audit.** Every session is `audit.exec.opened` in the service's activity when it starts (who,
+  the instance, the client's address), and `audit.exec.session` once it ends: who,
+  the instance, the client's address, start and end, bytes each way, terminal or not, the exit
+  code, and whether a command was given, never the command (it can hold a credential). The gate
+  writes roll-access's own row for the request too.
+- **Limits.** 16 connections per address (an IPv6 address counts as its /64, here and in the
+  throttle) and 1024 per node, at most 64 not signed in yet per node (OpenSSH's `MaxStartups
+  10:30:64`: from 10 a new one is dropped at random, 30% of them at first and all at 64), of which
+  one address (or IPv6 /64) holds at most 4 and one IPv6 /48 at most 16, so a few addresses
+  can't keep everyone out, 10 signed-in connections per person and 10 sessions per
+  connection (OpenSSH's MaxSessions); 10 s to send the banner and 20 s to sign in, 6 tries a connection
+  (refused keys offered without a signature count too: the seventh ends the connection),
+  rejections taking 500 ms; a connection that ends without signing in after offering a key
+  (anybody's or nobody's) or a username that can't be one counts once in roll accounts' durable throttle (30 per
+  address in 10 minutes, on every node), past which every key is refused there. A client that
+  offers its agent's keys in turn until one signs in counts nothing there, but the other keys a
+  person's connections offer count against them: past 30 distinct ones in 10 minutes on a node
+  (an agent offers the same few every time), their sign-ins are refused until the window ends,
+  so a signed-in person can't ask whether every key is registered. A connection that has offered
+  more than 7 keys, accepted or not, ends. Keepalives every 30 s (four unanswered end it); a session ends after 10
+  minutes with no byte either way and after 8 hours whatever it does (its command with it, as
+  above), a connection after 8 hours.
+  What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up
+  to 1 MiB a session on its way to the exec (1 MiB WebSocket messages), past which the connection
+  stops reading. While the session's output waits to go out, its input takes up to 32 MiB (64
+  MiB for all of one person's sessions on a node, 512 MiB for everyone's), so a command that
+  writes before it reads more (`ssh host cat < big > copy`) doesn't wait on itself: the SSH
+  library opens a channel's window as data arrives, not as it's taken. Past those caps such a
+  transfer doesn't pause until there's room: the connection stops reading, keepalives go
+  unanswered and it ends (two minutes), or the session ends after 10 idle minutes.
+- `api.rs::plain_ssh_runs_commands_in_an_instance_as_the_person` (a real SSH client, the gate,
+  the fake runtime), `docker.rs::plain_ssh_rsync_and_scp_reach_a_real_instance` (this host's
+  OpenSSH and rsync against an Alpine worker).
+
 ## Local development
 
 `roll apps dev [service] [-e env] [--no-tunnels] [--allow NAME]… -- <command>` (`railway run`,
@@ -5583,11 +6034,35 @@ One instance is restarted on its own (`POST …/instances/{name}/restart`, `roll
 --instance 1`, Restart on its row in Settings' Instances; Fly's `machine restart`): a web
 service's fresh instance starts and answers first (outside the wake lock, as a deploy's do),
 then the two swap under the lock and this one drains, so no request sees it go. One with a
-volume, a worker's, an old deployment's or a canary's, or one at `max_instances` stops first
-instead (never two on a volume, never past the most), and the reaper or the next request starts
+volume, a worker's, an old deployment's or a canary's, one with `rollout.overlap: false`, or one
+at `max_instances` stops first instead (never two on a volume, never past the most), and the reaper or the next request starts
 what's wanted; a capped project's are refused. If the fresh one doesn't start, the old one keeps
 serving and the answer says why
 (`api.rs::one_instance_is_restarted_without_the_rest`).
+
+### Restarts on a schedule
+
+Each instance can be replaced on a cadence (Heroku's daily dyno cycling), so a slow leak never
+builds to a crash: `run.restart_every_h`, 6–168 hours, off unless set (Settings' "Restart every
+(h)", `roll apps set --restart-every 24` and `0` to turn it off, roll.toml `[app.run]
+restart_every_h`; an environment's own run can set its own). Web services and workers; 400 on a
+cron service, whose runs are fresh each time. An instance is due once it's been running that
+long plus a jitter of up to a tenth of the cadence, the same for its name on every node, so
+instances started together go one after another. Its age is its process's: an instance rolld
+keeps across a restart or a takeover counts from the runtime's start time (Docker's
+`State.StartedAt`, the Fargate task's `startedAt`; from the moment it's kept, logged, when the
+runtime can't say), so a fleet redeployed daily still cycles. Each goes through the restart route's
+replacement above: a fresh one answering first where it can, otherwise (a worker, a one-writer
+volume, `rollout.overlap: false`) stop then start. One instance of an environment at a time: the
+next waits until the last one replaced has drained. Nothing is replaced while a deploy goes live
+or a gradual rollout runs, in maintenance, during a deploy freeze, while paused (by hand or by
+its pause schedule) or scaled to zero; what's due goes once that ends. The owner's 10 s pass
+reads only its own live instances until one is due, and only then the environment's row. Each
+replacement is `audit.instance.restarted` with `scheduled: true` (actor `roll`; the Audit log's
+"restarted … on schedule"); one whose fresh instance didn't start is a line in the environment's
+log and is tried again 15 minutes later. Age counts from each instance's start on its owner, so
+after a takeover it counts from when the new owner took the instances over
+(`api.rs::instances_are_replaced_on_a_schedule_one_at_a_time`).
 
 ## A stream pushed to a web service
 
@@ -6010,7 +6485,7 @@ checks the settings and what instances are made with; `egress.rs`'s unit tests t
 ## A Git URL
 
 A service can build from any Git repository by its URL (a private one with its own login, below) (`{"kind": "git", "url":
-"https://github.com/acme/site"}`; "Or a Git URL" under Repository in New service; `roll apps
+"https://github.com/acme/site"}`; a Git URL pasted into New service's search ("Deploy this Git URL"); `roll apps
 create --git URL --branch main`; `git = "…"` in a project file), as Render's "public Git
 repository" and Railway's and Cloud Run's repo URLs are: a GitHub or GitLab repository with no
 app installed and no roll code mirror. `git_source.rs` is the whole of it:
@@ -6123,6 +6598,116 @@ the sweep (one node on the fleet, hourly) removes them. A daily backup that fail
 environment's log and is a `volume.backup_failed` event, notified by default; the last one that
 worked stays. `a_volume_is_backed_up_and_restored`.
 
+## MySQL
+
+roll has no MySQL product: MySQL is a **template**, an image service of the project that roll
+sets up (Railway's MySQL template, Render's private services). Ghost, WordPress, Laravel and
+older Rails apps run on it. Make one:
+
+- `roll apps create db -p shop --template mysql`
+- in roll.toml, `[apps.db]` with `template = "mysql"` (`roll up --all`, the dashboard's import)
+- in the dashboard, "MySQL" in the template gallery (an empty project's canvas, New service's "A
+  template or a file", `/dashboard/deploy?template=mysql`)
+
+`POST …/services {template: "mysql"}` is what all three send (`apps_control::template`). The
+service gets:
+
+- **Its image:** `mysql:8.4` (the LTS line), pinned by its index's digest
+  (`apps_build::templates::MYSQL_IMAGE`).
+- **Its network:** a TCP service on 3306 that's never public. It answers only on the project's
+  network, at `db.<env>.internal:3306`. It has no `up.roll.site` name and no public TCP port.
+  `run.public: true` is a 400, at creation and in Settings. To reach it from your machine, use
+  `roll apps proxy -s db`, a tunnel to its port.
+- **Its passwords:** `MYSQL_ROOT_PASSWORD` and `MYSQL_PASSWORD` are 32 random characters, made
+  when the service is. `MYSQL_DATABASE` and `MYSQL_USER` are `app`. All four are sealed service
+  variables: an instance gets them as environment values, and nothing shows them again. The
+  image reads them on its first start, which makes the database and its user.
+- **Its size:** 1 CPU and 1 GiB, one instance (`min_instances` and `max_instances` 1), a 300 s
+  health timeout for the first start's initialization, and 60 s to shut down cleanly.
+- **It stays up:** a database woken by its first query would make that query wait for InnoDB to
+  start, and a frozen mysqld drops its clients' connections. It's billed while up, as any
+  `min_instances: 1` service is.
+- **Its volume:** 10 GB at `/var/lib/mysql`, one writer. A deploy stops the old instance before
+  the new one starts.
+
+**The link.** `roll apps link service db -s web` (or `links = ["db"]` in roll.toml, or the
+canvas) gives `web` these variables:
+
+- `DATABASE_URL=mysql://app:<password>@db.production.internal:3306/app` (each part
+  percent-encoded)
+- `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`
+
+They have no prefix unless the link asks for one (for two databases). The link reads `db`'s
+variables in the same environment at each deploy, so it's always what `db` has now. A staging
+environment of `web` gets `db`'s staging environment. When `db` has none, the variables are left
+out and the deploy's log says so: they never fall back to production's. Previews get none.
+
+**Changing a password.** The image applies `MYSQL_*` only to an empty data directory, so you
+change a password in two steps:
+
+1. Change it in MySQL: `ALTER USER 'app'@'%' IDENTIFIED BY '…'`, run through
+   `roll apps shell -s db`.
+2. Set `MYSQL_PASSWORD` on `db` to the same value, then redeploy the apps that link it.
+
+The link's rotate route answers 400 for a service link: there is no credential of the link's
+own to replace.
+
+**Backups and restore.** The volume is backed up as any volume is ("Volume backups"): daily, the
+newest seven kept, by hand with `roll apps backups -s db --now`. Before each backup, roll runs
+`mysqldump --single-transaction` of every database in the running instance. The dump goes to
+`/var/lib/mysql/roll-dump.sql`, so each backup holds both the files and a consistent dump. The
+password goes in through the instance's environment (`MYSQL_PWD`), never a command line. The
+environment's log says whether the dump worked; one that fails still leaves the files backed up.
+
+To restore, run `roll apps backups -s db --restore <id>`. This puts the files back, and MySQL
+starts on them as it would after a crash. Files copied while mysqld wrote can disagree. If a
+table reads wrong, load the dump from `roll apps shell -s db`:
+`MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot < /var/lib/mysql/roll-dump.sql`.
+
+**Limits:**
+
+- **One instance:** no replicas and no failover.
+- **No point-in-time recovery:** a backup is as recent as its schedule (hourly at most), and the
+  dump needs room on the volume beside the data.
+- **Not a managed product:** upgrades (a new image is yours to set, a major version MySQL's to
+  migrate), tuning, users and grants are the app's. There are no branches, so an environment
+  with data of its own gets nothing from it.
+- **One node:** Fargate has no volumes yet ("Volume backups"), and the fleet's private names are
+  in `## Next`.
+- **The template's name stays with the service:** a duplicate ("Duplicating a service") is a
+  plain image service.
+
+**WordPress on it:**
+
+```toml
+[apps.db]
+template = "mysql"
+
+[apps.wordpress]
+image = "wordpress:6.8-apache"
+port = 80
+links = ["db"]
+[apps.wordpress.run]
+volume = { mount = "/var/www/html", size_gb = 5 }
+[apps.wordpress.variables]
+WORDPRESS_DB_HOST = "${{ MYSQL_HOST }}:${{ MYSQL_PORT }}"
+WORDPRESS_DB_USER = "${{ MYSQL_USER }}"
+WORDPRESS_DB_PASSWORD = "${{ MYSQL_PASSWORD }}"
+WORDPRESS_DB_NAME = "${{ MYSQL_DATABASE }}"
+```
+
+The references read the link's variables at each deploy. Ghost's are the same with
+`database__client = "mysql"` and `database__connection__host`, `__user`, `__password` and
+`__database` (plus `url = "${{ ROLL_PUBLIC_URL }}"`).
+
+Tests: `api.rs::the_mysql_template_makes_a_private_database_a_link_reaches` (fake runtime) covers
+the service, its sealed variables, the refusal, the link and a new password in the next deploy.
+`docker.rs::the_mysql_template_answers_a_linked_service_on_docker` (`pnpm test:apps --docker`)
+starts it for real: a linked worker's query through the link's variables, and a backup's dump.
+Measured on ai-server (2026-12-04, load around 50, the image already pulled): live 11.4 s after
+it was made (the first start initializes the data directory), and the worker's query answered at
+12.9 s.
+
 ## Log drains
 
 A project can send its services' runtime output to up to five HTTPS endpoints
@@ -6170,7 +6755,9 @@ on the node that wrote it (the service's owner): a `system` line whose text is t
 never a value), its environment `""` when the entry is the service's own (`audit.deleted`,
 `audit.git_login.set`). It's a drain, so it's best effort. A notification target that asks for the
 `audit` event gets the same entries through the event log, durably (retries, the delivery log),
-as a webhook's JSON or a chat message ("alice@… did variables {…}"). PagerDuty and Opsgenie
+as a webhook's JSON or a chat message or mail that names what changed and never its values
+("alice@… did settings (allow_ips, routes). What changed is in the audit log.": an email target
+can reach members the audit log answers 403). PagerDuty and Opsgenie
 never get them: nobody gets paged for a change. `a_log_drain_gets_the_runtime_output_signed`.
 
 A preview's services that roll's own runtime runs (roll previews' `roll.toml` services, not
@@ -6355,7 +6942,9 @@ one, the most costly first, and this month's total projected to its end at the p
   keeps a known instance's sandbox and waker.
 
 On ai-server (36 cores, Docker 29, overlayfs, load around 25–30 from other work), 2026-11-12.
-`crates/apps-control/tests/docker.rs` (`pnpm test:apps --docker`) prints the first three; the Node
+`crates/apps-control/tests/docker.rs` (`pnpm test:apps --docker`) prints the first three and fails
+past about three times the cold starts and the resume (800, 1,100 and 45 ms;
+`ROLL_APPS_COLD_START_SLACK=2` doubles those on a host too loaded to measure); the Node
 row is `roll up` of a two-file Node app against a real rolld, timed with curl over Tailscale.
 
 | path | what | median |
@@ -6406,6 +6995,22 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   took 6.06 ms each cold and 2.10 ms cached, median of five alternating pairs, 61–71% faster in
   all five. Against a real pg-control, resolving a link is a network call, so the saving is
   larger.
+- **A layer cache every node reads** (`docker.rs::a_fresh_builder_reads_the_projects_layers_from_roll_storage`,
+  real Docker, debug build, roll storage in process, ai-server at load 32–38, three runs,
+  2026-12-04). A python:3.13-slim app with one `pip install`, built first on a new builder (a
+  new node):
+
+  | Cache | Run 1 | Run 2 | Run 3 |
+  | --- | --- | --- | --- |
+  | none | 16.5 s | 12.2 s | 11.4 s |
+  | writing it, empty | 15.0 s | 13.7 s | 13.2 s |
+  | warm in roll storage | 5.8 s | 5.7 s | 5.6 s |
+  | again on that builder | 1.9 s | 1.9 s | 1.9 s |
+
+  The warm build was 2.0–2.8× faster. Its base image's layers came from roll storage too, not
+  from Docker Hub. Writing the cache (48 MB) cost no more than the spread between runs. A run of
+  the first version, which handed the session over differently, measured 20.9, 20.3, 9.4 and
+  1.9 s at load 37–47.
 
 ## Builds in detail (apps-build)
 
@@ -6421,8 +7026,8 @@ dropped on it (or chosen), bundles it in the browser exactly as `roll up` does (
 the `roll-bundle-1` tar, gzipped with `CompressionStream`, `.git`, `node_modules`, build output
 and `.env` files left out, at most 256 MiB) and posts it to `…/deploys` as an upload: a static
 site is live seconds later, anything else builds as `roll up`'s would. Checked against a live
-rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "roll up"
-tab and an empty project's canvas take a folder too: the upload service is made from the folder's
+rolld: a dropped two-file site served at once, its `.env` not uploaded. New service's "A folder
+from this computer" and an empty project's canvas take a folder too: the upload service is made from the folder's
 name, then deployed, and its page opens on the first build (checked live: a folder dropped on an
 empty project was a service serving it 3.6 s later).
 
@@ -6571,16 +7176,23 @@ so the next step (a Dockerfile, the root directory) is plain.
 
 ## Not done yet
 
+- Plain SSH runs on Docker only: the Fargate runtime has no streamed exec (`Runtime::exec`; ECS
+  Exec is the way), so a session there says the command didn't start. roll cloud's edge doesn't
+  carry the SSH port yet either: on the fleet each node's `ROLL_APPS_SSH_LISTEN` needs a load
+  balancer of its own (`ROLL_APPS_SSH_PUBLIC` names it).
 - The Fargate runtime and the CodeBuild builder are built and tested against fake AWS APIs
   (`crates/apps-control/tests/fargate.rs`: a web service built, health-checked as a task, woken
-  and put to sleep; a failed build; a cron run's exit code; no variable in any `RunTask` or
-  `StartBuild` request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
+  and put to sleep; a failed build; a failed health check leaving the old task serving; a
+  rollback running the old image; a deleted service leaving no image, repository, task
+  definition or secret; a cron run's exit code; no variable in any `RunTask` or `StartBuild`
+  request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
   have them yet: the CodeBuild project (privileged, no VPC configuration: "A CodeBuild build";
   its role may push to `apps/*`, read
   `<prefix>builds/*` and the `roll-apps/builds/*` secrets), the execution role (pull `apps/*`,
   read `<prefix>env/*`, write the log group), the fleet role's rights (`RunTask` of `roll-apps-*` families, register task
-  definitions, pass the execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,
-  ECR `CreateRepository`/`BatchDeleteImage` under `apps/`, Secrets Manager under
+  definitions, and list, deregister and delete them when a service is deleted for good, pass the
+  execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,
+  ECR `CreateRepository`/`BatchDeleteImage`/`DeleteRepository` under `apps/`, Secrets Manager under
   `roll-apps/builds/`), a bucket lifecycle rule expiring `<prefix>env/` and `<prefix>builds/`
   after a day, current and noncurrent versions alike (the data bucket is versioned: a deleted
   environment file, its secrets in it, is otherwise a noncurrent version for 35 days; the
@@ -6787,113 +7399,67 @@ dropped `_`, missed `"""…"""` and had no tree of its own without a plugin; a d
 static site into a container. Firewall rules on more than the path were built next, then PagerDuty and Opsgenie targets
 ("Notifications"), then external proxy rewrites and conditional rules ("Static sites"), then uptime
 checks ("Uptime checks"), then heartbeats ("Heartbeats"), then image scans ("Vulnerability
-scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prometheus endpoint"), then split tests ("Split tests"), then edge functions ("Edge functions"). A review that morning (the product against Railway, Render, Fly, Vercel, Netlify, Heroku and Cloud Run, each gap grepped in the code) put items 2–6 in; autoscaling on the app's own gauges was built first ("Workers that follow their work"), then a password ("A password for an environment"), then deploy freezes ("Deploy freezes"), then status pages ("Status pages"), then Teams and Google Chat targets ("Notifications"). A review after them (the same seven, and what they offer past the basics, each gap grepped in the code) put items 2–6 in; SBOMs came first ("Vulnerability scanning"), then rollouts that watch the objective ("Gradual rollouts"), then floors by the clock ("Floors by the clock"), then traffic mirroring ("Traffic mirroring"), then log-based metrics ("The app's Prometheus endpoint"). A review after the 17-PR turn landed (2026-11-19 10:00: the product against the same seven, and the other threads' branches: secrets' maker references for `roll://` and Git logins, MCP's tools for the new routes, previews' environments) put pause schedules first (built: "Paused by the clock") and items 2–4 in; status page incidents came next ("Status pages"), then rollouts that watch latency ("Gradual rollouts"), then audit log streaming ("Log drains"). A review after them (2026-11-19 afternoon: the product against the same seven, each gap grepped in the code, and a bug and security review of the day's stack, #408–#423) put items 1–8 in and found twelve bugs, fixed: an incident a check opened stayed open after a restart, a removed check or a paused environment; putting a never-live build live, a base image's rebuild and a secrets change went past a freeze (the last one never retried); incidents named what the page doesn't show (previews' heartbeats among them); every visit to a status page read every tenant's environments; mirrored copies were unbounded and judged by the target's rollout; a busy incident couldn't be resolved, and a page's incidents outlived it; a Teams card rendered links from tenant text; a p95 step was a bucket wide (41%); an upload couldn't override a freeze; one failed try read as down on the page. Skew protection for web services was built first ("Skew protection"), then a hard concurrency limit ("Saturation"), then the CLI for freezes, any environment setting and status pages ("Deploy freezes", "Status pages"), then the dashboard's Files panel (under Shell), cache purge and log metrics editor, then snippets ("Snippets"), then `roll://` variables ("Secrets and environments"), then the freeze override as admin (MCP's review), then queue links, then a deploy under traffic on real Docker and the deployments and variables component tests, then runtime config, edge functions' `context.config` included ("Runtime config"). A review after them (2026-11-20 00:40: the product against the same seven, each gap grepped in the code, and a bug and security review of chain6 and the runtime config) put items 1–7 in and found eight bugs, fixed: a deploy token could lift a freeze and then deploy (a `freeze` in the PUT is admin now); snippets never reached a compressed page, and a 304 kept a removed one; emptying runtime config dropped its token; long polls were unbounded and re-read the whole config; a deleted service's config still answered; a reference could read another service's `/services/<id>` folder; every listing read `roll://` values (and audited them as the service); the move swallowed an approval refusal and could leave the value in two places. Telemetry drains were built first ("Log drains"), then error groups' lifecycle ("Errors"), then a project's Metrics view, then scaling on latency ("Scaling on CPU and memory"), and the tests the review asked for (a rollback and a prune on real Docker, the Domains and Jobs tabs), then "Why did it fail?" from the repo owner's model ("A failed deploy says how to fix it"), then a stream pushed to a web service ("A stream pushed to a web service"), then rotating runtime config's address ("Runtime config"). A review after them (2026-11-20 morning: the product against the same seven, each gap grepped in the code, the other threads' open PRs, and a bug and security review of the stack #502–#509) found that `run.push` let an apps token consume any stream on its project and roll.toml subscribe to one (now the catalogue lends read, write with a dead letter, and push is the service's setting only), and that a finished build's, job's or run's log was read again every half second (now it ends with an `end` event), and put items 1–8 in; push throughput and status were built first ("A stream pushed to a web service"), then stop-first rollouts ("Gradual rollouts"), then deploying a branch or tag by name ("Deploy another revision once"), then job retries and parallelism ("One-off jobs"), then `roll apps set --latency-target` and `--push`, then ECR logins ("Private registries"), then the dashboard's rough edges (log views show their newest thousand rows and render only new ones, one `/changes` stream a service, hidden tabs follow nothing, Settings keeps edits when a panel beside it saves, an incomplete push rule can't be saved, the latency target on the latency chart, "Redeploy now" after rotating the config address, failed loads said, removing a notification target asks). Push across a takeover and Settings' save were tested next, then instances' OIDC tokens once roll secrets' #357 landed ("Instances' identity (OIDC)"). Then references into another environment and a Git login's `roll://` secret, bound to their makers (roll secrets' #407; "Secrets and environments", "Private Git repositories"), and `explain`'s own catalogue row (MCP's review). Then runtime config's address and the trace intake as `rlr_` secrets with the leak hook ("Instances' identity (OIDC)"). Then bound references' folders in the environment's digest (`digest_as`). A review after them (2026-11-20 evening: the product against the same seven, each gap grepped in the code, and a bug review of the day's newest work) put items 1–6 in (work after the answer was built first: "Work after the answer"; then cost by service: "Spend limits"; then error groups for Ruby, PHP, .NET, Rust and Elixir: "Errors") (per-instance CPU and memory, which it took for missing, is Metrics' `by_instance`) and found seven bugs, fixed: scale-in and sleep stopped an instance in 10 s whatever its `drain_s`; ECR tokens were refreshed only from one node's memory, so a restart or a takeover let the 12-hour token lapse; a job's retry could run a deployment that went live after it started; one environment's job could take every job container on a node (`parallelism` 1–100, now 1–10); a leaked address's redeploy was refused by a freeze and shipped staged settings (now a rollback to the live deployment); a push loop stuck on one record past its lease let another take the partition and deliver past it; a failed "Why did it fail?" could be asked again at once (each try charged). Pushes and scheduled calls signed with roll's OIDC token were built next ("A stream pushed to a web service"), then instances held awake while their CPU is busy ("Work after the answer"), then log retention, which found that nothing deleted stored logs at all ("Observability and cost"), then a remote build cache for Turborepo and Nx ("A remote build cache"). A review after them (2026-11-21 02:30: the product against the same seven, each gap grepped in the code, and a bug and security review of #562, #566 and the open log-retention and build-cache work) put items 1–9 in and found nine bugs, fixed: any service could ask its `ROLL_OIDC_URL` for a token whose audience is another environment's URL and sign pushes and scheduled calls to it (audiences on the apps domain are refused now, and apps are told to check `sub`); a leaked build cache token's artifacts stayed and kept being read, and a deploy without the cache still used it (a leak empties the cache, `no_cache` gets none); the cache's rows could name another upload's or a deleted object (each upload has its own key, swapped in one write); caches were never deleted and their cap was hourly; one cache served every source of an environment (now one a source); every closed environment would have read as needing a deploy after the upgrade (the fingerprint's `3:` form); job logs outlived their retention and their environment; the network sweep could take a network a build was setting up; closed previews' costs each had a row. Runtime-only variables were built first ("Variables in builds"), then deploy approvals ("Deploy approvals"), then bigger build machines ("Where builds run"), then `s3` log drains ("Log drains"), then status badges ("Status badges"), then stored logs metered ("Prices"), then drains into the project's own bucket ("Log drains"), then build caches metered ("A remote build cache"). A review after them (2026-11-21 07:30: the product against the same seven, each gap grepped in the code, and a bug and security review of #576–#590) put items 2–9 in and found eight bugs, fixed: anyone who could deploy to production could turn approvals off (now an admin's call, as a freeze is); a person could approve their own deploy made with their own token (an approval is compared with the person behind the deploy); a second or late approval put an old build live again (only the approval that makes the count acts, and one of a build older than what's live is a 409); a waiting build ran with production's values on its own URL before anyone approved it (nothing of it runs until then); a bucket drain's fields weren't in the TypeScript client or the CLI; stored-data metering counted an hour twice after a restart or a takeover (marked once an hour in the same write); the badge's link was the loopback address on one node; a bucket drain and its key's record were two writes. A Git URL service's submodules were built first ("Deploying from a Git URL"), then keys a closed environment uses without seeing them, once roll previews' #535 put `roll-intercept` on main ("Egress"), then a Git URL service's LFS objects ("Deploying from a Git URL"), then CPU and memory for jobs and scheduled commands ("One-off jobs"), then roll previews' `closed_by` (its rules' maker for a pv- environment's placeholders, "Egress"), then the secrets scan of a static site's files ("Secret values in logs"), then a closed environment's interception counts ("Egress"), then a roll code repo's submodules ("Builds"), then `closed_by` on an open daemon (roll previews' gate found it refused there) and as an admin field, then edge settings as code ("Edge settings as code"), then alerts on CPU and on the app's own gauges ("Metric and log alerts"), then workers that scale to zero ("Workers that follow their work"), then `roll apps import` for any platform's file and the CLI for SBOMs, objectives, forms and the preview domain, then gRPC health checks ("HTTP/2 and gRPC"). A review after them (2026-11-21 evening: the product against the same seven, each gap grepped in the code, and a bug and security review of #603, #610, #612 and the roll code submodules) put items 3–6 in and found six bugs, fixed: a token the operator made could name a closed environment's maker (no token can now); a service's allowed private submodule repos stayed when its source moved to another repo, whose writers could then pin them; submodules had no file budget between them; Git LFS asked the superproject for a submodule's objects; a static site whose export failed was served by a container without its secrets scan; the allowed list compared names by case. Production builds were given a slot of their own past previews' ("Builds"), then OpenTelemetry with no code for Node and Python ("Traces"), then an environment's own data ("An environment's own data"); a review of it found that the Postgres branch's URL held the project's superuser login, that branch names could be another tenant's (Redis') and that Redis was branched off its owner on a fleet, fixed by going through roll previews' branch adapters; then UDP services ("UDP services"), then an environment whose schedules don't run (roll previews' pv- environments). A review of #603 by roll secrets found that every listing and staleness check made placeholders (a closed environment needed a deploy forever), that opening one didn't end them, that a dynamic credential was dropped silently, and that renewal and restart broke running instances. The first three are fixed ("Egress"); renewal and restart came next: both CAs in the bundle until the new one is served, placeholders made again asleep, adopted instances moved after a restart ("Egress"). Then containers made by an API ("Sandboxes" under One-off jobs). A review of that renewal found that its CA state was kept per service while the proxy is the network's (one service's renewal could switch it under another's running instances), that a wake during a sleeping environment's renewal and a takeover's failed move were never healed, that every request to a closed environment's deployment URL made placeholders, that opening one service ended placeholders another still ran with, and that a stuck environment was rolled every ten minutes; all fixed ("Egress"). Then a private network into the customer's own over WireGuard ("A private network into your own"), then closed environments' (the peer out through a network of its own), then a Tailscale node as one (userspace, through its SOCKS5 server), then narrowed search links once roll search's #677 landed ("roll databases"), then a log drain into a search cluster's data stream ("Log drains"), then signed images for image services ("Signed images"), then views of a deployment with values of their own (roll previews' earlier pushes, "A deployment's own URL"). A product review that evening (the same seven, each gap grepped in the code) found that a signing rule left sidecars' and sandboxes' images unchecked (fixed at once: "Signed images"), put the Next.js cache, debugging a failed deployment, anomaly alerts, source maps and moving a service in, dropped the ignore command and the page-level tests, and marked GPUs as waiting on the fleet; debugging a deployment that won't come up was built first (a console on any kept deployment, a tunnel to any port: "A console", "Reaching a service from your machine"), then anomaly alerts on traffic, errors and latency ("Metric and log alerts"), then Next.js's cache across instances, through Next 16's adapters ("Next.js across instances and after sleep"), then browser checks in Chromium ("Uptime checks"), then rollouts that run them on the canary first ("Gradual rollouts"), then spend spikes ("Spend limits"), then source-mapped Node stacks ("Errors"), then a browser check's failure kept as its screenshot and trace ("Uptime checks"). A review that morning (the same seven, each gap grepped in the code, and a bug and security review of the day's work) put items 1–6 in and found five bugs, fixed: a Next.js cache read looked at only the oldest 10,000 tag marks after its write (now its own tags, by key); a view with values of its own wrote into production's shared fetch cache (views get no cache); a browser check's page skipped the environment's routes (a false failure on a routed `/api/*`); a canary's browser checks couldn't be canceled; a project's first month halved the usual cost a spend spike is judged by. Redirects on any service were built first ("Routes to other services"), then production's browser checks on each preview head, for roll previews' status ("Uptime checks"), then roll tasks as a link ("Links"), then signed SLSA provenance on roll's own builds ("Signed images"), then lab metrics and budgets on browser checks ("Uptime checks"), then moving a service to another project ("Moving a service"). A review at midday (the same seven, each gap grepped in the code, and a bug and security review of provenance, budgets, the tasks link, redirects, preview checks and the move) found that an id-scoped token could move a service into any project, that a move swapped its project secrets silently, held its deploys and tore down its network early, that provenance never listed its bases, that a streaming page hung browser checks, that a budget breach read as downtime, that preview runs piled up, and that redirects took `service:` targets; all fixed. Rate limits keyed by a header or cookie were built next ("Firewall rules"), then uptime checks from outside ("Uptime checks"), then middleware for any web service ("Edge functions"), then quotes before a service is made, for roll MCP ("Observability and cost"), then managed bot and AI-crawler rules with verified crawlers ("Firewall rules"), then Next.js's deployment id ("Skew protection"). A review that evening (a bug and security review of #831, #835 and the bot lists, and the same seven) found that a middleware's `next()` went through every gate again as the functions service (an allow list or a challenge on its paths turned every visitor away; limits counted everyone as one), that a Compute Engine VM passed as a verified Googlebot (`googleusercontent.com`), that any client could make each request wait on DNS lookups and that one never answered wasn't spoofed, that `/ADMIN/x`, `/%61dmin/x` and `/admin;x/x` skipped a middleware on `/admin/*`, that a server's own `middleware.js` was taken for Vercel's, that a new key on every request got around a keyed limit, that verified AI crawlers passed challenges, and that a quote left floors by the clock out; all fixed. It put a firewall rule that only logs (built next: `log` and `firewall_hits`, "Firewall rules"), managed attack rules (built after it: `attacks`), an automatic challenge on a traffic spike (then: attack mode), a sign-in gate for an organisation's people (then: `access.sso`, and `x-roll-visitor` with a token it can check to the app). A review that night (a bug and security review of #855, #860, #866, #869 and #875) found that a visit ticket's link could be handed to someone else and sign them in as its maker (now bound to the browser it began in), that another tenant's app under the apps domain could plant a gate cookie (now `__Host-` on HTTPS), that Google's `@domain` trusted consumer accounts made with work addresses (now `hd`), that a fleet node could judge a visitor by a stale copy of the access, that one token key served a whole project (now one an environment, `sub` stable), that `sso` or `signed_in` with a password left the password unusable, that every anonymous request wrote to the store, that long addresses couldn't sign in, that a visit's failures went to roll's own sign-in page, that attack mode's own trip could undo a PUT turning it off, that checks from outside got the challenge under attack mode, that scanner probes missed `//wp-admin`-style paths, and that the challenge's pass shared the password's cookie name; all fixed, and visitors got `/__roll/logout`. It put CORS preflights through a gate in (built next: `preflight`), an organisation's own identity provider for `access.sso`, and machine callers of a gated environment (built after it: `access.callers`, with `GET …/fetch` for roll MCP between). A product review that morning (the same seven, away from the gates: the first hour, day two, observability, the dashboard, the CLI, cost; each gap grepped in the code) put items 1–8 in; variables a repo's `.env.example` expects were built first ("Variables a repo expects"), then instance events with their reasons ("Instance events"), then a request's trace from its log line ("Traces"), then `deploy.started` (an event when a build begins, for webhooks and chat), the Events tab paging back (`…/activity?before=`) and `run.schedule_scale` in the TypeScript client. Then image sizes and cold starts in parts ("Image size and cold starts"). Then right-sizing advice ("Advice"), then build time by step ("Build time by step"), then alerts on one route ("Metric and log alerts"), then the review's rough edges: floors by the clock in Settings and `roll apps set --floor`, `roll apps set` flags for the queue, the capacity alert, route alerts, skew protection and the rollout's burn and p95 limits, with `--set FIELD=JSON` for any other run setting (sidecars), and one name for the feed (Events; Settings' panel of who changed what is its Audit log, `roll apps events`). DELETE of `registry`, `git-login` and `github` still answers the `Service`: each clears a field of the service, as its PUT sets it, so it answers as the PUT does. Then an organisation's own identity provider for `access.sso` (`provider: "sso"` through roll's SSO connections, `group:<name>@<domain>`; "Signing in to an environment"). Then an objective for one route (`slo.routes`, "SLOs"). A review that afternoon (a bug and security review of the day's work, and the product against the same seven) found that every route's objective, route alert and metric alert shared one on-call incident (one clearing closed another's), that the service's objective report had ignored its hourly rollups since 2026-11-19 (a window past a week counted one), that a route's minutes read back from the access log could be short under load, that an alert of a route or metric taken out while it fired never cleared, that a visitor's session outlived their SSO connection, that the public visit start shared sign-in throttles anyone could use up, that advice told workers to sleep and read the settings rather than the live run, and a group name's case and `@`; all fixed. It put who's signed in and a sign-in log (built next: "Signing in to an environment") and storage shared by many instances in (built after it as a shared volume, every instance mounting it, rather than a bucket over FUSE, which would have given customer containers a FUSE device: "Volumes" under the runtime). Then a Next.js build's prerendered pages in the shared cache ("Next.js across instances and after sleep"). A product review that evening put eight first-week gaps in; an output directory and the Node site generators (Docusaurus, Eleventy, VitePress, Angular) were built first ("Builds in detail"). Then workers for the instance's size (`WEB_CONCURRENCY`, "Builds"). Then pinned deployments ("What's kept to roll back to"). Then searching logs across their whole retention, a hit's context and an NDJSON download ("Observability and cost"). Then deployments filtered and across environments ("What's kept to roll back to"). Then a Logs search in the page's URL ("Observability and cost"). Then rollbacks kept by age (`keep_days`, "What's kept to roll back to"). Then MkDocs, Jekyll, Hugo and Zola sites ("Builds in detail"). Then OpenTelemetry's Java agent with no code ("Traces"). Then a folder upload's source kept, readable and metered, and a static build's output ("What's kept to roll back to"). A review that night (a bug and security review of #942–#975 and the source and Java agent work) found that a shared-volume service failed every deploy that had to wait (approvals, a freeze, a hold), that a rollback could run several instances on a volume one instance writes, that Hugo, Zola, MkDocs and Jekyll took over server apps keeping such a config or docs beside them, that reading a kept source could fill a node's disk and was open to read-only tokens, that a prerendered page ignored tags invalidated since the build, that `WEB_CONCURRENCY` followed today's size rather than the deployment's and hid a service's own change, that a platform file's output directory overrode a start script, that tree-made directories went unquoted into Dockerfiles, that a joined `JAVA_TOOL_OPTIONS` lost a secret's redaction, that deploy search was case-sensitive on Postgres, and that a failed delete left a source for good; all fixed. OpenTelemetry with no code for .NET was built next ("Traces"), then code starters ("A project in one file"); building them showed that a Postgres link gives only a URL, which some apps can't take, so its parts were added next ("roll databases"), then Mattermost and Listmonk templates, each started against a real rolld's Postgres ("A project in one file"). A product review on 2026-11-25 (the product against Railway, Render, Fly, Vercel, Netlify, Heroku and Cloud Run, each gap checked in the code) found mostly first-hour traps and defaults rather than missing features, and put ten items first; the first hour's traps were fixed at once (an upload for another processor refused, `/dev/shm` sized, four more `fix_for` cases, uv pinned, directories redirected to their slash), then a default request timeout (300 s) and promoting a whole project, then `www` with an apex domain, the status page's incidents in the dashboard, and `roll apps advice`, `quote` and `provenance`, then `trailingSlash` and `cleanUrls` ("Static sites"), then a project file's new entries offered on the project page ("A project in one file"; a landing's own notice would need a route and an event, left until someone asks), then Swift and Dart builds ("Builds in detail"), and a preview's app's words marked from outside for roll MCP's lockdown, then status pages' scheduled maintenance ("Status pages"). A second review that night (the same seven, the first day of a new user and day-2 operations, each gap checked in the code) found the day-2 tools already there and put items 1–8 first; it also found the maintenance sweep stepping once per node on a fleet, fixed (one node, one guarded write), and six small fixes, made; an image's port from its EXPOSE came first, then a repo's branch at creation, then frameworks' migrations and health routes suggested ("Builds in detail"), then `roll up`'s first run asking what New service asks, then volume usage over time, then a project file's build settings, then several monorepo folders as several services, then log search operators and a histogram of what a search found, then a status page on a domain of its own ("Status pages"). A review that morning (the same seven, each gap checked in the code, and a bug and security review of #1085 and #1099) put items 1–5 in and found that an unverified status page domain held its hostname for good (any tenant could block anyone's name), that every verified one asked the certificate provider every minute (Cloudflare's rate limit is shared with the edge's own renewals), that a removed or replaced one stayed at the provider, that one under a wildcard verified but never served, that a visit to one read the store about eight times, that the histogram drew a cut-short search over the whole window, that `"OR"` quoted was the operator, and that a new image exposing another port wasn't said; all fixed. `roll up --no-traffic` was built first ("Hold deploys"; `roll deploy --no-traffic` used to end in an error at `ready`), then workspace packages that follow the packages they use ("JS workspace monorepos"), then one search syntax for logs, log alerts and log metrics, with "Alert on this" ("Metric and log alerts"), then a project's board ("A project's Metrics view"), then a domain's records written on the customer's Cloudflare ("Custom domains"). A review that afternoon (a bug and security review of #1116, #1121, #1124 and the Cloudflare records, and the same seven) found the records' token handling sound (roll secrets reviewed it too) and five bugs, fixed: writing a CNAME failed on a name still holding its old host's A record, the usual case, and wrote no TXT either (now the TXT first, and a 409 naming the old records unless `replace`); posting a status page's domain again restarted its week and took a verified one off its name; patterns saved before the Logs search changed meaning (`-ERR` counted every line without it: quoted once now, as substrings matched); the own-domain lookup's refresh ran once per request in flight; the workspace watch missed `tsconfig.base.json`, patches and Node pins, and globs past two stars. It put items 1–6 in; `roll apps vars --pull` came first ("Reaching a service from your machine": `roll apps exec` already ran a command here with the variables), then a Git URL deploy's commits ("What a deploy brings"), then a held domain claimed by proving its DNS ("Custom domains"), then a preview's teardown command ("A preview's teardown command"), then Git tags by pattern ("Deploying Git tags by pattern"). A review that night (a bug and security review of #1148, #1156, #1162 and the tags, and the same seven) found ten bugs, fixed: a preview's teardown ran inside the delete for as long as roll previews waits for it, so a hung one was retried (now two minutes, once per deployment, in a task of its own); tags skipped `wait_for_ci`; a second tag on one commit was refused and lost; the tags seen when a pattern was set could drop names an old release then deployed by, and outlived a move to another repository; Bitbucket dropped a tag pushed with its branch; `vars --pull` wrote roll's own values (`WEB_CONCURRENCY`, `OTEL_*`, an agent's options); a claim skipped the project's domain cap and was classed by the claimant's environment (now admin); MCP couldn't clear `deploy_tags`; a PUT with `deploy_tags` could half-apply when the Git host didn't answer. It put `ROLL_GIT_TAG` (built with the fixes) and items 1–3 in; alert silences came first ("Silencing alerts"), then tags found without a hook ("Deploying Git tags by pattern"), then a deployment's image on your machine ("An image built on your machine"), then a preview's webhook URLs for roll previews ("Private environments"), then a preview's snapshots from the team's tests. A review that morning (a bug and security review of #1184, #1190, #1198 and the snapshots, and the same seven) found eight bugs, fixed: any tenant could name an environment `pv-<another's preview>` and post snapshots into, or read the notes of, that preview (now only roll previews makes a `pv-` environment, and the snapshot hook is told the service); a status page's maintenance, which a write may schedule, silenced every production alert for up to its window unaudited (now its checks and heartbeats only, audited, ended with it); the tag watch could deploy ancient releases once 10,000 were remembered (the list is never trimmed now) and a backport older than what runs; a silence held back events from before it; image exports had no bound (two at once a node, an hour each); webhook URLs outlived a preview turned lasting (a `pv-` environment's only, at the gate too). It put items 1–5 in; open alerts paged when a silence ends came first ("Silencing alerts"), then uptime checks beyond a GET ("Uptime checks"). Status page subscribers were put back as design-first: mail to addresses that aren't accounts is a new capability of roll-accounts, and a public form that sends mail needs its abuse limits designed with it. Review 5 (2026-11-27 evening: the day's diffs, #1222 to #1243, for bugs and security, and the product against Railway, Render, Fly.io, Vercel, Netlify, Heroku and Cloud Run in alerting, uptime monitoring and edge security, each gap grepped in the code) found seven bugs, fixed in #1234 and #1243 (one environment's held alerts starving others', a resolve missed by a bounded scan, an old resolve redelivered closing a live incident, held alerts' events pruned, HSTS synced back on, `${NAME}` in a public check, `run.tcp` switched under its checks), and put items 1–4 in; then roll apps' tests were cut to one per flow (#1274), then checks' thresholds and assertions ("Uptime checks", "Thresholds and assertions"). Review 6 (2026-11-28: the cut's removed assertions traced one by one, the day's PRs, test gaps, the other threads' open PRs, and the product against the same seven) found no bugs, closed five test gaps (sleep and wake by hand, a preview domain's ticket opened there, another project's domain refused, `runtime_only` turned off, the host cache long in tests, roll-mcp's tool tests in `test:apps`), branched search clusters in `data: "branch"` environments, and put items 3–7 and 9 in; then CSP reports were built ("CSP reports"), then local development ("Local development"), then acknowledging and escalating alerts ("Notifications"), then rotating a link's credential ("Links"). Review 7 (2026-11-28, those four) found eight bugs, fixed in #1319; review 8 (2026-11-28 evening: #1319, profiling, DNS providers and transfers for bugs and security, each finding probed) found three in #1319 (fixed in #1331), four in continuous profiling before it landed (agents that never pushed, an unbounded decoder and merge), six in DNS providers (an audience instances could also ask for, trust docs without an exact subject) and ten in transfers to another owner (old instances kept running with the old project's secrets, the gate read the old project, id-scoped tokens kept their reach), fixed before it landed; then continuous profiling ("Profiling"), then DNS records at Route 53, Cloud DNS and DigitalOcean ("Custom domains"), then moving a service to another owner ("Moving to another owner": it lands stopped, for the new owner to resume), then approvals, held rollouts and rollbacks answered from Slack or Discord as the person who pressed ("Answering from Slack or Discord": the design went to roll code's chat ops as other products' cards, with each person linking their own chat identity, rather than an `apps` trigger in automations, which would have acted as an automation and not as the person; its review found presses on old cards acting twice or on a newer deploy, and links made without a fresh sign-in, all fixed before it landed). Review 9 (2026-11-29 morning: the product against Railway, Render, Fly.io, Vercel, Netlify, Heroku and Cloud Run, about 60 features checked in the code, and the seams with roll secrets, MCP, previews, search and code) found parity high and the gaps in moving in, and put items 1–9 first; then the getting-started and moving-in guides (docs/apps/getting-started.md, docs/apps/moving-from.md) and a Procfile's other processes ("A Procfile's other processes"), then error codes on refusals (docs/apps/http-api.md, "Error codes"), then sandboxes, the private network into your own, signing rules and provenance in the dashboard, then alert history ("Notifications") and the rough edges (services read in batches and paged, database errors kept out of answers, unknown fields naming the accepted ones, `roll apps checks` and the kept source and build output in the CLI), then importing a running Heroku app through its API (`roll apps import --from heroku`, the config vars to a private file and never to roll), then Terraform for a whole service (`run`, `build` and `schedule` on `roll_app_service`, `settings` on `roll_app_environment`, `roll_app_log_drain`). Review 10 (2026-11-29 afternoon: those six PRs for bugs and security) found ten, fixed in #1435 and #1436 (the paged services list cut before the gate filtered it, passwords in Terraform plans, drain credentials in state, database text on six more paths); roll secrets found the `.env` writers ran `$`/backtick when sourced (fixed in #1427) and roll previews two flaky tests, one a real race (#1428); then importing a running Render service (`roll apps import --from render`). Review 11 (2026-11-29 evening: #1435, #1436 and #1442 for bugs and security, and the product against the same seven) found seven bugs, fixed after (the services cursor naming other projects' services, Terraform signing visitors out on every apply, Render variables under other names dropped), and put items 1–9 first; then a search drain's metrics ("Log drains": the minute's gauges into `metrics-roll.apps.otel-<namespace>`, on for new drains); then other builders' files read at detection (`Aptfile`, `nixpacks.toml`, `railpack.json`: "Other builders' files"), and importing a running Railway project (`roll apps import --from railway`); then Cloud Native Buildpacks as a builder (`builder = "buildpacks"`, offered when detection can't tell: "Buildpacks"), and importing a Vercel project's or a Netlify site's settings (`roll apps import --from vercel` / `--from netlify`); then copying a Postgres database's rows in (`roll apps data copy`: "Moving the data"); then Terraform for the rest of a project (`roll_app_status_page`, `roll_app_registry_login`, `roll_app_deploy_hook`: "Terraform"); then a sandboxed OCI runtime for customer containers (`ROLL_APPS_DOCKER_RUNTIME=runsc`) and a metadata-endpoint check at start ("Isolation"). A review on 2026-11-30 evening (the imports against Render's, Koyeb's and Northflank's, Terraform against Render's and Railway's providers) put items 1–8 in. Workers that follow a queue's depth were built first ("Workers that follow their work"). A registry login sent with its service in one Terraform apply ("Terraform") and `ROLL_GIT_*` on `roll up` deploys were built next. Email to the team (`to: owner | admins | members | author` on an email target, resolved from the project's members at send time: "Notifications") was built next. Volumes in the file imports and importing a running Fly app (`roll apps import --from fly --app`) were built next. Importing a running Cloud Run service (`roll apps import --from cloudrun --service --region`) was built next. A review on 2026-12-01 (the day's PRs, and the product against Railway, Render, Fly, Vercel, Netlify, Heroku, Cloud Run, Northflank and Koyeb, each gap checked in the code) put items 1–4 in, moved signed-in people, apex domains and static outbound IPs up, and found four security bugs, being fixed next: a data copy relayed any loopback port a variable named; a fork's `roll.toml` firewall and headers could leak a private preview's token from roll's own 403; a password roll set was kept in `pg_stat_statements`; build base images weren't checked against the registry rules. Redis data in (`roll apps data copy` from `redis://`) and workers that follow a Redis queue (`run.scale.redis`) were built next. A review on 2026-12-02 (the day's seventeen PRs, and gaps roll apps can build without the edge, the fleet or Postgres' owner, each checked in the code) put the five items after the data copy in, and found a heredoc that hid a Dockerfile `ADD <url>` from the build checks, being fixed. One release across a project's services (`run.release_after`: a follower goes live after its leader's pre-deploy and release) was built first. A project's audit log (`GET /v1/apps/projects/{project}/activity`, Project settings → Audit log, `roll apps events --project`; before→after for plain settings, never a value) was built.
+scanning"), then objectives ("SLOs"), then Prometheus scraping ("The app's Prometheus endpoint"), then split tests ("Split tests"), then edge functions ("Edge functions"). A review that morning (the product against Railway, Render, Fly, Vercel, Netlify, Heroku and Cloud Run, each gap grepped in the code) put items 2–6 in; autoscaling on the app's own gauges was built first ("Workers that follow their work"), then a password ("A password for an environment"), then deploy freezes ("Deploy freezes"), then status pages ("Status pages"), then Teams and Google Chat targets ("Notifications"). A review after them (the same seven, and what they offer past the basics, each gap grepped in the code) put items 2–6 in; SBOMs came first ("Vulnerability scanning"), then rollouts that watch the objective ("Gradual rollouts"), then floors by the clock ("Floors by the clock"), then traffic mirroring ("Traffic mirroring"), then log-based metrics ("The app's Prometheus endpoint"). A review after the 17-PR turn landed (2026-11-19 10:00: the product against the same seven, and the other threads' branches: secrets' maker references for `roll://` and Git logins, MCP's tools for the new routes, previews' environments) put pause schedules first (built: "Paused by the clock") and items 2–4 in; status page incidents came next ("Status pages"), then rollouts that watch latency ("Gradual rollouts"), then audit log streaming ("Log drains"). A review after them (2026-11-19 afternoon: the product against the same seven, each gap grepped in the code, and a bug and security review of the day's stack, #408–#423) put items 1–8 in and found twelve bugs, fixed: an incident a check opened stayed open after a restart, a removed check or a paused environment; putting a never-live build live, a base image's rebuild and a secrets change went past a freeze (the last one never retried); incidents named what the page doesn't show (previews' heartbeats among them); every visit to a status page read every tenant's environments; mirrored copies were unbounded and judged by the target's rollout; a busy incident couldn't be resolved, and a page's incidents outlived it; a Teams card rendered links from tenant text; a p95 step was a bucket wide (41%); an upload couldn't override a freeze; one failed try read as down on the page. Skew protection for web services was built first ("Skew protection"), then a hard concurrency limit ("Saturation"), then the CLI for freezes, any environment setting and status pages ("Deploy freezes", "Status pages"), then the dashboard's Files panel (under Shell), cache purge and log metrics editor, then snippets ("Snippets"), then `roll://` variables ("Secrets and environments"), then the freeze override as admin (MCP's review), then queue links, then a deploy under traffic on real Docker and the deployments and variables component tests, then runtime config, edge functions' `context.config` included ("Runtime config"). A review after them (2026-11-20 00:40: the product against the same seven, each gap grepped in the code, and a bug and security review of chain6 and the runtime config) put items 1–7 in and found eight bugs, fixed: a deploy token could lift a freeze and then deploy (a `freeze` in the PUT is admin now); snippets never reached a compressed page, and a 304 kept a removed one; emptying runtime config dropped its token; long polls were unbounded and re-read the whole config; a deleted service's config still answered; a reference could read another service's `/services/<id>` folder; every listing read `roll://` values (and audited them as the service); the move swallowed an approval refusal and could leave the value in two places. Telemetry drains were built first ("Log drains"), then error groups' lifecycle ("Errors"), then a project's Metrics view, then scaling on latency ("Scaling on CPU and memory"), and the tests the review asked for (a rollback and a prune on real Docker, the Domains and Jobs tabs), then "Why did it fail?" from the repo owner's model ("A failed deploy says how to fix it"), then a stream pushed to a web service ("A stream pushed to a web service"), then rotating runtime config's address ("Runtime config"). A review after them (2026-11-20 morning: the product against the same seven, each gap grepped in the code, the other threads' open PRs, and a bug and security review of the stack #502–#509) found that `run.push` let an apps token consume any stream on its project and roll.toml subscribe to one (now the catalogue lends read, write with a dead letter, and push is the service's setting only), and that a finished build's, job's or run's log was read again every half second (now it ends with an `end` event), and put items 1–8 in; push throughput and status were built first ("A stream pushed to a web service"), then stop-first rollouts ("Gradual rollouts"), then deploying a branch or tag by name ("Deploy another revision once"), then job retries and parallelism ("One-off jobs"), then `roll apps set --latency-target` and `--push`, then ECR logins ("Private registries"), then the dashboard's rough edges (log views show their newest thousand rows and render only new ones, one `/changes` stream a service, hidden tabs follow nothing, Settings keeps edits when a panel beside it saves, an incomplete push rule can't be saved, the latency target on the latency chart, "Redeploy now" after rotating the config address, failed loads said, removing a notification target asks). Push across a takeover and Settings' save were tested next, then instances' OIDC tokens once roll secrets' #357 landed ("Instances' identity (OIDC)"). Then references into another environment and a Git login's `roll://` secret, bound to their makers (roll secrets' #407; "Secrets and environments", "Private Git repositories"), and `explain`'s own catalogue row (MCP's review). Then runtime config's address and the trace intake as `rlr_` secrets with the leak hook ("Instances' identity (OIDC)"). Then bound references' folders in the environment's digest (`digest_as`). A review after them (2026-11-20 evening: the product against the same seven, each gap grepped in the code, and a bug review of the day's newest work) put items 1–6 in (work after the answer was built first: "Work after the answer"; then cost by service: "Spend limits"; then error groups for Ruby, PHP, .NET, Rust and Elixir: "Errors") (per-instance CPU and memory, which it took for missing, is Metrics' `by_instance`) and found seven bugs, fixed: scale-in and sleep stopped an instance in 10 s whatever its `drain_s`; ECR tokens were refreshed only from one node's memory, so a restart or a takeover let the 12-hour token lapse; a job's retry could run a deployment that went live after it started; one environment's job could take every job container on a node (`parallelism` 1–100, now 1–10); a leaked address's redeploy was refused by a freeze and shipped staged settings (now a rollback to the live deployment); a push loop stuck on one record past its lease let another take the partition and deliver past it; a failed "Why did it fail?" could be asked again at once (each try charged). Pushes and scheduled calls signed with roll's OIDC token were built next ("A stream pushed to a web service"), then instances held awake while their CPU is busy ("Work after the answer"), then log retention, which found that nothing deleted stored logs at all ("Observability and cost"), then a remote build cache for Turborepo and Nx ("A remote build cache"). A review after them (2026-11-21 02:30: the product against the same seven, each gap grepped in the code, and a bug and security review of #562, #566 and the open log-retention and build-cache work) put items 1–9 in and found nine bugs, fixed: any service could ask its `ROLL_OIDC_URL` for a token whose audience is another environment's URL and sign pushes and scheduled calls to it (audiences on the apps domain are refused now, and apps are told to check `sub`); a leaked build cache token's artifacts stayed and kept being read, and a deploy without the cache still used it (a leak empties the cache, `no_cache` gets none); the cache's rows could name another upload's or a deleted object (each upload has its own key, swapped in one write); caches were never deleted and their cap was hourly; one cache served every source of an environment (now one a source); every closed environment would have read as needing a deploy after the upgrade (the fingerprint's `3:` form); job logs outlived their retention and their environment; the network sweep could take a network a build was setting up; closed previews' costs each had a row. Runtime-only variables were built first ("Variables in builds"), then deploy approvals ("Deploy approvals"), then bigger build machines ("Where builds run"), then `s3` log drains ("Log drains"), then status badges ("Status badges"), then stored logs metered ("Prices"), then drains into the project's own bucket ("Log drains"), then build caches metered ("A remote build cache"). A review after them (2026-11-21 07:30: the product against the same seven, each gap grepped in the code, and a bug and security review of #576–#590) put items 2–9 in and found eight bugs, fixed: anyone who could deploy to production could turn approvals off (now an admin's call, as a freeze is); a person could approve their own deploy made with their own token (an approval is compared with the person behind the deploy); a second or late approval put an old build live again (only the approval that makes the count acts, and one of a build older than what's live is a 409); a waiting build ran with production's values on its own URL before anyone approved it (nothing of it runs until then); a bucket drain's fields weren't in the TypeScript client or the CLI; stored-data metering counted an hour twice after a restart or a takeover (marked once an hour in the same write); the badge's link was the loopback address on one node; a bucket drain and its key's record were two writes. A Git URL service's submodules were built first ("Deploying from a Git URL"), then keys a closed environment uses without seeing them, once roll previews' #535 put `roll-intercept` on main ("Egress"), then a Git URL service's LFS objects ("Deploying from a Git URL"), then CPU and memory for jobs and scheduled commands ("One-off jobs"), then roll previews' `closed_by` (its rules' maker for a pv- environment's placeholders, "Egress"), then the secrets scan of a static site's files ("Secret values in logs"), then a closed environment's interception counts ("Egress"), then a roll code repo's submodules ("Builds"), then `closed_by` on an open daemon (roll previews' gate found it refused there) and as an admin field, then edge settings as code ("Edge settings as code"), then alerts on CPU and on the app's own gauges ("Metric and log alerts"), then workers that scale to zero ("Workers that follow their work"), then `roll apps import` for any platform's file and the CLI for SBOMs, objectives, forms and the preview domain, then gRPC health checks ("HTTP/2 and gRPC"). A review after them (2026-11-21 evening: the product against the same seven, each gap grepped in the code, and a bug and security review of #603, #610, #612 and the roll code submodules) put items 3–6 in and found six bugs, fixed: a token the operator made could name a closed environment's maker (no token can now); a service's allowed private submodule repos stayed when its source moved to another repo, whose writers could then pin them; submodules had no file budget between them; Git LFS asked the superproject for a submodule's objects; a static site whose export failed was served by a container without its secrets scan; the allowed list compared names by case. Production builds were given a slot of their own past previews' ("Builds"), then OpenTelemetry with no code for Node and Python ("Traces"), then an environment's own data ("An environment's own data"); a review of it found that the Postgres branch's URL held the project's superuser login, that branch names could be another tenant's (Redis') and that Redis was branched off its owner on a fleet, fixed by going through roll previews' branch adapters; then UDP services ("UDP services"), then an environment whose schedules don't run (roll previews' pv- environments). A review of #603 by roll secrets found that every listing and staleness check made placeholders (a closed environment needed a deploy forever), that opening one didn't end them, that a dynamic credential was dropped silently, and that renewal and restart broke running instances. The first three are fixed ("Egress"); renewal and restart came next: both CAs in the bundle until the new one is served, placeholders made again asleep, adopted instances moved after a restart ("Egress"). Then containers made by an API ("Sandboxes" under One-off jobs). A review of that renewal found that its CA state was kept per service while the proxy is the network's (one service's renewal could switch it under another's running instances), that a wake during a sleeping environment's renewal and a takeover's failed move were never healed, that every request to a closed environment's deployment URL made placeholders, that opening one service ended placeholders another still ran with, and that a stuck environment was rolled every ten minutes; all fixed ("Egress"). Then a private network into the customer's own over WireGuard ("A private network into your own"), then closed environments' (the peer out through a network of its own), then a Tailscale node as one (userspace, through its SOCKS5 server), then narrowed search links once roll search's #677 landed ("roll databases"), then a log drain into a search cluster's data stream ("Log drains"), then signed images for image services ("Signed images"), then views of a deployment with values of their own (roll previews' earlier pushes, "A deployment's own URL"). A product review that evening (the same seven, each gap grepped in the code) found that a signing rule left sidecars' and sandboxes' images unchecked (fixed at once: "Signed images"), put the Next.js cache, debugging a failed deployment, anomaly alerts, source maps and moving a service in, dropped the ignore command and the page-level tests, and marked GPUs as waiting on the fleet; debugging a deployment that won't come up was built first (a console on any kept deployment, a tunnel to any port: "A console", "Reaching a service from your machine"), then anomaly alerts on traffic, errors and latency ("Metric and log alerts"), then Next.js's cache across instances, through Next 16's adapters ("Next.js across instances and after sleep"), then browser checks in Chromium ("Uptime checks"), then rollouts that run them on the canary first ("Gradual rollouts"), then spend spikes ("Spend limits"), then source-mapped Node stacks ("Errors"), then a browser check's failure kept as its screenshot and trace ("Uptime checks"). A review that morning (the same seven, each gap grepped in the code, and a bug and security review of the day's work) put items 1–6 in and found five bugs, fixed: a Next.js cache read looked at only the oldest 10,000 tag marks after its write (now its own tags, by key); a view with values of its own wrote into production's shared fetch cache (views get no cache); a browser check's page skipped the environment's routes (a false failure on a routed `/api/*`); a canary's browser checks couldn't be canceled; a project's first month halved the usual cost a spend spike is judged by. Redirects on any service were built first ("Routes to other services"), then production's browser checks on each preview head, for roll previews' status ("Uptime checks"), then roll tasks as a link ("Links"), then signed SLSA provenance on roll's own builds ("Signed images"), then lab metrics and budgets on browser checks ("Uptime checks"), then moving a service to another project ("Moving a service"). A review at midday (the same seven, each gap grepped in the code, and a bug and security review of provenance, budgets, the tasks link, redirects, preview checks and the move) found that an id-scoped token could move a service into any project, that a move swapped its project secrets silently, held its deploys and tore down its network early, that provenance never listed its bases, that a streaming page hung browser checks, that a budget breach read as downtime, that preview runs piled up, and that redirects took `service:` targets; all fixed. Rate limits keyed by a header or cookie were built next ("Firewall rules"), then uptime checks from outside ("Uptime checks"), then middleware for any web service ("Edge functions"), then quotes before a service is made, for roll MCP ("Observability and cost"), then managed bot and AI-crawler rules with verified crawlers ("Firewall rules"), then Next.js's deployment id ("Skew protection"). A review that evening (a bug and security review of #831, #835 and the bot lists, and the same seven) found that a middleware's `next()` went through every gate again as the functions service (an allow list or a challenge on its paths turned every visitor away; limits counted everyone as one), that a Compute Engine VM passed as a verified Googlebot (`googleusercontent.com`), that any client could make each request wait on DNS lookups and that one never answered wasn't spoofed, that `/ADMIN/x`, `/%61dmin/x` and `/admin;x/x` skipped a middleware on `/admin/*`, that a server's own `middleware.js` was taken for Vercel's, that a new key on every request got around a keyed limit, that verified AI crawlers passed challenges, and that a quote left floors by the clock out; all fixed. It put a firewall rule that only logs (built next: `log` and `firewall_hits`, "Firewall rules"), managed attack rules (built after it: `attacks`), an automatic challenge on a traffic spike (then: attack mode), a sign-in gate for an organisation's people (then: `access.sso`, and `x-roll-visitor` with a token it can check to the app). A review that night (a bug and security review of #855, #860, #866, #869 and #875) found that a visit ticket's link could be handed to someone else and sign them in as its maker (now bound to the browser it began in), that another tenant's app under the apps domain could plant a gate cookie (now `__Host-` on HTTPS), that Google's `@domain` trusted consumer accounts made with work addresses (now `hd`), that a fleet node could judge a visitor by a stale copy of the access, that one token key served a whole project (now one an environment, `sub` stable), that `sso` or `signed_in` with a password left the password unusable, that every anonymous request wrote to the store, that long addresses couldn't sign in, that a visit's failures went to roll's own sign-in page, that attack mode's own trip could undo a PUT turning it off, that checks from outside got the challenge under attack mode, that scanner probes missed `//wp-admin`-style paths, and that the challenge's pass shared the password's cookie name; all fixed, and visitors got `/__roll/logout`. It put CORS preflights through a gate in (built next: `preflight`), an organisation's own identity provider for `access.sso`, and machine callers of a gated environment (built after it: `access.callers`, with `GET …/fetch` for roll MCP between). A product review that morning (the same seven, away from the gates: the first hour, day two, observability, the dashboard, the CLI, cost; each gap grepped in the code) put items 1–8 in; variables a repo's `.env.example` expects were built first ("Variables a repo expects"), then instance events with their reasons ("Instance events"), then a request's trace from its log line ("Traces"), then `deploy.started` (an event when a build begins, for webhooks and chat), the Events tab paging back (`…/activity?before=`) and `run.schedule_scale` in the TypeScript client. Then image sizes and cold starts in parts ("Image size and cold starts"). Then right-sizing advice ("Advice"), then build time by step ("Build time by step"), then alerts on one route ("Metric and log alerts"), then the review's rough edges: floors by the clock in Settings and `roll apps set --floor`, `roll apps set` flags for the queue, the capacity alert, route alerts, skew protection and the rollout's burn and p95 limits, with `--set FIELD=JSON` for any other run setting (sidecars), and one name for the feed (Events; Settings' panel of who changed what is its Audit log, `roll apps events`). DELETE of `registry`, `git-login` and `github` still answers the `Service`: each clears a field of the service, as its PUT sets it, so it answers as the PUT does. Then an organisation's own identity provider for `access.sso` (`provider: "sso"` through roll's SSO connections, `group:<name>@<domain>`; "Signing in to an environment"). Then an objective for one route (`slo.routes`, "SLOs"). A review that afternoon (a bug and security review of the day's work, and the product against the same seven) found that every route's objective, route alert and metric alert shared one on-call incident (one clearing closed another's), that the service's objective report had ignored its hourly rollups since 2026-11-19 (a window past a week counted one), that a route's minutes read back from the access log could be short under load, that an alert of a route or metric taken out while it fired never cleared, that a visitor's session outlived their SSO connection, that the public visit start shared sign-in throttles anyone could use up, that advice told workers to sleep and read the settings rather than the live run, and a group name's case and `@`; all fixed. It put who's signed in and a sign-in log (built next: "Signing in to an environment") and storage shared by many instances in (built after it as a shared volume, every instance mounting it, rather than a bucket over FUSE, which would have given customer containers a FUSE device: "Volumes" under the runtime). Then a Next.js build's prerendered pages in the shared cache ("Next.js across instances and after sleep"). A product review that evening put eight first-week gaps in; an output directory and the Node site generators (Docusaurus, Eleventy, VitePress, Angular) were built first ("Builds in detail"). Then workers for the instance's size (`WEB_CONCURRENCY`, "Builds"). Then pinned deployments ("What's kept to roll back to"). Then searching logs across their whole retention, a hit's context and an NDJSON download ("Observability and cost"). Then deployments filtered and across environments ("What's kept to roll back to"). Then a Logs search in the page's URL ("Observability and cost"). Then rollbacks kept by age (`keep_days`, "What's kept to roll back to"). Then MkDocs, Jekyll, Hugo and Zola sites ("Builds in detail"). Then OpenTelemetry's Java agent with no code ("Traces"). Then a folder upload's source kept, readable and metered, and a static build's output ("What's kept to roll back to"). A review that night (a bug and security review of #942–#975 and the source and Java agent work) found that a shared-volume service failed every deploy that had to wait (approvals, a freeze, a hold), that a rollback could run several instances on a volume one instance writes, that Hugo, Zola, MkDocs and Jekyll took over server apps keeping such a config or docs beside them, that reading a kept source could fill a node's disk and was open to read-only tokens, that a prerendered page ignored tags invalidated since the build, that `WEB_CONCURRENCY` followed today's size rather than the deployment's and hid a service's own change, that a platform file's output directory overrode a start script, that tree-made directories went unquoted into Dockerfiles, that a joined `JAVA_TOOL_OPTIONS` lost a secret's redaction, that deploy search was case-sensitive on Postgres, and that a failed delete left a source for good; all fixed. OpenTelemetry with no code for .NET was built next ("Traces"), then code starters ("A project in one file"); building them showed that a Postgres link gives only a URL, which some apps can't take, so its parts were added next ("roll databases"), then Mattermost and Listmonk templates, each started against a real rolld's Postgres ("A project in one file"). A product review on 2026-11-25 (the product against Railway, Render, Fly, Vercel, Netlify, Heroku and Cloud Run, each gap checked in the code) found mostly first-hour traps and defaults rather than missing features, and put ten items first; the first hour's traps were fixed at once (an upload for another processor refused, `/dev/shm` sized, four more `fix_for` cases, uv pinned, directories redirected to their slash), then a default request timeout (300 s) and promoting a whole project, then `www` with an apex domain, the status page's incidents in the dashboard, and `roll apps advice`, `quote` and `provenance`, then `trailingSlash` and `cleanUrls` ("Static sites"), then a project file's new entries offered on the project page ("A project in one file"; a landing's own notice would need a route and an event, left until someone asks), then Swift and Dart builds ("Builds in detail"), and a preview's app's words marked from outside for roll MCP's lockdown, then status pages' scheduled maintenance ("Status pages"). A second review that night (the same seven, the first day of a new user and day-2 operations, each gap checked in the code) found the day-2 tools already there and put items 1–8 first; it also found the maintenance sweep stepping once per node on a fleet, fixed (one node, one guarded write), and six small fixes, made; an image's port from its EXPOSE came first, then a repo's branch at creation, then frameworks' migrations and health routes suggested ("Builds in detail"), then `roll up`'s first run asking what New service asks, then volume usage over time, then a project file's build settings, then several monorepo folders as several services, then log search operators and a histogram of what a search found, then a status page on a domain of its own ("Status pages"). A review that morning (the same seven, each gap checked in the code, and a bug and security review of #1085 and #1099) put items 1–5 in and found that an unverified status page domain held its hostname for good (any tenant could block anyone's name), that every verified one asked the certificate provider every minute (Cloudflare's rate limit is shared with the edge's own renewals), that a removed or replaced one stayed at the provider, that one under a wildcard verified but never served, that a visit to one read the store about eight times, that the histogram drew a cut-short search over the whole window, that `"OR"` quoted was the operator, and that a new image exposing another port wasn't said; all fixed. `roll up --no-traffic` was built first ("Hold deploys"; `roll deploy --no-traffic` used to end in an error at `ready`), then workspace packages that follow the packages they use ("JS workspace monorepos"), then one search syntax for logs, log alerts and log metrics, with "Alert on this" ("Metric and log alerts"), then a project's board ("A project's Metrics view"), then a domain's records written on the customer's Cloudflare ("Custom domains"). A review that afternoon (a bug and security review of #1116, #1121, #1124 and the Cloudflare records, and the same seven) found the records' token handling sound (roll secrets reviewed it too) and five bugs, fixed: writing a CNAME failed on a name still holding its old host's A record, the usual case, and wrote no TXT either (now the TXT first, and a 409 naming the old records unless `replace`); posting a status page's domain again restarted its week and took a verified one off its name; patterns saved before the Logs search changed meaning (`-ERR` counted every line without it: quoted once now, as substrings matched); the own-domain lookup's refresh ran once per request in flight; the workspace watch missed `tsconfig.base.json`, patches and Node pins, and globs past two stars. It put items 1–6 in; `roll apps vars --pull` came first ("Reaching a service from your machine": `roll apps exec` already ran a command here with the variables), then a Git URL deploy's commits ("What a deploy brings"), then a held domain claimed by proving its DNS ("Custom domains"), then a preview's teardown command ("A preview's teardown command"), then Git tags by pattern ("Deploying Git tags by pattern"). A review that night (a bug and security review of #1148, #1156, #1162 and the tags, and the same seven) found ten bugs, fixed: a preview's teardown ran inside the delete for as long as roll previews waits for it, so a hung one was retried (now two minutes, once per deployment, in a task of its own); tags skipped `wait_for_ci`; a second tag on one commit was refused and lost; the tags seen when a pattern was set could drop names an old release then deployed by, and outlived a move to another repository; Bitbucket dropped a tag pushed with its branch; `vars --pull` wrote roll's own values (`WEB_CONCURRENCY`, `OTEL_*`, an agent's options); a claim skipped the project's domain cap and was classed by the claimant's environment (now admin); MCP couldn't clear `deploy_tags`; a PUT with `deploy_tags` could half-apply when the Git host didn't answer. It put `ROLL_GIT_TAG` (built with the fixes) and items 1–3 in; alert silences came first ("Silencing alerts"), then tags found without a hook ("Deploying Git tags by pattern"), then a deployment's image on your machine ("An image built on your machine"), then a preview's webhook URLs for roll previews ("Private environments"), then a preview's snapshots from the team's tests. A review that morning (a bug and security review of #1184, #1190, #1198 and the snapshots, and the same seven) found eight bugs, fixed: any tenant could name an environment `pv-<another's preview>` and post snapshots into, or read the notes of, that preview (now only roll previews makes a `pv-` environment, and the snapshot hook is told the service); a status page's maintenance, which a write may schedule, silenced every production alert for up to its window unaudited (now its checks and heartbeats only, audited, ended with it); the tag watch could deploy ancient releases once 10,000 were remembered (the list is never trimmed now) and a backport older than what runs; a silence held back events from before it; image exports had no bound (two at once a node, an hour each); webhook URLs outlived a preview turned lasting (a `pv-` environment's only, at the gate too). It put items 1–5 in; open alerts paged when a silence ends came first ("Silencing alerts"), then uptime checks beyond a GET ("Uptime checks"). Status page subscribers were put back as design-first: mail to addresses that aren't accounts is a new capability of roll-accounts, and a public form that sends mail needs its abuse limits designed with it. Review 5 (2026-11-27 evening: the day's diffs, #1222 to #1243, for bugs and security, and the product against Railway, Render, Fly.io, Vercel, Netlify, Heroku and Cloud Run in alerting, uptime monitoring and edge security, each gap grepped in the code) found seven bugs, fixed in #1234 and #1243 (one environment's held alerts starving others', a resolve missed by a bounded scan, an old resolve redelivered closing a live incident, held alerts' events pruned, HSTS synced back on, `${NAME}` in a public check, `run.tcp` switched under its checks), and put items 1–4 in; then roll apps' tests were cut to one per flow (#1274), then checks' thresholds and assertions ("Uptime checks", "Thresholds and assertions"). Review 6 (2026-11-28: the cut's removed assertions traced one by one, the day's PRs, test gaps, the other threads' open PRs, and the product against the same seven) found no bugs, closed five test gaps (sleep and wake by hand, a preview domain's ticket opened there, another project's domain refused, `runtime_only` turned off, the host cache long in tests, roll-mcp's tool tests in `test:apps`), branched search clusters in `data: "branch"` environments, and put items 3–7 and 9 in; then CSP reports were built ("CSP reports"), then local development ("Local development"), then acknowledging and escalating alerts ("Notifications"), then rotating a link's credential ("Links"). Review 7 (2026-11-28, those four) found eight bugs, fixed in #1319; review 8 (2026-11-28 evening: #1319, profiling, DNS providers and transfers for bugs and security, each finding probed) found three in #1319 (fixed in #1331), four in continuous profiling before it landed (agents that never pushed, an unbounded decoder and merge), six in DNS providers (an audience instances could also ask for, trust docs without an exact subject) and ten in transfers to another owner (old instances kept running with the old project's secrets, the gate read the old project, id-scoped tokens kept their reach), fixed before it landed; then continuous profiling ("Profiling"), then DNS records at Route 53, Cloud DNS and DigitalOcean ("Custom domains"), then moving a service to another owner ("Moving to another owner": it lands stopped, for the new owner to resume), then approvals, held rollouts and rollbacks answered from Slack or Discord as the person who pressed ("Answering from Slack or Discord": the design went to roll code's chat ops as other products' cards, with each person linking their own chat identity, rather than an `apps` trigger in automations, which would have acted as an automation and not as the person; its review found presses on old cards acting twice or on a newer deploy, and links made without a fresh sign-in, all fixed before it landed). Review 9 (2026-11-29 morning: the product against Railway, Render, Fly.io, Vercel, Netlify, Heroku and Cloud Run, about 60 features checked in the code, and the seams with roll secrets, MCP, previews, search and code) found parity high and the gaps in moving in, and put items 1–9 first; then the getting-started and moving-in guides (docs/apps/getting-started.md, docs/apps/moving-from.md) and a Procfile's other processes ("A Procfile's other processes"), then error codes on refusals (docs/apps/http-api.md, "Error codes"), then sandboxes, the private network into your own, signing rules and provenance in the dashboard, then alert history ("Notifications") and the rough edges (services read in batches and paged, database errors kept out of answers, unknown fields naming the accepted ones, `roll apps checks` and the kept source and build output in the CLI), then importing a running Heroku app through its API (`roll apps import --from heroku`, the config vars to a private file and never to roll), then Terraform for a whole service (`run`, `build` and `schedule` on `roll_app_service`, `settings` on `roll_app_environment`, `roll_app_log_drain`). Review 10 (2026-11-29 afternoon: those six PRs for bugs and security) found ten, fixed in #1435 and #1436 (the paged services list cut before the gate filtered it, passwords in Terraform plans, drain credentials in state, database text on six more paths); roll secrets found the `.env` writers ran `$`/backtick when sourced (fixed in #1427) and roll previews two flaky tests, one a real race (#1428); then importing a running Render service (`roll apps import --from render`). Review 11 (2026-11-29 evening: #1435, #1436 and #1442 for bugs and security, and the product against the same seven) found seven bugs, fixed after (the services cursor naming other projects' services, Terraform signing visitors out on every apply, Render variables under other names dropped), and put items 1–9 first; then a search drain's metrics ("Log drains": the minute's gauges into `metrics-roll.apps.otel-<namespace>`, on for new drains); then other builders' files read at detection (`Aptfile`, `nixpacks.toml`, `railpack.json`: "Other builders' files"), and importing a running Railway project (`roll apps import --from railway`); then Cloud Native Buildpacks as a builder (`builder = "buildpacks"`, offered when detection can't tell: "Buildpacks"), and importing a Vercel project's or a Netlify site's settings (`roll apps import --from vercel` / `--from netlify`); then copying a Postgres database's rows in (`roll apps data copy`: "Moving the data"); then Terraform for the rest of a project (`roll_app_status_page`, `roll_app_registry_login`, `roll_app_deploy_hook`: "Terraform"); then a sandboxed OCI runtime for customer containers (`ROLL_APPS_DOCKER_RUNTIME=runsc`) and a metadata-endpoint check at start ("Isolation"). A review on 2026-11-30 evening (the imports against Render's, Koyeb's and Northflank's, Terraform against Render's and Railway's providers) put items 1–8 in. Workers that follow a queue's depth were built first ("Workers that follow their work"). A registry login sent with its service in one Terraform apply ("Terraform") and `ROLL_GIT_*` on `roll up` deploys were built next. Email to the team (`to: owner | admins | members | author` on an email target, resolved from the project's members at send time: "Notifications") was built next. Volumes in the file imports and importing a running Fly app (`roll apps import --from fly --app`) were built next. Importing a running Cloud Run service (`roll apps import --from cloudrun --service --region`) was built next. A review on 2026-12-01 (the day's PRs, and the product against Railway, Render, Fly, Vercel, Netlify, Heroku, Cloud Run, Northflank and Koyeb, each gap checked in the code) put items 1–4 in, moved signed-in people, apex domains and static outbound IPs up, and found four security bugs, being fixed next: a data copy relayed any loopback port a variable named; a fork's `roll.toml` firewall and headers could leak a private preview's token from roll's own 403; a password roll set was kept in `pg_stat_statements`; build base images weren't checked against the registry rules. Redis data in (`roll apps data copy` from `redis://`) and workers that follow a Redis queue (`run.scale.redis`) were built next. A review on 2026-12-02 (the day's seventeen PRs, and gaps roll apps can build without the edge, the fleet or Postgres' owner, each checked in the code) put the five items after the data copy in, and found a heredoc that hid a Dockerfile `ADD <url>` from the build checks, being fixed. One release across a project's services (`run.release_after`: a follower goes live after its leader's pre-deploy and release) was built first. A project's audit log (`GET /v1/apps/projects/{project}/activity`, Project settings → Audit log, `roll apps events --project`; before→after for plain settings, never a value) was built. Each person's own notifications (`PUT …/notifications/me`, a signed one-click `List-Unsubscribe-Post` in every mail) were built. Plain SSH, scp and rsync to an instance (an SSH listener signing people in with their account's keys) was built after two security reviews. Moving a database with minutes of downtime (`data copy --follow` / `--cutover`: logical replication through a per-follow relay, Postgres 18+ targets) was built after a security review. The data rolled back with the code (restore points before each pre-deploy; `roll apps rollback --data` rewinds each linked database as the caller, keeping the current state) was built. Restarts on a schedule (`run.restart_every_h`: each instance replaced on that cadence, one at a time and staggered, through the restart route) were built. A review on 2026-12-03 (review 15: the day's twelve PRs for bugs and security, then the product against Railway, Render, Fly, Vercel, Netlify, Heroku and Cloud Run, each gap checked in the code) found two bugs in open PRs and eighteen in what had landed, all fixed (#1751, #1758, #1772) but one (proving an SSH key is yours, left for a design), and re-ranked this list: the fleet run for real now ranks above new features, and nine items are new. Its first, failed reads that looked like empty pages (now "Couldn't load … Retry"), wide tables at phone width and service page titles, was built (#1774). Tests for what people rely on (a cold-start ceiling, Fargate health checks, rollbacks and deletes, a data rollback resumed after a crash, promoting a project with one service failing, the live log tail) were added (#1782). A build cache every node reads (BuildKit layers in roll storage per project, a scoped session per build, none for forks) was built (#1788). MySQL as a service template (`mysql:8.4`, private TCP on a volume with backups, a `DATABASE_URL` link) was built (#1800).
 
-1. **Moving a database with minutes of downtime** (Neon's logical-replication import, Heroku's
-   follower-then-promote, AWS DMS): `roll apps data copy --follow` runs the copy, then subscribes
-   to the source's publication with the lag shown; `--cutover` puts the environment in
-   maintenance, waits for zero lag, syncs sequences and drops the subscription. Today's copy is
-   one dump, so a 50 GB database is an hour down.
-2. **Each person's own notifications** (Vercel's, Netlify's, Render's and Railway's per-person
-   preferences): `PUT /v1/apps/projects/{project}/notifications/me` (events, environments, or none)
-   for anyone a `members`/`admins` email target reaches, and a signed one-click
-   `List-Unsubscribe-Post` in every mail. Today `to: members` mails everyone each failed deploy and
-   only an admin editing the target changes that.
-3. **The data rolled back with the code** (Heroku Postgres rollback, Render's and Railway's
-   point-in-time restores): a restore point per linked roll Postgres branch and Redis recorded before
-   a deployment's pre-deploy runs; `roll apps rollback --data` (`POST …/rollback {data: true}`)
-   puts the environment in maintenance, rewinds those databases through their own products'
-   restore routes (keeping the current state as a branch) and rolls the image back, with the
-   caller's own write on each database through roll-access, never apps' rights.
-4. **Restarts on a schedule** (Heroku's daily dyno cycling): `run.restart_every_h` (6–168) replaces
-   each instance on that cadence, staggered, through the restart route's overlap and health checks
-   (a worker with `overlap: false` stops then starts), so a slow leak never builds to a crash.
-5. *With roll Postgres' owner (pg-proxy).* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's
-   Supavisor, Heroku's Connection Pooling): a compute has `max_connections` 200 and pg-proxy
-   splices one to one, so an autoscaled web, its workers and cold starts run out in the first
-   week. Transaction-mode pooling in pg-proxy and `DATABASE_POOLED_URL` beside `DATABASE_URL` on
-   the link; data copies and migrations keep the direct one.
-6. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search and
-   secrets do): `roll_auth::SignedIn` scoped through `Workspace::trusts`, others' services 404.
-   Letting non-admins run code on a node's Docker is the user's call first; the sandbox it needs exists now (`ROLL_APPS_DOCKER_RUNTIME=runsc`, #1526), so non-admins' services would run only on runsc nodes with a runsc BuildKit worker (builds' `RUN` steps are still runc).
-7. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS**: a stable
-   anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
-8. **Static outbound IPs**: a NAT gateway with Elastic IPs on the fleet's subnets, listed in
-   Settings, without stopping services from sleeping (Railway's and Render's). A roll-hosted app
-   linked to a search cluster with an IP allowlist (search #243) needs them on the list; until
-   then such a cluster stays open (on one node, the link relay's loopback is what it sees). *Waiting on the
-   user's first AWS run.*
-9. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring):
-   `from: "public"` with `locations` and `fail_in`; per-location state. Needs probes off the owner
-   node (roll cloud's edge).
-10. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions**
-   (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region,
-   min_instances, max_instances}]`, the edge sending each request to the nearest healthy region.
-11. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by
-   pattern**: `deploy_tags` for a repo service, through the same tag path once roll code says a
-   tag was made (Git URL services' are done, by hook and by the watch).
-12. **Plain SSH, scp and rsync to an instance** (Render's SSH, Fly's sftp): an SSH listener in
-   rolld mapping an account key to the shell grant; security-heavy, ranked last.
-13. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus'): `POST /subscribe` on the
-   page's host, double opt-in mail through roll-accounts' outbox, limits per address and client, an
-   unsubscribe link in every mail, updates sent from a promised outbox written in the incident's
-   own transaction; `GET …/status-page/subscribers` (counts for read, addresses for admin) and
-   `DELETE …/subscribers/{id}`.
-14. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and
-   location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised
-   `x-roll-ip-country` for the app, from Cloudflare's header only when roll-edge vouches for it.
-15. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys
-   through `crates/model-gateway`, usage metered to the service. Today the gateway runs only in a
-   machine's agent daemon, so hosting it for apps is a design decision first.
-16. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, the attestation stored in ECR as an OCI referrer so `cosign verify-attestation` finds it).
-17. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's), ranked down: `run.gpu`, Docker's device requests, the node's
-   capacity in placement, a price; Fargate refuses it.
-18. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops**
-   (Vercel's, Netlify's): a Git URL, GitHub App or upload service has no roll code owner to ask;
-   the operator's provider under a per-project cap would do, and a crash loop after going live
-   (`…/crashes/explain`). Also open: a service may name any repo that resolves, so its failures
-   are explained on that repo owner's bill until projects and roll code owners are linked
-   (#501's members).
-19. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's): today the owner's
-   proxy alone keeps them; the storage CDN's purge outbox could carry the purges.
-   Across nodes means a node that doesn't own the service answering from its own copy, which
-   needs the owner's say that the environment has no gate (access, allow list, firewall, rate
-   limit) on each answer, a generation per environment for purges, and hits metered and logged
-   where the owner reads them: only worth it once the fleet serves traffic.
-20. **Egress on the fleet** (Fargate): a security group per closed environment's tasks with no
-   outbound rule but the egress proxy's, and the proxy as a task or on the node; until then
-   Fargate refuses `egress: roll` (409). *Waiting on the fleet's first run.*
-21. **Region**: the region shown on the overview and each environment, defaulting to the project's
-   databases', then a choice per environment once the fleet has a second region (Railway's,
-   Fly's). *Waiting on the fleet.*
-22. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet**: roll-edge's HTTPS
-   listener offering `h2` (ALPN `h2, http/1.1`; hyper's `http2::Builder` when `h2` is chosen,
-   with the same graceful drain) and setting `Host` from `:authority` (HTTP/2 has no `Host`,
-   and every product behind the edge routes on it), so Cloudflare's gRPC reaches h2c apps.
-   Done here: `run.h2c` to the app, trailers through the proxy. Then TCP services.
-23. *Waiting on roll secrets (its `/services/<name>` layout).* **roll secrets as the env store**: the wiring is done (deploys resolve the project's secrets,
-   digests mark "needs deploy", roll secrets' reveal rules, linked and sensitive keys, dynamic
-   credentials refused, new environments ensured); what's left is service variables kept in roll
-   secrets at `/services/<name>` (one store for both), and links as per-environment secrets
-   links.
-24. *Waiting on the user.* The fleet runtime in the stack: the roles, project, security group and
-   settings listed in "Not done yet", a first run against AWS with its cold starts measured (a
-   warm window or `min_instances` 1 by default there until a wake is fast), and
-   allocation-based metering for Fargate.
-25. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates**: DNS-01 on a delegated
-   `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at
-   another name), then `DomainTls::wildcards` true there; the routing and verification are done.
-26. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's,
-   Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed,
-   served by SNI at the edge (and Cloudflare's custom certificates), expiry through
-   `domain.expiring`.
-27. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts**: busybox `nc -l` takes one, so a burst
-   of private calls to a stopped service loses all but the first (refused). A waker of roll's own
-   (roll-fetch's `wake` mode, a static binary mounted read-only) that accepts each, holds them,
-   and hands them over once the app listens; the cheap accept count already tells rolld.
-28. Custom domains' TLS on the fleet for real (the zone settings in "Not done yet", authenticated
-    origin pulls for custom hostnames, then a first domain through Let's Encrypt and Cloudflare).
-29. **The rest of a cold start**: done: the network in a sandbox (258 → 175 ms); next, snapshot
-    restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or
-    Firecracker microVM hosts on the fleet.
-30. EFS volumes and Cloud Map private DNS on the fleet; TCP services on the fleet (the edge carrying TCP to a service's owner).
+1. *With roll Postgres' owner (pg-proxy).* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
+   - A compute has `max_connections` 200 and pg-proxy splices one to one, so an autoscaled web service, its workers and its cold starts run out in the first week.
+   - Build transaction-mode pooling in pg-proxy and put `DATABASE_POOLED_URL` beside `DATABASE_URL` on the link. Data copies and migrations keep the direct one.
+2. *Waiting on a static build (no musl target on ai-server, and adding one is the shared toolchain's).* **A waker that takes every caller while the app starts** (Fly's proxy and Cloud Run hold requests through a cold start).
+   - busybox `nc -l` takes only one caller, so a burst of private calls to a stopped service loses all but the first. That's a correctness bug, not a feature.
+   - Build roll-fetch's `wake` mode: a static binary mounted read-only that accepts each caller, holds them, and hands them over once the app listens.
+3. *Waiting on the user.* **Signed-in people, not just admins** (every competitor; roll search, secrets and previews do already).
+   - Use `roll_auth::SignedIn` scoped through `Workspace::trusts`, with others' services answering 404. Today a project's developer can open a service's preview but gets a 403 on the service itself.
+   - Letting non-admins run code on a node's Docker is the user's call first. The sandbox it needs exists (`ROLL_APPS_DOCKER_RUNTIME=runsc`, #1526), so their services would run only on runsc nodes with a runsc BuildKit worker (builds' `RUN` steps are still runc).
+4. *Waiting on the user.* **The fleet for real** (Fly Machines and Railway run on their own hosts; Cloud Run's starts are sub-second): the fleet runtime in the stack.
+   - Set up the roles, project, security group and settings listed in "Not done yet", do a first run against AWS with its cold starts measured, and meter Fargate by allocation.
+   - Proposed: run the Docker runtime on EC2 fleet nodes pulling from ECR, with the standby owner pre-pulling each new image, and use Fargate for overflow only. That brings the measured 155 ms cold starts and 13 ms resumes into production. Fargate can't suspend and takes tens of seconds to wake. It also unblocks GPUs.
+5. Custom domains' TLS on the fleet for real: the zone settings in "Not done yet", authenticated origin pulls for custom hostnames, then a first domain through Let's Encrypt and Cloudflare.
+6. EFS volumes and Cloud Map private DNS on the fleet. TCP services on the fleet (the edge carrying TCP to a service's owner). Today the fleet refuses a service with a volume.
+7. *With the edge's owner (roll cloud).* **A certificate before the DNS moves** (Fly's `_acme-challenge` pre-issuing, Cloudflare for SaaS's TXT validation).
+    - `crates/roll-edge/src/saas.rs:116` hard-codes `ssl.method: "http"`, and ACME orders only for active domains, so moving a live production domain serves TLS errors until the certificate arrives.
+    - Show TXT validation and ownership records before the domain is pointed. This shares plumbing with item 16.
+8. **Static outbound IPs** (Railway's and Render's). *Waiting on the user's first AWS run.*
+    - Build a NAT gateway with Elastic IPs on the fleet's subnets, listed in Settings, without stopping services from sleeping.
+    - A roll-hosted app linked to a search cluster with an IP allowlist (search #243) needs them on the list. Until then such a cluster stays open.
+9. *With roll secrets' owner (the layout only).* **roll secrets as the env store** (Vercel's, Railway's shared variables).
+    - The wiring is done: deploys resolve the project's secrets, digests mark "needs deploy", and reveal rules, linked and sensitive keys and new environments are handled.
+    - It no longer waits on secrets' code: folders exist, and `ForApps::resolve` reads only `"/"` (`crates/rolld/src/secrets.rs:2225`). Agree on `/services/<name>`, read `"/"` plus that folder, move service variables in, then make links per-environment secrets links.
+10. *With roll previews' owner.* **Previews' data through `data: "branch"`** (Render's and Heroku's preview databases).
+    - `crates/rolld/src/previews/services.rs:229-250` still writes each branch's credentials into `pv-` environments as apps variables, beside apps' own `data: "branch"`. That's two ways to branch data and two cleanup paths.
+    - Have previews set `data: "branch"` and let apps own the branch's lifecycle.
+11. **Traffic between services** (Railway's network flows, GA 2026-02).
+    - Private calls go container to container, so nothing counts them. `board.rs` `METRICS` has no such series, and the canvas lines (`components/workspace/project-page.tsx:103-107`) only show declared links.
+    - Count connections, bytes and resets per peer in each instance's network sandbox, and draw them on the canvas lines.
+12. *Waiting on the edge's owner (roll cloud).* **Apex domains on DNS without ALIAS** (Vercel's and Render's anycast A records): a stable anycast A/AAAA pair for apex records, shown in the domain's DNS instructions.
+13. *Waiting on the edge's owner (roll cloud).* **Wildcard certificates** (Vercel's, Render's): DNS-01 on a delegated `_acme-challenge.<base>` CNAME into a zone roll writes (`roll_edge::acme`'s DNS solver at another name), then `DomainTls::wildcards` true there. The routing and verification are done.
+14. **Egress on the fleet** (Fargate). *Waiting on the fleet's first run.*
+    - Give each closed environment's tasks a security group with no outbound rule but the egress proxy's, with the proxy as a task or on the node.
+    - Until then Fargate refuses `egress: roll` (409). EC2 Docker hosts (item 5) would make this the same code as on one node.
+15. *Waiting on the edge's owner (roll cloud).* **gRPC from the internet** (Cloud Run's, Fly's): roll-edge's HTTPS listener offering `h2`, and setting `Host` from `:authority`, so Cloudflare's gRPC reaches h2c apps. Done here: `run.h2c` to the app, and trailers through the proxy.
+16. *Waiting on the fleet's first run.* **Cached answers across nodes and at the edge** (Vercel's, Netlify's).
+    - Today only the owner's proxy keeps them.
+    - Serving from another node needs the owner's word that the environment has no gate on each answer, a generation per environment for purges, and hits metered and logged where the owner reads them. The storage CDN's purge outbox could carry the purges.
+17. *Waiting on item 4.* **Policies for a whole owner** (Railway's Guardrails, 2026-04).
+    - Signed images and approvals are set per project or per environment. There's no owner-wide "production needs approval", "no public TCP", largest instance size or default spend cap.
+    - It matters once people other than admins deploy.
+18. *Waiting on the edge's owner (roll cloud).* **Bring your own certificate** (Vercel's, Heroku's SNI, Fly's import): `PUT …/domains/{host}/certificate {cert_pem, key_pem}`, sealed, served by SNI at the edge, with expiry through `domain.expiring`.
+19. *Waiting on the user (who pays).* **"Why did it fail?" for any source and for crash loops** (Vercel's, Netlify's).
+    - A Git URL, GitHub App or upload service has no roll code owner to ask. The operator's provider under a per-project cap would do, and so would a crash loop after going live (`…/crashes/explain`).
+    - Also open: a service may name any repo, so its failures are explained on that repo owner's bill.
+20. **Region** (Railway's, Fly's). *Waiting on the fleet.* Show the region on the overview and on each environment, defaulting to the project's databases' region, then a choice per environment once there's a second region.
+21. *Waiting on the fleet's second region (roll cloud).* **One environment in several regions** (Fly's regions, Railway's replicas, Cloud Run's multi-region): `run.regions: [{region, min_instances, max_instances}]`, with the edge sending each request to the nearest healthy region.
+22. **Checks from several locations with a quorum** (Better Stack, Checkly, Cloud Monitoring): `from: "public"` with `locations` and `fail_in`, and state per location. It needs probes off the owner node (roll cloud's edge).
+23. *Design first, with roll-accounts' owner: mail to addresses that aren't accounts (an open relay's risk) and its abuse limits.* **Status page subscribers** (Statuspage's, Better Stack's, Instatus').
+    - `POST /subscribe` on the page's host, double opt-in through roll-accounts' outbox, limits per address and client, an unsubscribe link in every mail, and updates from a promised outbox.
+    - Reuse #1728's signed unsubscribe (#1772 made its page work signed in).
+24. *Waiting on the edge's owner (roll cloud): a country the edge vouches for.* **Country rules and location headers** (Vercel's, Cloud Armor's): `countries` on firewall rules and a normalised `x-roll-ip-country`.
+25. **A model gateway for apps** (Vercel AI Gateway): `ROLL_AI_*` variables and per-service keys through `crates/model-gateway`, with usage metered to the service. The gateway runs only in an agent daemon today, so hosting it for apps is a design decision first.
+26. *Waiting on roll code (a tag event in its land log).* **A roll code repository's tags by pattern**: `deploy_tags` for a repo service, through the same tag path. Git URL services' tags are done.
+27. **A registry to `docker push` to** (Fly's registry.fly.io, Heroku's container registry).
+    - Today a local image goes up as a whole `docker save` tar on every deploy (README "An image built on your machine"), with no layer reuse. `registry.rs` only pulls.
+    - Low priority: GHCR plus an image service already works.
+28. **Keyless signatures and provenance pushed beside the image** (Fulcio certificates, Rekor's log; on the fleet, an OCI referrer in ECR so `cosign verify-attestation` finds it).
+29. *Waiting on the fleet (an EC2 capacity provider: Fargate has none).* **GPUs** (Cloud Run's, Fly's): `run.gpu`, Docker's device requests, the node's capacity in placement, a price. Item 5's EC2 hosts unblock it.
+30. **The rest of a cold start** (Fly's suspend, Cloud Run's startup CPU boost).
+    - Done: the network in a sandbox (258 → 175 ms).
+    - Next: snapshot restore (CRIU, which needs the host's Docker daemon with checkpoints on: the user's call), or Firecracker. Low value while Docker already starts in 155 ms and the fleet doesn't run it (item 5).

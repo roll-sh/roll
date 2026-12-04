@@ -854,6 +854,14 @@ impl Secrets {
                 c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, f])?;
                 c.execute("DELETE FROM exports WHERE env_id = ? AND path = ?", [&env.id, f])?;
             }
+            // Its syncs stop rather than mirror an empty folder: the next push would delete at the
+            // target every name they pushed (a service's folder going with the service, say).
+            // What they pushed stays there; resuming one mirrors the folder as it is then.
+            let syncs: Vec<(String, String)> = c.query("SELECT id, path FROM syncs WHERE env_id = ? AND paused_at IS NULL", [&env.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (id, p) in syncs.iter().filter(|(_, p)| under(p)) {
+                let why = format!("its folder {p} was deleted: what it pushed stays at the target. Resuming it pushes the folder as it is then (removing at the target what's gone); or delete the sync");
+                c.execute("UPDATE syncs SET paused_at = ?, paused_why = ? WHERE id = ?", params![now, why, id])?;
+            }
             audit::record(c, self.keys()?, project, caller, "folder.delete", Some(slug), Some(&path), &[], &format!("deleted {path}"), now)?;
             Ok(change)
         })

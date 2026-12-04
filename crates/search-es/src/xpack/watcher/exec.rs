@@ -45,6 +45,14 @@ pub struct Run<'a> {
     pub modes: Map,
     /// The watch's throttle period (default `xpack.watcher.execution.default_throttle_period`).
     pub throttle_ms: i64,
+    /// When the execution's time is spent ([`super::RUN_MAX`] from its start): actions not begun
+    /// by then aren't run, and the execution is recorded as it is.
+    pub deadline: std::time::Instant,
+}
+
+/// Why an action wasn't run past [`Run::deadline`].
+fn spent() -> String {
+    format!("not run: the execution's {} s were spent", super::RUN_MAX.as_secs())
 }
 
 /// What an execution produced.
@@ -490,6 +498,15 @@ impl Run<'_> {
             m.insert("reason".into(), reason.into());
             return Value::Obj(m);
         }
+        // Past the execution's deadline nothing more is sent; the record says so, and the
+        // actions that did go out count for throttling.
+        if std::time::Instant::now() >= self.deadline {
+            let reason = spent();
+            set_execution(status, id, now, false, &reason);
+            let mut m = head("failure");
+            m.insert("reason".into(), reason.into());
+            return Value::Obj(m);
+        }
         let mut cond_result = None;
         if let Some(c) = action.get("condition") {
             match self.condition(c, payload) {
@@ -587,7 +604,13 @@ impl Run<'_> {
         };
         let mut results = Vec::new();
         let mut statuses = std::collections::BTreeSet::new();
-        for item in list.into_iter().take(max.max(0) as usize) {
+        let total = list.len().min(max.max(0) as usize);
+        for (done, item) in list.into_iter().take(max.max(0) as usize).enumerate() {
+            if std::time::Instant::now() >= self.deadline {
+                statuses.insert("failure");
+                results.push(obj! { "type" => ty, "status" => "failure", "reason" => format!("{}; {} of {total} iterations not run", spent(), total - done) });
+                break;
+            }
             let mut p = match item {
                 Value::Obj(_) => item,
                 other => obj! { "_value" => other },
@@ -638,15 +661,9 @@ impl Run<'_> {
                     Err(e) => failed(e),
                 }
             }
-            "email" => {
-                if !simulate {
-                    return failed(self.no_account("email"));
-                }
-                match self.email_message(id, body, &model) {
-                    Ok(m) => ("simulated", vec![("email".into(), obj! { "message" => m })], None),
-                    Err(e) => failed(e),
-                }
-            }
+            "slack" => self.slack(body, &model, simulate).await,
+            "pagerduty" => self.pagerduty(body, payload, &model, simulate).await,
+            "email" => self.email(id, body, payload, &model, simulate).await,
             other => {
                 if simulate {
                     ("simulated", vec![(other.to_string(), obj! {})], None)
@@ -657,56 +674,10 @@ impl Run<'_> {
         }
     }
 
-    /// The error of a notification action roll can't send: no account, or no transport.
+    /// The error of a notification action roll can't send (`jira`): no account, or no transport.
     fn no_account(&self, ty: &str) -> EsError {
         let configured = self.cluster.config.node_settings.iter().any(|(k, _)| k.starts_with(&format!("xpack.notification.{ty}.account.")));
-        if configured {
-            EsError::illegal_state(format!("roll search does not send [{ty}] notifications"))
-        } else {
-            EsError::illegal_argument(format!("no accounts of type [{ty}] configured. Please set up an account using the [xpack.notification.{ty}] settings"))
-        }
-    }
-
-    fn email_message(&self, id: &str, body: &Value, model: &Value) -> EsResult<Value> {
-        let mut m = Map::new();
-        m.insert("id".into(), format!("{id}_{}_1", self.record_id).into());
-        let text = |k: &str| -> EsResult<Option<String>> { body.get(k).map(|t| self.render(t, model).map(|r| r.0)).transpose() };
-        for k in ["from", "reply_to"] {
-            if let Some(v) = text(k)? {
-                m.insert(k.into(), v.into());
-            }
-        }
-        if let Some(p) = body.get("priority") {
-            m.insert("priority".into(), p.clone());
-        }
-        m.insert("sent_date".into(), crate::xpack::entsearch::now_nanos_string().into());
-        for k in ["to", "cc", "bcc"] {
-            let list: Vec<Value> = match body.get(k) {
-                None => continue,
-                Some(Value::Arr(a)) => a.iter().map(|x| self.render(x, model).map(|r| Value::from(r.0))).collect::<EsResult<_>>()?,
-                Some(v) => self.render(v, model)?.0.split(',').map(|s| Value::from(s.trim())).filter(|s| s.as_str() != Some("")).collect(),
-            };
-            m.insert(k.into(), Value::Arr(list));
-        }
-        if let Some(s) = text("subject")? {
-            m.insert("subject".into(), s.into());
-        }
-        match body.get("body") {
-            None => {}
-            Some(Value::Obj(b)) => {
-                let mut out = Map::new();
-                for k in ["text", "html"] {
-                    if let Some(t) = b.get(k) {
-                        out.insert(k.into(), self.render(t, model)?.0.into());
-                    }
-                }
-                m.insert("body".into(), Value::Obj(out));
-            }
-            Some(t) => {
-                m.insert("body".into(), obj! { "text" => self.render(t, model)?.0 });
-            }
-        }
-        Ok(Value::Obj(m))
+        if configured { EsError::illegal_state(format!("roll search does not send [{ty}] notifications")) } else { super::notify::no_accounts(ty) }
     }
 
     /// The `index` action (`ExecutableIndexAction`): one document, or a bulk of the payload's

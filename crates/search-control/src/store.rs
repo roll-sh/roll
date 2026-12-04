@@ -157,6 +157,13 @@ pub struct SearchCluster {
     /// ([`Store::set_project`]); `None` while it has none, or until the homes pass records it.
     #[serde(skip)]
     pub project_id: Option<String>,
+    /// The most this UTC month may cost, in US dollars (`GET …/usage`'s pricing); past it the
+    /// cluster takes no billable work ([`SearchCluster::spend_capped_at`]). `None`: no cap (the
+    /// default). Branches start with their parent's.
+    pub spend_cap_usd: Option<f64>,
+    /// When this month's cost reached `spend_cap_usd` (Unix seconds); cleared when the cap is
+    /// raised or removed, or a new month starts (`Control::enforce_spend_caps`).
+    pub spend_capped_at: Option<i64>,
     /// Its point-in-time window in seconds, how far back it can be branched or reset (`None`:
     /// the node's default, `--search-history`; at most `--search-history-max`).
     pub history_s: Option<i64>,
@@ -216,6 +223,8 @@ impl std::fmt::Debug for SearchCluster {
             .field("cors", &self.cors)
             .field("browser_per_minute", &self.browser_per_minute)
             .field("reindex_whitelist", &self.reindex_whitelist)
+            .field("spend_cap_usd", &self.spend_cap_usd)
+            .field("spend_capped_at", &self.spend_capped_at)
             .finish()
     }
 }
@@ -305,6 +314,8 @@ pub struct UsageSample {
     pub requests: i64,
     /// CPU milliseconds the node's embedding pool spent on the cluster's inputs.
     pub inference_ms: i64,
+    /// CPU milliseconds the cluster's requests took on the node (`search_server::Node::take_request_cpu`).
+    pub request_cpu_ms: i64,
     /// Provider tokens of the cluster's completions and chat answers (metered, not priced).
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -322,11 +333,46 @@ pub struct UsageTotals {
     pub stored_gib_months: f64,
     /// CPU seconds the node's embedding pool spent on the cluster's inputs (E5).
     pub inference_cpu_seconds: f64,
+    /// CPU seconds the cluster's requests took on the node, on every thread they ran on
+    /// (searches, aggregations, ES|QL and SQL, scripts, by-query runs, bulk indexing), embedding
+    /// excluded (that's `inference_cpu_seconds`).
+    pub request_cpu_seconds: f64,
     /// Provider tokens of completions and chat answers, as the provider reported them (else
     /// roll's estimate). The provider bills them: they aren't priced.
     pub input_tokens: i64,
     pub output_tokens: i64,
 }
+
+/// A purged cluster whose usage stays ([`Store::finish_purge`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct Purged {
+    pub id: String,
+    pub name: String,
+    pub owner: Option<String>,
+    pub made_by: Option<String>,
+    pub project_id: Option<String>,
+    pub created_at: i64,
+    pub deleted_at: Option<i64>,
+    pub purged_at: i64,
+}
+
+/// How long a purged cluster is kept in `search_purged`: the longest usage window, a month more.
+pub const PURGED_KEPT_S: i64 = 400 * 86_400;
+
+/// The start of the UTC month `now_s` (Unix seconds) is in.
+pub fn month_start(now_s: i64) -> i64 {
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
+    let days = now_s.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5;
+    (days - day) * 86_400
+}
+
 
 /// A deleted cluster kept for restoring until `purge_at`.
 #[derive(Clone, Debug, Serialize)]
@@ -369,6 +415,8 @@ pub struct Store {
     /// The key passwords were sealed with before `sealer` (a node's own, once the deployment's
     /// is set): it only opens them, and they're sealed again with `sealer`.
     former: Option<Arc<Sealer>>,
+    /// The month the monthly rollup started in ([`Store::month_totals`]).
+    rollup_from: i64,
 }
 
 /// What a cluster's sealed password is bound to: its row, so a password can't be moved into
@@ -470,10 +518,10 @@ CREATE INDEX IF NOT EXISTS search_suggestions_due ON search_suggestions (due_at)
 "#;
 
 const COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, history_from";
+                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, history_from, spend_cap_usd";
 /// What lookups read: [`COLS`] and where the cluster is loaded.
 const READ_COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, kept_bytes, history_from";
+                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, kept_bytes, history_from, spend_cap_usd, spend_capped_at";
 /// What deleted clusters' reads add to [`READ_COLS`].
 const DELETED_COLS: &str = "deleted_name, deleted_at, purge_at, stored_as, name";
 
@@ -518,16 +566,18 @@ fn row(r: &Row) -> code_sql::Result<SearchCluster> {
         expires_at: r.get(31)?,
         kept_bytes: r.get(32)?,
         history_from: r.get(33)?,
+        spend_cap_usd: r.get(34)?,
+        spend_capped_at: r.get(35)?,
     })
 }
 
 fn deleted_row(r: &Row) -> code_sql::Result<DeletedCluster> {
     let mut c = row(r)?;
-    // [`DELETED_COLS`] follow [`READ_COLS`]' 34 (0-33).
-    c.name = r.get(34)?;
+    // [`DELETED_COLS`] follow [`READ_COLS`]' 36 (0-35).
+    c.name = r.get(36)?;
     c.loaded_on = None;
     c.wake_at = None;
-    Ok(DeletedCluster { cluster: c, deleted_at: r.get(35)?, purge_at: r.get(36)?, stored_as: r.get(37)?, reserved: r.get(38)? })
+    Ok(DeletedCluster { cluster: c, deleted_at: r.get(37)?, purge_at: r.get(38)?, stored_as: r.get(39)?, reserved: r.get(40)? })
 }
 
 /// What the catalog keeps of an index's query suggestions (`crate::suggestions`): its settings
@@ -675,6 +725,25 @@ impl Store {
         db.add_column("search_clusters", "project_id", "TEXT")?;
         // Branches made before it aren't known to be copies made without `at` (`parent_now`).
         db.add_column("search_clusters", "parent_now", "INTEGER NOT NULL DEFAULT 0")?;
+        // Clusters made before spend caps have none (`SearchCluster::spend_cap_usd`).
+        db.add_column("search_clusters", "spend_cap_usd", "REAL")?;
+        db.add_column("search_clusters", "spend_capped_at", "INTEGER")?;
+        // Intervals before request CPU was metered had none: their requests were billed flat.
+        db.add_column("search_usage", "request_cpu_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        // Each cluster's usage by UTC month, kept with every interval ([`Store::record_usage`]):
+        // what a month's cost (spend caps, `month_cost_usd` alerts) reads in one row.
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_usage_months (cluster_id TEXT NOT NULL, month INTEGER NOT NULL, seconds INTEGER NOT NULL DEFAULT 0, byte_seconds REAL NOT NULL DEFAULT 0,
+             requests INTEGER NOT NULL DEFAULT 0, inference_ms INTEGER NOT NULL DEFAULT 0, request_cpu_ms INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0, peak_loaded_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (cluster_id, month))",
+        )?;
+        // Purged clusters whose usage stays (`GET /v1/search/usage` counts what they cost, for whom).
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_purged (cluster_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, made_by TEXT, project_id TEXT, created_at INTEGER NOT NULL,
+             deleted_at INTEGER, purged_at INTEGER NOT NULL)",
+        )?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_owner ON search_purged (owner, purged_at)")?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_at ON search_purged (purged_at)")?;
         // Clusters from before per-cluster windows keep the node's (`history_s` NULL); nothing
         // expired on its own; nothing kept beyond the latest commit points was counted.
         db.add_column("search_clusters", "history_s", "INTEGER")?;
@@ -689,6 +758,14 @@ impl Store {
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_clusters_resetting ON search_clusters (reset_started_at) WHERE reset_started_at IS NOT NULL")?;
         // Node settings every node of a fleet reads (the windows clusters had: `widen_history`).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_node_settings (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
+        // The month the monthly rollup started in (the first node with it records it; the others
+        // read it): that month's rows aren't all in it, so its cost is summed from `search_usage`
+        // (also what nodes without it write during a rolling upgrade). Later months read the rollup.
+        let month = month_start(db.now_ms()? / 1000);
+        db.write(|x| x.execute("INSERT INTO search_node_settings (k, v) VALUES ('usage_months_from', ?1) ON CONFLICT (k) DO NOTHING", params![month]).map(drop))?;
+        let rollup_from: i64 = db.read(|x| x.query_row("SELECT v FROM search_node_settings WHERE k = 'usage_months_from'", params![], |r| r.get(0)))?;
+        // Each node's history settings and when it last said so ([`Store::fleet_history`]).
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_node_history (node TEXT PRIMARY KEY, default_s INTEGER NOT NULL, max_s INTEGER NOT NULL, seen_at INTEGER NOT NULL)")?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -771,7 +848,7 @@ impl Store {
         })?;
         // Catalogs written before `code-sql` lack nothing but may lack the index on parents
         // (created above); their extra columns (`seq`) and tables (`search_tombstones`) are unused.
-        let store = Self { db, sealer, former };
+        let store = Self { db, sealer, former, rollup_from };
         // Passwords an earlier version kept in the clear (it had no key, or wrote them before
         // sealing) or sealed with the former key, deleted clusters' too.
         let rows: Vec<(String, String)> = store.db.read(|x| x.query("SELECT id, password FROM search_clusters", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
@@ -855,7 +932,7 @@ impl Store {
                 return Ok(Inserted::Over(over));
             }
             x.execute(
-                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)"),
+                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)"),
                 params![
                     c.id,
                     c.name,
@@ -885,7 +962,8 @@ impl Store {
                     c.parent_now,
                     c.history_s,
                     c.expires_at,
-                    c.history_from
+                    c.history_from,
+                    c.spend_cap_usd
                 ],
             )
             .map(|_| Inserted::Yes)
@@ -915,7 +993,9 @@ impl Store {
             }
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
-                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15, history_from = ?16 WHERE id = ?1",
+                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15,
+                 history_from = CASE WHEN ?16 IS NULL THEN history_from WHEN history_from IS NULL OR history_from < ?16 THEN ?16 ELSE history_from END,
+                 spend_cap_usd = ?17 WHERE id = ?1",
                 params![
                     c.id,
                     c.flavor,
@@ -932,7 +1012,8 @@ impl Store {
                     c.protected,
                     c.history_s,
                     c.expires_at,
-                    c.history_from
+                    c.history_from,
+                    c.spend_cap_usd
                 ],
             )?;
             Ok::<_, code_sql::Error>(Ok(()))
@@ -1075,6 +1156,73 @@ impl Store {
         self.many("AND idle_timeout_s = 0", None).await
     }
 
+    /// Clusters with a spend cap, or still capped by one just removed: what each metering pass
+    /// checks (`Control::enforce_spend_caps`).
+    pub async fn spend_capped(&self) -> anyhow::Result<Vec<SearchCluster>> {
+        self.many("AND (spend_cap_usd IS NOT NULL OR spend_capped_at IS NOT NULL)", None).await
+    }
+
+    /// Sets when cluster `id` reached its spend cap (`None`: it's under it), only if it still says
+    /// `was` and its cap is still `cap`, the one it was judged against: two passes judging the same
+    /// month write it once, and a pass that read a cap since changed writes nothing (the next
+    /// judges the new one). Whether it changed.
+    pub async fn set_spend_capped(&self, id: &str, cap: Option<f64>, was: Option<i64>, to: Option<i64>) -> anyhow::Result<bool> {
+        let cap_is = if cap.is_some() { "spend_cap_usd = ?4" } else { "spend_cap_usd IS NULL" };
+        let was_is = if was.is_some() { "spend_capped_at = ?3" } else { "spend_capped_at IS NULL" };
+        let sql = format!("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND {was_is} AND {cap_is}");
+        Ok(self.db.write(|x| match (was, cap) {
+            (Some(w), Some(c)) => x.execute(&sql, params![id, to, w, c]),
+            (Some(w), None) => x.execute(&sql, params![id, to, w]),
+            (None, Some(c)) => x.execute(&sql, params![id, to, Option::<i64>::None, c]),
+            (None, None) => x.execute(&sql, params![id, to]),
+        })? == 1)
+    }
+
+    /// Totals of the UTC month that starts at `month` (Unix seconds, [`month_start`]) up to `now`,
+    /// from the monthly rollup: one row and the storage changes, however busy the month was.
+    pub async fn month_totals(&self, id: &str, month: i64, now: i64) -> anyhow::Result<UsageTotals> {
+        // The month the rollup started in isn't all in it: summed from every interval (one
+        // cluster's, through its index).
+        if month <= self.rollup_from {
+            return self.usage_since(id, month, now).await;
+        }
+        type Row = (i64, f64, i64, i64, i64, i64, i64, i64);
+        let r: Option<Row> = self.db.read(|x| {
+            x.query_row(
+                "SELECT seconds, byte_seconds, requests, peak_loaded_bytes, inference_ms, request_cpu_ms, input_tokens, output_tokens FROM search_usage_months WHERE cluster_id = ?1 AND month = ?2",
+                params![id, month],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()
+        })?;
+        let (seconds, byte_seconds, requests, peak, inference_ms, request_cpu_ms, input_tokens, output_tokens) = r.unwrap_or_default();
+        Ok(UsageTotals {
+            loaded_seconds: seconds,
+            loaded_gib_hours: byte_seconds / GIB / 3600.0,
+            requests,
+            peak_loaded_bytes: peak,
+            inference_cpu_seconds: inference_ms as f64 / 1000.0,
+            request_cpu_seconds: request_cpu_ms as f64 / 1000.0,
+            input_tokens,
+            output_tokens,
+            stored_gib_months: self.storage_byte_seconds(id, month, now).await? / GIB / MONTH_SECONDS,
+        })
+    }
+
+    /// Purged clusters (their usage kept), `owner`'s only when given.
+    /// purged at `since` (Unix seconds) or later: one purged before costs nothing after it.
+    pub async fn purged(&self, owner: Option<&str>, since: i64) -> anyhow::Result<Vec<Purged>> {
+        let sql = format!(
+            "SELECT cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at FROM search_purged WHERE purged_at >= ?1 {} ORDER BY purged_at",
+            if owner.is_some() { "AND owner = ?2" } else { "" }
+        );
+        let row = |r: &Row| Ok(Purged { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)?, made_by: r.get(3)?, project_id: r.get(4)?, created_at: r.get(5)?, deleted_at: r.get(6)?, purged_at: r.get(7)? });
+        Ok(self.db.read(|x| match owner {
+            Some(o) => x.query(&sql, params![since, o], row),
+            None => x.query(&sql, params![since], row),
+        })?)
+    }
+
     /// Live clusters whose `expires_at` passed by `now` (Unix seconds): reset undo copies.
     /// A page at a time, after `after` (`expires_at`, id) in that order, so ones that keep failing
     /// never hold the rest back.
@@ -1088,15 +1236,21 @@ impl Store {
         Ok(v)
     }
 
-    /// Marks a reset to a moment of cluster `id` under way (`Some`: when it began and its undo
-    /// copy's name, before anything is made), or done (`None`: what it made is kept or removed).
-    pub async fn set_reset_marker(&self, id: &str, marker: Option<(i64, &str)>) -> anyhow::Result<()> {
-        let (at, undo) = marker.map_or((None, None), |(a, u)| (Some(a), Some(u)));
-        self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = ?2, reset_undo = ?3 WHERE id = ?1", params![id, at, undo]).map(drop))?;
+    /// Marks a reset to a moment of cluster `id` under way: when it began (Unix ms, which also
+    /// names its point-in-time copy) and its undo copy's name, before anything is made.
+    pub async fn set_reset_marker(&self, id: &str, started_ms: i64, undo: &str) -> anyhow::Result<()> {
+        self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = ?2, reset_undo = ?3 WHERE id = ?1", params![id, started_ms, undo]).map(drop))?;
         Ok(())
     }
 
-    /// The reset marker of cluster `id` ([`Store::set_reset_marker`]), deleted rows included.
+    /// Unmarks the reset of cluster `id` that began at `started_ms`, only if that is still its
+    /// mark (a newer reset's isn't touched). Returns whether it did.
+    pub async fn clear_reset_marker(&self, id: &str, started_ms: i64) -> anyhow::Result<bool> {
+        Ok(self.db.write(|x| x.execute("UPDATE search_clusters SET reset_started_at = NULL, reset_undo = NULL WHERE id = ?1 AND reset_started_at = ?2", params![id, started_ms]))? == 1)
+    }
+
+    /// The reset mark of cluster `id` ([`Store::set_reset_marker`]): when it began (ms) and its
+    /// undo copy's name. Deleted rows included.
     pub async fn reset_marker(&self, id: &str) -> anyhow::Result<Option<(i64, Option<String>)>> {
         Ok(self.db.read(|x| {
             x.query_row("SELECT reset_started_at, reset_undo FROM search_clusters WHERE id = ?1 AND reset_started_at IS NOT NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1104,10 +1258,18 @@ impl Store {
         })?)
     }
 
-    /// Clusters (ids) whose reset to a moment began before `before` and never finished: what a
-    /// crash midway left ([`Store::set_reset_marker`]).
-    pub async fn stale_resets(&self, before: i64) -> anyhow::Result<Vec<String>> {
-        Ok(self.db.read(|x| x.query("SELECT id FROM search_clusters WHERE reset_started_at IS NOT NULL AND reset_started_at < ?1 LIMIT 100", params![before], |r| r.get(0)))?)
+    /// Clusters whose reset to a moment began before `before_ms` and never finished (what a crash
+    /// midway left), with when each began: a page at a time after `after` (began, id), in that
+    /// order, so ones whose clean-up keeps failing never hold the rest back.
+    pub async fn stale_resets(&self, before_ms: i64, after: Option<(i64, &str)>) -> anyhow::Result<Vec<(String, i64)>> {
+        let (t, id) = after.unwrap_or((i64::MIN, ""));
+        Ok(self.db.read(|x| {
+            x.query(
+                "SELECT id, reset_started_at FROM search_clusters WHERE reset_started_at IS NOT NULL AND reset_started_at < ?1 AND (reset_started_at > ?2 OR (reset_started_at = ?2 AND id > ?3)) ORDER BY reset_started_at, id LIMIT 100",
+                params![before_ms, t, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?)
     }
 
     /// Whether a live or deleted cluster row is named `name` (a deleted one by its kept name too).
@@ -1115,19 +1277,48 @@ impl Store {
         Ok(self.db.read(|x| x.query_row("SELECT 1 FROM search_clusters WHERE name = ?1 OR deleted_name = ?1 LIMIT 1", params![name], |r| r.get::<_, i64>(0)).optional())?.is_some())
     }
 
-    /// The node's history settings changed from what the catalog last recorded (`default`, `max`,
-    /// seconds): every cluster whose window grows because of it keeps history only from `now`
-    /// less its old window (`history_from`), since a shorter one pruned the rest. Records the new
-    /// settings. Returns how many clusters it bounded.
-    pub async fn widen_history(&self, default: i64, max: i64, now: i64) -> anyhow::Result<usize> {
+    /// Node `node` starts with history settings `default` and `max` (seconds). Against what the
+    /// fleet kept until now (the largest settings of the newest records: those within `fresh_s`
+    /// of the latest, this node's own from before included), every cluster whose window grows
+    /// keeps history only from `now` less its old window plus `lag` (`history_from`): a shorter
+    /// one pruned the rest, and other nodes go on pruning by it until they read the new (`lag` is
+    /// how long that takes). The newest records, not merely fresh ones: after an outage the last
+    /// settings the fleet ran with still bound it, never a node long gone. With nothing recorded
+    /// (this code's first start on the catalog: #1559's single record, else nothing), every live
+    /// cluster keeps history from `now`. Records the node's settings ([`Store::fleet_history`])
+    /// and forgets records a month older than the newest. Returns how many clusters it bounded.
+    pub async fn widen_history(&self, node: &str, default: i64, max: i64, now: i64, lag: i64, fresh_s: i64) -> anyhow::Result<usize> {
         Ok(self.db.write(|x| {
-            let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
-            let (old_default, old_max) = (get("history_default_s")?, get("history_max_s")?);
-            for (k, v) in [("history_default_s", default), ("history_max_s", max)] {
-                x.execute("INSERT INTO search_node_settings (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2", params![k, v])?;
+            let newest: Option<i64> = x.query_row("SELECT MAX(seen_at) FROM search_node_history", params![], |r| r.get(0))?;
+            let known: Option<(i64, i64)> = match newest {
+                Some(t) => x.query_row(
+                    "SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1",
+                    params![t - fresh_s],
+                    |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)),
+                )?,
+                // #1559's single record, before nodes recorded their own.
+                None => {
+                    let get = |k: &str| x.query_row("SELECT v FROM search_node_settings WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional();
+                    get("history_default_s")?.zip(get("history_max_s")?)
+                }
+            };
+            if let Some(t) = newest {
+                x.execute("DELETE FROM search_node_history WHERE seen_at < ?1", params![t - (30 * 86_400).max(fresh_s)])?;
             }
-            let (Some(old_default), Some(old_max)) = (old_default, old_max) else { return Ok::<_, code_sql::Error>(0) };
-            if default <= old_default && max <= old_max {
+            x.execute(
+                "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",
+                params![node, default, max, now],
+            )?;
+            let Some((old_default, old_max)) = known else {
+                let n = x.execute(
+                    &format!("UPDATE search_clusters SET history_from = ?1 WHERE {LIVE} AND (history_from IS NULL OR history_from < ?1)"),
+                    params![now],
+                )?;
+                return Ok::<_, code_sql::Error>(n);
+            };
+            // Every node keeps the largest: what the fleet keeps by from now on.
+            let (new_default, new_max) = (default.max(old_default), max.max(old_max));
+            if new_default <= old_default && new_max <= old_max {
                 return Ok(0);
             }
             let rows: Vec<(String, Option<i64>, Option<i64>)> =
@@ -1135,14 +1326,30 @@ impl Store {
             let mut n = 0;
             for (id, h, from) in rows {
                 let was = h.unwrap_or(old_default).clamp(0, old_max);
-                let is = h.unwrap_or(default).clamp(0, max);
+                let is = h.unwrap_or(new_default).clamp(0, new_max);
                 if is > was {
-                    let floor = (now - was).max(from.unwrap_or(i64::MIN));
+                    let floor = (now - was + lag).min(now).max(from.unwrap_or(i64::MIN));
                     x.execute("UPDATE search_clusters SET history_from = ?2 WHERE id = ?1", params![id, floor])?;
                     n += 1;
                 }
             }
             Ok(n)
+        })?)
+    }
+
+    /// Node `node` is still up with these history settings (seconds): recorded as of `now`.
+    /// Returns the largest settings of every node seen since `fresh_after` (itself included):
+    /// what every node keeps by, so one still on a shorter configuration never prunes history
+    /// another node promised. A node that left drops out once its record is older.
+    pub async fn fleet_history(&self, node: &str, default: i64, max: i64, now: i64, fresh_after: i64) -> anyhow::Result<(i64, i64)> {
+        Ok(self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_node_history (node, default_s, max_s, seen_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node) DO UPDATE SET default_s = ?2, max_s = ?3, seen_at = ?4",
+                params![node, default, max, now],
+            )?;
+            let fleet: Option<(i64, i64)> = x
+                .query_row("SELECT MAX(default_s), MAX(max_s) FROM search_node_history WHERE seen_at >= ?1", params![fresh_after], |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?)))?;
+            Ok::<_, code_sql::Error>(fleet.map_or((default, max), |(d, m)| (d.max(default), m.max(max))))
         })?)
     }
 
@@ -1319,14 +1526,24 @@ impl Store {
         })?)
     }
 
-    /// Removes a purged cluster's rows, if `claim` still holds it; `false` otherwise.
+    /// Removes a purged cluster's rows, if `claim` still holds it; `false` otherwise. Its usage
+    /// stays (`search_usage`, `search_storage` ending at 0 bytes now, the monthly rollup) with
+    /// who it was for (`search_purged`): what it cost is still counted for them.
     pub async fn finish_purge(&self, id: &str, claim: &str) -> anyhow::Result<bool> {
+        let now = self.db.now_ms()? / 1000;
         Ok(self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_purged (cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at)
+                 SELECT id, COALESCE(deleted_name, name), owner, made_by, project_id, created_at, deleted_at, ?3 FROM search_clusters
+                 WHERE id = ?1 AND claim = ?2 AND deleted_at IS NOT NULL ON CONFLICT (cluster_id) DO NOTHING",
+                params![id, claim, now],
+            )?;
             if x.execute("DELETE FROM search_clusters WHERE id = ?1 AND claim = ?2 AND deleted_at IS NOT NULL", params![id, claim])? == 0 {
                 return Ok::<_, code_sql::Error>(false);
             }
-            x.execute("DELETE FROM search_usage WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
+            x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
+            // Past the longest usage window (`GET /v1/search/usage?days=366`) they count for nothing.
+            x.execute("DELETE FROM search_purged WHERE purged_at < ?1", params![now - PURGED_KEPT_S])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
@@ -1527,20 +1744,26 @@ impl Store {
         })?)
     }
 
-    /// Deletes a cluster's rows.
+    /// Deletes a cluster's rows, keeping its usage as [`Store::finish_purge`] does.
     pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        let now = self.db.now_ms()? / 1000;
         self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_purged (cluster_id, name, owner, made_by, project_id, created_at, deleted_at, purged_at)
+                 SELECT id, COALESCE(deleted_name, name), owner, made_by, project_id, created_at, COALESCE(deleted_at, ?2), ?2 FROM search_clusters WHERE id = ?1
+                 ON CONFLICT (cluster_id) DO NOTHING",
+                params![id, now],
+            )?;
             x.execute("DELETE FROM search_clusters WHERE id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_rules WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_alert_deliveries WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_usage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_browser_usage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_slowlog WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_analytics WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_experiments WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_suggestions WHERE cluster_id = ?1", params![id])?;
-            x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
+            x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_crawler_sites WHERE cluster_id = ?1", params![id])?;
@@ -1908,8 +2131,20 @@ impl Store {
     pub async fn record_usage(&self, id: &str, u: &UsageSample) -> anyhow::Result<()> {
         self.db.write(|x| {
             x.execute(
-                "INSERT INTO search_usage (cluster_id, at, seconds, loaded_bytes, requests, inference_ms, input_tokens, output_tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, u.at, u.seconds, u.loaded_bytes, u.requests, u.inference_ms, u.input_tokens, u.output_tokens],
+                "INSERT INTO search_usage (cluster_id, at, seconds, loaded_bytes, requests, inference_ms, input_tokens, output_tokens, request_cpu_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, u.at, u.seconds, u.loaded_bytes, u.requests, u.inference_ms, u.input_tokens, u.output_tokens, u.request_cpu_ms],
+            )?;
+            // The same interval in its month's rollup, in the same transaction.
+            x.execute(
+                "INSERT INTO search_usage_months (cluster_id, month, seconds, byte_seconds, requests, inference_ms, request_cpu_ms, input_tokens, output_tokens, peak_loaded_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (cluster_id, month) DO UPDATE SET seconds = search_usage_months.seconds + excluded.seconds,
+                   byte_seconds = search_usage_months.byte_seconds + excluded.byte_seconds, requests = search_usage_months.requests + excluded.requests,
+                   inference_ms = search_usage_months.inference_ms + excluded.inference_ms, request_cpu_ms = search_usage_months.request_cpu_ms + excluded.request_cpu_ms,
+                   input_tokens = search_usage_months.input_tokens + excluded.input_tokens, output_tokens = search_usage_months.output_tokens + excluded.output_tokens,
+                   peak_loaded_bytes = CASE WHEN excluded.peak_loaded_bytes > search_usage_months.peak_loaded_bytes THEN excluded.peak_loaded_bytes
+                     ELSE search_usage_months.peak_loaded_bytes END",
+                params![id, month_start(u.at), u.seconds, u.seconds as f64 * u.loaded_bytes as f64, u.requests, u.inference_ms, u.request_cpu_ms, u.input_tokens, u.output_tokens, u.loaded_bytes],
             )
         })?;
         Ok(())
@@ -2069,14 +2304,15 @@ impl Store {
 
     /// Totals over `[since, now]`.
     pub async fn usage_since(&self, id: &str, since: i64, now: i64) -> anyhow::Result<UsageTotals> {
-        type Sums = (i64, f64, i64, i64, i64, i64, i64);
-        let (seconds, byte_seconds, requests, peak, inference_ms, input_tokens, output_tokens): Sums = self.db.read(|x| {
+        type Sums = (i64, f64, i64, i64, i64, i64, i64, i64);
+        let (seconds, byte_seconds, requests, peak, inference_ms, input_tokens, output_tokens, request_cpu_ms): Sums = self.db.read(|x| {
             x.query_row(
                 "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(CAST(seconds AS REAL) * loaded_bytes), 0.0), COALESCE(SUM(requests), 0),
-                        COALESCE(MAX(loaded_bytes), 0), COALESCE(SUM(inference_ms), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                        COALESCE(MAX(loaded_bytes), 0), COALESCE(SUM(inference_ms), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(request_cpu_ms), 0)
                  FROM search_usage WHERE cluster_id = ?1 AND at >= ?2",
                 params![id, since],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
         })?;
         Ok(UsageTotals {
@@ -2085,6 +2321,7 @@ impl Store {
             requests,
             peak_loaded_bytes: peak,
             inference_cpu_seconds: inference_ms as f64 / 1000.0,
+            request_cpu_seconds: request_cpu_ms as f64 / 1000.0,
             input_tokens,
             output_tokens,
             stored_gib_months: self.storage_byte_seconds(id, since, now).await? / GIB / MONTH_SECONDS,
@@ -2184,6 +2421,8 @@ pub(crate) mod tests {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
             history_s: None,
             expires_at: None,
             kept_bytes: 0,
@@ -2241,8 +2480,18 @@ pub(crate) mod tests {
         assert_eq!((t.loaded_seconds, t.requests, t.peak_loaded_bytes, t.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
         assert!((t.loaded_gib_hours - (60.0 + 60.0) / 3600.0).abs() < 1e-12);
         assert_eq!(s.usage_since("srch_u", 150, 200).await.unwrap().requests, 5);
+        // The month's rollup holds the same (read from it after the month it started in).
+        let rolled = Store { rollup_from: i64::MIN, ..Store::memory().unwrap() };
+        assert_eq!(rolled.insert(&cluster("srch_u", "usage"), Caps::NONE).await.unwrap(), Inserted::Yes);
+        for u in [UsageSample { at: 100, seconds: 60, loaded_bytes: 1 << 30, requests: 10, inference_ms: 1500, ..Default::default() }, UsageSample { at: 160, seconds: 30, loaded_bytes: 2 << 30, requests: 5, ..Default::default() }] {
+            rolled.record_usage("srch_u", &u).await.unwrap();
+        }
+        let m = rolled.month_totals("srch_u", month_start(100), 200).await.unwrap();
+        assert_eq!((m.loaded_seconds, m.requests, m.peak_loaded_bytes, m.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
+        // Deleting keeps what it cost, and who it was for.
         s.delete("srch_u").await.unwrap();
-        assert_eq!(s.usage_since("srch_u", 0, 200).await.unwrap().requests, 0);
+        assert_eq!(s.usage_since("srch_u", 0, 200).await.unwrap().requests, 15);
+        assert!(s.purged(None, 0).await.unwrap().iter().any(|p| p.id == "srch_u"));
     }
 
     async fn storage_is_a_step_function(s: &Store) {

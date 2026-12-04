@@ -5,7 +5,10 @@
 
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
-import { ApiError, apiHeaders, call, callPage, onApiStatus, ROLL_API } from "./roll-api";
+import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, svc } from "./apps-services";
+import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+
+export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
 
 // ── shapes (docs/apps/http-api.md) ──
@@ -58,6 +61,29 @@ export interface Advice {
   message: string;
   set: EnvironmentPut;
   saving_usd_month?: number;
+}
+
+/**
+ * roll apps' SSH listener (`GET /v1/apps/ssh`; docs/apps/README.md, "Plain SSH, scp and rsync"):
+ * where people's own `ssh`, `scp`, `sftp` and `rsync` reach it (`host`, `port`, `known_hosts`: null
+ * when it's off), and its host key to pin, the same on every node.
+ */
+export interface SshInfo {
+  listening: boolean;
+  host: string | null;
+  port: number | null;
+  /** The host key as an `authorized_keys`-style line: `ssh-ed25519 AAAA…`. */
+  host_key: string;
+  /** `SHA256:…`, as `ssh` prints it on first connecting. */
+  fingerprint: string;
+  known_hosts: string | null;
+}
+
+/** The plain `ssh` command for an environment (its service's id and the environment: a username that never changes). */
+export function sshCommand(info: Pick<SshInfo, "host" | "port">, service: string, env: string, instance?: string): string | null {
+  if (!info.host) return null;
+  const user = [service, env, instance].filter(Boolean).join(".");
+  return `ssh ${info.port && info.port !== 22 ? `-p ${info.port} ` : ""}${user}@${info.host}`;
 }
 
 /** What a service would cost at most (`POST /v1/apps/quote`), in US dollars at roll's prices. */
@@ -250,6 +276,8 @@ export interface Run {
   /** A worker that stops: started again always (default), on failure (up to restart_tries in a row), or never. */
   restart?: "always" | "on_failure" | "never";
   restart_tries?: number;
+  /** Each instance replaced once it's this many hours old (6–168), staggered, one at a time. */
+  restart_every_h?: number;
   /** A web service keeps each visitor on one instance (a cookie) while it's up. */
   affinity?: boolean;
   /** Its port speaks TCP, not HTTP: each environment answers on a port of its own. */
@@ -379,6 +407,8 @@ export interface Service {
   source: Source;
   build: Build;
   run: Run;
+  /** The template it was made from: `mysql` is MySQL on a volume, private for good, and a link to it gives `DATABASE_URL`. */
+  template?: ServiceTemplate;
   /** The private registry login its image pulls with (the password is never returned). */
   registry: { server: string; username: string } | null;
   /** A private Git repository's login, bound to the source URL's host (the password is never returned). */
@@ -401,6 +431,8 @@ export interface ProjectImport {
     string,
     {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
+      /** `[apps.<name>] template`: made with it (its image is `source`). */
+      template?: ServiceTemplate | null;
       branch: string | null;
       run: Partial<Run>;
       /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
@@ -420,10 +452,15 @@ export interface ProjectImport {
   databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
 }
 
+/** A database roll runs as a service (docs/apps/README.md, "MySQL"). */
+export type ServiceTemplate = "mysql";
+
 export interface NewService {
   project: string;
   name: string;
   source: Source;
+  /** Its image, run settings and generated, sealed variables filled in (what the request gives wins). */
+  template?: ServiceTemplate;
   build?: Partial<Build>;
   run?: Partial<Run>;
   /** Production's variables, set before its first deploy. */
@@ -1033,6 +1070,49 @@ export interface NewDeploy {
   no_traffic?: boolean;
 }
 
+/** Where a linked database was before a deployment's pre-deploy ran: what a rollback with its data rewinds it to. */
+export type RestorePoint = {
+  kind: "postgres" | "redis";
+  ref: string;
+  /** What's rewound: a Postgres branch (the main one, or the environment's own), a Redis branch's database. */
+  branch?: string;
+  /** Unix seconds. */
+  at: number;
+  lsn?: string;
+  timeline?: number;
+  /** It wasn't read when the deploy ran: it can't be rewound to that deployment. */
+  error?: string;
+};
+
+export type DataRollbackPlan = {
+  to: string;
+  from: string | null;
+  /** The deployment whose restore points it goes back to. */
+  points_of: string;
+  databases: (RestorePoint & { unrewindable?: string; allowed: boolean })[];
+  /** Every database can be rewound, and the caller may rewind each. */
+  ready: boolean;
+};
+
+export type DataRollbackState = "maintenance" | "rewinding" | "deploying" | "done" | "failed";
+
+export type DataRollback = {
+  id: string;
+  service: string;
+  environment: string;
+  to: string;
+  from: string | null;
+  points_of: string;
+  state: DataRollbackState;
+  databases: (RestorePoint & { state: "pending" | "rewound" | "failed"; kept?: string; backup?: string; error?: string })[];
+  deployment: string | null;
+  keep_variables: boolean;
+  actor: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+};
+
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
@@ -1096,6 +1176,8 @@ export interface Deployment {
   image: string | null;
   plan: Plan | null;
   rollback_of: string | null;
+  /** Where each linked roll Postgres and Redis was before its pre-deploy ran (a single deployment's GET). */
+  restore_points?: RestorePoint[];
   error: string | null;
   created_at: number;
   started_at: number | null;
@@ -1277,7 +1359,47 @@ export interface Variables {
    * reference: a reference variable's template (names, never a value). sealed: run with, never
    * shown again (not by `reveal` either); a reference that reads a sealed value is sealed too.
    */
-  vars: { name: string; masked: string; source: VariableSource; reference?: string; sealed?: boolean; /** Kept as a file at this path in its instances (not in their environment). */ file?: string; /** Only its instances get it, never a build's steps. */ runtime_only?: boolean }[];
+  vars: {
+    name: string;
+    masked: string;
+    source: VariableSource;
+    reference?: string;
+    sealed?: boolean;
+    /** Kept as a file at this path in its instances (not in their environment). */
+    file?: string;
+    /** Only its instances get it, never a build's steps. */
+    runtime_only?: boolean;
+    /** From roll secrets: `/` (the environment's) or `/services/<service id>` (the service's own, which wins). */
+    path?: string;
+  }[];
+  /** Where its variables live: roll apps' own until they move into the service's roll secrets folder (absent from a node older than the env store). */
+  store?: VariablesStore;
+  /** A change's: the change request roll secrets opened for what went to the folder. */
+  request?: string;
+}
+
+/**
+ * apps: roll apps' own (`available`: they can move). requested: a change request is open. moved:
+ * read from the folder, roll apps' copies kept until a deploy resolves from it. folder: done; plain
+ * variables set here are written into the folder.
+ */
+export interface VariablesStore {
+  folder: string;
+  state: "apps" | "requested" | "moved" | "folder";
+  available: boolean;
+  request: string | null;
+}
+
+/** What moving the variables into roll secrets did (`…/variables/move`, a deploy's `variables_move`). */
+export interface VariablesMove {
+  state: VariablesStore["state"] | "declined";
+  folder: string;
+  moved?: string[];
+  kept?: { name: string; why: string }[];
+  seq?: number;
+  request?: string;
+  refused?: string;
+  message?: string;
 }
 
 export interface LogLine {
@@ -1646,6 +1768,25 @@ export interface NotifyTarget {
   secret?: string;
 }
 
+/** A person's own email from a project (`…/notifications/me`): it only narrows what the project's
+ *  email targets send them, never widens it. Nothing set: everything (`updated_at` absent). */
+export interface MyNotifications {
+  /** None of the project's email. */
+  none: boolean;
+  /** Only these of what its targets send; empty: all of it. */
+  events: NotifyEvent[];
+  /** Only these environments' events; empty: every one's (a project's own, spend, come anyway). */
+  environments: string[];
+  updated_at?: number;
+  /** Whether they have a role on the project (only then does its email reach them). */
+  member: boolean;
+  /** Its email targets that reach them now: what they send and where from, never which services
+   *  they follow or where they escalate. */
+  targets: Pick<NotifyTarget, "id" | "to" | "host" | "events" | "environments" | "previews">[];
+  /** The names of its services' environments, previews left out: what there is to pick from. */
+  project_environments: string[];
+}
+
 /** Who an email target mails: the project's owners, its admins (and owners), everyone with a
  *  role on it, or who started the deploy (when roll knows their account and they're a member). */
 export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
@@ -1713,6 +1854,10 @@ export type NotifyEvent =
   | "domain.tls_failed"
   | "volume.backup_failed"
   | "volume.full"
+  /** A copy that follows its source is a day from being ended as abandoned. */
+  | "data.copy_expiring"
+  /** A followed copy's end keeps failing to drop the source's slot (data.sql: what to run there). */
+  | "data.copy_slot_left"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
@@ -1723,6 +1868,40 @@ export type NotifyEvent =
   | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
+
+/** A copy that follows its source (docs/apps/http-api.md, `CopyFollow`). */
+export type CopyFollow = {
+  /** The copy's job. */
+  id: string;
+  database: string;
+  state: "copying" | "following" | "cutting_over" | "ending";
+  /** The subscription's and the source's slot's name. */
+  subscription: string;
+  publication: string;
+  made_publication: boolean;
+  started_at: number;
+  following_since: number | null;
+  /** When it's ended as abandoned unless it's cut over or canceled. */
+  ends_at: number | null;
+  lag: {
+    enabled: boolean;
+    worker: boolean;
+    received_lsn: string | null;
+    applied_lsn: string | null;
+    behind_bytes: number | null;
+    last_message_at: number | null;
+    apply_errors: number;
+  } | null;
+  /** What ending it couldn't do, with the SQL to run on the source. */
+  said: string | null;
+};
+
+/** A cutover's answer: each step's outcome, in order, up to the first that failed. */
+export type CopyCutover = {
+  id: string;
+  ok: boolean;
+  steps: { step: "maintenance" | "caught_up" | "sequences" | "source_quiet" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
+};
 
 /** HTML of an environment's own the proxy puts in every page (Netlify's snippet injection). */
 export interface Snippet {
@@ -1914,15 +2093,7 @@ export interface Job {
 
 // ── routes ──
 
-export const PRODUCTION = "production";
-
-const enc = encodeURIComponent;
-const svc = (id: string) => `/v1/apps/services/${enc(id)}`;
-const env = (id: string, e: string) => `${svc(id)}/environments/${enc(e)}`;
 const dep = (id: string, e: string, d: string) => `${env(id, e)}/deploys/${enc(d)}`;
-
-/** Services read in one answer (`GET /v1/apps/services?limit=`). */
-const SERVICES_PAGE = 200;
 
 /** Why roll apps refused, where a page acts on it (docs/apps/http-api.md, "Error codes": the
  *  same list, and apps-control's `Code`). A refusal with none says all it has in its status. */
@@ -1951,14 +2122,15 @@ export function refused(e: unknown, code: AppsErrorCode): boolean {
   return e instanceof ApiError && e.code === code;
 }
 
+/** Whether rolld's gate refused `e` because roll apps is for roll's admins for now (a signed-in
+ *  person who isn't one): its `code`, never its words. */
+export function isOperatorOnly(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 403 && e.code === "operator_only";
+}
+
 /** A call made with `fetch` here (a body that isn't JSON) refuses as `call` does. */
 function refusal(res: Response, data: { error?: string; code?: unknown } | null): ApiError {
   return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
-}
-
-function qs(q: Record<string, string | number | boolean | undefined>) {
-  const p = Object.entries(q).filter(([, v]) => v !== undefined && v !== false);
-  return p.length ? `?${p.map(([k, v]) => `${k}=${enc(v === true ? "1" : String(v))}`).join("&")}` : "";
 }
 
 export interface LogQuery {
@@ -1968,9 +2140,12 @@ export interface LogQuery {
 }
 
 export const appsApi = {
+  ...servicesApi,
   overview: () => call<Overview>("GET", "/v1/apps"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
+  /** The SSH listener's address and host key. */
+  sshInfo: () => call<SshInfo>("GET", "/v1/apps/ssh"),
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */
@@ -1998,20 +2173,6 @@ export const appsApi = {
   /** A roll.toml or Compose file read as a project (nothing made). */
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
-  /** Every service (a project's, or all of them), read a page at a time: no one answer holds
-   *  them all. The next page starts where roll says (`X-Roll-Next-After`), never where this
-   *  one's rows end (a scoped token's pages hold only the services it reads). */
-  services: async (project?: string) => {
-    const all: Service[] = [];
-    for (let after: string | undefined; ; ) {
-      const { page, next } = await callPage<Service[]>(`/v1/apps/services${qs({ project, limit: SERVICES_PAGE, after })}`);
-      all.push(...page);
-      // A roll from before it said where the next page starts ends on a short page.
-      const follows = next ?? (page.length === SERVICES_PAGE ? page[page.length - 1].id : undefined);
-      if (!follows || follows === after) return all;
-      after = follows;
-    }
-  },
   /** Makes the service and places its card; a repo or an image source deploys to production at once. */
   create: (body: NewService) => call<Service>("POST", "/v1/apps/services", body),
   service: (id: string) => call<Service>("GET", svc(id)),
@@ -2036,8 +2197,6 @@ export const appsApi = {
   activity: (id: string, all = false, before?: number) => call<AppEvent[]>("GET", `${svc(id)}/activity${qs({ all: all || undefined, before })}`),
   /** A project's audit log: its own changes and every service's, newest first. */
   projectActivity: (project: string, q: ProjectActivityQuery = {}) => call<AppEvent[]>("GET", `/v1/apps/projects/${enc(project)}/activity${qs(q)}`),
-  link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
-    call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
   unlink: (id: string, kind: LinkKind, ref: string) => call<null>("DELETE", `${svc(id)}/links/${kind}/${enc(ref)}`),
   /** A new credential for the link, its environments redeployed with it; the old one is revoked once nothing runs with it. */
   rotateLink: (id: string, kind: LinkKind, ref: string, environment?: string) =>
@@ -2083,6 +2242,11 @@ export const appsApi = {
   alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
   ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
+  /** The signed-in person's own email from the project (400 for the operator: no person). */
+  myNotifications: (project: string) => call<MyNotifications>("GET", `/v1/apps/projects/${enc(project)}/notifications/me`),
+  /** Replaces it: `{}` is everything again. */
+  setMyNotifications: (project: string, body: { none?: boolean; events?: NotifyEvent[]; environments?: string[] }) =>
+    call<MyNotifications>("PUT", `/v1/apps/projects/${enc(project)}/notifications/me`, body),
   removeNotifyTarget: (project: string, id: string) => call<null>("DELETE", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`),
   testNotifyTarget: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/test`),
   notifyDeliveries: (project: string, id: string) => call<NotifyDelivery[]>("GET", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}/deliveries`),
@@ -2127,6 +2291,12 @@ export const appsApi = {
   output: (id: string, e: string, d: string, path?: string) => call<{ files?: { path: string; bytes: number }[]; truncated?: boolean; path?: string; bytes?: number; text?: string }>("GET", `${dep(id, e, d)}/output${qs({ path })}`),
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
   rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
+  /** What a rollback to `d` with its data would rewind (`dry_run`): each database, the time it goes back to, whether the caller may. */
+  rollbackPlan: (id: string, e: string, d: string) => call<DataRollbackPlan>("POST", `${dep(id, e, d)}/rollback`, { data: true, dry_run: true }),
+  /** A rollback to `d` with its data: maintenance, each database rewound as the caller, the image, out of maintenance (it goes on in the background). */
+  rollbackWithData: (id: string, e: string, d: string, keepVariables = false) => call<DataRollback>("POST", `${dep(id, e, d)}/rollback`, { data: true, ...(keepVariables ? { keep_variables: true } : {}) }),
+  /** The environment's newest rollback with its data, as it goes. */
+  dataRollback: (id: string, e: string) => call<DataRollback>("GET", `${env(id, e)}/data-rollback`),
   /** Back to the one live before what runs (the server walks back through rollbacks). */
   /** `from`: the deployment the caller saw live; a 409 once another is, or while a rollback is on its way. */
   rollbackPrevious: (id: string, e: string, from?: string) => call<Deployment>("POST", `${env(id, e)}/rollback`, from ? { from } : undefined),
@@ -2168,6 +2338,8 @@ export const appsApi = {
     e: string,
     change: { set?: Record<string, string>; unset?: string[]; seal?: string[]; files?: Record<string, string | null>; runtime_only?: Record<string, boolean>; copy_from?: string; copy?: string[] },
   ) => call<Variables>("PATCH", `${env(id, e)}/variables`, change),
+  /** Its plain variables into the service's own roll secrets folder, as you (a change request where approval is needed). */
+  moveVariables: (id: string, e: string) => call<VariablesMove>("POST", `${env(id, e)}/variables/move`),
   diff: (id: string, e: string, from: string) => call<EnvironmentDiff>("GET", `${env(id, e)}/diff${qs({ from })}`),
 
   logs: (id: string, e: string, q: LogQuery = {}) => call<LogLine[]>("GET", `${env(id, e)}/logs${qs({ tail: q.tail, since: q.since })}`),
@@ -2248,7 +2420,6 @@ export const appsApi = {
   /** The environment's merged profile (`run.profiling`): one deployment's, or all. */
   profiles: (id: string, e: string, type: ProfileType = "cpu", minutes = 60, deployment?: string) => call<Profiles>("GET", `${env(id, e)}/profiles${qs({ type, minutes, deployment })}`),
   trace: (id: string, e: string, trace: string) => call<{ trace: string; spans: Span[] }>("GET", `${env(id, e)}/traces/${enc(trace)}`),
-  usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
 
   runs: (id: string, e: string) => call<CronRun[]>("GET", `${env(id, e)}/runs`),
   runNow: (id: string, e: string) => call<CronRun>("POST", `${env(id, e)}/runs`),
@@ -2262,7 +2433,14 @@ export const appsApi = {
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
   /** Copy a Postgres database into the linked one, or a Redis into the linked roll Redis (the source's URL says which); the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
-  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string; follow?: boolean; publication?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  /** A copy that follows its source, and how far behind it the target is (`…/data/copy/{copy}`). */
+  dataCopyFollow: (id: string, e: string, copy: string) => call<CopyFollow>("GET", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
+  /** Move the environment onto the database the copy followed into; each step's outcome. */
+  dataCopyCutover: (id: string, e: string, copy: string, body: { timeout_s?: number } = {}) => call<CopyCutover>("POST", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}/cutover`, body),
+  /** Stop a copy that follows its source: its subscription and the source's slot dropped. */
+  dataCopyCancel: (id: string, e: string, copy: string, forget = false) =>
+    call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string; forgotten?: boolean }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}${forget ? "?forget=1" : ""}`),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),
@@ -2402,19 +2580,6 @@ export function followLog(
 
 export type Tone = "busy" | "ok" | "error" | "muted";
 
-const DEPLOY: Record<DeployStatus, { label: string; tone: Tone }> = {
-  queued: { label: "Queued", tone: "busy" },
-  building: { label: "Building", tone: "busy" },
-  deploying: { label: "Deploying", tone: "busy" },
-  active: { label: "Active", tone: "ok" },
-  inactive: { label: "Inactive", tone: "muted" },
-  failed: { label: "Failed", tone: "error" },
-  canceled: { label: "Canceled", tone: "muted" },
-  superseded: { label: "Superseded", tone: "muted" },
-  removed: { label: "Removed", tone: "muted" },
-  ready: { label: "Ready, no traffic", tone: "muted" },
-};
-
 /** A deployment's own URL (`<id>--<slug>`), from its environment's: a web service's built deployment runs there, whatever is live. */
 export function deploymentUrl(envUrl: string | null | undefined, deployment: string): string | null {
   if (!envUrl) return null;
@@ -2426,8 +2591,6 @@ export function deploymentUrl(envUrl: string | null | undefined, deployment: str
     return null;
   }
 }
-
-export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 
 const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
@@ -2455,36 +2618,7 @@ const RUN: Record<RunStatus, { label: string; tone: Tone }> = {
 export const runStatus = (s: RunStatus) => RUN[s];
 
 /** Still on its way: queued, building or rolling out. */
-export const isPending = (s: DeployStatus) => DEPLOY[s].tone === "busy";
-
-const INSTANCE: Record<InstanceState, string> = {
-  none: "Not deployed",
-  stopped: "Asleep",
-  suspended: "Suspended",
-  waking: "Waking",
-  running: "Running",
-  crashed: "Crashed",
-  deploying: "Deploying…",
-};
-
-export const instanceStateLabel = (s: InstanceState) => INSTANCE[s];
-
-/** The canvas's state for an instance state: busy ones are `starting` (the accent), asleep is `idle`. */
-export function instanceTone(s: InstanceState): "online" | "starting" | "idle" | "failed" {
-  switch (s) {
-    case "running":
-      return "online";
-    case "waking":
-    case "deploying":
-      return "starting";
-    case "crashed":
-      return "failed";
-    case "stopped":
-    case "suspended":
-    case "none":
-      return "idle";
-  }
-}
+export const isPending = (s: DeployStatus) => deployStatus(s).tone === "busy";
 
 export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
   push: "Push",
@@ -2494,19 +2628,6 @@ export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
   api: "API",
   settings: "Redeploy",
   promote: "Promote",
-};
-
-/** The environment a service's card and page show first: production, else the oldest. */
-export const mainEnvironment = (s: Pick<Service, "environments">) =>
-  s.environments.find((e) => e.name === PRODUCTION) ?? s.environments[0] ?? null;
-
-export const hostOf = (url: string | null | undefined) => {
-  if (!url) return "";
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
 };
 
 export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
@@ -2578,19 +2699,6 @@ export function readProvenance(envelope: ProvenanceEnvelope): Provenance | null 
     finishedOn: text(obj(run.metadata).finishedOn),
     signatures: envelope.signatures?.length ?? 0,
   };
-}
-
-export function sourceLabel(s: Source) {
-  switch (s.kind) {
-    case "repo":
-      return s.root ? `${s.repo} · ${s.root}` : s.repo;
-    case "image":
-      return s.image;
-    case "upload":
-      return "roll up";
-    case "git":
-      return s.root ? `${s.url} · ${s.root}` : s.url;
-  }
 }
 
 /** `412 ms`, `3.2 s`, `2m 10s`. */

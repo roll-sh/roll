@@ -80,8 +80,8 @@ fn product(t: &Value) -> &str {
 
 /// What `tools/list` answers in search mode, from every tool the connection may use (`all`): the
 /// access tools as they are, the search tool, and each run tool only when it has something to run.
-pub fn listed(all: &[Value]) -> Vec<Value> {
-    let (access, rest): (Vec<&Value>, Vec<&Value>) = all.iter().partition(|t| product(t) == "access");
+pub fn listed<'a>(all: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+    let (access, rest): (Vec<&Value>, Vec<&Value>) = all.into_iter().partition(|t| product(t) == "access");
     let mut products: Vec<&str> = rest.iter().map(|t| product(t)).collect();
     products.sort_unstable();
     products.dedup();

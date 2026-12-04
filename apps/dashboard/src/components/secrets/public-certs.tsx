@@ -212,7 +212,7 @@ export function PublicCerts() {
           <div className={`${card} divide-y divide-line`}>
             {list.data.map((c) => {
               const r = renewal(c);
-              const pending = c.revocations?.filter((v) => v.state === "pending") ?? [];
+              const pending = c.revocations?.filter((v) => v.state === "pending" || v.state === "held") ?? [];
               return (
                 <div key={c.id} className="px-3 py-2">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -261,7 +261,8 @@ export function PublicCerts() {
                   {pending.map((v) => (
                     <p key={v.serial} className="mt-1 pl-[22px] text-[11px] text-danger">
                       Not revoked yet: <span className="font-mono">{v.serial}</span>
-                      {v.last_error ? ` (${v.last_error})` : ""}; roll keeps asking.
+                      {v.last_error ? ` (${v.last_error})` : ""}
+                      {v.state === "held" ? "; an admin revokes it." : "; roll keeps asking."}
                     </p>
                   ))}
                   {replacing?.id === c.id && (

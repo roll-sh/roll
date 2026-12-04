@@ -434,6 +434,13 @@ fn connection_urls(c: &QueuesControl, vhost: &str, user: &str, pass: &str) -> Va
     })
 }
 
+/// A user roll secrets made for a queue link (rolld's `Queue` provider): `roll-` and 12 of
+/// `names::new_id`'s letters and digits, with no tags (a vhost's own user always has `management`).
+/// A new password here would cut the link's clients and widen its permissions to `.*`.
+fn made_by_secrets(u: &User) -> bool {
+    u.tags.is_empty() && u.name.strip_prefix("roll-").is_some_and(|r| r.len() == 12 && r.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+}
+
 /// Creates `user` (or gives it a new password) with full rights on `vhost` and none
 /// elsewhere, and returns its credentials and connection URLs. The password is only ever
 /// shown here.
@@ -443,6 +450,9 @@ async fn provision_user(c: &QueuesControl, vhost: &str, user: &str) -> ApiResult
         return Err(ApiError::bad("user name is required"));
     }
     let existing = c.broker.user(user);
+    if existing.as_ref().is_some_and(made_by_secrets) {
+        return Err(ApiError::new(StatusCode::CONFLICT, format!("user '{user}' is one roll secrets made for a queue link, and roll secrets manages it: rotate the link instead")));
+    }
     if let Some(u) = &existing {
         // Never hand out a new password for a user that can reach other vhosts.
         let foreign = c.broker.permissions().into_iter().any(|(v, u, _)| u == user && v != vhost);
@@ -469,12 +479,32 @@ struct CredentialsBody {
     user: Option<String>,
 }
 
-/// `POST /v1/queues/vhosts/{vhost}/credentials`: issue (or rotate) the vhost's own user.
-async fn issue_credentials(State(c): State<AppState>, Path(name): Path<String>, body: Option<Json<CredentialsBody>>) -> ApiResult {
+/// `POST /v1/queues/vhosts/{vhost}/credentials`: issue (or rotate) the vhost's own user, or
+/// `user`. The answer is a credential (`reveal`), and a new password for a user that exists cuts
+/// every client still using the old one, as `PUT /v1/queues/users/{name}` does: `admin`. The gate
+/// asks `admin` when the body names a user and `reveal` otherwise; whether the vhost's own user
+/// exists yet only this knows, so a grant shows both through `Capable`. The operator carries no
+/// grant. Checked before anything changes.
+async fn issue_credentials(
+    State(c): State<AppState>,
+    Path(name): Path<String>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+    body: Option<Json<CredentialsBody>>,
+) -> ApiResult {
     if !c.broker.vhost_exists(&name) {
         return Err(ApiError::not_found(format!("no vhost '{name}'")));
     }
     let user = body.and_then(|b| b.0.user).unwrap_or_else(|| name.clone());
+    if grant.is_some() {
+        let has = |a| capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
+        if !has(roll_auth::scope::Action::Reveal) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, format!("a password for '{}' is a credential: it needs reveal allowed on vhost '{name}'", user.trim())));
+        }
+        if c.broker.user(user.trim()).is_some() && !has(roll_auth::scope::Action::Admin) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, format!("user '{}' exists: a new password cuts its clients, so it needs admin allowed on vhost '{name}' as well as reveal", user.trim())));
+        }
+    }
     Ok(Json(provision_user(&c, &name, &user).await?))
 }
 

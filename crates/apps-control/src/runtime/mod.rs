@@ -374,6 +374,12 @@ pub trait Runtime: Send + Sync {
     async fn open_build_egress(&self, _project: &str) -> anyhow::Result<Option<BuildEgress>> {
         Ok(None)
     }
+    /// `url` (one of roll's own listeners, the layer cache's) as a build on `egress` reaches it,
+    /// and the host it dials straight rather than through its proxy, if any. As it is where the
+    /// proxy reaches it (a public address).
+    async fn reach_from_build(&self, _egress: &BuildEgress, url: &str) -> anyhow::Result<(String, Option<String>)> {
+        Ok((url.to_string(), None))
+    }
     /// The interception (roll secrets' placeholders swapped for the hosts its keys are bound to)
     /// a closed network's egress proxies run for those hosts, or none.
     fn set_interception(&self, _network: &str, _i: Option<std::sync::Arc<dyn roll_intercept::Interception>>) {}
@@ -383,8 +389,9 @@ pub trait Runtime: Send + Sync {
     /// Build networks nothing runs on any more (a process that stopped without deleting its
     /// projects left them, its proxy since stopped): gone with their builders, so they don't use
     /// up the host's address pools. A rolld still building has its proxy running on its
-    /// network; one that builds again makes it again. Never one of `projects` (the projects
-    /// with a service: a build may be setting it up).
+    /// network; one that builds again makes it again. And the builders on the node's build
+    /// network of projects with no service (one moved away, or purged on another node). Never
+    /// one of `projects` (the projects with a service: a build may be setting it up).
     async fn sweep_build_networks(&self, _projects: &std::collections::HashSet<String>) {}
     /// The hosts closed `network`'s egress proxy for `hosts` refused lately (none: it hasn't, or
     /// isn't here).
@@ -457,6 +464,83 @@ pub trait Runtime: Send + Sync {
     async fn resize_shell(&self, _shell: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         Ok(())
     }
+    /// `sh -c <command>` in instance `name` without a terminal, streamed: what's written is its
+    /// stdin (shut down: its end of input), its stdout and stderr come apart. What `ssh host cmd`,
+    /// `scp` and `rsync -e ssh` run (roll apps' SSH listener).
+    async fn exec(&self, _name: &str, _command: &str) -> anyhow::Result<Exec> {
+        anyhow::bail!("this runtime can't run a command in a container")
+    }
+    /// The exit code of a [`Runtime::shell`]'s or an [`Runtime::exec`]'s command (its `id`),
+    /// once it has exited.
+    async fn exec_exit(&self, _id: &str) -> Option<i32> {
+        None
+    }
+    /// Send `signal` to what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`): the
+    /// command and what it started. Closing its streams doesn't end it.
+    async fn exec_signal(&self, _id: &str, _signal: ExecSignal) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// End what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`) once its session
+    /// ended before it: SIGHUP, then after `grace` SIGKILL to the command and whatever it started,
+    /// whether or not the command itself has exited by then (a child may ignore SIGHUP).
+    async fn exec_hang_up(&self, id: &str, grace: std::time::Duration) -> anyhow::Result<()> {
+        if let Err(e) = self.exec_signal(id, ExecSignal::Hup).await {
+            tracing::debug!(error = %e, "apps: hanging up an exec");
+        }
+        tokio::time::sleep(grace).await;
+        self.exec_signal(id, ExecSignal::Kill).await
+    }
+}
+
+/// A signal for an exec's processes ([`Runtime::exec_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecSignal {
+    Hup,
+    Int,
+    Term,
+    Kill,
+}
+
+impl ExecSignal {
+    /// One a client may send (SSH's `signal` request, `…/exec`'s `{"signal"}`): `HUP`, `INT` or
+    /// `TERM`, without the `SIG`.
+    pub fn from_client(name: &str) -> Option<Self> {
+        match name {
+            "HUP" => Some(Self::Hup),
+            "INT" => Some(Self::Int),
+            "TERM" => Some(Self::Term),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "HUP",
+            Self::Int => "INT",
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+        }
+    }
+
+    /// Its number on Linux (and in POSIX for these four).
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Hup => 1,
+            Self::Int => 2,
+            Self::Term => 15,
+            Self::Kill => 9,
+        }
+    }
+}
+
+/// A command running in an instance without a terminal ([`Runtime::exec`]).
+pub struct Exec {
+    /// What [`Runtime::exec_exit`] takes.
+    pub id: String,
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    /// What it writes, in order, as (1: stdout, 2: stderr; the bytes); it ends when the command
+    /// does.
+    pub output: tokio::sync::mpsc::Receiver<(u8, bytes::Bytes)>,
 }
 
 /// A shell's terminal stream.
@@ -598,6 +682,22 @@ pub struct BuildJob {
     /// Not a preview's (Vercel's prioritized production builds): a builder with a queue lets it
     /// past a burst of previews' builds.
     pub priority: bool,
+    /// Its project's layers in roll storage, read and written ([`crate::layer_cache`]): never a
+    /// closed environment's build.
+    pub remote_layers: Option<RemoteLayers>,
+}
+
+/// A build's way into its project's layer cache ([`crate::layer_cache`]).
+#[derive(Clone, Debug)]
+pub struct RemoteLayers {
+    /// Its endpoint as the build's builder reaches it ([`Runtime::reach_from_build`]).
+    pub grant: crate::layer_cache::Grant,
+    /// A host the builder reaches straight, not through its proxy (`NO_PROXY`).
+    pub direct: Option<String>,
+    /// The manifests read, in order (the environment's, then the service's).
+    pub import: Vec<String>,
+    /// The manifests written.
+    pub export: Vec<String>,
 }
 
 impl std::fmt::Debug for BuildJob {
@@ -651,12 +751,14 @@ pub fn declared_args(dockerfile: &str) -> std::collections::HashSet<&str> {
         .collect()
 }
 
-/// An instance [`Runtime::adopt`] took on: where it answers (None for a worker), and whether
-/// it's frozen (suspended, asleep).
+/// An instance [`Runtime::adopt`] took on: where it answers (None for a worker), whether
+/// it's frozen (suspended, asleep), and when its process started (unix ms; None: the runtime
+/// couldn't say), which `run.restart_every_h` counts its age from.
 #[derive(Clone, Copy, Debug)]
 pub struct Adopted {
     pub addr: Option<SocketAddr>,
     pub paused: bool,
+    pub started_at: Option<i64>,
 }
 
 #[async_trait]
@@ -666,6 +768,9 @@ pub trait Builder: Send + Sync {
     async fn build(&self, job: &BuildJob, log: &LogSink, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String>;
     /// Remove an image no deployment needs any more.
     async fn remove_image(&self, image: &str);
+    /// A service deleted for good: whatever its builds keep of their own (a registry repository
+    /// and its build cache).
+    async fn forget_service(&self, _service: &str) {}
     /// An image built elsewhere, its archive's names already taken out
     /// ([`crate::image_upload::untagged`]), loaded and tagged `tag`: the image reference.
     async fn load(&self, _archive: &std::path::Path, _tag: &str, _log: &LogSink) -> anyhow::Result<String> {
@@ -684,6 +789,12 @@ pub trait Builder: Send + Sync {
     /// Whether a build gets the CPU and memory its job asks (`build.size`), so its minutes are
     /// metered by that size; one node's BuildKit takes no per-build limit.
     fn sizes_builds(&self) -> bool {
+        false
+    }
+    /// Whether it reads and writes a project's layers in roll storage ([`BuildJob::remote_layers`]):
+    /// one node's BuildKit, whose own cache only that node has. CodeBuild's builds share theirs
+    /// in the service's registry.
+    fn takes_remote_layers(&self) -> bool {
         false
     }
 }
@@ -728,6 +839,7 @@ mod tests {
             layers: None,
             egress: None,
             priority: true,
+            remote_layers: None,
         };
         assert_eq!(build_args(&job), ["NPM_TOKEN", "A"]);
         job.own_dockerfile = false;

@@ -342,6 +342,7 @@ pub fn rule(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: actions.iter().map(|a| (action(*a), scope::Effect::Allow)).collect(),
     }
 }
@@ -632,6 +633,9 @@ pub struct Caller {
     /// The person who signed this client in as themselves ([`Caller::signed_in_by`]): it reads and
     /// writes their personal values ([`Caller::owner`]). Private, so only that sets it.
     client_of: Option<String>,
+    /// A workload identity's login: its own grant's id ([`Caller::login`]). Every login of one
+    /// identity is the same principal; this tells them apart. Private, so only that sets it.
+    login: Option<String>,
 }
 
 /// An approval from roll-access's gate, as the audit log records it (roll-secrets-chain, so an
@@ -648,7 +652,7 @@ pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None, login: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -660,23 +664,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, client_of: None }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, client_of: None, login: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None, login: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, client_of: None }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, client_of: None, login: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, client_of: None }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, client_of: None, login: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -699,7 +703,24 @@ impl Caller {
     }
 
     pub(crate) fn acting_as(self, principal: String) -> Caller {
-        Caller { principal, frozen: false, session: false, client_of: None, ..self }
+        Caller { principal, frozen: false, session: false, client_of: None, login: None, ..self }
+    }
+
+    /// This caller as workload identity login `grant` (`roll_auth::Grant::id`).
+    pub(crate) fn login(mut self, grant: &str) -> Caller {
+        self.login = Some(grant.to_string());
+        self
+    }
+
+    /// Who a long poll is counted as ([`crate::api::wait_digest`]): each login of a workload
+    /// identity on its own (a fleet's pods, functions and mounts share the identity), with the
+    /// identity as the ceiling's key; anyone else as [`Caller::did`] (an admin's session as its
+    /// person), with no ceiling of its own.
+    pub(crate) fn poll_counted_as(&self) -> (&str, Option<&str>) {
+        match &self.login {
+            Some(login) => (login, Some(&self.principal)),
+            None => (self.did(), None),
+        }
     }
 
     /// Whether it may be told which keys are decoys (docs/secrets.md, "Decoys"), where it's an admin
@@ -710,6 +731,19 @@ impl Caller {
     /// a token could plant one and learn the mark by elimination. A member's session sees them only
     /// where their role manages the project (docs/members.md): a developer or a viewer gets the
     /// answers a normal key's would, as a token does.
+    /// When the approval that let this request through ends (a time-boxed elevation's `until`, a
+    /// rule an approval remembered for a while): what it issues lives no longer (docs/members-v1-1.md,
+    /// "Ending"). `None`: no approval, or one for this request alone.
+    /// This caller as `approval` let it through (an audit row names it).
+    pub(crate) fn with_approval(mut self, approval: Approval) -> Caller {
+        self.approval = Some(approval);
+        self
+    }
+
+    pub fn approved_until(&self) -> Option<i64> {
+        self.approval.as_ref().and_then(|a| a.until)
+    }
+
     pub fn sees_decoys(&self) -> bool {
         self.session
     }
@@ -756,7 +790,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone() }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone(), login: self.login.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {

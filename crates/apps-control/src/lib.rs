@@ -28,6 +28,7 @@ pub mod browser;
 pub mod moving;
 pub mod provenance;
 pub mod build_cache;
+pub mod layer_cache;
 pub mod next_cache;
 pub mod hooks;
 pub mod tags;
@@ -37,6 +38,7 @@ pub mod skew;
 pub mod site_rules;
 pub mod tunnel;
 pub mod tcp;
+pub mod template;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -44,7 +46,10 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+mod cycle;
 pub mod data_copy;
+pub mod data_rollback;
+pub mod data_follow;
 pub mod redis_copy;
 pub mod ci_hosts;
 pub mod deploy;
@@ -78,6 +83,7 @@ pub mod sandboxes;
 pub mod peering;
 pub mod signing;
 pub mod shell;
+pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
@@ -335,6 +341,9 @@ pub struct AppsConfig {
     /// UDP services' ports (`run.udp`), at `tcp_host` too (one node only).
     pub udp_ports: Option<(u16, u16)>,
     pub tcp_host: String,
+    /// Where people reach the SSH listener (`ROLL_APPS_SSH_LISTEN`): its host and port, as
+    /// `GET /v1/apps/ssh` shows them. None: no SSH listener.
+    pub ssh: Option<(String, u16)>,
     /// Domains users can't add as custom domains (roll's own).
     pub reserved: Vec<String>,
     /// What custom domains point a CNAME at (default: the environment's own hostname).
@@ -357,6 +366,9 @@ pub struct AppsConfig {
     pub upload_max: usize,
     /// The dashboard (roll code's `web_url`): a private preview's 401 page links into it.
     pub web_url: Option<String>,
+    /// Where people reach this API from outside (`ROLL_CODE_PUBLIC_URL`): an email notification's
+    /// one-click unsubscribe link goes there. None: mail carries no such link.
+    pub api_url: Option<String>,
     /// How long a sign-in-gated environment trusts a visitor's session before it asks again
     /// whether they may still open the project ([`integrations::Visitors`]).
     pub visitor_recheck: Duration,
@@ -368,6 +380,10 @@ pub struct AppsConfig {
     /// registries whose names resolve to one (local development and tests only:
     /// `ROLL_APPS_ALLOW_PRIVATE`).
     pub allow_private: bool,
+    /// How long a copy may follow its source (`data_follow`) before the minute's pass ends it
+    /// as abandoned: a slot left on the source keeps its WAL. A warning event goes out a day
+    /// before (a seventh of it, when it's shorter than a week). Seven days.
+    pub copy_follow_max: Duration,
     /// An open daemon (no admin token: rolld's gate puts no `Operator` on a request): a request
     /// that's neither a user's token nor a signed-in person's is the operator's, as roll-mcp reads it.
     pub open: bool,
@@ -403,6 +419,7 @@ impl AppsConfig {
             tcp_ports: None,
             udp_ports: None,
             tcp_host: "127.0.0.1".into(),
+            ssh: None,
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
@@ -415,9 +432,11 @@ impl AppsConfig {
             prices: Prices::default(),
             upload_max: 512 << 20,
             web_url: None,
+            api_url: None,
             visitor_recheck: Duration::from_secs(300),
             otlp_base: None,
             allow_private: false,
+            copy_follow_max: Duration::from_secs(7 * 86_400),
             open: false,
             oncall_apis: OncallApis::default(),
             dns_apis: dns::DnsApis::default(),
@@ -461,6 +480,12 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
+    data_rollbacks: Mutex<std::collections::HashSet<String>>,
+    /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
+    /// minute's pass leaves them alone. And when it next tries to end one whose end failed.
+    pub(crate) follows_busy: Mutex<std::collections::HashSet<String>>,
+    pub(crate) follow_retry_at: Mutex<HashMap<String, i64>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -479,6 +504,8 @@ pub struct Apps {
     capped_refresh: tokio::sync::Mutex<()>,
     /// roll previews' notes for a preview's feedback button ([`Apps::set_feedback_notes`]).
     notes: std::sync::OnceLock<Arc<dyn integrations::FeedbackNotes>>,
+    /// Builds' layer cache in roll storage, which every node reads ([`Apps::set_layer_cache`]).
+    pub(crate) layer_cache: std::sync::OnceLock<Arc<layer_cache::LayerCache>>,
     /// roll previews' share links for a preview's host ([`Apps::set_preview_shares`]).
     shares: std::sync::OnceLock<Arc<dyn integrations::PreviewShares>>,
     /// Where a name under a project's preview domain no environment holds goes (roll previews).
@@ -495,6 +522,8 @@ pub struct Apps {
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
     /// roll code's chat ops (`chat` targets), once rolld has roll code.
     chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// People's SSH keys, for the SSH listener ([`crate::ssh`]).
+    ssh_keys: std::sync::OnceLock<Arc<dyn integrations::SshKeys>>,
     /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
     gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
@@ -607,6 +636,9 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
+    /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
+    pub(crate) cycling: Mutex<HashMap<String, i64>>,
     /// Each environment's `needs_deploy` as last worked out (it decrypts every variable and asks
     /// each linked product for its own): when, the settings generation and active deployment it
     /// was for, and the answer. Good for a minute, or until either moves.
@@ -641,10 +673,14 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
-    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
-    pub(crate) otlp_reads: tokio::sync::Semaphore,
-    /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
+    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503. A permit is
+    /// held until the read ends, even when its sender has gone.
+    pub(crate) otlp_reads: Arc<tokio::sync::Semaphore>,
+    /// Each environment's exports on this node, sent or being read ([`public`]): at most two.
     pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
+    /// Each project's exports whose bodies are coming in to this node ([`public`]): at most four,
+    /// so slow senders can't hold every place of the node's.
+    pub(crate) otlp_project_sends: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// What each environment's kept profiles take by hour, as this node counts it, against
@@ -686,6 +722,9 @@ pub struct Apps {
     sessions: Mutex<HashMap<String, Arc<shell::Session>>>,
     /// WebSocket shells open per environment (`env_key`), counted with the HTTP sessions.
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// Each person's execs open in an environment (`shell::PER_PERSON_EXECS`), by environment and
+    /// person.
+    exec_people: Mutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
@@ -826,6 +865,24 @@ fn snippets_of(all: &[model::Snippet]) -> Option<(bytes::Bytes, bytes::Bytes)> {
     (!all.is_empty()).then(|| (join(model::SnippetAt::Head), join(model::SnippetAt::BodyEnd)))
 }
 
+/// [`ResolvedVars::secrets_shown`]: roll secrets' keys by folder, and the `roll://` references.
+#[derive(Default)]
+struct Shown {
+    keys: Vec<String>,
+    folder: Vec<String>,
+    refs: Vec<String>,
+}
+
+impl Shown {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.folder.is_empty() && self.refs.is_empty()
+    }
+
+    fn reveal(&self, sensitive: bool) -> integrations::Reveal<'_> {
+        integrations::Reveal { keys: &self.keys, folder_keys: &self.folder, refs: &self.refs, sensitive }
+    }
+}
+
 pub struct ResolvedVars {
     pub vars: Vec<(String, String)>,
     pub sources: HashMap<String, &'static str>,
@@ -845,6 +902,9 @@ pub struct ResolvedVars {
     /// which logs may show but for a URL's password.
     pub from_secrets: BTreeSet<String>,
     pub plain_secrets: BTreeSet<String>,
+    /// Of `from_secrets`, those from the service's own folder (`/services/<id>`), not the
+    /// environment's root.
+    pub in_folder: BTreeSet<String>,
     /// What roll secrets said about the resolve (a closed environment's keys withheld): said in
     /// the environment's log at each deploy.
     pub notices: Vec<String>,
@@ -896,17 +956,22 @@ impl ResolvedVars {
         self.sealed.contains(k) || (secret && !self.plain_secrets.contains(k)) || (credential && source == Some("link"))
     }
 
-    /// What showing these variables would show of roll secrets': the keys it gave and the
-    /// `roll://` references read (from a listing: their text), sealed ones only when `sealed`.
-    fn secrets_shown(&self, sealed: bool) -> (Vec<String>, Vec<String>) {
-        let (mut keys, mut refs) = (Vec::new(), Vec::new());
+    /// What showing these variables would show of roll secrets': the keys it gave at the
+    /// environment's root and in the service's folder, and the `roll://` references read (from a
+    /// listing: their text), sealed ones only when `sealed`.
+    fn secrets_shown(&self, sealed: bool) -> Shown {
+        let mut shown = Shown::default();
         for (k, v) in &self.vars {
             if self.sources.get(k) != Some(&"secret") || (!sealed && self.sealed.contains(k)) {
                 continue;
             }
-            if self.ref_texts.contains_key(k) { refs.push(v.clone()) } else { keys.push(k.clone()) }
+            match (self.ref_texts.contains_key(k), self.in_folder.contains(k)) {
+                (true, _) => shown.refs.push(v.clone()),
+                (false, true) => shown.folder.push(k.clone()),
+                (false, false) => shown.keys.push(k.clone()),
+            }
         }
-        (keys, refs)
+        shown
     }
 
     /// The variables a closed environment's build may have: none that is a secret
@@ -939,6 +1004,9 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            data_rollbacks: Mutex::default(),
+            follows_busy: Mutex::default(),
+            follow_retry_at: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
@@ -947,6 +1015,7 @@ impl Apps {
             capped: Mutex::new(Default::default()),
             capped_refresh: tokio::sync::Mutex::new(()),
             notes: std::sync::OnceLock::new(),
+            layer_cache: std::sync::OnceLock::new(),
             shares: std::sync::OnceLock::new(),
             preview_router: std::sync::OnceLock::new(),
             dns_writer: std::sync::OnceLock::new(),
@@ -955,6 +1024,7 @@ impl Apps {
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
+            ssh_keys: std::sync::OnceLock::new(),
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
@@ -1005,6 +1075,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
             changes: tokio::sync::broadcast::channel(256).0,
@@ -1021,8 +1092,9 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
-            otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_reads: Arc::new(tokio::sync::Semaphore::new(public::otlp_reads())),
             otlp_env_reads: Mutex::new(HashMap::new()),
+            otlp_project_sends: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
             profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
@@ -1030,6 +1102,7 @@ impl Apps {
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
+            exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             transfer_locks: Mutex::new(HashMap::new()),
@@ -1088,15 +1161,33 @@ impl Apps {
 
     pub async fn create_service(self: &Arc<Self>, body: Value, actor: Option<String>) -> Result<Service> {
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is an object".into()))?;
-        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "x", "y"])?;
+        only_fields(o, &["project", "name", "source", "build", "run", "variables", "sealed", "registry", "git_login", "links", "branch", "template", "x", "y"])?;
         let project = o.get("project").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("project is a workspace project id".into()))?.to_string();
         let name = o.get("name").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("name is required".into()))?.to_string();
         check_name("a service name", &name)?;
-        let source: Source = serde_json::from_value(o.get("source").cloned().ok_or_else(|| Error::BadRequest("source is required".into()))?).map_err(|e| Error::BadRequest(format!("source: {e}")))?;
+        // A template (MySQL) fills in the image, run settings and variables the request leaves out.
+        let template = match o.get("template") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(template::Template::parse(t)?),
+            Some(_) => return Err(Error::BadRequest("template is a template's name (mysql)".into())),
+        };
+        let source: Source = match (o.get("source").filter(|s| !s.is_null()), template) {
+            (None, Some(t)) => Source::Image { image: t.image().into() },
+            (s, _) => serde_json::from_value(s.cloned().ok_or_else(|| Error::BadRequest("source is required".into()))?).map_err(|e| Error::BadRequest(format!("source: {e}")))?,
+        };
+        if template.is_some() && !matches!(source, Source::Image { .. }) {
+            return Err(Error::BadRequest("a template's service runs an image: its source is an image or left out".into()));
+        }
         self.check_source(&source)?;
         let build: Build = merge(&Build::default(), o.get("build"), "build")?;
         build.check()?;
-        let run = Run::default().merged(o.get("run"))?;
+        let run = match template {
+            Some(t) => Run::default().merged(Some(&t.run()))?.merged(o.get("run"))?,
+            None => Run::default().merged(o.get("run"))?,
+        };
+        if let Some(t) = template {
+            t.check_run(&name, &run)?;
+        }
         self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
@@ -1113,12 +1204,29 @@ impl Apps {
             }
             Some(_) => return Err(Error::BadRequest("variables is an object of names to values".into())),
         };
+        // A template's generated ones, under any the request gives, all sealed.
+        let made = template.map(|t| t.variables()).unwrap_or_default();
+        let variables = match made.is_empty() {
+            true => variables,
+            false => {
+                let mut m = variables.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                for (k, v) in &made {
+                    m.entry(*k).or_insert(json!(v));
+                }
+                Some(Value::Object(m))
+            }
+        };
         // Which of them are sealed from the start (a template's generated secrets).
-        let sealed: Vec<Value> = match o.get("sealed") {
+        let mut sealed: Vec<Value> = match o.get("sealed") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) if a.iter().all(|n| n.as_str().is_some_and(|n| variables.as_ref().is_some_and(|v| v.get(n).is_some()))) => a.clone(),
             Some(_) => return Err(Error::BadRequest("sealed is an array of names in variables".into())),
         };
+        for (k, _) in &made {
+            if !sealed.contains(&json!(k)) {
+                sealed.push(json!(k));
+            }
+        }
         // The project's databases (and other resources) to link before the first deploy:
         // `[{kind, ref, prefix?}]`, `PUT …/links/{kind}/{ref}`'s.
         let links: Vec<(String, String, Value)> = match o.get("links") {
@@ -1200,7 +1308,7 @@ impl Apps {
             }
             _ => None,
         };
-        let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()? };
+        let row = ServiceRow { id: new_id("svc"), project: project.clone(), name: name.clone(), source: source.clone(), build, run, created_at: self.store.now()?, template: template.map(|t| t.name().to_string()) };
         let r = row.clone();
         self.db(move |s| s.create_service(&r)).await?;
         if let Some(ws) = self.deps.workspace.clone() {
@@ -1244,7 +1352,9 @@ impl Apps {
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
         if !matches!(source, Source::Upload) && !await_connection {
-            self.deploy(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None).await?;
+            // Its branch's head, as a landing's deploy is: whichever of the two comes second
+            // answers the first's deployment.
+            self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
     }
@@ -1360,7 +1470,7 @@ impl Apps {
             }
             let (registry, git_login, github) = (parts.registry.remove(&r.id), parts.git_login.remove(&r.id), parts.github.remove(&r.id));
             let links = parts.links.remove(&r.id).unwrap_or_default();
-            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
+            out.push(Service { id: r.id, project: r.project, name: r.name, source: r.source, build: r.build, run: r.run, template: r.template, registry, git_login, github, links, created_at: r.created_at, environments: summaries });
         }
         Ok(out)
     }
@@ -1825,6 +1935,9 @@ impl Apps {
         row.build.check()?;
         let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
+        if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
+            t.check_run(&row.name, &row.run)?;
+        }
         if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
             self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
         }
@@ -1896,6 +2009,9 @@ impl Apps {
         if deleted.is_some() {
             return self.purge_service(id).await;
         }
+        // Not while a copy follows a source into it: only its environment reaches the source to
+        // drop the slot there.
+        self.refuse_followed(id, None).await?;
         // Nothing it queued builds or goes live behind the delete.
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
@@ -2044,6 +2160,7 @@ impl Apps {
             }
             self.logs.delete(&format!("build:{}", d.id)).await;
         }
+        self.deps.builder.forget_service(id).await;
         let sid = id.to_string();
         let domains = self.db(move |s| s.custom_domains_of(&sid, None)).await?;
         let sid = id.to_string();
@@ -2068,15 +2185,26 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's builders (closed builds' and the others'), with its last service (a
-        // deleted one counts).
-        let p = project.clone();
-        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
-            self.deps.runtime.remove_build_egress(&project).await;
-        }
+        self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
         Ok(())
+    }
+
+    /// The project's builders (closed builds' and the others') once it has no service left, a
+    /// deleted one counting: after its last one is purged or moves away. Other nodes' go by
+    /// their sweep ([`crate::runtime::Runtime::sweep_build_networks`]).
+    pub(crate) async fn drop_builders_if_empty(self: &Arc<Self>, project: &str) {
+        let p = project.to_string();
+        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
+            self.deps.runtime.remove_build_egress(project).await;
+            // Its layers in roll storage too (the next hourly pass tries again on a failure).
+            if let Some(c) = self.layer_cache.get()
+                && let Err(e) = c.purge(project).await
+            {
+                tracing::warn!(project, error = %e, "apps: the project's layer cache couldn't be emptied");
+            }
+        }
     }
 
     // ── environments ──
@@ -2109,7 +2237,7 @@ impl Apps {
     /// those folders' as its maker may read it now, so a change there (or the maker losing it)
     /// reads as needing a deploy. None: no digest to compare.
     pub(crate) async fn secrets_digest_of(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> Option<String> {
-        let own = self.deps.secrets.digest(&svc.project, env).await.ok().flatten();
+        let own = self.deps.secrets.digest_for(&svc.project, env, &svc.id).await.ok().flatten();
         let (sid, e) = (svc.id.clone(), env.to_string());
         let makers = self.db(move |s| s.variable_makers(&sid, &e)).await.unwrap_or_default();
         if makers.is_empty() {
@@ -2512,6 +2640,14 @@ impl Apps {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("paused is a boolean".into())),
         };
+        // A rollback with its data stops what writes to the databases until it's done: nothing
+        // starts it again before then.
+        if paused == Some(false) {
+            self.refuse_data_rollback(service, env, "resuming it").await?;
+        }
+        if o.get("scheduled") == Some(&Value::Bool(true)) {
+            self.refuse_data_rollback(service, env, "turning its schedules on").await?;
+        }
         // CORS preflights to these paths reach the app past its gate (Vercel's OPTIONS Allowlist);
         // on its own, so setting it never resends the access's secrets.
         let preflight: Option<Vec<String>> = match o.get("preflight") {
@@ -3508,6 +3644,7 @@ impl Apps {
     pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        self.refuse_followed(service, Some(env)).await?;
         // A preview's `run.teardown` first, while its deployment and variables are still there.
         if row.ephemeral {
             self.teardown_command(service, env).await;
@@ -3930,7 +4067,7 @@ impl Apps {
             }
         }
         let mut sensitive = BTreeSet::new();
-        let (mut from_secrets, mut plain_secrets) = (BTreeSet::new(), BTreeSet::new());
+        let (mut from_secrets, mut plain_secrets, mut in_folder) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         // A closed environment's keys bound to hosts come as placeholders its egress proxy swaps.
         let mut notices = branch_notices;
         let mut placeholders = BTreeMap::new();
@@ -3962,6 +4099,9 @@ impl Apps {
                     from_secrets.insert(s.name.clone());
                     if s.plain {
                         plain_secrets.insert(s.name.clone());
+                    }
+                    if s.folder {
+                        in_folder.insert(s.name.clone());
                     }
                     // A linked resource's address, rewritten for the container as apps' own links.
                     let v = if s.link.is_some() { self.deps.runtime.reach(&s.value) } else { s.value };
@@ -4159,7 +4299,17 @@ impl Apps {
             derived.remove(k);
         }
         let derived: BTreeSet<String> = derived.into_keys().filter(|k| link_set(&vars, k)).collect();
-        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, notices, placeholders, derived })
+        // A folder key the service's own variable replaced isn't one.
+        in_folder.retain(|k| vars.get(k).is_some_and(|(_, s)| *s == "secret"));
+        // An instance's variables resolved from the service's folder: a move into it is
+        // confirmed, and the old sealed copies go.
+        if read_refs && mint {
+            let (sid, e) = (svc.id.clone(), env.name.clone());
+            if self.db(move |s| s.confirm_move(&sid, &e)).await.unwrap_or(false) {
+                self.logs.sink(format!("env:{}/{}", svc.id, env.name), crate::logs::Stream::System).line(format!("variables: resolved from roll secrets' {}; roll apps' own copies of the moved ones are deleted", crate::model::service_folder(&svc.id)));
+            }
+        }
+        Ok(ResolvedVars { vars: vars.into_iter().map(|(k, (v, _))| (k, v)).collect(), sources, unresolved, refused, ref_texts, sealed, from_secrets, plain_secrets, in_folder, notices, placeholders, derived })
     }
 
     /// Fill the `${{ … }}` in the service's own variables ([`refs`]); what named nothing. A
@@ -4284,8 +4434,8 @@ impl Apps {
     pub async fn check_secret_reveal(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>) -> Result<()> {
         let (svc, row) = self.service_env(service, env).await?;
         let r = self.listed_vars(&svc, &row, row.active.as_deref().unwrap_or("")).await?;
-        let (keys, refs) = r.secrets_shown(true);
-        if (!keys.is_empty() || !refs.is_empty()) && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, integrations::Reveal { keys: &keys, refs: &refs, sensitive: true }).await {
+        let shown = r.secrets_shown(true);
+        if !shown.is_empty() && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, shown.reveal(true)).await {
             return Err(Error::Forbidden(format!("this environment's values come from roll secrets, which you may not reveal in {env} (a shell or a job's output shows them)")));
         }
         Ok(())
@@ -4300,9 +4450,11 @@ impl Apps {
         if let Some(who) = reveal {
             // Sealed ones (sensitive, `roll://`) are left out for everyone, so they need no one's
             // leave; every other one, as roll secrets would show it to them.
-            let (secret, _) = r.secrets_shown(false);
-            if !secret.is_empty() && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, integrations::Reveal { keys: &secret, refs: &[], sensitive: false }).await {
-                return Err(Error::Forbidden(format!("{} come from roll secrets, which you may not reveal in {env}", secret.join(", "))));
+            let mut shown = r.secrets_shown(false);
+            shown.refs.clear();
+            if !shown.is_empty() && !self.deps.secrets.may_reveal(who, &svc.project, env, &svc.id, shown.reveal(false)).await {
+                let names: Vec<&String> = shown.keys.iter().chain(&shown.folder).collect();
+                return Err(Error::Forbidden(format!("{} come from roll secrets, which you may not reveal in {env}", names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "))));
             }
             // A sealed one is never in the clear, to anyone.
             let m: serde_json::Map<String, Value> = r.vars.into_iter().filter(|(k, _)| !r.sealed.contains(k)).map(|(k, v)| (k, Value::String(v))).collect();
@@ -4310,7 +4462,8 @@ impl Apps {
         }
         // A reference's template is names, not a value: shown, and what an edit starts from.
         let (sid, e) = (service.to_string(), env.to_string());
-        let (raw, files, runtime) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.variable_files(&sid, &e)?, s.runtime_only(&sid, &e)?))).await?;
+        let (raw, files, runtime, store) = self.db(move |s| Ok((s.variables(&sid, &e)?, s.variable_files(&sid, &e)?, s.runtime_only(&sid, &e)?, s.env_store(&sid, &e)?))).await?;
+        let folder = crate::model::service_folder(&svc.id);
         let vars: Vec<VarView> = r
             .vars
             .iter()
@@ -4320,16 +4473,162 @@ impl Apps {
                 let sealed = r.sealed.contains(k);
                 let masked = if sealed { SEALED_MASK.to_string() } else if source == "roll" { v.clone() } else { mask(v) };
                 let reference = (source == "reference").then(|| raw.get(k).cloned()).flatten();
-                VarView { name: k.clone(), masked, source, reference, sealed, file: files.get(k).cloned(), runtime_only: runtime.contains(k) }
+                // Where a value from roll secrets comes from: the environment's root or the
+                // service's own folder (a `roll://` one names its own).
+                let path = (source == "secret" && !r.ref_texts.contains_key(k)).then(|| if r.in_folder.contains(k) { folder.clone() } else { "/".to_string() });
+                VarView { name: k.clone(), masked, source, reference, sealed, file: files.get(k).cloned(), runtime_only: runtime.contains(k), path }
             })
             .collect();
-        Ok(json!({ "vars": vars }))
+        // Where its variables live: roll apps until they move (`available`: they can), then the
+        // service's folder.
+        let state = store.as_ref().map_or("apps", |s| match s.state {
+            crate::store::EnvStoreState::Declined => "apps",
+            s => s.as_str(),
+        });
+        let available = !row.ephemeral && self.deps.secrets.folder_available(&svc.project, env, &svc.id).await;
+        let request = store.as_ref().and_then(|s| s.request.clone()).filter(|_| state == "requested");
+        Ok(json!({ "vars": vars, "store": { "folder": folder, "state": state, "available": available, "request": request } }))
+    }
+
+    /// Move `env`'s plain variables into the service's own roll secrets folder (`/services/<id>`;
+    /// docs/apps/README.md, "roll secrets as the env store"), as `who`: one change made with their
+    /// grant, never the operator's for them, so it's audited as theirs and approved wherever a
+    /// protected environment or a folder policy asks (a change request opened as them: the
+    /// variables stay as they are until it's applied). What can't move stays roll apps' own, each
+    /// with why: a reference (`${{ … }}`, `roll://`), a file, a runtime-only one, and one another
+    /// service's `${{ <this>.NAME }}` reads (a deploy never reads a sibling's folder). Refused, the
+    /// variables stay untouched, and the answer says why (in words that hold no value). Once
+    /// written they're read from the folder; the old sealed copies go when an instance's
+    /// variables resolve from it ([`Store::confirm_move`]).
+    ///
+    /// `auto`: a deploy asking, which goes on whatever this says: nothing to say is None, an
+    /// environment roll secrets doesn't hold stays roll apps' own quietly, and a request that
+    /// ended unapplied isn't asked again.
+    pub async fn move_variables(self: &Arc<Self>, service: &str, env: &str, who: integrations::Asker<'_>, by: Option<String>, auto: bool) -> Result<Option<Value>> {
+        use crate::store::EnvStoreState as St;
+        use integrations::{FolderWrite, RequestState};
+        let (svc, row) = self.service_env(service, env).await?;
+        let folder = crate::model::service_folder(&svc.id);
+        if row.ephemeral {
+            return if auto { Ok(None) } else { Err(Error::BadRequest(format!("{env} is a preview's environment: its variables are its base's"))) };
+        }
+        let (sid, e) = (svc.id.clone(), env.to_string());
+        let store = self.db(move |s| s.env_store(&sid, &e)).await?;
+        let log = self.logs.sink(format!("env:{}/{env}", svc.id), crate::logs::Stream::System);
+        match store {
+            Some(s) if s.state == St::Folder || s.state == St::Moved => return Ok((!auto).then(|| json!({ "state": s.state.as_str(), "folder": folder, "moved": s.names }))),
+            Some(s) if s.state == St::Declined && auto => return Ok(None),
+            Some(s) if s.state == St::Requested => {
+                let id = s.request.clone().unwrap_or_default();
+                match self.deps.secrets.folder_request(&svc.project, env, &id).await {
+                    Ok(RequestState::Applied) => {
+                        let (sid, e) = (svc.id.clone(), env.to_string());
+                        self.db(move |s| s.move_applied(&sid, &e)).await?;
+                        self.settings_changed();
+                        log.line(format!("variables: roll secrets' change request {id} was applied; {} are read from {folder} now", s.names.join(", ")));
+                        return Ok(Some(json!({ "state": "moved", "folder": folder, "request": id, "moved": s.names })));
+                    }
+                    Ok(RequestState::Open) => {
+                        let message = format!("the variables stay in roll apps until roll secrets' change request {id} (moving them into {folder}) is applied");
+                        return Ok(Some(json!({ "state": "requested", "folder": folder, "request": id, "message": message })));
+                    }
+                    Ok(RequestState::Ended) => {
+                        let (sid, e) = (svc.id.clone(), env.to_string());
+                        self.db(move |s| s.decline_move(&sid, &e)).await?;
+                        let message = format!("roll secrets' change request {id} ended without being applied: the variables stay in roll apps (POST …/variables/move asks again)");
+                        log.line(format!("variables: {message}"));
+                        if auto {
+                            return Ok(Some(json!({ "state": "declined", "folder": folder, "request": id, "message": message })));
+                        }
+                    }
+                    Err(e) => return Ok(Some(json!({ "state": "requested", "folder": folder, "request": id, "message": format!("roll secrets' change request {id} couldn't be read: {e:#}") }))),
+                }
+            }
+            _ => {}
+        }
+        if !self.deps.secrets.folder_available(&svc.project, env, &svc.id).await {
+            return if auto { Ok(None) } else { Err(Error::Conflict(format!("roll secrets doesn't hold {env} for {} here, so its variables stay in roll apps", svc.name))) };
+        }
+        let (sid, e, project, me) = (svc.id.clone(), env.to_string(), svc.project.clone(), svc.name.clone());
+        let (own, sealed, files, runtime, read_by) = self
+            .db(move |s| {
+                // Another service's `${{ <this>.NAME }}`: it reads roll apps' copy, never this folder.
+                let mut read_by: BTreeMap<String, String> = BTreeMap::new();
+                for o in s.services(Some(&project))?.into_iter().filter(|o| o.id != sid) {
+                    for (_, v) in s.variables(&o.id, &e).unwrap_or_default() {
+                        for (r, _) in refs::refs(&v) {
+                            if r.service == Some(me.as_str()) {
+                                read_by.entry(r.var.to_string()).or_insert_with(|| o.name.clone());
+                            }
+                        }
+                    }
+                }
+                Ok((s.variables(&sid, &e)?, s.sealed_variables(&sid, &e)?, s.variable_files(&sid, &e)?, s.runtime_only(&sid, &e)?, read_by))
+            })
+            .await?;
+        let mut kept = Vec::new();
+        let mut set = Vec::new();
+        for (name, value) in own {
+            let why = if value.contains("${{") {
+                Some("a reference variable: roll apps fills it in at each deploy".to_string())
+            } else if crate::model::secret_ref_env(&value).is_some() {
+                Some("a roll:// reference: it reads roll secrets already".to_string())
+            } else if files.contains_key(&name) {
+                Some("kept as a file in its instances".to_string())
+            } else if runtime.contains(&name) {
+                Some("kept from builds (runtime only)".to_string())
+            } else {
+                read_by.get(&name).map(|o| format!("{o} reads it (${{{{ {}.{name} }}}}), and another service never reads this one's folder", svc.name))
+            };
+            match why {
+                Some(why) => kept.push(json!({ "name": name, "why": why })),
+                None => set.push(integrations::FolderVar { sensitive: sealed.contains(&name), name, value }),
+            }
+        }
+        let names: Vec<String> = set.iter().map(|v| v.name.clone()).collect();
+        let by_name = by.clone().unwrap_or_else(|| "operator".to_string());
+        let wrote = if set.is_empty() {
+            Ok(FolderWrite::Applied { seq: 0 })
+        } else {
+            self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, set, Vec::new(), &format!("{}'s variables, moved in from roll apps", svc.name)).await
+        };
+        let answer = match wrote {
+            Ok(FolderWrite::Applied { seq }) => {
+                let (sid, e, n, b) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone());
+                self.db(move |s| s.start_move(&sid, &e, &n, (seq > 0).then_some(seq), None, &b)).await?;
+                self.audit("variables.moved", service, env, by.clone(), json!({ "folder": folder, "names": names, "seq": seq })).await;
+                log.line(format!("variables: {} moved into roll secrets' {folder}; roll apps keeps its copies until a deploy resolves from there", if names.is_empty() { "none to move, so new ones go".to_string() } else { names.join(", ") }));
+                json!({ "state": "moved", "folder": folder, "moved": names, "kept": kept, "seq": seq })
+            }
+            Ok(FolderWrite::Requested { id }) => {
+                let (sid, e, n, b, r) = (svc.id.clone(), env.to_string(), names.clone(), by_name.clone(), id.clone());
+                self.db(move |s| s.start_move(&sid, &e, &n, None, Some(&r), &b)).await?;
+                self.audit("variables.move_requested", service, env, by.clone(), json!({ "folder": folder, "names": names, "request": id })).await;
+                let message = format!("{env} needs approval for changes to {folder}: roll secrets' change request {id} is open, and the variables stay in roll apps until it's applied");
+                log.line(format!("variables: {message}"));
+                json!({ "state": "requested", "folder": folder, "request": id, "moved": names, "kept": kept, "message": message })
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                self.audit("variables.move_refused", service, env, by.clone(), json!({ "folder": folder, "why": why })).await;
+                let message = format!("the variables stay in roll apps, untouched: roll secrets refused moving them into {folder} ({why})");
+                log.line(format!("variables: {message}"));
+                if !auto {
+                    return Err(Error::Forbidden(message));
+                }
+                json!({ "state": "apps", "folder": folder, "refused": why, "message": message })
+            }
+        };
+        self.settings_changed();
+        Ok(Some(answer))
     }
 
     /// `who`: whoever writes them (a reference into another environment is bound to them, roll
     /// secrets' maker references; none, as a template's creation, refuses one).
     pub async fn change_variables(self: &Arc<Self>, service: &str, env: &str, body: Value, who: Option<crate::integrations::Asker<'_>>) -> Result<Value> {
         let (svc_row, _) = self.service_env(service, env).await?;
+        let (sid, e) = (service.to_string(), env.to_string());
+        let in_folder = self.db(move |s| s.env_store(&sid, &e)).await?.is_some_and(|s| matches!(s.state, crate::store::EnvStoreState::Moved | crate::store::EnvStoreState::Folder));
         let mut makers: BTreeMap<String, String> = BTreeMap::new();
         let o = body.as_object().ok_or_else(|| Error::BadRequest("the body is {set?, unset?}".into()))?;
         let mut set = BTreeMap::new();
@@ -4424,6 +4723,32 @@ impl Apps {
         if paths.windows(2).any(|w| w[0] == w[1]) {
             return Err(Error::BadRequest("two variables can't be the same file".into()));
         }
+        // Moved into roll secrets: a plain variable goes to the service's folder (a new one, or
+        // one only the folder has), written as whoever sets it; an unset there deletes it. What
+        // stays roll apps' own (references, files, runtime-only ones, those it still holds) stays.
+        let mut request = None;
+        if in_folder {
+            let runtime_on: BTreeSet<&String> = runtime.iter().filter(|(_, on)| *on).map(|(n, _)| n).collect();
+            let to_folder: Vec<String> = set.iter().filter(|(k, v)| !have.contains_key(*k) && !v.contains("${{") && crate::model::secret_ref_env(v).is_none() && !kept.contains_key(*k) && !runtime_on.contains(k)).map(|(k, _)| k.clone()).collect();
+            let unset_folder: Vec<String> = unset.iter().filter(|n| !have.contains_key(*n) && !set.contains_key(*n)).cloned().collect();
+            if !to_folder.is_empty() || !unset_folder.is_empty() {
+                let folder = crate::model::service_folder(service);
+                let Some(who) = who else {
+                    return Err(Error::BadRequest(format!("{env}'s variables live in roll secrets' {folder}: set them as a person or token who may write there")));
+                };
+                let vars = to_folder.iter().map(|k| integrations::FolderVar { name: k.clone(), value: set[k].clone(), sensitive: seal.contains(k) }).collect();
+                match self.deps.secrets.write_folder(who, &svc_row.project, env, service, vars, unset_folder.clone(), &format!("{}'s variables, set through roll apps", svc_row.name)).await {
+                    Ok(integrations::FolderWrite::Applied { .. }) => {}
+                    Ok(integrations::FolderWrite::Requested { id }) => request = Some(id),
+                    Err(e) => return Err(Error::Forbidden(format!("{folder} in roll secrets: {e:#}"))),
+                }
+                for k in &to_folder {
+                    set.remove(k);
+                    seal.remove(k);
+                }
+                unset.retain(|n| !unset_folder.contains(n));
+            }
+        }
         let (sid, e, gone) = (service.to_string(), env.to_string(), unset.clone());
         self.db(move |s| s.change_variables_made(&sid, &e, &set, &unset, &seal, &makers)).await?;
         // Unset ones' files and scopes go with them.
@@ -4435,7 +4760,11 @@ impl Apps {
             let (sid, e) = (service.to_string(), env.to_string());
             self.db(move |s| s.set_variable_file(&sid, &e, &n, p.as_deref())).await?;
         }
-        self.variables(service, env, None).await
+        let mut v = self.variables(service, env, None).await?;
+        if let Some(id) = request {
+            v["request"] = json!(id);
+        }
+        Ok(v)
     }
 
     async fn service_env(self: &Arc<Self>, service: &str, env: &str) -> Result<(ServiceRow, EnvRow)> {
@@ -4485,9 +4814,14 @@ impl Apps {
                 Ok::<String, Error>(format!("{p}_"))
             }
         };
+        // A database made from a template gives `DATABASE_URL`, as a database's link does.
+        let database = kind == LinkKind::Service && {
+            let rr = r#ref.to_string();
+            self.db(move |s| s.service(&rr)).await.is_ok_and(|t| t.template.is_some())
+        };
         let prefix = match body.get("prefix") {
-            None | Some(Value::Null) if kind == LinkKind::Service => named().await?,
-            Some(Value::String(p)) if p.is_empty() && kind == LinkKind::Service => named().await?,
+            None | Some(Value::Null) if kind == LinkKind::Service && !database => named().await?,
+            Some(Value::String(p)) if p.is_empty() && kind == LinkKind::Service && !database => named().await?,
             None | Some(Value::Null) => String::new(),
             Some(Value::String(p)) if p.is_empty() => String::new(),
             Some(Value::String(p)) => {
@@ -4585,6 +4919,14 @@ impl Apps {
         // Checked at each read: a service moved to another project stops being reachable.
         anyhow::ensure!(target.project == service.project && target.id != service.id, "no service {ref} in this project");
         anyhow::ensure!(target.run.kind == RunType::Web, "{} isn't a web service: only a web service has URLs", target.name);
+        // A database made from a template (MySQL): its credentials in this environment, read now.
+        if let Some(t) = target.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
+            let (tid, e) = (target.id.clone(), env.to_string());
+            let own = self.db(move |s| s.variables(&tid, &e)).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            anyhow::ensure!(row.is_some(), "{} has no {env} environment", target.name);
+            let port = target.run.port.unwrap_or(3306);
+            return t.link_vars(&format!("{}.{env}.internal", target.name), port, &own).map_err(|e| anyhow::anyhow!("{}: {e}", target.name));
+        }
         // The port its live deployment listens on (a Dockerfile's EXPOSE, an environment's own).
         let active = row.as_ref().and_then(|r| r.active.clone());
         let port = match active {
@@ -5196,6 +5538,12 @@ impl Apps {
 
     /// Where a preview's feedback button reads what's been said (roll previews, once it's on this
     /// node). Set once.
+    /// Builds read and write their project's layers in roll storage from now on
+    /// ([`layer_cache`]), on a builder that takes them ([`runtime::Builder::takes_remote_layers`]).
+    pub fn set_layer_cache(&self, cache: layer_cache::LayerCache) {
+        let _ = self.layer_cache.set(Arc::new(cache));
+    }
+
     pub fn set_feedback_notes(&self, notes: Arc<dyn integrations::FeedbackNotes>) {
         let _ = self.notes.set(notes);
     }
@@ -5381,7 +5729,7 @@ impl Apps {
                     }
                     return false;
                 }
-                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none()
+                jwt.str("sub").is_some_and(|sub| roll_oidc::wildcard(&rule.subject, sub)) && jwt.unmatched(&rule.claims).is_none() && !roll_oidc::unasked_pull_request_target(&rule.issuer, &jwt, &rule.claims)
             })
         })
         .await
@@ -5400,6 +5748,15 @@ impl Apps {
 
     pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
         self.chat.get().cloned()
+    }
+
+    /// Who holds which SSH key, for the SSH listener. Set once.
+    pub fn set_ssh_keys(&self, keys: Arc<dyn integrations::SshKeys>) {
+        let _ = self.ssh_keys.set(keys);
+    }
+
+    pub(crate) fn ssh_keys(&self) -> Option<Arc<dyn integrations::SshKeys>> {
+        self.ssh_keys.get().cloned()
     }
 
     /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is

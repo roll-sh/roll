@@ -298,6 +298,12 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Signed in"), "{out:?}");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(home.path().join("roll/logins.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    // Its tokens are bound to a key of its own (DPoP, RFC 9449), kept with them: the access token
+    // alone, as a bearer token, opens nothing.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("roll/logins.json")).unwrap()).unwrap();
+    assert!(kept[&api]["dpop_key"].is_string(), "{kept}");
+    let alone = http.get(format!("{api}/v1/projects")).bearer_auth(kept[&api]["access_token"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!(alone.status(), 401);
 
     // No token set: commands use the login, within its rules, and whoami says it's the login's
     // (or, with the operator's token set too, that the login loses to it: gh auth status).
@@ -320,6 +326,7 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     assert!(bare(&["db", "list"]).output().unwrap().status.success());
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert!(after[&api]["access_token"].as_str().unwrap() != before && after[&api]["expires_at"].as_i64().unwrap() > 0);
+    assert_eq!(after[&api]["dpop_key"], saved[&api]["dpop_key"], "a refresh keeps the key");
 
     // Signing out revokes the connection, not just this machine's copy, and says so in its log.
     assert!(bare(&["logout"]).output().unwrap().status.success());
@@ -353,4 +360,28 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     let out = tokio::task::spawn_blocking(move || login.wait_with_output()).await.unwrap().unwrap();
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Signed in"), "{out:?}");
     assert!(bare(&["db", "list"]).output().unwrap().status.success());
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("roll/logins.json")).unwrap()).unwrap();
+    assert!(kept[&api]["dpop_key"].is_string(), "a device's login is bound too: {kept}");
+}
+
+/// `roll token suspend` stops a token from its next request (the CLI says it's suspended), keeping
+/// it, `roll token show` says so and that nobody sponsors it, and `roll token resume` brings it
+/// back (docs/permissions.md, "Suspending a grant").
+#[tokio::test(flavor = "multi_thread")]
+async fn suspending_from_the_cli_stops_a_token_until_it_is_resumed() {
+    let (api, _dir) = serve().await;
+    let made = json_of(&roll(&api, "", &["--json", "token", "create", "agent", "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    let (token, id) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
+    assert!(roll(&api, &token, &["db", "list"]).status.success());
+
+    let g = json_of(&roll(&api, "", &["--json", "token", "suspend", &id, "--note", "rotating the CI box"]));
+    assert_eq!(g["suspended"]["note"], "rotating the CI box", "{g}");
+    let refused = roll(&api, &token, &["db", "list"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("suspended"), "{refused:?}");
+    let shown = roll(&api, "", &["token", "show", &id]);
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown.contains("suspended") && shown.contains("no sponsor"), "{shown}");
+
+    assert!(json_of(&roll(&api, "", &["--json", "token", "resume", &id]))["suspended"].is_null());
+    assert!(roll(&api, &token, &["db", "list"]).status.success());
 }

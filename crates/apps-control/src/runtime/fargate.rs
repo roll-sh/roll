@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use aws_sdk_ecs::types::{
     AssignPublicIp, AwsVpcConfiguration, CapacityProviderStrategyItem, Compatibility, Container, ContainerDefinition, ContainerOverride, CpuArchitecture,
     DesiredStatus, EnvironmentFile, EnvironmentFileType, LinuxParameters, LogConfiguration, LogDriver, NetworkConfiguration, NetworkMode, OsFamily,
-    PortMapping, RuntimePlatform, Secret, Tag, Task, TaskDefinitionStatus, TaskField, TaskOverride, TransportProtocol,
+    PortMapping, RuntimePlatform, Secret, Tag, Task, TaskDefinitionFamilyStatus, TaskDefinitionStatus, TaskField, TaskOverride, TransportProtocol,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -772,6 +772,7 @@ impl Runtime for Fargate {
             Some(_) => Some(SocketAddr::new(private_ip(&t)?, self.cfg.port)),
             None => None,
         };
+        let started_at = t.started_at().and_then(|s| s.to_millis().ok());
         let task_def = t.task_definition_arn().unwrap_or_default().to_string();
         let (drained_tx, drained) = watch::channel(false);
         self.instances.lock().insert(spec.name.clone(), Instance { spec: spec.clone(), task_def, task: Some(Started { arn: arn.clone(), env_key: None, addr, seen: Some((Instant::now(), true)), drained }) });
@@ -782,7 +783,7 @@ impl Runtime for Fargate {
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.follow(arn, log, drained_tx, Some(chrono::Utc::now().timestamp_millis())));
         }
-        Some(super::Adopted { addr, paused: false })
+        Some(super::Adopted { addr, paused: false, started_at })
     }
 
     async fn release(&self, name: &str) {
@@ -829,6 +830,40 @@ impl Runtime for Fargate {
         }
         for n in names {
             self.delete_secret(&n).await;
+        }
+        // Its task definitions: each revision of its families deregistered, then deleted (a
+        // deregistered one is otherwise kept, INACTIVE, for good). Its ids are of one length, so
+        // the prefix names no other service's.
+        let family = format!("{PREFIX}{}-", short(service));
+        self.defs.lock().await.retain(|f, _| !f.starts_with(&family));
+        let mut families = Vec::new();
+        let mut pages = self.ecs.list_task_definition_families().family_prefix(&family).status(TaskDefinitionFamilyStatus::Active).into_paginator().send();
+        while let Some(page) = pages.next().await {
+            match page {
+                Ok(page) => families.extend(page.families().iter().filter(|f| f.starts_with(&family)).cloned()),
+                Err(e) => {
+                    warn!(service, error = %aws_sdk_ecs::error::DisplayErrorContext(e), "apps: listing a deleted service's task definitions");
+                    break;
+                }
+            }
+        }
+        let mut gone = Vec::new();
+        for f in families {
+            // `familyPrefix` here is the whole family's name.
+            let mut pages = self.ecs.list_task_definitions().family_prefix(&f).status(TaskDefinitionStatus::Active).into_paginator().send();
+            while let Some(Ok(page)) = pages.next().await {
+                for arn in page.task_definition_arns() {
+                    match self.ecs.deregister_task_definition().task_definition(arn).send().await {
+                        Ok(_) => gone.push(arn.clone()),
+                        Err(e) => warn!(task_definition = %arn, error = %aws_sdk_ecs::error::DisplayErrorContext(e), "apps: DeregisterTaskDefinition"),
+                    }
+                }
+            }
+        }
+        for some in gone.chunks(10) {
+            if let Err(e) = self.ecs.delete_task_definitions().set_task_definitions(Some(some.to_vec())).send().await {
+                warn!(service, error = %aws_sdk_ecs::error::DisplayErrorContext(e), "apps: DeleteTaskDefinitions");
+            }
         }
     }
 

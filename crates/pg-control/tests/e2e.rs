@@ -1231,10 +1231,13 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     assert_eq!(again.app_password, main.app_password);
     assert_eq!(recorded(password.clone()).await, 0, "a statement with the password is still in pg_stat_statements");
     assert_eq!(recorded("AS password".into()).await, 1, "an app's statement that only says password keeps its statistics");
+    assert_eq!(recorded("SCRAM-SHA-256$".into()).await, 0, "the role's verifier, as this deploy set it, is in pg_stat_statements");
     a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap();
     // What a write-only token's SQL makes is `roll_owner`'s, a role made only now: the owner role
     // is its member (roll apps' data copies leave theirs to it too), so it stays the app's to change.
     h.control.query(&db.ep.id, "CREATE TABLE public.by_token (id int)", SqlAs::Writer { may_drop: false }).await.unwrap();
+    h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
+    assert_eq!(recorded("SCRAM-SHA-256$".into()).await, 0, "a query role's verifier is in pg_stat_statements");
     a.batch_execute("ALTER TABLE by_token ADD COLUMN x int").await.unwrap();
     assert!(a.query_one("SELECT pg_has_role(current_user, 'roll_owner', 'MEMBER')", &[]).await.unwrap().get::<_, bool>(0));
 
@@ -1373,6 +1376,10 @@ async fn isready_from(container: &str, host: &str, port: &str) -> i32 {
     tokio::process::Command::new("docker").args(args).output().await.unwrap().status.code().unwrap_or(-1)
 }
 
+async fn docker_ok(args: &[&str]) -> bool {
+    tokio::process::Command::new("docker").args(args).output().await.unwrap().status.success()
+}
+
 async fn docker_out(args: &[&str]) -> String {
     let out = tokio::process::Command::new("docker").args(args).output().await.unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -1450,6 +1457,110 @@ async fn computes_reach_only_their_own_project() {
     assert!(exists(project_network(&a.project.id)).await, "A's stays");
 }
 
+/// A compute reaches out only through a relay roll made for it (`Control::open_egress`), to the
+/// one address that relay was made for: not that address directly, not another port of the
+/// relay's, not the relay's other side, not the host; another project's compute can't use it,
+/// and relays don't reach each other. A private or loopback address is refused unless allowed
+/// (loopback never). The relay goes on `close_egress`, with its project's last compute, and with
+/// the sweep. The far side is a Postgres published on this host, dialed at the host's own
+/// address (one with a route out; a published port on loopback isn't reachable from containers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
+    let h = harness!();
+    let a = h.project(None).await;
+    let b = h.project(None).await;
+    let (a_name, b_name) = (container_name(&a.ep.id), container_name(&b.ep.id));
+    // Relays' names are the host's: one per run.
+    let (id, id_b) = (format!("roll_copy_e2e_{}", std::process::id()), format!("roll_copy_e2e_b_{}", std::process::id()));
+    struct Gone(String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", &self.0]).output();
+        }
+    }
+    let far = Gone(unique("roll-e2e-far"));
+    let image = pg_control::config::IMAGES[0].1;
+    assert!(docker_ok(&["run", "-d", "--name", &far.0, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=far", image]).await, "the far side starts");
+    let began = Instant::now();
+    while !exec_ok(&far.0, &["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the far side never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let port: u16 = docker_out(&["port", &far.0, "5432/tcp"]).await.lines().next().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+    // The host's own address (no packet is sent).
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    udp.connect("1.1.1.1:53").unwrap();
+    let to = std::net::SocketAddr::new(udp.local_addr().unwrap().ip(), port);
+
+    // Refused: a private address unless allowed, this host's loopback ever.
+    for (bad, allow) in [("10.1.2.3:5432", false), ("127.0.0.1:5432", true), ("[::ffff:127.0.0.1]:5432", true), ("0.0.0.0:5432", true)] {
+        let e = h.control.open_egress(&a.project.id, &id, bad.parse().unwrap(), allow).await.unwrap_err();
+        assert!(matches!(e, pg_control::control::ControlError::Invalid(_)), "{bad}: {e}");
+    }
+    let out = h.control.open_egress(&a.project.id, &id, to, true).await.unwrap();
+    let relay = pg_control::compute::egress_name(&id);
+    assert_eq!(out.host, relay);
+    // Again: the same relay, kept.
+    assert_eq!(h.control.open_egress(&a.project.id, &id, to, true).await.unwrap().addr, out.addr);
+    // Its address is fixed, the top of A's network's subnet (computes and fronts take theirs from
+    // the bottom), so a restart keeps it: the subscription dials that address.
+    let net = project_network(&a.project.id);
+    let subnet = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await;
+    let (base, len) = subnet.split_once('/').unwrap();
+    let top = std::net::Ipv4Addr::from((u32::from(base.parse::<std::net::Ipv4Addr>().unwrap()) | (u32::MAX >> len.parse::<u32>().unwrap())) - 1);
+    assert_eq!(out.addr, std::net::IpAddr::V4(top), "{subnet}");
+    let fixed = format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAMConfig.IPv4Address}}}}");
+    assert_eq!(docker_out(&["inspect", "-f", &fixed, &relay]).await, top.to_string());
+    assert!(docker_ok(&["restart", "-t", "0", &relay]).await);
+    assert_eq!(docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAddress}}}}"), &relay]).await, top.to_string(), "kept across a restart");
+
+    // A's compute reaches the far side through it, by name and by address.
+    assert_eq!(isready_from(&a_name, &relay, "5432").await, 0, "the far side through the relay, from A");
+    assert_eq!(isready_from(&a_name, &out.addr.to_string(), "5432").await, 0, "the relay by address, from A");
+    // And nothing else: the far side directly, another of the relay's ports, the relay's other
+    // side, the relays' network's gateway.
+    let egress_ip = docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}", pg_control::compute::EGRESS_NETWORK), &relay]).await;
+    let gateway = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", pg_control::compute::EGRESS_NETWORK]).await;
+    let port_s = port.to_string();
+    let mut nothing = vec![(to.ip().to_string(), port_s.as_str()), (relay.clone(), "5433"), (egress_ip.clone(), "5432")];
+    nothing.extend(gateway.split_whitespace().map(|g| (g.to_string(), port_s.as_str())));
+    for (host, port) in &nothing {
+        assert_eq!(isready_from(&a_name, host, port).await, 2, "{host}:{port}, from A");
+    }
+    // B's compute can't use A's relay, by name or address.
+    assert_eq!(isready_from(&b_name, &relay, "5432").await, 2, "A's relay by name, from B");
+    assert_eq!(isready_from(&b_name, &out.addr.to_string(), "5432").await, 2, "A's relay by address, from B");
+    // Relays don't reach each other on their network.
+    let other = h.control.open_egress(&b.project.id, &id_b, to, true).await.unwrap();
+    let other_ip = docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}", pg_control::compute::EGRESS_NETWORK), &other.host]).await;
+    let dial = format!("TCP:{other_ip}:5432,connect-timeout=3");
+    assert!(!exec_ok(&relay, &["socat", "-u", "OPEN:/dev/null", &dial]).await, "A's relay reached B's");
+
+    // Closed: A's compute reaches nothing.
+    h.control.close_egress(&id).await.unwrap();
+    assert_eq!(isready_from(&a_name, &relay, "5432").await, 2, "a closed relay, from A");
+    h.control.close_egress(&id).await.unwrap();
+    // The sweep removes what isn't kept; B's goes with its project's last compute, and so does
+    // its network.
+    h.control.open_egress(&a.project.id, &id, to, true).await.unwrap();
+    assert_eq!(h.control.sweep_egress(&|x: &str| x != id).await.unwrap(), 1);
+    assert!(docker_out(&["ps", "-aq", "--filter", &format!("name=^{relay}$")]).await.is_empty(), "swept");
+    h.control.delete_project(&b.project.id).await.unwrap();
+    assert!(docker_out(&["ps", "-aq", "--filter", &format!("name=^{}$", other.host)]).await.is_empty(), "B's relay went with B");
+    let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
+    assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
+    assert!(relay.starts_with("roll-pgout-"), "not roll apps' egress proxies' prefix: {relay}");
+    // A container of a relay's name that isn't this daemon's (no labels) is never removed: the
+    // relay's open fails instead.
+    let squatter = Gone(relay.clone());
+    assert!(docker_ok(&["create", "--name", &squatter.0, image]).await);
+    h.control.close_egress(&id).await.unwrap();
+    assert_eq!(h.control.sweep_egress(&|_: &str| false).await.unwrap(), 0);
+    assert!(h.control.open_egress(&a.project.id, &id, to, true).await.is_err(), "a foreign container of the name is never replaced");
+    assert!(!docker_out(&["ps", "-aq", "--filter", &format!("name=^{relay}$")]).await.is_empty(), "the foreign container stays");
+    drop(squatter);
+}
+
 // ── history: point-in-time restore, restore in place, eviction, host loss ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1514,7 +1625,7 @@ async fn restore_in_place_keeps_the_endpoint() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     drop(c);
 
-    let backup = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good)).await.unwrap();
+    let backup = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good), None).await.unwrap();
     assert!(backup.name.starts_with("main_old_"), "backup branch {}", backup.name);
     // The point has no such role: made again, same password, owning the table.
     let a = h.connect_as(&role.id, role.app_password.as_deref().unwrap(), &db.ep.id).await.expect("the owner role logs in after a restore to before it was made");
@@ -1540,11 +1651,17 @@ async fn restore_in_place_keeps_the_endpoint() {
     c.batch_execute("TRUNCATE t").await.unwrap();
     flush(&h, &c, &db.branch.id).await;
     drop(c);
-    let target = Target::Lsn { timeline: Some(2), lsn: after_insert };
-    h.control.restore_branch(&db.project.id, &db.branch.id, target).await.unwrap();
+    // Its backup named by the caller (roll apps' rollback with its data), and asked again with the
+    // same name (a lost answer): the same backup, holding the branch from before the first try.
+    let target = || Target::Lsn { timeline: Some(2), lsn: after_insert };
+    let kept = h.control.restore_branch(&db.project.id, &db.branch.id, target(), Some("before-retry")).await.unwrap();
+    let again = h.control.restore_branch(&db.project.id, &db.branch.id, target(), Some("before-retry")).await.unwrap();
+    assert_eq!((kept.name.as_str(), &again.id), ("before-retry", &kept.id));
     let c = h.connect(&db, &db.ep.id).await;
     assert_eq!(count(&c, "SELECT count(*) FROM t").await, 301);
-    assert_eq!(timeline(&c).await, 3);
+    assert_eq!(timeline(&c).await, 4);
+    let b = h.connect(&db, &h.primary(&kept).id).await;
+    assert_eq!(count(&b, "SELECT count(*) FROM t").await, 0, "the backup holds the truncated branch");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -41,10 +41,32 @@ impl Su {
             Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": sql })).await,
         }
     }
+
+    /// [`Su::run`] for SQL that carries a secret (the masks' salt): [`quiet_first`] runs as a
+    /// batch of its own on the same session first, so neither the server's log nor
+    /// `pg_stat_activity` holds `sql`, whatever the server's admin set. A `SET` in `sql`'s own
+    /// batch can't do it: a simple query is logged and shown whole before any of it runs.
+    pub async fn run_quiet(&self, #[cfg_attr(not(test), allow(unused_variables))] api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+        match self {
+            Su::Internal(c) => {
+                let results = c.query_internal_after(ep, &quiet_first(), sql).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(json!({ "results": results }))
+            }
+            // In pg-control's order: the session as the superuser (at connect there), then the rest.
+            #[cfg(test)]
+            Su::Route => api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": format!("{NO_TRIGGERS}{} {sql}", quiet_first()) })).await,
+        }
+    }
+}
+
+/// What [`Su::run_quiet`] runs first: [`pg_control::roles::QUIET`], and half an hour at most for
+/// what follows (a masked table's rewrite).
+fn quiet_first() -> String {
+    format!("{} SET statement_timeout = '30min';", pg_control::roles::QUIET)
 }
 
 /// The last result's rows of an answer of [`Su::run`] or the query route.
-fn last_rows(v: &Value) -> Vec<Value> {
+pub(super) fn last_rows(v: &Value) -> Vec<Value> {
     v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default()
 }
 
@@ -112,7 +134,7 @@ impl Brancher for Postgres {
     /// A structure-only branch (`schema_only`; one found again is emptied again), then the rows
     /// `rules` choose, copied from the branch it was made from (`subset.rs`). Masked after, as a
     /// full copy is, before anything connects.
-    async fn subset(&self, parent: &str, name: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Branched> {
+    async fn subset(&self, parent: &str, name: &str, rules: &roll_previews::settings::SubsetRule, relations: &[roll_previews::settings::Relation]) -> anyhow::Result<Branched> {
         let made = self.create(parent, name, Mode::Schema, None).await?;
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let branches = p["branches"].as_array().cloned().unwrap_or_default();
@@ -123,7 +145,7 @@ impl Brancher for Postgres {
         let to_ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no endpoint", made.r#ref))?;
         let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
         let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
-        let copied = super::subset::copy(&self.0, &self.1, version, (&from_ep, &from_uri), (&to_ep, &to_uri), rules).await?;
+        let copied = super::subset::copy(&self.0, &self.1, version, (&from_ep, &from_uri), (&to_ep, &to_uri), rules, relations).await?;
         tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, chose_ms = copied.chose_ms, copied_ms = copied.copied_ms, "previews: copied a Postgres subset");
         Ok(made)
     }
@@ -284,7 +306,7 @@ impl Brancher for Postgres {
     /// Rewrite the masked columns in the branch, in one transaction, then `VACUUM FULL` those
     /// tables so the rows as they were leave the branch's files (`roll_previews::mask`). Run again
     /// it's harmless: masked values stay masked.
-    async fn mask(&self, parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
+    async fn mask(&self, parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, relations: &[roll_previews::settings::Relation], salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         anyhow::ensure!(!b["parent_id"].is_null(), "refusing to mask {branch}: it isn't a branch of {parent}");
@@ -293,13 +315,21 @@ impl Brancher for Postgres {
         // preview's code has never run in a branch that's masked: it's branched again instead), as
         // the superuser ([`Su`]) with only the catalog's names in reach.
         let keys = last_rows(&self.1.run(&self.0, &ep, &foreign_keys_sql()).await?);
-        let keys = keys.iter().map(|r| foreign_key(r[0].as_str().unwrap_or_default())).collect::<anyhow::Result<Vec<_>>>()?;
+        let mut keys = keys.iter().map(|r| foreign_key(r[0].as_str().unwrap_or_default())).collect::<anyhow::Result<Vec<_>>>()?;
+        // And the relations the database doesn't declare, read there the same way: carried along
+        // as keys `ON UPDATE NO ACTION` once their tables and columns are there.
+        if !relations.is_empty() {
+            let rows = last_rows(&self.1.run(&self.0, &ep, &super::relations::sql_inline(&super::relations::input(relations)?)).await?);
+            let rows: Vec<String> = rows.iter().map(|r| r[0].as_str().unwrap_or_default().to_string()).collect();
+            keys.extend(super::relations::checked(relations, &rows)?.iter().map(super::relations::Checked::foreign_key));
+        }
         let plan = roll_previews::mask::postgres(columns, &keys, salt).map_err(|e| anyhow::anyhow!(e))?;
         // Each statement as the superuser ([`Su`], [`NO_TRIGGERS`]), but for `VACUUM`, which can't
         // follow another statement in one query (its session is pinned at connect). The plan keeps
         // its own guard, and switches `session_replication_role` for its transaction (`SET LOCAL`,
-        // over this session's).
-        self.1.run(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
+        // over this session's). The rewrite holds the salt: quiet ([`Su::run_quiet`]), so no log
+        // line or `pg_stat_activity` row holds it; nothing after it does.
+        self.1.run_quiet(&self.0, &ep, &format!("{NO_TRIGGERS}{}", plan.update)).await?;
         for v in &plan.after {
             let sql = if v.starts_with("VACUUM") { v.clone() } else { format!("{NO_TRIGGERS}{v}") };
             self.1.run(&self.0, &ep, &sql).await?;
@@ -375,6 +405,22 @@ impl Brancher for Postgres {
         Ok(rows.iter().filter_map(|r| column(r[0].as_str()?)).collect())
     }
 
+    /// What a subset's estimate reads of the parent (`subset::stats`): `main`'s statistics, the
+    /// branch a subset's rows come from, as [`Self::columns`] reads it. A parent whose compute
+    /// sleeps isn't woken for it ([`roll_previews::ports::Asleep`]).
+    async fn subset_stats(&self, parent: &str, rules: &roll_previews::settings::SubsetRule, relations: &[roll_previews::settings::Relation]) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let main = branches.iter().find(|b| b["name"] == "main").or_else(|| branches.iter().find(|b| b["parent_id"].is_null())).ok_or_else(|| anyhow::anyhow!("{parent} has no main branch"))?;
+        let ep = s(&main["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        if main["endpoint"]["state"] != "running" {
+            return Err(roll_previews::ports::Asleep.into());
+        }
+        let uri = s(&main["connection_uri"]).ok_or_else(|| anyhow::anyhow!("{parent}'s main branch has no endpoint"))?;
+        let version = p["pg_version"].as_u64().ok_or_else(|| anyhow::anyhow!("{parent} doesn't say its Postgres version"))? as u32;
+        super::subset::stats(&self.0, &self.1, version, (&ep, &uri), rules, relations).await.map(Some)
+    }
+
     /// [`Self::columns`] on a branch of the parent (one just made from it): read on the branch's
     /// own compute, so a parent that sleeps isn't woken for it.
     async fn branch_columns(&self, parent: &str, branch: &str, _kept: Option<&str>, max: usize) -> anyhow::Result<Vec<roll_previews::mask::Column>> {
@@ -412,6 +458,30 @@ fn columns_sql(max: usize) -> String {
     format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {COLUMNS_SQL} LIMIT {max}")
 }
 
+/// SQL: whether two values that the unique B-tree index `$ix`'s column for attribute `$att` (of
+/// its table) calls equal are always the same bytes, the catalog's answer for its operator class
+/// (`equalimage`, B-tree support function 4, which deduplication asks too). Only pg_catalog's
+/// `btequalimage` (always) and `btvarstrequalimage` (under a deterministic collation) count, and
+/// neither is called: anything else (none: `citext`, `numeric`, `float8`; an extension's) is a no.
+/// A mask carried along a foreign key needs a yes: `PERSON1` references `Person1` under `citext`,
+/// and the two would mask to two values.
+macro_rules! byte_equal_sql {
+    ($ix:literal, $att:literal) => {
+        concat!(
+            "coalesce((SELECT ap.amproc = 'pg_catalog.btequalimage'::regproc OR (ap.amproc = 'pg_catalog.btvarstrequalimage'::regproc AND co.collisdeterministic) \
+              FROM pg_index i JOIN pg_opclass oc ON oc.oid = (i.indclass::oid[])[array_position(i.indkey::int2[], ",
+            $att,
+            ")] JOIN pg_am am ON am.oid = oc.opcmethod AND am.amname = 'btree' \
+              JOIN pg_amproc ap ON ap.amprocfamily = oc.opcfamily AND ap.amproclefttype = oc.opcintype AND ap.amprocrighttype = oc.opcintype AND ap.amprocnum = 4 \
+              LEFT JOIN pg_collation co ON co.oid = (i.indcollation::oid[])[array_position(i.indkey::int2[], ",
+            $att,
+            ")] WHERE i.indexrelid = ",
+            $ix,
+            "), false)"
+        )
+    };
+}
+
 /// [`FOREIGN_KEYS_SQL`] as the superuser ([`NO_TRIGGERS`]) for at most 10 s.
 fn foreign_keys_sql() -> String {
     format!("{NO_TRIGGERS}SET statement_timeout = '10s'; {FOREIGN_KEYS_SQL}")
@@ -426,7 +496,9 @@ fn foreign_key(row: &str) -> anyhow::Result<roll_previews::mask::ForeignKey> {
 /// out), one JSON object each, as `roll_previews::mask::ForeignKey` reads it: masking carries a
 /// key's rule to the columns that reference it. `references` is the referenced table, then each
 /// table it's a partition or an inheritance child of, upward (a rule on one of those rewrites it).
-const FOREIGN_KEYS_SQL: &str = r"
+/// `byte_equal`, pair by pair: [`byte_equal_sql`].
+const FOREIGN_KEYS_SQL: &str = concat!(
+    r"
 SELECT json_build_object(
   'name', k.conname,
   'table', json_build_array(s.nspname, c.relname),
@@ -434,11 +506,15 @@ SELECT json_build_object(
   'references', ARRAY(WITH RECURSIVE up (rel, depth) AS (SELECT k.confrelid, 0 UNION SELECT i.inhparent, up.depth + 1 FROM up JOIN pg_inherits i ON i.inhrelid = up.rel)
                       SELECT json_build_array(us.nspname, uc.relname) FROM up JOIN pg_class uc ON uc.oid = up.rel JOIN pg_namespace us ON us.oid = uc.relnamespace ORDER BY up.depth, uc.oid),
   'referenced', ARRAY(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY AS u (n, i) JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.n ORDER BY u.i),
+  'byte_equal', ARRAY(SELECT ",
+    byte_equal_sql!("k.conindid", "u.n"),
+    r" FROM unnest(k.confkey) WITH ORDINALITY AS u (n, o) ORDER BY u.o),
   'on_update', k.confupdtype,
   'enforced', coalesce((to_jsonb(k) ->> 'conenforced')::boolean, true))::text
 FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace s ON s.oid = c.relnamespace
 WHERE k.contype = 'f' AND k.conparentid = 0
-ORDER BY s.nspname, c.relname, k.conname";
+ORDER BY s.nspname, c.relname, k.conname"
+);
 
 /// One row of [`COLUMNS_SQL`].
 fn column(row: &str) -> Option<roll_previews::mask::Column> {
@@ -462,13 +538,15 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
 /// - `none` (nothing): a CHECK, an exclusion constraint, a unique index's expression or
 ///   predicate, a partition key, a domain with constraints; and a key that a foreign key `ON
 ///   UPDATE SET NULL` or `SET DEFAULT` points at, or one whose referencing column wouldn't take
-///   the rule it carries there (another type, or held by one of these);
+///   the rule it carries there (another type, or held by one of these), or whose equality isn't
+///   byte equality ([`byte_equal_sql`]: the rule it carries wouldn't match);
 /// - `null` (only a null): a foreign key's own column, an array, a range, an enum, a composite;
 /// - `unique`: a unique index's column; `nnd`: one `NULLS NOT DISTINCT` (a null fails too).
 ///
 /// `carries`: the columns a rule on it is carried to (`roll_previews::mask::ForeignKey`), or that
 /// a cascade rewrites with it: those of the foreign keys that point at it.
-const COLUMNS_SQL: &str = r"
+const COLUMNS_SQL: &str = concat!(
+    r"
 WITH tbl AS MATERIALIZED (
   SELECT c.oid, s.nspname, c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
    WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -484,12 +562,15 @@ own (rel, k, how) AS (
   UNION ALL SELECT p.partrelid, a.attnum, 'none' FROM pg_partitioned_table p JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum > 0
     WHERE p.partexprs::text ~ (':varattno ' || a.attnum || ' ')),
 pairs AS (
-  SELECT k.conrelid, k.confrelid, k.confupdtype, u.fk, u.pk FROM pg_constraint k, unnest(k.conkey, k.confkey) AS u (fk, pk) WHERE k.contype = 'f' AND k.conparentid = 0),
+  SELECT k.conrelid, k.confrelid, k.confupdtype, u.fk, u.pk, k.conindid FROM pg_constraint k, unnest(k.conkey, k.confkey) AS u (fk, pk) WHERE k.contype = 'f' AND k.conparentid = 0),
 held (rel, k, how) AS (
   SELECT * FROM own
   UNION ALL SELECT p.confrelid, p.pk, 'none' FROM pairs p JOIN pg_attribute fa ON fa.attrelid = p.conrelid AND fa.attnum = p.fk JOIN pg_attribute pa ON pa.attrelid = p.confrelid AND pa.attnum = p.pk
     WHERE p.confupdtype IN ('n', 'd') OR (fa.atttypid, fa.atttypmod) <> (pa.atttypid, pa.atttypmod)
-       OR EXISTS (SELECT 1 FROM own o WHERE o.rel = p.conrelid AND o.k = p.fk AND o.how = 'none')),
+       OR EXISTS (SELECT 1 FROM own o WHERE o.rel = p.conrelid AND o.k = p.fk AND o.how = 'none')
+       OR (p.confupdtype IN ('a', 'r') AND NOT ",
+    byte_equal_sql!("p.conindid", "p.pk"),
+    r")),
 hows AS (
   SELECT tree.top, ca.attname, array_agg(held.how) AS hows FROM tree JOIN held ON held.rel = tree.rel
     JOIN pg_attribute ca ON ca.attrelid = held.rel AND ca.attnum = held.k GROUP BY 1, 2)
@@ -505,7 +586,8 @@ SELECT json_build_object('path', tbl.nspname || '.' || tbl.relname || '.' || a.a
   LEFT JOIN hows h ON h.top = tbl.oid AND h.attname = a.attname
  WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity <> 'a'
    AND strpos(tbl.nspname || tbl.relname || a.attname, '.') = 0
- ORDER BY tbl.nspname, tbl.relname, a.attnum";
+ ORDER BY tbl.nspname, tbl.relname, a.attnum"
+);
 
 /// One line per object in the user's schemas, for `roll_previews::schema::diff`: tables, views,
 /// sequences, columns (type, nullability, default), indexes, constraints, enums, functions and
@@ -723,7 +805,7 @@ impl Brancher for Nosql {
     }
 
     /// Merge masks onto the branch's own policy (inherited from its parent at branching).
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _relations: &[roll_previews::settings::Relation], _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         let d = self.0.get(&format!("/v1/nosql/databases/{}", seg(branch))).await?;
         let mut policy = d["masking"].as_object().cloned().unwrap_or_default();
         for (col, f) in columns {
@@ -1714,7 +1796,7 @@ impl Brancher for Search {
     /// parent keeps its values. Run again it's harmless: masked values stay masked. Through the
     /// operator's console request, as `schema` reads: roll's own call, so no cluster password and
     /// no IP allowlist (a branch keeps its parent's, which needn't admit this node).
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, fields: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, fields: &std::collections::BTreeMap<String, String>, _relations: &[roll_previews::settings::Relation], _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         let console = format!("/v1/search/clusters/{}/request", seg(branch));
         // `(status, body)` of one REST request on the branch.
         let run = |method: &'static str, path: String, body: Option<Value>| {
@@ -1959,6 +2041,27 @@ mod tests {
     }
 
     /// A real roll search in process: its control and its `/v1/search` API's address.
+    /// roll search's routes are called in process as roll's own work (the operator, marked
+    /// `InProcess`), never over loopback, where search could only see the operator's token from
+    /// 127.0.0.1 and a cluster's IP allowlist would have to let loopback through.
+    #[tokio::test]
+    async fn search_is_called_in_process_as_roll() {
+        let routes = std::sync::Arc::new(std::sync::OnceLock::new());
+        let seen = |req: axum::extract::Request| async move {
+            let e = req.extensions();
+            axum::Json(serde_json::json!({ "operator": e.get::<roll_auth::Operator>().is_some(), "roll": e.get::<search_control::audit::InProcess>().is_some() }))
+        };
+        let _ = routes.set(axum::Router::new().route("/v1/search/clusters/{c}", axum::routing::get(seen)));
+        // Nothing listens on loopback here: an HTTP call would fail.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = l.local_addr().unwrap();
+        drop(l);
+        let api = super::super::Api::new(dead).in_process(routes);
+        let v = api.get("/v1/search/clusters/srch_b").await.unwrap();
+        assert_eq!(v, serde_json::json!({ "operator": true, "roll": true }));
+        assert!(api.get("/v1/projects/prj_x").await.is_err(), "other products still go over loopback");
+    }
+
     async fn search_node(home: &std::path::Path, objects: &str) -> (std::sync::Arc<search_control::Control>, std::net::SocketAddr) {
         let mut cfg = search_control::SearchConfig::local(home.to_path_buf());
         cfg.gc_interval = None;
@@ -2043,7 +2146,7 @@ mod tests {
         let branch = post("/v1/search/clusters/shop/branches".into(), json!({ "name": "pv-mask" })).await["id"].as_str().unwrap().to_string();
         let fields: std::collections::BTreeMap<String, String> =
             [("people.name", "redact"), ("people.contacts.address", "redact"), ("people.meta.email", "email"), ("logs.2024.user", "redact")].map(|(k, v)| (k.to_string(), v.to_string())).into();
-        super::Search(super::super::Api::new(addr)).mask("shop", &branch, None, &fields, &roll_previews::mask::Salt::new("salt")).await.unwrap();
+        super::Search(super::super::Api::new(addr)).mask("shop", &branch, None, &fields, &[], &roll_previews::mask::Salt::new("salt")).await.unwrap();
 
         // Everything the branch can show of those fields, as one text.
         let shown = |cluster: String| async move {
@@ -2388,6 +2491,33 @@ mod tests {
         assert!(refused.contains("constraint checked on table fk.orders calls fk.ok(text)"), "{refused}");
     }
 
+    /// A masked key whose equality isn't byte equality (`citext`: `PERSON1` references `Person1`,
+    /// so the two would mask to two values and the foreign key would fail) can't carry its rule:
+    /// the mask is refused, naming the foreign key, and suggestions offer no rule for the key.
+    /// (Docker, as above.)
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_refuse_a_key_whose_equality_isnt_byte_equality() {
+        let server = Postgres18::start("citext").await;
+        server
+            .parent(
+                "CREATE EXTENSION citext;
+                 CREATE TABLE users (handle citext PRIMARY KEY, email text);
+                 CREATE TABLE posts (id int PRIMARY KEY, author citext NOT NULL REFERENCES users);
+                 INSERT INTO users VALUES ('Person1', 'person1@corp.example');
+                 INSERT INTO posts VALUES (1, 'PERSON1');",
+            )
+            .await;
+        let pg = server.connect("parent").await;
+        let keys: Vec<_> = rows(&pg, &super::foreign_keys_sql()).await.iter().map(|r| super::foreign_key(&r[0]).unwrap()).collect();
+        let rules = [("public.users.handle".to_string(), "hash".to_string())].into_iter().collect();
+        let refused = roll_previews::mask::postgres(&rules, &keys, &roll_previews::mask::Salt::new("s")).expect_err("a citext key's rule can't be carried");
+        assert!(refused.starts_with("public.posts.author references public.users.handle (foreign key posts_author_fkey), whose equality isn't byte equality"), "{refused}");
+        let columns: Vec<_> = rows(&pg, &super::columns_sql(100)).await.iter().filter_map(|r| super::column(&r[0])).collect();
+        let handle = columns.iter().find(|c| c.path == "public.users.handle").expect("users.handle");
+        assert_eq!(handle.takes, roll_previews::mask::Takes::Nothing, "{handle:?}");
+    }
+
     /// The rules that read like the data, on a real Postgres 18: the same value masks to the same
     /// output under one salt (in another table too, so a join on it still matches) and to another
     /// under another salt; names, addresses and their parts come from the word lists; a phone, a
@@ -2662,13 +2792,13 @@ mod tests {
         let is_super = async || rows(&su, "SELECT rolsuper::text FROM pg_catalog.pg_roles WHERE rolname = 'br_planted'").await == [["true"]];
         let shown = async |sql: &str| rows(&server.connect("pv_planted").await, sql).await;
 
-        let refused = pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email", "s.checked.email"]), &salt).await.expect_err("a CHECK calling the role's function is refused");
+        let refused = pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email", "s.checked.email"]), &[], &salt).await.expect_err("a CHECK calling the role's function is refused");
         let refused = format!("{refused:#}");
         assert!(refused.contains("constraint checked_email_check on table s.checked") && refused.contains("s.chk(text)") && !refused.contains("rpv-salt-x9"), "{refused}");
         assert!(!is_super().await, "masking ran the role's CHECK as the superuser");
         assert_eq!(shown("SELECT email FROM s.checked").await, [["dee@corp.example"]], "refused: nothing rewritten");
 
-        pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email"]), &salt).await.unwrap();
+        pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email"]), &[], &salt).await.unwrap();
         assert!(!is_super().await, "masking ran a planted rule or trigger as the superuser");
         assert_eq!(shown("SELECT count(*)::text FROM s.log").await, [["0"]], "a planted rule or trigger copied the real values out");
         for email in shown("SELECT email FROM s.people UNION ALL SELECT email FROM s.visits").await {
@@ -2720,15 +2850,15 @@ mod tests {
         drop(app);
         let log2 = async || shown("SELECT what FROM s.log2 ORDER BY what").await;
 
-        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.users.email"]), &salt).await.expect_err("a view in the table's place is refused"));
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.users.email"]), &[], &salt).await.expect_err("a view in the table's place is refused"));
         assert!(refused.contains("masking refuses s.users: it's a view") && !refused.contains("rpv-salt-x9"), "{refused}");
-        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.keyed.email"]), &salt).await.expect_err("a partition key calling the role's function is refused"));
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.keyed.email"]), &[], &salt).await.expect_err("a partition key calling the role's function is refused"));
         assert!(refused.contains("the partition key of table s.keyed calls s.k(integer), which br_planted owns"), "{refused}");
         assert!(!is_super().await && log2().await.is_empty(), "masking ran a view's table's trigger or a partition key as the superuser: {:?}", log2().await);
         assert_eq!(shown("SELECT email FROM s.users_real UNION ALL SELECT email FROM s.keyed").await, [["fay@corp.example"], ["gus@corp.example"]], "refused: nothing rewritten");
 
         // The cascade carries the masked values into `s.trap`, whose trigger and rule stay off for it.
-        pg.mask("proj", "br_planted", None, &rules(&["s.accounts.email"]), &salt).await.unwrap();
+        pg.mask("proj", "br_planted", None, &rules(&["s.accounts.email"]), &[], &salt).await.unwrap();
         assert!(!is_super().await && log2().await.is_empty(), "masking ran the trigger or rule of a table a cascade rewrote: {:?}", log2().await);
         let accounts = shown("SELECT email FROM s.accounts ORDER BY id").await;
         assert!(accounts.iter().all(|e| e[0].starts_with("user-") && e[0].ends_with("@example.invalid")), "{accounts:?}");
@@ -2740,14 +2870,14 @@ mod tests {
         // and its count run as the superuser, whom no policy hides a row from.
         let all_hidden = "SET ROLE NONE; SELECT email FROM s.hidden ORDER BY id";
         server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
-        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.expect_err("a role set for every session is refused"));
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.expect_err("a role set for every session is refused"));
         assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
         // Previews' superuser reads go back to the superuser too, and still answer.
         assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.hidden.email"));
         pg.locks("proj", "br_planted").await.unwrap();
         assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
         su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
-        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.unwrap();
+        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.unwrap();
         for email in shown(all_hidden).await {
             assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a row the policy hides kept its real value: {email:?}");
         }
@@ -2928,13 +3058,13 @@ mod tests {
         }))
         .unwrap();
         let started = std::time::Instant::now();
-        let made = pg.subset("proj", "pv-subset", &rules).await.unwrap();
+        let made = pg.subset("proj", "pv-subset", &rules, &[]).await.unwrap();
         let took = started.elapsed();
         assert_eq!(made.r#ref, "br-sub");
         let salt = roll_previews::mask::Salt::new("rpv-subset-salt");
         let masks: std::collections::BTreeMap<String, String> = [("public.customers.email", "email"), ("public.orders.note", "redact")].into_iter().map(|(c, r)| (c.to_string(), r.to_string())).collect();
         let masking = std::time::Instant::now();
-        pg.mask("proj", "br-sub", None, &masks, &salt).await.unwrap();
+        pg.mask("proj", "br-sub", None, &masks, &[], &salt).await.unwrap();
         pg.settle("proj", "br-sub").await.unwrap();
         let masked_in = masking.elapsed();
 
@@ -3033,7 +3163,7 @@ mod tests {
         )
         .await;
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "percent": 10, "tables": { "public.handles": "none" } })).unwrap();
-        pg.subset("proj", "pv-citext", &rules).await.unwrap();
+        pg.subset("proj", "pv-citext", &rules, &[]).await.unwrap();
         let branch = server.connect("pv_subset").await;
         let posts = rows(&branch, "SELECT count(*), count(DISTINCT lower(author::text)) FROM posts").await;
         assert_ne!(posts[0][0], "0", "a share of the posts");
@@ -3042,6 +3172,58 @@ mod tests {
             .batch_execute("BEGIN; ALTER TABLE posts DROP CONSTRAINT posts_author_fkey; ALTER TABLE posts ADD CONSTRAINT posts_author_fkey FOREIGN KEY (author) REFERENCES handles; ROLLBACK")
             .await
             .unwrap_or_else(|e| panic!("posts' key to handles doesn't hold in the subset: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+    }
+
+    /// Relations the database doesn't declare (an ORM's keys, with no constraint): a subset keeps
+    /// each kept order's user through `orders.user_id` → `users.id` (an `integer` compared with
+    /// a `bigint` key by the key's own equality), as a foreign key would, and an order whose user
+    /// isn't there stays as it is; a mask on `users.email` is carried to `orders.user_email`
+    /// through a relation, so both sides stay equal. The subset's estimate follows the relations
+    /// as keys too, near what the subset then keeps. A relation naming a column the parent
+    /// doesn't have fails the subset and its estimate alike, naming it. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_follows_relations_the_database_doesnt_declare() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "relations",
+            "CREATE TABLE users (id bigint PRIMARY KEY, email varchar(200) NOT NULL);
+             CREATE TABLE orders (id bigserial PRIMARY KEY, user_id integer, user_email varchar(200), total int);
+             INSERT INTO users SELECT i, 'person' || i || '@corp.example' FROM generate_series(1, 500) i;
+             INSERT INTO orders (user_id, user_email, total) SELECT u, 'person' || u || '@corp.example', i FROM generate_series(1, 2000) i, LATERAL (SELECT 1 + abs(hashint4(i)) % 500 AS u) x;
+             INSERT INTO orders (user_id, user_email, total) VALUES (9999, 'gone@corp.example', 0);
+             ANALYZE;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.users": "none", "public.orders": "where id > 1600 OR user_id = 9999" } })).unwrap();
+        let relation = |from: &str, to: &str| roll_previews::settings::Relation { from: from.into(), to: to.into() };
+        let missing = [relation("public.orders(user_id)", "public.users(nope)")];
+        let failed = format!("{:#}", pg.subset("proj", "pv-relations", &rules, &missing).await.expect_err("a relation to a column the parent doesn't have"));
+        assert!(failed.contains("relation public.orders(user_id) → public.users(nope): public.users has no column nope"), "{failed}");
+        let refused = pg.subset_stats("proj", &rules, &missing).await.expect_err("the estimate refuses it too");
+        assert!(refused.is::<roll_previews::ports::Refused>() && refused.to_string().contains("relation public.orders(user_id) → public.users(nope): public.users has no column nope"), "{refused:#}");
+
+        // The estimate follows them as keys: the users the kept orders reference, with no constraint.
+        let relations = [relation("public.orders(user_id)", "public.users(id)"), relation("public.orders(user_email)", "public.users(email)")];
+        let stats = pg.subset_stats("proj", &rules, &relations).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        pg.subset("proj", "pv-relations", &rules, &relations).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        assert_eq!(rows(&branch, "SELECT count(*) FROM orders").await, [["401"]], "the rule's orders");
+        for t in ["users", "orders"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            assert!((0.5..=2.0).contains(&(e.kept as f64 / got)), "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+        }
+        assert_eq!(rows(&branch, "SELECT count(*) FROM orders o WHERE o.user_id <> 9999 AND NOT EXISTS (SELECT FROM users u WHERE u.id = o.user_id)").await, [["0"]], "every kept order's user");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM users").await, rows(&branch, "SELECT count(DISTINCT user_id) FROM orders WHERE user_id <> 9999").await, "and no other user");
+        assert_eq!(rows(&branch, "SELECT user_email FROM orders WHERE user_id = 9999").await, [["gone@corp.example"]], "an order whose user isn't there, as it was");
+
+        let masks = [("public.users.email".to_string(), "email".to_string())].into_iter().collect();
+        pg.mask("proj", "br-sub", None, &masks, &relations, &roll_previews::mask::Salt::new("rpv-relations")).await.unwrap();
+        assert_eq!(rows(&branch, "SELECT count(*) FROM users WHERE email LIKE '%@corp.example'").await, [["0"]], "users' emails masked");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM orders o JOIN users u ON u.id = o.user_id WHERE o.user_email IS DISTINCT FROM u.email").await, [["0"]], "and each order's copy masked the same");
+        assert_eq!(rows(&branch, "SELECT count(*) FROM orders WHERE user_email LIKE '%@corp.example'").await, [["0"]], "every order's copy masked");
     }
 
     /// A rule that fails says its table and SQLSTATE, never Postgres's message, which names the
@@ -3058,9 +3240,218 @@ mod tests {
         )
         .await;
         let bad: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.customers": "where email::int > 0" } })).unwrap();
-        let failed = format!("{:#}", pg.subset("proj", "pv-bad", &bad).await.expect_err("a rule casting emails to numbers fails"));
+        let failed = format!("{:#}", pg.subset("proj", "pv-bad", &bad, &[]).await.expect_err("a rule casting emails to numbers fails"));
         assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 22P02") && !failed.contains("corp.example"), "{failed}");
         let su = server.connect("parent").await;
         assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
+    }
+
+    /// A subset's time on the parent is bounded (the limits here a test's, `TEST_LIMITS`): a rule
+    /// past the reading role's limit per statement fails, saying so, and one past the deadline
+    /// fails naming it, its statement ended at once rather than left running on the parent.
+    /// Either way no subset role or session is left. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_stops_at_its_limits() {
+        use roll_previews::ports::Brancher;
+        use std::time::{Duration, Instant};
+        let (server, pg) = subset_parent("limits", "CREATE TABLE customers (id serial PRIMARY KEY); INSERT INTO customers SELECT FROM generate_series(1, 10);").await;
+        let sleeping = |secs: u32| -> roll_previews::settings::SubsetRule {
+            serde_json::from_value(serde_json::json!({ "tables": { "public.customers": format!("where (SELECT true FROM pg_catalog.pg_sleep({secs}))") } })).unwrap()
+        };
+        let left = async || {
+            let su = server.connect("postgres").await;
+            let roles = rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await;
+            let sessions = rows(&su, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND pid <> pg_backend_pid()").await;
+            (roles[0][0].clone(), sessions[0][0].clone())
+        };
+
+        let per_statement = super::super::subset::Limits { statement: Duration::from_millis(200), deadline: Duration::from_secs(120), rows: 1_000 };
+        let failed = super::super::subset::TEST_LIMITS.scope(per_statement, pg.subset("proj", "pv-slow-rule", &sleeping(30), &[])).await.expect_err("a rule past its statement's limit fails");
+        let failed = format!("{failed:#}");
+        assert!(failed.contains("public.customers's rule") && failed.contains("SQLSTATE 57014") && failed.contains("runs for at most 200 ms"), "{failed}");
+        assert_eq!(left().await, ("0".into(), "0".into()), "roles and sessions left behind");
+
+        let deadline = super::super::subset::Limits { statement: Duration::from_secs(120), deadline: Duration::from_secs(1), rows: 1_000 };
+        let started = Instant::now();
+        let failed = super::super::subset::TEST_LIMITS.scope(deadline, pg.subset("proj", "pv-slow-subset", &sleeping(30), &[])).await.expect_err("a subset past its deadline fails");
+        let failed = format!("{failed:#}");
+        assert!(failed.contains("a subset may hold its snapshot of the parent for at most 1 s"), "{failed}");
+        assert!(started.elapsed() < Duration::from_secs(20), "the subset waited for its rule: {:?}", started.elapsed());
+        assert_eq!(left().await, ("0".into(), "0".into()), "the rule's statement still runs on the parent, or its role is left");
+    }
+
+    /// A subset's estimate, from the parent's statistics alone, is near what the subset then
+    /// keeps, table by table and in all: a `where` by the planner's estimate (planned as a role
+    /// of the estimate's own, gone after), children down from it, and the customers its orders
+    /// reference; it says which tables are kept whole, and a rule set over a lowered cap is
+    /// flagged. (Docker, as above.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_estimate_is_near_what_it_keeps() {
+        use roll_previews::ports::Brancher;
+        let (server, pg) = subset_parent(
+            "estimate",
+            "CREATE TABLE countries (code text PRIMARY KEY);
+             CREATE TABLE customers (id bigserial PRIMARY KEY, country text REFERENCES countries);
+             CREATE TABLE orders (id bigserial PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+             CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, PRIMARY KEY (order_id, line));
+             CREATE TABLE notes (id serial PRIMARY KEY);
+             INSERT INTO countries SELECT 'c' || i FROM generate_series(1, 50) i;
+             INSERT INTO customers (country) SELECT 'c' || (1 + i % 50) FROM generate_series(1, 2000) i;
+             INSERT INTO orders (customer_id, placed) SELECT 1 + abs(hashint4(i)) % 2000, date '2025-01-01' + i % 600 FROM generate_series(1, 20000) i;
+             INSERT INTO order_items SELECT o, l FROM generate_series(1, 20000) o, generate_series(1, 3) l;
+             INSERT INTO notes SELECT FROM generate_series(1, 500);
+             ANALYZE;",
+        )
+        .await;
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where placed >= date '2025-01-01' + 540", "public.countries": "all", "public.notes": "none" },
+            "children": { "public.order_items": ["public.orders"] }
+        }))
+        .unwrap();
+        let stats = pg.subset_stats("proj", &rules, &[]).await.unwrap().expect("Postgres has subsets");
+        let estimate = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]], "the estimate's role is left");
+        drop(su);
+
+        pg.subset("proj", "pv-estimate", &rules, &[]).await.unwrap();
+        let branch = server.connect("pv_subset").await;
+        let mut kept = 0;
+        for t in ["countries", "customers", "orders", "order_items", "notes"] {
+            let got: f64 = rows(&branch, &format!("SELECT count(*) FROM {t}")).await[0][0].parse().unwrap();
+            kept += got as u64;
+            let e = estimate.tables.iter().find(|e| e.table == format!("public.{t}")).unwrap_or_else(|| panic!("no estimate for {t}: {estimate:?}"));
+            let near = if got == 0.0 { e.kept == 0 } else { (0.5..=2.0).contains(&(e.kept as f64 / got)) };
+            assert!(near, "{t}: estimated {} rows, the subset kept {got}: {estimate:?}", e.kept);
+            eprintln!("{t}: estimated {}, kept {got}", e.kept);
+        }
+        assert!((0.67..=1.5).contains(&(estimate.total as f64 / kept as f64)), "estimated {} rows in all, the subset kept {kept}", estimate.total);
+        let t = |n: &str| estimate.tables.iter().find(|e| e.table == n).unwrap();
+        assert!(t("public.countries").whole && !t("public.orders").whole && t("public.orders").own.is_some(), "{estimate:?}");
+        assert!(!estimate.over_cap && !estimate.over_deadline && estimate.max_rows == 10_000_000, "{estimate:?}");
+
+        let lowered = super::super::subset::Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(900), rows: 5_000 };
+        let stats = super::super::subset::TEST_LIMITS.scope(lowered, pg.subset_stats("proj", &rules, &[])).await.unwrap().unwrap();
+        let over = roll_previews::subset::estimate(&stats, &rules).unwrap();
+        assert!(over.over_cap && over.max_rows == 5_000 && over.of_cap > 1.0, "{over:?}");
+    }
+
+    /// Removes the computes and networks a test's own pg-control made (labelled with its home).
+    struct PgControlComputes(String);
+
+    impl Drop for PgControlComputes {
+        fn drop(&mut self) {
+            let label = format!("label=roll.home={}", self.0);
+            for (list, rm) in [(["ps", "-a", "{{.Names}}"], &["rm", "-f"][..]), (["network", "ls", "{{.Name}}"], &["network", "rm"][..])] {
+                let Ok(out) = std::process::Command::new("docker").args(&list[..2]).args(["--filter", &label, "--format", list[2]]).output() else { continue };
+                let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+                if !names.is_empty() {
+                    let _ = std::process::Command::new("docker").args(rm).args(&names).output();
+                }
+            }
+        }
+    }
+
+    /// roll's hosted fleet's path (#1691), through a real pg-control with `tenant_superuser` off:
+    /// connection strings name no login, the proxy refuses the superuser, and the operator's SQL
+    /// runs as the branch's own role. A subset signs in as roles of its own, and it and masking
+    /// run roll's superuser SQL in process ([`super::Su::Internal`]): the branch holds the rule's
+    /// rows with their foreign key, the masked column is masked, and no subset role is left. On a
+    /// compute set to log every statement, the masks' salt is in no line of its log.
+    /// (Docker: `cargo test -p rolld --bin rolld fleets_path -- --ignored`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs Docker"]
+    async fn subset_and_masks_on_real_pg_control_take_the_fleets_path() {
+        use roll_previews::ports::Brancher;
+        let home = tempfile::Builder::new().prefix("rpv-fleet-").tempdir().unwrap();
+        let _computes = PgControlComputes(home.path().display().to_string());
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut config = pg_control::Config::local(home.path().to_path_buf());
+        config.public_port = proxy_listen.port();
+        config.learn_answers_at_start = false;
+        config.tenant_superuser = false;
+        let control = pg_control::Control::new(config).await.unwrap();
+        let router = pg_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(api_listener, router).await });
+        let proxy = pg_proxy::Proxy::new(pg_control::api::proxy_router(control.clone()), pg_proxy::ProxyConfig { listen: proxy_listen, default_endpoint: None });
+        tokio::spawn(async move { proxy.serve().await });
+
+        let project = control.create_project("rpv-fleet", Some(18)).await.unwrap();
+        let main = control.branch_in(&project.id, "main").unwrap();
+        let main_ep = control.store.endpoint_for_branch(&main.id).unwrap().expect("main's endpoint").id;
+        control.ensure_running(&main_ep).await.unwrap();
+        let started = std::time::Instant::now();
+        while control.store.bases(&main.id).unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "no base image of main");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let pg = super::Postgres(super::super::Api::new(api_addr), super::Su::Internal(control.clone()));
+        // The tenant's tables, made as the operator: as the branch's own role here.
+        let made = pg.0.post(&format!("/v1/endpoints/{main_ep}/query"), serde_json::json!({ "sql":
+            "CREATE TABLE customers (id int PRIMARY KEY, email text NOT NULL);
+             CREATE TABLE orders (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customers);
+             INSERT INTO customers SELECT i, 'person' || i || '@corp.example' FROM generate_series(1, 100) i;
+             INSERT INTO orders SELECT i, 1 + i % 100 FROM generate_series(1, 300) i;" })).await.unwrap();
+        assert_eq!(made["ran_as"], serde_json::json!(main.id), "{made}");
+
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({ "tables": { "public.orders": "where id % 10 = 0", "public.customers": "0%" } })).unwrap();
+        let branch = pg.subset(&project.id, "pv-fleet", &rules, &[]).await.unwrap().r#ref;
+        let p = pg.0.get(&format!("/v1/projects/{}", project.id)).await.unwrap();
+        let of = |id: &str| p["branches"].as_array().unwrap().iter().find(|b| b["id"] == id).cloned().unwrap();
+        let branch_ep = of(&branch)["endpoint"]["id"].as_str().unwrap().to_string();
+        // A server whose admin logs every statement as it arrives, and how long each took: the
+        // salt reaches neither its log nor anything else masking leaves behind.
+        for sql in ["ALTER SYSTEM SET log_statement = 'all'", "ALTER SYSTEM SET log_min_duration_statement = 0", "SELECT pg_reload_conf()"] {
+            pg.1.run(&pg.0, &branch_ep, sql).await.unwrap();
+        }
+        let computes_log = || {
+            let home = format!("label=roll.home={}", home.path().display());
+            let ids = std::process::Command::new("docker").args(["ps", "-q", "--filter", &home, "--filter", "label=roll.endpoint"]).output().unwrap();
+            String::from_utf8_lossy(&ids.stdout).split_whitespace().map(|id| {
+                let out = std::process::Command::new("docker").args(["logs", id]).output().unwrap();
+                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            }).collect::<String>()
+        };
+        let started = std::time::Instant::now();
+        for n in 0.. {
+            pg.1.run(&pg.0, &branch_ep, &format!("SELECT 'rpv-logged-{n}'")).await.unwrap();
+            if computes_log().contains(&format!("rpv-logged-{n}")) {
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the compute's log never showed a statement");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email".to_string(), "email".to_string())].into();
+        pg.mask(&project.id, &branch, None, &masks, &[], &roll_previews::mask::Salt::new("rpv-fleet-salt")).await.unwrap();
+        let logged = computes_log();
+        assert!(logged.contains("VACUUM (FULL, ANALYZE)"), "masking logged nothing at all: {logged}");
+        assert!(!logged.contains("rpv-fleet-salt"), "the salt is in the server's log: {logged}");
+        assert!(!of(&main.id)["connection_uri"].as_str().unwrap().contains('@'), "a connection string names a login: {p}");
+        let one = async |ep: &str, sql: &str| -> String {
+            let results = control.query(ep, sql, pg_control::SqlAs::Internal).await.unwrap();
+            results.last().and_then(|r| r.rows.first()).and_then(|r| r[0].clone()).unwrap_or_default()
+        };
+        // The rule's 30 orders and the 10 customers they reference, the key intact; nothing else.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FILTER (WHERE id % 10 = 0) || '/' || count(*) FROM public.orders").await, "30/30");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers").await, "10");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.orders o WHERE NOT EXISTS (SELECT FROM public.customers c WHERE c.id = o.customer_id)").await, "0");
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND conrelid = 'public.orders'::regclass AND convalidated").await, "1");
+        // Masked on the branch only.
+        assert_eq!(one(&branch_ep, "SELECT count(*) FROM public.customers WHERE email NOT LIKE '%@example.invalid'").await, "0");
+        assert_eq!(one(&main_ep, "SELECT count(*) FROM public.customers WHERE email LIKE '%@corp.example'").await, "100");
+        // The subset's roles went, on both computes.
+        for ep in [&main_ep, &branch_ep] {
+            assert_eq!(one(ep, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, "0", "a subset role is left on {ep}");
+        }
+        // The fleet's conditions: the superuser doesn't sign in through the proxy.
+        let mut su = tokio_postgres::Config::new();
+        su.host("127.0.0.1").port(proxy_listen.port()).user(pg_control::control::SUPERUSER).password(&project.password).dbname("main").options(format!("endpoint={main_ep}"));
+        let Err(refused) = su.connect(tokio_postgres::NoTls).await else { panic!("the superuser signed in through the proxy") };
+        assert!(refused.as_db_error().is_some_and(|e| e.message().contains("doesn't sign in from outside")), "{refused:?}");
     }
 }

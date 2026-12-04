@@ -15,6 +15,44 @@ use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use std::path::PathBuf;
+
+/// What every exec's processes carry in their environment, with a value of the exec's own: how
+/// [`Engine::sweep`] finds them in the container when rolld can't reach them from here.
+const SESSION_VAR: &str = "ROLL_EXEC_SESSION";
+
+/// An exec's id as [`super::Shell`] and [`super::Exec`] carry it: Docker's, and its marker.
+fn exec_parts(id: &str) -> (&str, &str) {
+    id.split_once('.').unwrap_or((id, ""))
+}
+
+/// An exec's processes as one inspect found them: whether it ran, its first process's pid (in
+/// Docker's pid namespace) and its container.
+struct Found {
+    running: bool,
+    pid: i32,
+    container: String,
+}
+
+/// Whether the process `pid` on this host is in `container`'s cgroup: rolld in another pid
+/// namespace (or on macOS) sees another process there, or none.
+fn host_pid_in(pid: i32, container: &str) -> bool {
+    if pid <= 1 || container.len() < 12 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cgroup| cgroup.contains(container))
+}
+
+/// `signal` to the process group of `pid` on this host: whether rolld may and it went.
+fn signal_host_group(pid: i32, signal: super::ExecSignal) -> bool {
+    // SAFETY: kill(2) takes no pointers; a negative pid is the process group.
+    unsafe { libc::kill(-pid, signal.number()) == 0 }
+}
+
+/// OCI runtimes whose containers' processes are this kernel's own, so an exec's `Pid` is the
+/// command's process. Under gVisor (`runsc`) or a VM runtime it may be a helper of the sandbox's
+/// on the host, in the container's cgroup.
+const KERNEL_RUNTIMES: [&str; 5] = ["", "runc", "crun", "youki", "io.containerd.runc.v2"];
+
 use std::time::Duration;
 use tokio::net::UnixStream;
 
@@ -135,18 +173,79 @@ impl Engine {
     /// An exec of `cmd` with a TTY in a running container, its terminal stream (Docker hijacks
     /// the connection: `Upgrade: tcp`), and the exec's id for [`Engine::resize`].
     pub async fn exec_tty(&self, name: &str, cmd: &[&str], env: &[&str], cols: u16, rows: u16) -> anyhow::Result<(String, hyper::upgrade::Upgraded)> {
+        self.exec_hijacked(name, cmd, env, Some((cols, rows))).await
+    }
+
+    /// An exec of `cmd` without a terminal: its stdin, its stdout and stderr apart (as
+    /// [`super::Exec`] has them), and its id for [`Engine::exec_exit`]. Closing stdin half-closes
+    /// the connection, which Docker passes on as the command's end of input.
+    pub async fn exec_piped(&self, name: &str, cmd: &[&str]) -> anyhow::Result<super::Exec> {
+        let (id, io) = self.exec_hijacked(name, cmd, &[], None).await?;
+        let (mut out, stdin) = tokio::io::split(TokioIo::new(io));
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            // Docker's stream without a TTY: frames of an 8-byte header (stream, 0, 0, 0, length
+            // big-endian) and that many bytes, read in pieces of at most 32 KiB however long a
+            // frame says it is.
+            let mut header = [0u8; 8];
+            while out.read_exact(&mut header).await.is_ok() {
+                let stream = if header[0] == 2 { 2 } else { 1 };
+                let mut left = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+                while left > 0 {
+                    let mut buf = vec![0u8; left.min(32 << 10)];
+                    if out.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    left -= buf.len();
+                    if tx.send((stream, Bytes::from(buf))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    /// An exec's exit code, once it has exited (`GET /exec/{id}/json`).
+    pub async fn exec_exit(&self, exec: &str) -> Option<i32> {
+        let (exec, _) = exec_parts(exec);
+        #[derive(Deserialize)]
+        struct State {
+            #[serde(rename = "Running")]
+            running: bool,
+            #[serde(rename = "ExitCode")]
+            exit_code: Option<i32>,
+        }
+        let (_, body) = self.call(Method::GET, &format!("/exec/{}/json", utf8_percent_encode(exec, NAME))).await.ok()?;
+        let s: State = serde_json::from_slice(&body).ok()?;
+        s.exit_code.filter(|_| !s.running)
+    }
+
+    async fn exec_hijacked(&self, name: &str, cmd: &[&str], env: &[&str], tty: Option<(u16, u16)>) -> anyhow::Result<(String, hyper::upgrade::Upgraded)> {
         #[derive(Deserialize)]
         struct Created {
             #[serde(rename = "Id")]
             id: String,
         }
-        let config = serde_json::json!({ "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": true, "Cmd": cmd, "Env": env, "ConsoleSize": [rows, cols] });
+        // Its processes carry a marker of their own, by which [`Engine::sweep`] finds them in
+        // the container; the id callers get carries it too.
+        let mut marker = [0u8; 16];
+        getrandom::fill(&mut marker).map_err(|e| anyhow::anyhow!("system randomness: {e}"))?;
+        let marker = hex::encode(marker);
+        let session = format!("{SESSION_VAR}={marker}");
+        let env: Vec<&str> = env.iter().copied().chain([session.as_str()]).collect();
+        let mut config = serde_json::json!({ "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": tty.is_some(), "Cmd": cmd, "Env": env });
+        let mut start = serde_json::json!({ "Detach": false, "Tty": tty.is_some() });
+        if let Some((cols, rows)) = tty {
+            config["ConsoleSize"] = serde_json::json!([rows, cols]);
+            start["ConsoleSize"] = serde_json::json!([rows, cols]);
+        }
         let (_, body) = self.call_within(Method::POST, &Self::container(name, "exec"), Some(Bytes::from(serde_json::to_vec(&config)?)), Some(QUICK)).await?;
         let id = serde_json::from_slice::<Created>(&body)?.id;
         let stream = UnixStream::connect(&self.socket).await.with_context(|| format!("connecting to {}", self.socket.display()))?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(conn.with_upgrades());
-        let start = serde_json::json!({ "Detach": false, "Tty": true, "ConsoleSize": [rows, cols] });
         let req = Request::builder()
             .method(Method::POST)
             .uri(format!("/exec/{}/start", utf8_percent_encode(&id, NAME)))
@@ -159,13 +258,119 @@ impl Engine {
         if res.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = res.status();
             let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-            bail!("starting the shell: {status} {}", String::from_utf8_lossy(&body).trim());
+            bail!("starting the command: {status} {}", String::from_utf8_lossy(&body).trim());
         }
-        Ok((id, hyper::upgrade::on(res).await?))
+        Ok((format!("{id}.{marker}"), hyper::upgrade::on(res).await?))
     }
 
     pub async fn resize(&self, exec: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        let (exec, _) = exec_parts(exec);
         self.call(Method::POST, &format!("/exec/{}/resize?h={rows}&w={cols}", utf8_percent_encode(exec, NAME))).await.map(|_| ())
+    }
+
+    /// Send `signal` to an exec's processes (a client's signal): nothing once it has exited.
+    pub async fn exec_signal(&self, exec: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        let (id, marker) = exec_parts(exec);
+        let found = self.exec_find(id).await?;
+        if !found.running {
+            return Ok(());
+        }
+        self.signal_found(&found, marker, signal).await
+    }
+
+    /// End what an exec runs after its session ended before it: Docker doesn't end an exec when
+    /// its attach closes. SIGHUP while it runs, then after `grace` SIGKILL whether or not it has
+    /// exited (what it started may ignore SIGHUP: `nohup`), to the processes the first inspect
+    /// found: the kernel doesn't give a new process the pid of a group that still has members,
+    /// and the host path checks the pid's cgroup again.
+    pub async fn exec_hang_up(&self, exec: &str, grace: Duration) -> anyhow::Result<()> {
+        let (id, marker) = exec_parts(exec);
+        let first = self.exec_find(id).await?;
+        if first.running
+            && let Err(e) = self.signal_found(&first, marker, super::ExecSignal::Hup).await
+        {
+            tracing::debug!(error = %e, "apps: hanging up an exec");
+        }
+        tokio::time::sleep(grace).await;
+        let running = self.exec_find(id).await.is_ok_and(|f| f.running);
+        self.signal_found(&Found { running, ..first }, marker, super::ExecSignal::Kill).await
+    }
+
+    /// Where an exec's processes are, as Docker says now (`GET /exec/{id}/json`).
+    async fn exec_find(&self, id: &str) -> anyhow::Result<Found> {
+        #[derive(Deserialize)]
+        struct State {
+            #[serde(rename = "Running")]
+            running: bool,
+            #[serde(rename = "Pid")]
+            pid: i32,
+            #[serde(rename = "ContainerID")]
+            container: String,
+        }
+        let (_, body) = self.call(Method::GET, &format!("/exec/{}/json", utf8_percent_encode(id, NAME))).await?;
+        let s: State = serde_json::from_slice(&body)?;
+        Ok(Found { running: s.running, pid: s.pid, container: s.container })
+    }
+
+    /// `signal` to what `found` names: its process group on this host when rolld may signal it
+    /// here (the same pid namespace, allowed to: Docker starts an exec as a session and group of
+    /// its own, so the group is the command and what it started); else every process in the
+    /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]). A KILL always sweeps
+    /// too, after the group: what left the group (`setsid`) still carries the marker.
+    async fn signal_found(&self, found: &Found, marker: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        // The pid is checked to be the container's just before it's signalled, after Docker's
+        // round trip: a pid reused meanwhile is never signalled.
+        let host = found.running && self.kernel_runtime(&found.container).await && host_pid_in(found.pid, &found.container) && signal_host_group(found.pid, signal);
+        if host && signal != super::ExecSignal::Kill {
+            return Ok(());
+        }
+        let matched = self.sweep(&found.container, marker, signal).await?;
+        if matched == 0 && found.running && !host && signal == super::ExecSignal::Kill {
+            tracing::warn!(container = %found.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
+        }
+        Ok(())
+    }
+
+    /// Whether `container` runs under one of the [`KERNEL_RUNTIMES`] (its `HostConfig.Runtime`).
+    async fn kernel_runtime(&self, container: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Container {
+            #[serde(rename = "HostConfig")]
+            host: Host,
+        }
+        #[derive(Deserialize)]
+        struct Host {
+            #[serde(rename = "Runtime", default)]
+            runtime: String,
+        }
+        match self.call(Method::GET, &Self::container(container, "json")).await {
+            Ok((_, body)) => serde_json::from_slice::<Container>(&body).is_ok_and(|c| KERNEL_RUNTIMES.contains(&c.host.runtime.as_str())),
+            Err(_) => false,
+        }
+    }
+
+    /// `signal` to every process in `container` carrying an exec's `marker`, through a second
+    /// exec there: how many it matched. It runs as the container's own user, never root: root
+    /// without `CAP_SYS_PTRACE` (dropped) can't read another user's `/proc/<pid>/environ`, and the
+    /// container's user can read its own processes'.
+    async fn sweep(&self, container: &str, marker: &str, signal: super::ExecSignal) -> anyhow::Result<usize> {
+        anyhow::ensure!(!marker.is_empty() && marker.bytes().all(|b| b.is_ascii_hexdigit()), "this exec has no session marker to find its processes by");
+        // `/proc/*/environ` read as bytes: grep finds the marker between its NULs. Not this
+        // shell's own (it carries a marker of its own), and a process gone meanwhile is skipped.
+        let script = format!("n=0; for d in /proc/[0-9]*; do if grep -qF {SESSION_VAR}={marker} \"$d/environ\" 2>/dev/null; then n=$((n+1)); kill -s {} \"${{d#/proc/}}\" 2>/dev/null; fi; done; echo $n", signal.name());
+        let mut sweep = self.exec_piped(container, &["sh", "-c", &script]).await?;
+        drop(sweep.stdin);
+        let mut said = Vec::new();
+        tokio::time::timeout(QUICK, async {
+            while let Some((stream, b)) = sweep.output.recv().await {
+                if stream == 1 && said.len() < 64 {
+                    said.extend_from_slice(&b);
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the signal's sweep didn't end within {} s", QUICK.as_secs()))?;
+        String::from_utf8_lossy(&said).trim().parse().map_err(|_| anyhow::anyhow!("the signal's sweep didn't run (the image needs sh and grep): {:?}", String::from_utf8_lossy(&said)))
     }
 
     /// Pull `image` with a registry login (`X-Registry-Auth`), its progress to `log`.

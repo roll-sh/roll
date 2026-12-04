@@ -694,6 +694,10 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
     // Authentication comes first (Elasticsearch's security REST filter), authorization after
     // the request was parsed (its transport action).
     let charged = in_flight.as_ref().map(|_| ()).map_err(Clone::clone);
+    // A `jwt` realm's keys from its URL, fetched now if due: authentication never fetches.
+    if req.verified.is_none() && charged.is_ok() {
+        crate::xpack::security::jwt::prepare(cluster, req.header("authorization")).await;
+    }
     let authenticated = charged.and_then(|_| crate::xpack::security::authenticate(&ctx)).inspect_err(|e| {
         if e.status == 401
             && let Some(a) = &audit
@@ -815,7 +819,7 @@ fn runs_by_query(api: Api) -> bool {
 }
 
 /// Whether this thread is a tokio worker that may hand its other tasks to another thread.
-fn can_block_in_place() -> bool {
+pub(crate) fn can_block_in_place() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
@@ -897,6 +901,59 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// `tokio::spawn` for work a request hands to a task of its own and doesn't wait for (a by-query
+/// run in the background, a snapshot restore, a relevance experiment): the task's CPU, on every
+/// thread it runs on, is charged to the request's cluster as the request's own is
+/// (`search_index::cpu`; metered as request CPU).
+pub(crate) fn spawn_charged<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(search_index::cpu::Charged::new(search_index::cpu::current(), fut))
+}
+
+/// Whether `method` `uri` only reads what the cluster holds, running no query, script or other
+/// work its caller sizes: the reads that stay free at a spend cap (`search_server::node::billable`).
+/// A list of what's free rather than of what isn't, so a new API is billable until it's named here:
+/// `GET /` and the `_cat` listings (but `_cat/count`, a query), getting documents by id, indices'
+/// and data streams' metadata, settings, mappings, templates, aliases and stats, cluster health,
+/// state and settings, nodes' info and stats, tasks, the security plugin's reads, snapshots and
+/// repositories, synonyms sets, query rulesets, pipelines, lifecycle policies; on OpenSearch the
+/// security plugin's reads (users, roles, mappings, account) and ISM policies.
+pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
+    if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
+    let Some(m) = Method::parse(&method.to_ascii_uppercase()) else { return false };
+    let Routed::Found(r) = routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) else { return false };
+    let name = r.api.name();
+    const EXACT: &[&str] = &[
+        "info", "ping", "get", "exists", "get_source", "exists_source",
+        "cluster.health", "cluster.state", "cluster.stats", "cluster.get_settings", "cluster.pending_tasks",
+        "cluster.get_component_template", "cluster.exists_component_template",
+        "indices.recovery", "indices.segments", "indices.stats", "indices.resolve_index",
+        "nodes.info", "nodes.stats", "tasks.get", "tasks.list", "security.authenticate",
+        "snapshot.status", "ingest.get_pipeline", "ilm.get_lifecycle", "ilm.get_status",
+        "slm.get_lifecycle", "slm.get_stats", "slm.get_status", "query_rules.list_rulesets",
+        // OpenSearch's: ISM policies, and (with the prefix below) the security plugin's reads.
+        "ism.get_policy", "ism.get_policies", "ism.explain",
+    ];
+    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_", "plugins_security."];
+    (name.starts_with("cat.") && name != "cat.count")
+        || EXACT.contains(&name)
+        || (PREFIXES.iter().any(|p| name.starts_with(p)) && name != "security.get_token")
+}
+
+/// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
+/// cluster of `dialect`: what a read that only lists or describes doesn't do.
+pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
+    let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
+    Method::parse(&method.to_ascii_uppercase())
+        .is_some_and(|m| matches!(routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }), Routed::Found(r) if runs_searches(r.api)))
+}
+
 /// [`handle`] for a cluster the caller shares: a search runs on a blocking thread and is
 /// cancelled when this future is dropped (the client closed the connection), as
 /// Elasticsearch cancels a search task whose REST channel closed
@@ -910,20 +967,19 @@ pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) ->
 pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, admitted: Option<Admitted>) -> EsResponse {
     // A client's request: its audit context covers the calls it makes to the cluster too.
     let audit = crate::xpack::security::audit::scope(cluster, &req);
-    let raw_path = req.uri.split_once('?').map(|(p, _)| p).unwrap_or(&req.uri);
-    let searches = Method::parse(&req.method.to_ascii_uppercase())
-        .is_some_and(|m| matches!(routes::route_in(cluster.dialect, m, if raw_path.is_empty() { "/" } else { raw_path }), Routed::Found(r) if runs_searches(r.api)));
-    if !searches || !can_block_in_place() {
+    if !searches(cluster.dialect, &req.method, &req.uri) || !can_block_in_place() {
         return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted)).await;
     }
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guard = CancelOnDrop(Some(flag.clone()));
     let cluster = cluster.clone();
     let rt = tokio::runtime::Handle::current();
+    // The search's CPU on the blocking thread is the request's (`search_index::cpu`).
+    let sink = search_index::cpu::current();
     let task = tokio::task::spawn_blocking(move || {
         let ctl = search_index::search::SearchControl { cancelled: Some(flag), ..Default::default() };
         let _ambient = search_index::search::set_ambient_control(Some(ctl));
-        rt.block_on(crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted)))
+        search_index::cpu::charge(sink, || rt.block_on(crate::xpack::security::audit::run(audit, handle_admitted(&cluster, req, admitted))))
     });
     let r = task.await;
     guard.disarm();

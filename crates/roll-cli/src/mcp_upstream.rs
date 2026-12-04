@@ -61,12 +61,63 @@ pub enum Upstream {
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
     /// your own words, hide it, decide its calls as a stricter action than its annotations
-    /// gave it, or mark one of its arguments as its resource (a token's rule can then name the
-    /// values it may be called for). Rules and calls still name the tool as the upstream does.
+    /// gave it, mark one of its arguments as its resource (a token's rule can then name the
+    /// values it may be called for), or give it argument constraint sets (a rule `within` one
+    /// reaches only calls that meet it). Rules and calls still name the tool as the upstream does.
     Curate(Curate),
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
     Limits(Limits),
+    /// The upstream's hook: an https endpoint of yours that roll asks before each call is sent
+    /// and again about its answer, which allows, refuses or redacts it (docs/mcp.md, "Hooks").
+    /// Setting it prints its signing secret, once. Without a flag, what it is.
+    Hook {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// Where roll POSTs each call (https). Setting it again makes a new secret.
+        #[arg(long, conflicts_with = "off")]
+        url: Option<String>,
+        /// Take it off: calls go unhooked from the next one.
+        #[arg(long)]
+        off: bool,
+    },
+    /// The kinds of sensitive data roll masks in the upstream's answers before its hook, its
+    /// recording or a model reads them (docs/mcp.md, "Sensitive data in the gateway"): `card`,
+    /// `iban`, `email`, `ssn`, `national_id`. Every kind is still found, counted and marked
+    /// private, masked or not. Without a flag, what it masks.
+    Mask {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// The kinds to mask, comma-separated (replacing what it masked).
+        #[arg(long, value_delimiter = ',', conflicts_with = "off")]
+        kinds: Vec<String>,
+        /// Mask nothing.
+        #[arg(long)]
+        off: bool,
+    },
+    /// The upstream's recorded calls (docs/mcp.md, "Recording an upstream's calls"): who called
+    /// what and how it went, newest first. `--show REC` prints one record with what it sent and
+    /// what it answered (reading it takes `reveal`, and is audited). `--on` records its calls from
+    /// the next one, `--off` stops (the operator's, or a project admin's signed in).
+    Recordings {
+        /// Its id (mcpu_…) or name.
+        upstream: String,
+        /// One record (rec_…), with its content.
+        #[arg(long, value_name = "REC", conflicts_with_all = ["on", "off", "retention_days"])]
+        show: Option<String>,
+        /// Record its calls (kept 30 days unless `--retention-days`).
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// How long records are kept, 1 to 365 days (turns recording on).
+        #[arg(long, value_name = "DAYS", conflicts_with = "off")]
+        retention_days: Option<u32>,
+        /// Record nothing more; what was kept stays until it expires.
+        #[arg(long)]
+        off: bool,
+        /// At most this many records (1 to 200).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// Whether people signed in to roll through an enterprise SSO connection get their token at
     /// an `oauth` upstream through it, with no Connect (Enterprise-Managed Authorization; the
     /// operator's). Without a flag, what it is.
@@ -230,6 +281,16 @@ pub struct Curate {
     /// A call is about the tool alone again: rules that name values of it reach nothing.
     #[arg(long)]
     no_resource_arg: bool,
+    /// Its argument constraint sets, as JSON, replacing the ones it has:
+    /// `{"small": {"amount": {"max": 500}, "currency": {"one_of": ["usd"]}}}` (each argument
+    /// `one_of`, `min`, `max`, `glob` or `absent: true`; top-level arguments only). A token's
+    /// rule `"within": "small"` then reaches only calls that meet it, and a guardrail
+    /// `"outside": "small"` refuses the ones that don't.
+    #[arg(long, value_name = "JSON", conflicts_with = "no_constraints")]
+    constraints: Option<String>,
+    /// Take its constraint sets away: rules within one of them reach nothing.
+    #[arg(long)]
+    no_constraints: bool,
 }
 
 #[derive(Args)]
@@ -274,7 +335,7 @@ pub fn seen(text: &str) -> String {
 }
 
 /// [`seen`] for something printed on one line: its line breaks and tabs are code points too.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     escaped(text, |c| unseen(c) || c == '\n' || c == '\t')
 }
 
@@ -286,7 +347,7 @@ fn cell(v: &Value) -> String {
 /// `v` as JSON a terminal can be shown: what [`unseen`] names is written as JSON's own `\uXXXX`
 /// (the same value to whatever parses it). serde_json escapes the controls below a space itself,
 /// so the only line breaks left are its own layout.
-fn json_text(v: &Value) -> String {
+pub(crate) fn json_text(v: &Value) -> String {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -433,6 +494,9 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     if let Some(arg) = c["resource_arg"].as_str() {
         out.push(format!("    resource: {}", about(arg, &r.name)));
     }
+    if let Some(sets) = c["constraints"].as_object().filter(|s| !s.is_empty()) {
+        out.push(format!("    constraints: {}", constraint_sets(sets)));
+    }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
         out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
@@ -472,6 +536,12 @@ fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     }
 }
 
+/// The kinds an upstream masks, as a list for a line, or `None` when it masks none.
+fn mask_text(mask: &Value) -> Option<String> {
+    let kinds: Vec<String> = mask.as_array()?.iter().map(cell).collect();
+    (!kinds.is_empty()).then(|| kinds.join(", "))
+}
+
 /// An upstream's limits in words.
 fn limits_text(l: &Value) -> String {
     let said: Vec<String> = [("calls_per_minute", "in all"), ("per_caller_per_minute", "from each caller")].into_iter().filter_map(|(k, whose)| Some(format!("{} calls a minute {whose}", l[k].as_u64()?))).collect();
@@ -487,6 +557,9 @@ fn print_stats(st: &Value) {
         _ => String::new(),
     };
     println!("calls (last {} min, this node): {}, {} tool errors, {} unreachable, {} limited{took}", n("window_minutes"), n("calls"), n("tool_errors"), n("unreachable"), n("limited"));
+    if n("hook_denied") + n("hook_failed") + n("hook_redacted") > 0 {
+        println!("its hook (since this node started): {} refused, {} failed (so refused), {} redacted", n("hook_denied"), n("hook_failed"), n("hook_redacted"));
+    }
     if let (Some(at), Some(e)) = (st["last_error_at"].as_i64(), st["last_error"].as_object()) {
         let why = e.get("upstream_text").or_else(|| e.get("text")).map(cell).unwrap_or_default();
         let whose = if e.get("outside") == Some(&Value::Bool(true)) { ", in its own words" } else { "" };
@@ -517,12 +590,93 @@ fn print_upstream(d: &Value) {
     if d["limits"].is_object() {
         println!("limits: {}", limits_text(&d["limits"]));
     }
+    if let Some(h) = d["hook"].as_object() {
+        println!("hook: {} (before each call, and on its answer)", cell(&h["origin"]));
+    }
+    if let Some(r) = d["recording"].as_object() {
+        println!("recording: its calls, kept {} days", cell(&r["retention_days"]));
+    }
+    if let Some(kinds) = mask_text(&d["mask"]) {
+        println!("mask: {kinds} in its answers");
+    }
     if d["stats"].is_object() {
         print_stats(&d["stats"]);
     }
     if d["reachable"] == false {
         println!("unreachable: {}", cell(&d["error"]));
     }
+}
+
+/// Who made a recorded call, on one line.
+fn recorded_caller(c: &Value) -> String {
+    if c["operator"] == true {
+        return "operator".into();
+    }
+    match (c["person"].as_str(), c["grant"].as_str()) {
+        (Some(p), Some(g)) => format!("{} ({})", line(p), line(g)),
+        (Some(p), None) => line(p),
+        (None, Some(g)) => line(g),
+        (None, None) => "-".into(),
+    }
+}
+
+/// `roll mcp upstream recordings`: turn recording on or off, list the records, or show one.
+async fn recordings(api: &Api, json_out: bool, upstream: &str, show: Option<String>, (on, days, off): (bool, Option<u32>, bool), limit: u32) -> anyhow::Result<()> {
+    let path = format!("{}/recording", at(upstream));
+    if on || off {
+        let up = if off {
+            api.call(reqwest::Method::DELETE, &path, None).await?;
+            find(api, upstream).await?
+        } else {
+            api.call(reqwest::Method::PUT, &path, Some(json!({ "retention_days": days }))).await?
+        };
+        if json_out {
+            println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "recording": up["recording"] })));
+            return Ok(());
+        }
+        match up["recording"].as_object() {
+            Some(r) => println!("{}: its calls are recorded from the next one, kept {} days", cell(&up["name"]), cell(&r["retention_days"])),
+            None => println!("{}: its calls aren't recorded (what was kept stays until it expires)", cell(&up["name"])),
+        }
+        return Ok(());
+    }
+    if let Some(rec) = show {
+        let r = api.get(&format!("{}/recordings/{}", at(upstream), urlencoding::encode(&rec))).await?;
+        if json_out {
+            println!("{}", json_text(&r));
+            return Ok(());
+        }
+        println!("{}  {}  {} {}  by {}", cell(&r["id"]), r["at"].as_i64().map_or_else(String::new, |t| crate::ago(t / 1000)), cell(&r["kind"]), cell(&r["name"]), recorded_caller(&r["caller"]));
+        println!("{}: {} (HTTP {}) in {} ms; audit row {}", cell(&r["method"]), cell(&r["outcome"]), cell(&r["status"]), cell(&r["duration_ms"]), r["audit"].as_str().map_or_else(|| "none".to_string(), line));
+        if r["cut_bytes"].as_i64().unwrap_or(0) > 0 {
+            println!("cut: {} bytes past what a record keeps", cell(&r["cut_bytes"]));
+        }
+        // What the upstream answered is its text, not roll's: printed escaped, as JSON.
+        println!("arguments (credentials redacted):\n{}", json_text(&r["content"]["arguments"]));
+        println!("answer (the upstream's words, outside roll):\n{}", json_text(&r["content"]["answer"]));
+        return Ok(());
+    }
+    let list = api.get(&format!("{}/recordings?limit={limit}", at(upstream))).await?;
+    if json_out {
+        println!("{}", json_text(&list));
+        return Ok(());
+    }
+    match list["recording"].as_object() {
+        Some(r) => println!("{}: recording, kept {} days", cell(&list["name"]), cell(&r["retention_days"])),
+        None => println!("{}: not recording", cell(&list["name"])),
+    }
+    if list["whose"] == "own" {
+        println!("(your own calls only)");
+    }
+    let records = list["records"].as_array().cloned().unwrap_or_default();
+    if records.is_empty() {
+        println!("no records");
+    }
+    for r in &records {
+        let cut = if r["cut_bytes"].as_i64().unwrap_or(0) > 0 { "  cut" } else { "" };
+        println!("{}  {}  {} {}  {}  {}  {} ms  {}{cut}", cell(&r["id"]), r["at"].as_i64().map_or_else(String::new, |t| crate::ago(t / 1000)), cell(&r["kind"]), cell(&r["name"]), recorded_caller(&r["caller"]), cell(&r["outcome"]), cell(&r["duration_ms"]), cell(&r["bytes"]));
+    }
+    Ok(())
 }
 
 fn at(upstream: &str) -> String {
@@ -584,10 +738,29 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     } else if c.no_resource_arg {
         body.insert("resource_arg".into(), Value::Null);
     }
+    if let Some(text) = &c.constraints {
+        let sets: Value = serde_json::from_str(text).map_err(|e| anyhow::anyhow!("--constraints is JSON: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}} ({e})"))?;
+        if !sets.is_object() {
+            bail!("--constraints is a JSON object of sets: {{\"<set>\": {{\"<argument>\": {{\"max\": 500}}}}}}");
+        }
+        body.insert("constraints".into(), sets);
+    } else if c.no_constraints {
+        body.insert("constraints".into(), json!({}));
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg, --constraints JSON or --no-constraints");
     }
     Ok(Value::Object(body))
+}
+
+/// A tool's constraint sets in one line: each set and the arguments it constrains, as the
+/// operator wrote them (`small: amount {"max":500}; eu: currency {"one_of":["eur"]}`).
+fn constraint_sets(sets: &serde_json::Map<String, Value>) -> String {
+    let set = |(name, args): (&String, &Value)| {
+        let args: Vec<String> = args.as_object().into_iter().flatten().map(|(a, c)| format!("{} {}", line(a), line(&c.to_string()))).collect();
+        format!("{}: {}", line(name), args.join(", "))
+    };
+    sets.iter().map(set).collect::<Vec<_>>().join("; ")
 }
 
 fn new_upstream(a: Add) -> anyhow::Result<Value> {
@@ -908,6 +1081,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             if let Some(arg) = now["resource_arg"].as_str() {
                 how.push(about(arg, &s(&done["name"])));
             }
+            if let Some(sets) = now["constraints"].as_object().filter(|s| !s.is_empty()) {
+                how.push(format!("constrained ({})", constraint_sets(sets)));
+            }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }
         Upstream::Limits(l) => {
@@ -930,6 +1106,54 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 said => said.to_string(),
             });
         }
+        Upstream::Hook { upstream, url, off } => {
+            let id = s(&find(api, &upstream).await?["id"]);
+            let path = format!("{}/hook", at(&id));
+            let (up, secret) = match (url, off) {
+                (Some(url), _) => {
+                    let set = api.call(reqwest::Method::PUT, &path, Some(json!({ "url": url }))).await?;
+                    let secret = s(&set["secret"]);
+                    (json!({ "id": set["upstream"], "name": set["name"], "hook": set["hook"] }), Some(secret))
+                }
+                (None, true) => {
+                    api.call(reqwest::Method::DELETE, &path, None).await?;
+                    (find(api, &id).await?, None)
+                }
+                (None, false) => (find(api, &id).await?, None),
+            };
+            if json_out {
+                let mut v = json!({ "upstream": up["id"], "name": up["name"], "hook": up["hook"] });
+                if let Some(secret) = &secret {
+                    v["secret"] = json!(secret);
+                }
+                println!("{}", json_text(&v));
+                return Ok(());
+            }
+            match up["hook"].as_object() {
+                Some(h) => println!("{}: every call is checked by the hook at {} first, and its answer after (set {} by {})", cell(&up["name"]), cell(&h["origin"]), h.get("set_at").and_then(Value::as_i64).map_or_else(String::new, |t| crate::ago(t / 1000)), h.get("set_by").map(cell).unwrap_or_default()),
+                None => println!("{}: no hook", cell(&up["name"])),
+            }
+            if let Some(secret) = secret {
+                // A secret roll made, shown this once: verify each request's webhook-signature with it.
+                println!("signing secret (shown once; requests carry webhook-id, webhook-timestamp and webhook-signature): {}", line(&secret));
+            }
+        }
+        Upstream::Mask { upstream, kinds, off } => {
+            let up = match (kinds.is_empty(), off) {
+                (false, _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "mask": kinds }))).await?,
+                (true, true) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "mask": null }))).await?,
+                (true, false) => find(api, &upstream).await?,
+            };
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "mask": up["mask"] })));
+                return Ok(());
+            }
+            match mask_text(&up["mask"]) {
+                Some(kinds) => println!("{}: masks {kinds} in its answers (every kind is still found and marked private)", cell(&up["name"])),
+                None => println!("{}: masks nothing (sensitive data in its answers is found and marked private, and left as it is)", cell(&up["name"])),
+            }
+        }
+        Upstream::Recordings { upstream, show, on, retention_days, off, limit } => recordings(api, json_out, &upstream, show, (on || retention_days.is_some(), retention_days, off), limit).await?,
         Upstream::Ema { upstream, ema_connection, off } => {
             let up = match (ema_connection, off) {
                 (Some(c), _) => api.call(reqwest::Method::PATCH, &at(&upstream), Some(json!({ "ema": { "connection": c } }))).await?,

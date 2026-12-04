@@ -6,6 +6,7 @@
 //! `roll apps use` (a service made elsewhere: the dashboard, a repo). Commands other than
 //! `roll up` find it in a parent directory too, as git finds its repo.
 
+use crate::login::RollAuth as _;
 use crate::{Api, ApiStatus, s};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -300,12 +301,16 @@ pub enum AppsCmd {
         target: Target,
     },
     /// Make a service from a repo (`--repo owner/name`), a Git URL (`--git
-    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin)
-    /// or an image (`--image`).
+    /// https://github.com/owner/name`; a private one with `--git-username` and its token on stdin),
+    /// an image (`--image`) or a template (`--template mysql`: MySQL 8.4 on a volume, private,
+    /// its passwords generated and sealed; link it for `DATABASE_URL`).
     Create {
         name: String,
         #[arg(long, short = 'p')]
         project: String,
+        /// A database roll runs as a service: `mysql`.
+        #[arg(long, conflicts_with_all = ["repo", "git", "image", "kind", "schedule", "timezone"])]
+        template: Option<String>,
         #[arg(long, conflicts_with_all = ["image", "git"])]
         repo: Option<String>,
         /// A Git repository's URL: each new commit on its branch deploys.
@@ -599,6 +604,10 @@ pub enum AppsCmd {
         /// With `--restart on_failure`: failures in a row before it's left stopped (default 10).
         #[arg(long)]
         restart_tries: Option<u32>,
+        /// Replace each instance once it's this many hours old (6–168), staggered and one at a
+        /// time (a slow leak never builds to a crash); `0` turns it off.
+        #[arg(long, value_name = "HOURS")]
+        restart_every: Option<u32>,
         /// A web service keeps each visitor on one instance while it's up (`true`), or not.
         #[arg(long)]
         affinity: Option<bool>,
@@ -897,7 +906,14 @@ pub enum AppsCmd {
         /// The instance (default: one that's running, or a woken one).
         #[arg(long)]
         instance: Option<String>,
+        /// Print the plain `ssh` command for it instead (roll's SSH listener, signed in with an
+        /// SSH key on your roll account): scp, sftp and `rsync -e ssh` take the same address.
+        #[arg(long)]
+        native: bool,
     },
+    /// The SSH listener's host key as a `known_hosts` line, to pin before the first `ssh`:
+    /// `roll apps ssh-keyscan >> ~/.ssh/known_hosts`.
+    SshKeyscan,
     /// Run a one-off command in a fresh container of the live deployment, with its variables
     /// and on its network (no port, no volume): `roll apps run -- npx prisma db seed`. Its output
     /// streams here; the CLI exits with the command's exit code. `-i` makes it a console
@@ -1075,6 +1091,17 @@ pub enum AppsCmd {
         /// Put a build live that never was (one held at ready) during a deploy freeze.
         #[arg(long = "override")]
         override_freeze: bool,
+        /// Also rewind the linked roll Postgres and Redis to before the deploy that replaced it
+        /// (Heroku's `pg:rollback`), with your own rights on each; what they hold now is kept as
+        /// a branch or archive. The environment is in maintenance meanwhile.
+        #[arg(long)]
+        data: bool,
+        /// With --data: list each database and the time it would go back to; change nothing.
+        #[arg(long, requires = "data")]
+        dry_run: bool,
+        /// With --data: don't ask first (needed without a terminal).
+        #[arg(long, short = 'y', requires = "data")]
+        yes: bool,
     },
     /// Variables: list (masked), `--reveal`, or change with `KEY=value` and `-u KEY`.
     Vars {
@@ -1124,6 +1151,11 @@ pub enum AppsCmd {
         /// sealed ones named and left out, said when git doesn't ignore the file.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = ".env.local", conflicts_with_all = ["set", "unset", "seal", "reveal", "from_file", "deploy", "as_file", "not_file", "runtime_only", "build_too"])]
         pull: Option<PathBuf>,
+        /// Move the plain ones into the service's own roll secrets folder (`/services/<id>`) as
+        /// you: one change of yours there (a change request where approval is needed). A deploy
+        /// you start does it too. References, files and runtime-only ones stay.
+        #[arg(long = "move", conflicts_with_all = ["set", "unset", "seal", "reveal", "from_file", "deploy", "as_file", "not_file", "runtime_only", "build_too", "pull"])]
+        move_in: bool,
     },
     /// Link a roll resource (`postgres <project>`, `redis <db>`, `search <cluster>`): its
     /// connection variables go in (a search cluster's are an API key of the link's own).
@@ -1549,8 +1581,19 @@ pub enum AppsCmd {
     },
     /// The project's notification targets: list them, `--add <url>` (`--kind slack|discord|teams|googlechat|webhook`,
     /// a webhook's secret printed once), `--chat <install> --channel <id>` (cards with buttons in
-    /// Slack or Discord, answered as the person who presses), or `--remove <id>`.
+    /// Slack or Discord, answered as the person who presses), or `--remove <id>`. `me`: your own
+    /// email from the project (with your own token): `--events`, `--only-env`, `--none` or
+    /// `--everything` set it (given ones replace the rest).
     Notifications {
+        /// `me`: what you asked of the project's email, and which of its email targets reach you.
+        #[arg(value_name = "me", value_parser = ["me"], conflicts_with_all = ["add", "remove", "edit", "test", "deliveries", "email", "chat"])]
+        me: Option<String>,
+        /// With `me`: none of the project's email.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env", "everything"])]
+        none: bool,
+        /// With `me`: everything its email targets send you again.
+        #[arg(long, requires = "me", conflicts_with_all = ["events", "only_env"])]
+        everything: bool,
         #[command(flatten)]
         target: Target,
         /// One of roll code's chat installs (`chi_…`, the agents settings' Integrations) to post
@@ -2311,7 +2354,8 @@ pub(crate) async fn tunnels(url: String, headers: Vec<(String, String)>, l: toki
     loop {
         let (conn, _) = l.accept().await?;
         let mut req = url.as_str().into_client_request()?;
-        for (k, v) in &headers {
+        // A proof per connection: each opens its own tunnel.
+        for (k, v) in &crate::login::with_proof("GET", &url, &headers) {
             req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
         tokio::spawn(async move {
@@ -2371,7 +2415,9 @@ async fn ssh(api: &Api, env: &str, query: &str) -> anyhow::Result<()> {
     let base = api.base.strip_prefix("http").map(|rest| format!("ws{rest}")).unwrap_or_else(|| api.base.clone());
     let mut req = format!("{base}{path}").into_client_request()?;
     if let Some(k) = &api.key {
-        req.headers_mut().insert("authorization", format!("Bearer {k}").parse()?);
+        for (name, v) in crate::login::authorization("GET", &format!("{base}{path}"), k) {
+            req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(name.as_bytes())?, v.parse()?);
+        }
     }
     for (k, v) in &api.headers {
         req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
@@ -2815,7 +2861,7 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
     let grep = grep.map(str::to_lowercase);
     let mut req = api.http.get(format!("{}{path}", api.base));
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     if !res.status().is_success() {
@@ -2989,7 +3035,103 @@ fn traces_together(lines: &[Value]) -> Vec<&Value> {
 }
 
 /// Follow a deployment's build and rollout, then say how it ended.
+/// One database of a rollback with its data, as a line: `postgres main (branch br_…) back to
+/// <time>, LSN 0/16B3748`.
+fn rewind_line(d: &Value) -> String {
+    let branch = d["branch"].as_str().map(|b| format!(" (branch {b})")).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let at = d["at"].as_i64().and_then(|at| chrono::DateTime::from_timestamp(at, 0).map(|t| (at, t))).map_or_else(String::new, |(at, t)| format!(" back to {} ({})", t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S"), ago(now - at * 1000)));
+    let lsn = d["lsn"].as_str().map(|l| format!(", LSN {l}")).unwrap_or_default();
+    format!("{} {}{branch}{at}{lsn}", s(&d["kind"]), s(&d["ref"]))
+}
+
+/// `roll apps rollback --data`: what would rewind (the dry run), asked on a terminal unless
+/// `--yes`, then the rollback followed to its end.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_with_data(api: &Api, svc: &Value, env: &str, path: &str, keep_variables: bool, dry_run: bool, yes: bool, json_out: bool) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let plan = api.post(path, json!({ "keep_variables": keep_variables, "data": true, "dry_run": true })).await?;
+    if dry_run && json_out {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    eprintln!("rolling back to {} rewinds (to before {}):", s(&plan["to"]), s(&plan["points_of"]));
+    for d in plan["databases"].as_array().into_iter().flatten() {
+        let why = match (d["unrewindable"].as_str(), d["allowed"].as_bool()) {
+            (Some(why), _) => format!(": can't ({why})"),
+            (None, Some(false)) => ": you may not rewind it".to_string(),
+            _ => String::new(),
+        };
+        eprintln!("  {}{why}", rewind_line(d));
+    }
+    if dry_run {
+        return Ok(());
+    }
+    if plan["ready"] != true {
+        bail!("not rolled back: not every database can be rewound by you (above); roll back without --data, or ask someone who may");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("this rewinds the databases above and drops what they got since (kept as a branch or archive): pass --yes to go ahead");
+        }
+        eprint!("The environment goes into maintenance, these are rewound and what they got since is kept aside. Go ahead? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut typed = String::new();
+        std::io::stdin().lock().read_line(&mut typed)?;
+        if !matches!(typed.trim(), "y" | "Y" | "yes") {
+            bail!("not rolled back");
+        }
+    }
+    let started = api.post(path, json!({ "keep_variables": keep_variables, "data": true })).await?;
+    let status = format!("{}/data-rollback", env_path(svc, env));
+    let mut seen = String::new();
+    let d = loop {
+        let d = api.get(&status).await?;
+        if d["id"] != started["id"] {
+            bail!("another rollback with its data took its place: roll apps rollback is shown by GET {status}");
+        }
+        let state = s(&d["state"]);
+        if !json_out && state != seen {
+            eprintln!("{state}");
+            seen = state.clone();
+        }
+        if state == "done" || state == "failed" {
+            break d;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+    } else {
+        for x in d["databases"].as_array().into_iter().flatten() {
+            eprintln!("  {}: {}{}", rewind_line(x), s(&x["state"]), x["kept"].as_str().map(|k| format!(", what it held is kept as {k}")).unwrap_or_default());
+        }
+    }
+    if d["state"] == "failed" {
+        bail!("the rollback with its data failed: {}", s(&d["error"]));
+    }
+    if !json_out {
+        println!("rolled back to {} with its data ({})", s(&d["to"]), s(&d["deployment"]));
+    }
+    Ok(())
+}
+
+/// What moving an environment's variables into roll secrets did (`POST …/variables/move`'s answer,
+/// a deploy's `variables_move`): one line, names only.
+fn say_move(v: &Value) {
+    let names = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    match v["state"].as_str() {
+        Some("moved") if v["moved"].as_array().is_some_and(|a| !a.is_empty()) => eprintln!("variables: {} moved into roll secrets' {} as you", names("moved"), s(&v["folder"])),
+        Some("moved" | "folder") => eprintln!("variables: they live in roll secrets' {}", s(&v["folder"])),
+        Some(_) if v["message"].is_string() => eprintln!("variables: {}", s(&v["message"])),
+        _ => {}
+    }
+}
+
 async fn watch(api: &Api, svc: &Value, env: &str, dep: &Value) -> anyhow::Result<()> {
+    if !dep["variables_move"].is_null() {
+        say_move(&dep["variables_move"]);
+    }
     let base = format!("{}/deploys/{}", env_path(svc, env), enc(&s(&dep["id"])));
     follow(api, &format!("{base}/logs?follow=1&tail=1000")).await?;
     let d = api.get(&base).await?;
@@ -3162,7 +3304,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     eprintln!("uploading {} KiB", bundle.len() / 1024);
     let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     if u.no_cache {
         req = req.header("x-roll-no-cache", "1");
@@ -3202,6 +3344,7 @@ fn plan_lines(f: &ProjectFile, services: &std::collections::BTreeMap<String, Val
         let from = match (a.repo.as_ref().or(a.git.as_ref()), &a.image, &a.root) {
             (Some(r), _, root) => format!("{} {r}{}", entry_kind(a), root.as_ref().map(|d| format!(" at {d}")).unwrap_or_default()),
             (None, Some(i), _) => format!("image {i}"),
+            (None, None, _) if a.template.is_some() => format!("template {}", a.template.as_deref().unwrap_or_default()),
             (None, None, r) => format!("from {}", r.as_deref().unwrap_or(".")),
         };
         let have = services.get(n);
@@ -3451,6 +3594,10 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let source = entry_source(a);
                 let made_links: Vec<Value> = db_links(a).iter().map(|l| json!({ "kind": f.databases[l].kind, "ref": dbs[&(f.databases[l].kind.clone(), l.clone())] })).collect();
                 let mut body = json!({ "project": project, "name": n, "source": source, "links": made_links });
+                // A template (MySQL) fills in its run settings and generated, sealed variables.
+                if let Some(t) = &a.template {
+                    body["template"] = json!(t);
+                }
                 // Production follows it from the first deploy (not the default branch's head first).
                 if let Some(b) = &a.branch {
                     body["branch"] = json!(b);
@@ -3505,7 +3652,7 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 let bundle = tokio::task::spawn_blocking(move || pack(&tree)).await??;
                 let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(&svc, &u.target.env))).header("content-type", "application/gzip").body(bundle);
                 if let Some(k) = &api.key {
-                    req = req.bearer_auth(k);
+                    req = req.roll_auth(k);
                 }
                 if u.no_cache {
                     req = req.header("x-roll-no-cache", "1");
@@ -3655,7 +3802,7 @@ async fn upload_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Valu
         req = req.header("x-roll-override", "1");
     }
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
     let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
@@ -3882,6 +4029,11 @@ fn state_word(state: &str, kind: &str) -> String {
 fn print_service(v: &Value) {
     let kind = s(&v["run"]["type"]);
     println!("{:<16} {:<7} {}", s(&v["name"]), kind, s(&v["id"]));
+    // A database made from a template: where its project reaches it, and how an app gets its URL.
+    if v["template"] == "mysql" {
+        let n = s(&v["name"]);
+        println!("  MySQL, private: {n}.<env>.internal:3306 (`roll apps link service {n} -s <app>` gives an app DATABASE_URL)");
+    }
     for e in v["environments"].as_array().into_iter().flatten() {
         let latest = match e["latest"]["status"].as_str() {
             Some(st) if st != "active" => format!("  (latest deploy {st})"),
@@ -3995,6 +4147,10 @@ pub enum DataCmd {
     /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
     /// then the totals; exits as the copy did.
     ///
+    /// `--follow` keeps the target following the source (logical replication) after the copy,
+    /// until `--cutover <copy>` moves the environment onto it with minutes of downtime, or
+    /// `--cancel <copy>` stops it; `--status <copy>` says how far behind it is.
+    ///
     /// A `redis://` or `rediss://` source is copied into the roll Redis the service is linked to
     /// instead: every key with `DUMP` and `RESTORE`, with what's left of its time to live, and a
     /// line of keys copied every two seconds. Not one transaction: a copy that fails leaves the
@@ -4023,16 +4179,111 @@ pub enum DataCmd {
         /// Which linked Postgres database or Redis, when the service is linked to several.
         #[arg(long, value_name = "DATABASE")]
         link: Option<String>,
+        /// Keep following the source after the copy (its `wal_level` must be `logical`): its
+        /// changes stream into the target until `--cutover`.
+        #[arg(long)]
+        follow: bool,
+        /// With `--follow`: a publication of the source's own to follow (`CREATE PUBLICATION …
+        /// FOR ALL TABLES` there), when the source's role may not make one.
+        #[arg(long, value_name = "NAME", requires = "follow")]
+        publication: Option<String>,
+        /// How a copy that follows its source is doing (its id: the copy's job).
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cutover", "cancel", "follow"])]
+        status: Option<String>,
+        /// Move the environment onto the database a copy followed into: maintenance on, wait for
+        /// the target to catch up, sequences set, the follow ended, redeployed with the linked
+        /// database's DATABASE_URL, maintenance off. Prints each step.
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cancel", "follow"])]
+        cutover: Option<String>,
+        /// With `--cutover`: seconds to wait for the target to catch up (1–600; default 60).
+        #[arg(long, value_name = "SECONDS", requires = "cutover")]
+        timeout: Option<u32>,
+        /// Stop a copy that follows its source: its subscription and the source's slot dropped.
+        #[arg(long, value_name = "COPY", conflicts_with = "follow")]
+        cancel: Option<String>,
+        /// With `--cancel`: a copy left with only the source's slot to drop, its source gone for
+        /// good, forgotten without reaching it (so its service can be deleted). Prints what to
+        /// drop there should it come back.
+        #[arg(long, requires = "cancel")]
+        forget: bool,
     },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link } = cmd;
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel, forget } = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
+    // A copy that follows its source: how it is, its cutover, its cancel.
+    let said = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
+    if let Some(id) = status {
+        let f = api.get(&format!("{env}/data/copy/{}", enc(&id))).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&f)?);
+            return Ok(());
+        }
+        println!("{}: {} into postgres {} (subscription {}, publication {})", id, s(&f["state"]).replace('_', " "), s(&f["database"]), s(&f["subscription"]), s(&f["publication"]));
+        match f["lag"].as_object() {
+            Some(l) if l["worker"] == true => println!("receiving the source's changes: {} bytes behind (received {}, applied {})", l["behind_bytes"].as_i64().unwrap_or(0), s(&l["received_lsn"]), s(&l["applied_lsn"])),
+            Some(l) => println!("not receiving the source's changes{}", if l["apply_errors"].as_i64().unwrap_or(0) > 0 { format!(" ({} apply errors)", l["apply_errors"]) } else { String::new() }),
+            None => {}
+        }
+        if let Some(t) = f["ends_at"].as_i64() {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let hours = (t - now).max(0) / 3_600_000;
+            println!("ended as abandoned in {} unless you cut over (--cutover {id}) or cancel it (--cancel {id})", if hours >= 48 { format!("{} days", hours / 24) } else { format!("{hours} hours") });
+        }
+        if let Some(w) = f["said"].as_str() {
+            println!("{w}");
+        }
+        return Ok(());
+    }
+    if let Some(id) = cutover {
+        let mut body = json!({});
+        if let Some(t) = timeout {
+            body["timeout_s"] = json!(t);
+        }
+        let out = api.post(&format!("{env}/data/copy/{}/cutover", enc(&id)), body).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            for step in out["steps"].as_array().into_iter().flatten() {
+                println!("{} {}: {}", if step["ok"] == true { "ok    " } else { "failed" }, s(&step["step"]).replace('_', " "), said(&step["said"]));
+            }
+        }
+        if out["ok"] != true {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(id) = cancel {
+        let out = api.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{}{}", enc(&id), if forget { "?forget=1" } else { "" }), None).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else if out["forgotten"] == true {
+            println!("{id} is forgotten. {}", out["said"].as_str().unwrap_or_default());
+        } else if out["ended"] == true {
+            println!("{id} no longer follows its source: subscription dropped, the source's {}", said(&out["source"]));
+        } else {
+            for k in ["said", "subscription", "source"] {
+                if let Some(v) = out[k].as_str().filter(|v| *v != "dropped") {
+                    eprintln!("{v}");
+                }
+            }
+        }
+        if out["ended"] != true && out["said"].is_null() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut body = json!({ "into_existing": into_existing });
     if let Some(l) = link {
         body["link"] = json!(l);
+    }
+    if keep_following {
+        body["follow"] = json!(true);
+    }
+    if let Some(p) = publication {
+        body["publication"] = json!(p);
     }
     match (from_url, from_var, from_secret) {
         (true, name, _) => {
@@ -4188,7 +4439,7 @@ async fn sandbox(api: &Api, json_out: bool, cmd: SandboxCmd) -> anyhow::Result<(
         SandboxCmd::Cp { id, src, dst, .. } => {
             let url = |path: &str| format!("{}{base}/{}/files?path={}", api.base, enc(&id), enc(path));
             let auth = |req: reqwest::RequestBuilder| match &api.key {
-                Some(k) => req.bearer_auth(k),
+                Some(k) => req.roll_auth(k),
                 None => req,
             };
             let check = |res: reqwest::Response| async {
@@ -4292,8 +4543,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             svc
         }
-        AppsCmd::Create { name, project, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
+        AppsCmd::Create { name, project, template, repo, git, git_username, branch, root, image, kind, port, schedule, timezone } => {
             let source = match (repo, git, image) {
+                _ if template.is_some() => Value::Null,
                 (Some(r), None, None) => json!({ "kind": "repo", "repo": r, "root": root }),
                 (None, Some(u), None) => json!({ "kind": "git", "url": u, "root": root }),
                 (None, None, Some(i)) => json!({ "kind": "image", "image": i }),
@@ -4315,6 +4567,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             let project = project_id(api, &project).await?;
             let mut body = json!({ "project": project, "name": name, "source": source, "run": run });
+            if let Some(t) = template {
+                body["template"] = json!(t);
+            }
             if let Some(user) = git_username {
                 body["git_login"] = json!({ "username": user, "password": secret_from_stdin("the token")? });
             }
@@ -4328,7 +4583,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, release_after, release_wait, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, release_after, release_wait, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, scale_redis, scale_due, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, restart_every, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4540,6 +4795,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 ("push", push_rules(&push)?),
                 ("restart", restart.map(Value::from)),
                 ("restart_tries", restart_tries.map(Value::from)),
+                ("restart_every_h", restart_every.map(|h| if h == 0 { Value::Null } else { Value::from(h) })),
                 ("affinity", affinity.map(Value::from)),
                 ("tcp", tcp.map(Value::from)),
                 ("udp", udp.map(Value::from)),
@@ -5036,7 +5292,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let url = |path: &str| format!("{}{}/files?path={}{inst}", api.base, env_path(&svc, &target.env), enc(path));
             let send = |req: reqwest::RequestBuilder| async {
                 let req = match &api.key {
-                    Some(k) => req.bearer_auth(k),
+                    Some(k) => req.roll_auth(k),
                     None => req,
                 };
                 let res = req.send().await?;
@@ -5283,7 +5539,26 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Ssh { target, instance } => {
+        AppsCmd::Ssh { target, instance, native: true } => {
+            let svc = service(api, &target).await?;
+            let info = api.get("/v1/apps/ssh").await?;
+            let (Some(host), Some(port)) = (info["host"].as_str(), info["port"].as_u64()) else {
+                bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN): `roll apps ssh` opens a shell through the API instead");
+            };
+            // The service's id and the environment: a name that never changes (a slug does).
+            let user = [Some(s(&svc["id"])), Some(target.env.clone()), instance].into_iter().flatten().collect::<Vec<_>>().join(".");
+            let port = if port == 22 { String::new() } else { format!("-p {port} ") };
+            println!("ssh {port}{user}@{host}");
+            eprintln!("Its host key is {} (`roll apps ssh-keyscan >> ~/.ssh/known_hosts` pins it); add your public key on your account page first.", s(&info["fingerprint"]));
+            return Ok(());
+        }
+        AppsCmd::SshKeyscan => {
+            let info = api.get("/v1/apps/ssh").await?;
+            let Some(line) = info["known_hosts"].as_str() else { bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN)") };
+            println!("{line}");
+            return Ok(());
+        }
+        AppsCmd::Ssh { target, instance, native: false } => {
             let svc = service(api, &target).await?;
             let query = instance.map(|i| format!("&instance={}", enc(&i))).unwrap_or_default();
             return ssh(api, &env_path(&svc, &target.env), &query).await;
@@ -5403,13 +5678,16 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Rollback { deployment, target, keep_variables, override_freeze } => {
+        AppsCmd::Rollback { deployment, target, keep_variables, override_freeze, data, dry_run, yes } => {
             let svc = service(api, &target).await?;
             // No id: the server picks the one before what's live, walking back through rollbacks.
             let path = match &deployment {
                 Some(d) => format!("{}/deploys/{}/rollback", env_path(&svc, &target.env), enc(d)),
                 None => format!("{}/rollback", env_path(&svc, &target.env)),
             };
+            if data {
+                return rollback_with_data(api, &svc, &target.env, &path, keep_variables, dry_run, yes, json_out).await;
+            }
             let dep = overriding(api, override_freeze).post(&path, json!({ "keep_variables": keep_variables })).await?;
             if deployment.is_none() && !json_out {
                 eprintln!("rolling back to {}", s(&dep["rollback_of"]));
@@ -5418,6 +5696,18 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 return watch(api, &svc, &target.env, &dep).await;
             }
             dep
+        }
+        AppsCmd::Vars { target, move_in: true, .. } => {
+            let svc = service(api, &target).await?;
+            let v = api.post(&format!("{}/variables/move", env_path(&svc, &target.env)), json!({})).await?;
+            if !json_out {
+                say_move(&v);
+                for k in v["kept"].as_array().into_iter().flatten() {
+                    eprintln!("  kept in roll apps: {} ({})", s(&k["name"]), s(&k["why"]));
+                }
+                return Ok(());
+            }
+            v
         }
         AppsCmd::Vars { target, pull: Some(file), .. } => {
             let svc = service(api, &target).await?;
@@ -5442,7 +5732,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "file": file, "written": vars.iter().map(|(k, _)| k).collect::<Vec<_>>(), "sealed": sealed })
         }
-        AppsCmd::Vars { target, set, unset, mut seal, reveal, from_file, deploy, plain, as_file, not_file, runtime_only, build_too, pull: None } => {
+        AppsCmd::Vars { target, set, unset, mut seal, reveal, from_file, deploy, plain, as_file, not_file, runtime_only, build_too, pull: None, move_in: false } => {
             let scopes: serde_json::Map<String, Value> = runtime_only.iter().map(|n| (n.clone(), json!(true))).chain(build_too.iter().map(|n| (n.clone(), json!(false)))).collect();
             let mut files = serde_json::Map::new();
             for f in &as_file {
@@ -5500,10 +5790,18 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                         println!("{}", env_line(k, &s(val)));
                     }
                 } else {
+                    let store = &v["store"];
+                    match store["state"].as_str() {
+                        Some("moved" | "folder") => eprintln!("its variables live in roll secrets' {} (the environment's own, `/`, beneath it)", s(&store["folder"])),
+                        Some("requested") => eprintln!("moving them into roll secrets' {} waits for change request {}", s(&store["folder"]), s(&store["request"])),
+                        _ if store["available"] == true => eprintln!("its variables are roll apps' own: `--move` (or a deploy you start) moves them into roll secrets' {}", s(&store["folder"])),
+                        _ => {}
+                    }
                     for x in v["vars"].as_array().into_iter().flatten() {
                         let sealed = if x["sealed"] == true { "  sealed" } else { "" };
                         let runtime = if x["runtime_only"] == true { "  runtime only" } else { "" };
-                        println!("{:<32} {:<10} {}{sealed}{runtime}", s(&x["name"]), s(&x["source"]), s(&x["masked"]));
+                        let from = x["path"].as_str().map(|p| format!("  from {p}")).unwrap_or_default();
+                        println!("{:<32} {:<10} {}{sealed}{runtime}{from}", s(&x["name"]), s(&x["source"]), s(&x["masked"]));
                     }
                 }
                 return Ok(());
@@ -6250,7 +6548,36 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate } => {
+        AppsCmd::Notifications { me: Some(_), none, everything, target, events, only_env, .. } => {
+            let svc = service(api, &target).await?;
+            let path = format!("/v1/apps/projects/{}/notifications/me", enc(&s(&svc["project"])));
+            let events: Option<Vec<String>> = events.map(|e| e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+            let v = if none || everything || events.is_some() || !only_env.is_empty() {
+                let body = if none { json!({ "none": true }) } else { json!({ "events": events.unwrap_or_default(), "environments": only_env }) };
+                api.call(reqwest::Method::PUT, &path, Some(body)).await?
+            } else {
+                api.get(&path).await?
+            };
+            if !json_out {
+                let all = |v: &Value, what: &str| v.as_array().filter(|a| !a.is_empty()).map_or(format!("every {what}"), |a| a.iter().map(s).collect::<Vec<_>>().join(", "));
+                if v["none"] == true {
+                    println!("none of the project's email");
+                } else {
+                    println!("events        {}", all(&v["events"], "one its targets send"));
+                    println!("environments  {}", all(&v["environments"], "environment"));
+                }
+                let targets = v["targets"].as_array().cloned().unwrap_or_default();
+                if targets.is_empty() {
+                    eprintln!("{}", if v["member"] == true { "no email target of the project reaches you" } else { "you have no role on the project: its email doesn't reach you" });
+                }
+                for t in targets {
+                    println!("{}  {}  events {}", s(&t["id"]), s(&t["host"]), t["events"]);
+                }
+                return Ok(());
+            }
+            v
+        }
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate, .. } => {
             if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
                 bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
             }
@@ -6516,7 +6843,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             let mut req = api.http.get(format!("{}{}/deploys/{}/image", api.base, env_path(&svc, &target.env), enc(&deployment)));
             if let Some(k) = &api.key {
-                req = req.bearer_auth(k);
+                req = req.roll_auth(k);
             }
             let mut res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
             if !res.status().is_success() {

@@ -35,6 +35,12 @@
 //! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
 //!   for each one; an upstream's own 429 is honoured, and calls, failures and latency are counted,
 //!   all in memory on this node ([`health`]).
+//! - **Hooks.** Whoever manages an upstream may set a hook on it: an https endpoint asked about
+//!   every call before it's sent and about its answer before anyone reads it, which may only
+//!   allow, refuse or redact, and fails closed ([`hook`]).
+//! - **Recording.** Whoever may set an upstream's hook may have its calls recorded: each one's
+//!   arguments and answer, credentials out, sealed, kept for a retention and read as `reveal`
+//!   ([`recording`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
@@ -52,12 +58,17 @@
 mod connect;
 mod ema;
 mod health;
+mod hook;
 mod oauth;
+mod recording;
 mod scan;
+mod sensitive;
 pub mod stdio;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
 pub use health::Counts;
+pub use hook::REDACTED;
+pub use recording::WITHHELD;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
@@ -173,6 +184,8 @@ pub struct Settings {
 pub struct Gateway {
     access: Arc<Access>,
     client: reqwest::Client,
+    /// For upstreams' hooks: the same rules as `client`, and [`hook::TIMEOUT`].
+    hook_client: reqwest::Client,
     settings: Settings,
     /// What each upstream lists now (hashes by tool name), on this node, briefly: by [`Lane`],
     /// since an `oauth` upstream lists to each person what it lists to them.
@@ -479,7 +492,8 @@ fn grant_allows(ext: &Extensions, up: &Upstream, action: Action) -> bool {
 /// with a resource argument (`valued`) is one the grant reaches for any value of it at all
 /// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
 pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, ..resource(upstream, project) };
+    // Any arguments: a rule within one of its constraint sets reaches it, since some calls meet it.
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, args: roll_auth::scope::Args::Any, ..resource(upstream, project) };
     grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
 }
 
@@ -509,6 +523,10 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams", get(list).post(create))
         .route("/v1/mcp/upstreams/{id}", get(one).patch(limit).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
+        .route("/v1/mcp/upstreams/{id}/hook", put(set_hook).delete(remove_hook))
+        .route("/v1/mcp/upstreams/{id}/recording", put(recording::set).delete(recording::off))
+        .route("/v1/mcp/upstreams/{id}/recordings", get(recording::list))
+        .route("/v1/mcp/upstreams/{id}/recordings/{rec}", get(recording::one))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
         .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/get", post(get_prompt))
@@ -752,19 +770,25 @@ fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
 /// ema?: {connection} | null}`: how many calls of its tools roll lets through a minute, across
 /// every caller and for each one (a grant, or the person on an `oauth` upstream), and whether an
 /// `oauth` upstream takes people's enterprise sign-ins (`ema.rs`: the operator's alone), and
-/// `stdio?`: what a stdio server runs (deployed again first). A limit
-/// left out stays as it is, `null` clears it, and `limits: null` clears both. Limits ask nothing
-/// of the upstream; turning `ema` on reads its authorization server.
+/// `stdio?`: what a stdio server runs (deployed again first), and `mask?: [kinds] | null`: the
+/// kinds of sensitive data masked in its answers (`sensitive.rs`; like a hook, the operator's or a
+/// project admin's in their own session, never a token's: a token unmasking would be a way to read
+/// what was masked). A limit left out stays as it is, `null` clears it, and `limits: null` clears
+/// both. Limits ask nothing of the upstream; turning `ema` on reads its authorization server.
 async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     // How much of an upstream every caller gets is the operator's to say, or its project's admins'.
     let found = g.must_manage(&id, &ext).await?;
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits?, stdio?, ema?}".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "limits" | "stdio" | "ema")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits, what a stdio server runs, and its enterprise-managed authorization are what change after it's registered")));
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits?, stdio?, ema?, mask?}".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "limits" | "stdio" | "ema" | "mask")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits, what a stdio server runs, its enterprise-managed authorization and the sensitive data masked in its answers are what change after it's registered")));
     }
     if fields.is_empty() {
-        return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, {limits: null} for none, {stdio: …}, or {ema: {connection} | null}".into()));
+        return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, {limits: null} for none, {stdio: …}, {ema: {connection} | null}, or {mask: [kinds] | null}".into()));
+    }
+    let mask = fields.get("mask").map(mask_kinds).transpose()?;
+    if mask.is_some() && !g.sets_secrets(&ext, found.project.is_some()) {
+        return Err(Error::Forbidden("what's masked in an upstream's answers is the operator's to set, or a project admin's in their own session: a token never does".into()));
     }
     let change = match fields.get("limits") {
         None => None,
@@ -785,12 +809,38 @@ async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
             Err(refused) => return Ok(refused),
         };
     }
+    if let Some(mask) = mask {
+        let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+        up = blocking(move || a.mask_upstream(&uid, &mask, &who)).await?;
+    }
     if let Some(change) = change {
         let (a, uid) = (g.access.clone(), up.id.clone());
         up = blocking(move || a.limit_upstream(&uid, &change)).await?;
         tracing::info!(upstream = %up.id, name = %up.name, calls_per_minute = ?up.limits.calls_per_minute, per_caller_per_minute = ?up.limits.per_caller_per_minute, by = %by(&ext), "an upstream MCP server's limits were set");
     }
     Ok(Json(json!(up)).into_response())
+}
+
+/// The kinds of sensitive data to mask in an upstream's answers (docs/mcp.md, "Sensitive data in
+/// the gateway"): a list of kinds, each once, or `null`/`[]` for none.
+fn mask_kinds(v: &Value) -> Result<Vec<roll_auth::sensitive::Kind>, Error> {
+    use roll_auth::sensitive::Kind;
+    let names = || Kind::ALL.map(Kind::as_str).join(", ");
+    let list = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) => a,
+        _ => return Err(Error::BadRequest(format!("mask is a list of kinds ({}), or null for none", names()))),
+    };
+    let mut kinds = Vec::new();
+    for k in list {
+        match k.as_str().and_then(Kind::parse) {
+            Some(k) if !kinds.contains(&k) => kinds.push(k),
+            Some(_) => {}
+            None => return Err(Error::BadRequest(format!("mask names kinds of sensitive data: {}", names()))),
+        }
+    }
+    kinds.sort();
+    Ok(kinds)
 }
 
 /// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
@@ -810,6 +860,41 @@ async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<
     g.forget(&up.id);
     g.health.forget(&up.id);
     tracing::info!(upstream = %up.id, name = %up.name, connections = dropped.len(), "an upstream MCP server was removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/mcp/upstreams/{id}/hook {url}`: set the upstream's hook ([`hook`]; docs/mcp.md,
+/// "Hooks"), or replace it, with a new signing secret: `{upstream, hook, secret}`, the secret
+/// answered this once and kept sealed. It's off until set. What it's sent leaves roll, so like a
+/// credential it's the operator's to set, or in a project its admin's in their own session: never
+/// a token's (a token aiming every call at a URL of its choosing would be a way out).
+async fn set_hook(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let up = g.must_manage(&id, &ext).await?;
+    g.may_set_hook(&ext, &up)?;
+    let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is {url}: the hook's https URL".into()))?;
+    if let Some(k) = fields.keys().find(|k| k.as_str() != "url") {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a hook is its url (roll makes its secret)")));
+    }
+    let url = fields.get("url").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    g.check_hook_url(&url).map_err(Error::BadRequest)?;
+    let seal = g.settings.seal.clone().ok_or_else(|| Error::BadRequest("hooks aren't on this server (their secrets need ROLL_SECRET_KEY)".into()))?;
+    let secret = hook::new_secret().map_err(Error::Internal)?;
+    let sealed = seal.seal(&upstreams::hook_bound(&up.id), &secret).map_err(Error::Internal)?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    let up = blocking(move || a.set_upstream_hook(&uid, Some((&url, &sealed)), &who)).await?;
+    tracing::info!(upstream = %up.id, name = %up.name, hook = %up.hook.as_ref().map(|h| host(&h.url)).unwrap_or_default(), by = %by(&ext), "an upstream MCP server's hook was set");
+    Ok(Json(json!({ "upstream": up.id, "name": up.name, "hook": up.hook, "secret": secret })).into_response())
+}
+
+/// `DELETE /v1/mcp/upstreams/{id}/hook`: take the upstream's hook off → 204. Its calls go
+/// unhooked from the next one. Taking a safeguard off is as much a person's call as setting one.
+async fn remove_hook(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
+    let up = g.must_manage(&id, &ext).await?;
+    g.may_set_hook(&ext, &up)?;
+    let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
+    blocking(move || a.set_upstream_hook(&uid, None, &who)).await?;
+    tracing::info!(upstream = %up.id, name = %up.name, by = %by(&ext), "an upstream MCP server's hook was taken off");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -947,6 +1032,14 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
 /// has one; here the pin is read again and must be the one decided (its hash, its action and
 /// its resource argument as curated now), and what the upstream lists now must still hash to it.
 async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = call_seen(&g, id, tool, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+/// [`call`], saying in `seen` when the call got as far as being sent, for its record.
+async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let decided = ext.get::<roll_access::evaluate::DecidedPin>();
     // The gate parsed the body once to decide the call: what goes out is that same parse, never
     // the bytes read again (a second reader could take another of two `repo` keys).
@@ -971,11 +1064,16 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     // The value of its resource argument in the arguments that go out, read as the gate read it.
     let value = pin.resource_value(&arguments);
-    // A review, or the operator holding it at another action or marking another resource
-    // argument, between the gate's decision and here: never run at an action nobody decided,
-    // nor for a value nobody decided.
+    // A review, or the operator holding it at another action, marking another resource
+    // argument or changing its constraints, between the gate's decision and here: never run at
+    // an action nobody decided, for a value nobody decided, nor against constraints the
+    // arguments weren't checked by. The arguments are the ones the gate checked (its parse).
     if let Some(d) = decided
-        && (d.action != pin.action() || d.hash != pin.hash || d.resource.as_ref().map(|(arg, _)| arg) != pin.curation.resource_arg.as_ref() || d.resource.as_ref().map(|(_, v)| v) != value.as_ref().ok().and_then(Option::as_ref))
+        && (d.action != pin.action()
+            || d.hash != pin.hash
+            || d.resource.as_ref().map(|(arg, _)| arg) != pin.curation.resource_arg.as_ref()
+            || d.resource.as_ref().map(|(_, v)| v) != value.as_ref().ok().and_then(Option::as_ref)
+            || d.constraints != pin.curation.constraints)
     {
         return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed or curated again while the call was being decided: call it again"));
     }
@@ -1018,21 +1116,52 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             None => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists {}: it's held until an operator reviews it again", up.name, pin.name))),
         },
     }
+    // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
+    let hooked = hook::Call { up: &up, kind: "tool", name: &pin.name, method: "tools/call", arguments: &arguments, ext: &ext, person: lane.person.is_some() };
+    *seen = recording::Seen::of(&hooked);
+    if let Err(r) = g.hook_before(&hooked).await {
+        return Ok(*r);
+    }
+    // Sensitive data going out is counted, never stopped ([`sensitive`]).
+    g.screen_arguments(&hooked).await;
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
     let sent = Instant::now();
+    // What its answer holds ([`sensitive`]): masked as the upstream says first, so its hook, its
+    // recording and the model read the masked answer.
+    let found;
     let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
-        Ok(r) => {
+        Ok(mut r) => {
+            found = g.screen_answer(&hooked, &mut r).await;
+            // And its answer, before anyone reads it: allowed, redacted, or withheld (the call
+            // was answered all the same, and counts so).
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                return Ok(*refused);
+            }
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
             (r["isError"] == true, blocks, if r["structuredContent"].is_object() { r["structuredContent"].clone() } else { Value::Null })
         }
         // Its own error is its answer (its words, marked as any of its text is).
-        Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
+        Err(Failure::Rpc { code, message }) => {
+            let mut r = json!({ "error": { "code": code, "message": message } });
+            found = g.screen_answer(&hooked, &mut r).await;
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                g.health.record(&up.id, Outcome::ToolError(sent.elapsed(), "its answer was withheld by its hook"));
+                return Ok(*refused);
+            }
+            let message = r["error"]["message"].as_str().unwrap_or_default().to_string();
+            (true, vec![json!({ "type": "text", "upstream_text": Failure::Rpc { code, message }.words(), "outside": true })], Value::Null)
+        }
         // A page for the person to open first: answered as that, for `/v1/mcp` to pass on to a
         // client that declared URL elicitation (and to fail the call for any other).
         Err(Failure::Elicit(pages)) => {
             g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-            return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": pages })).into_response());
+            let mut r = json!({ "elicitations": pages });
+            if let Err(refused) = g.hook_after(&hooked, &mut r).await {
+                return Ok(*refused);
+            }
+            return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": r["elicitations"] })).into_response());
         }
         // Its 429 is roll's to pass on as one: the caller waits as roll now does.
         Err(Failure::Busy(wait)) => {
@@ -1065,16 +1194,20 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     } else {
         g.health.record(&up.id, Outcome::Answered(took));
     }
-    Ok(Json(json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured })).into_response())
+    let mut envelope = json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured });
+    sensitive::said(&mut envelope, &found);
+    Ok(Json(envelope).into_response())
 }
 
 /// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?,
-/// resource_arg?}`: how one pinned tool is offered. `alias` lists it under another name,
+/// resource_arg?, constraints?}`: how one pinned tool is offered. `alias` lists it under another name,
 /// `description` replaces what a model is told it does, `hidden` keeps it pinned and neither
 /// listed nor callable, `action` holds it at a stricter action than its annotations gave it (one
 /// looser than the pin's own is a 400), and `resource_arg` marks one string argument of it as
-/// its resource: a call is then about that argument's value, which rules can name. A field left
-/// out stays as it is, and `null` clears it. Nothing is asked of
+/// its resource: a call is then about that argument's value, which rules can name.
+/// `constraints` replaces its argument constraint sets (`{}` or `null` clears them): a rule
+/// `within` one reaches only calls that meet it. A field left out stays as it is, and `null`
+/// clears it. Nothing is asked of
 /// the upstream, and the pin (its definition, hash and the action its annotations gave it)
 /// doesn't move: `tool` is always the upstream's own name for it.
 async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
@@ -1082,9 +1215,9 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
     // upstream's: its admins').
     g.must_manage(&id, &ext).await?;
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action or resource_arg".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden, action and resource_arg")));
+    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action, resource_arg or constraints".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg" | "constraints")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden, action, resource_arg and constraints")));
     }
     let text = |name: &str| match fields.get(name) {
         None => Ok(None),
@@ -1110,11 +1243,25 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
             },
         },
         resource_arg: text("resource_arg")?,
+        constraints: match fields.get("constraints") {
+            None => None,
+            Some(Value::Null) => Some(Default::default()),
+            Some(c) => Some(serde_json::from_value(c.clone()).map_err(|e| {
+                Error::BadRequest(format!("constraints is {{\"<set>\": {{\"<argument>\": {{one_of?, min?, max?, glob?, absent?}}}}}} ({e})"))
+            })?),
+        },
     };
     let a = g.access.clone();
+    let by_whom = by(&ext);
     let (up, pin) = blocking(move || {
         let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        let before = a.pinned_tool(&up.id, &tool)?.map(|p| p.curation.constraints);
         let pin = a.curate(&up.id, &tool, &change)?;
+        // Constraints are part of the review: a change to them is the operator's, in the audit
+        // log with what they are now (the operator's own words; never a call's values).
+        if before.as_ref() != Some(&pin.curation.constraints) {
+            a.tool_event("constraints", &up.id, &pin.name, &by_whom, json!({ "constraints": pin.curation.constraints }));
+        }
         Ok((up, pin))
     })
     .await?;
@@ -1167,33 +1314,49 @@ async fn item_for(g: &Gateway, id: &str, kind: ItemKind, name: &str, ext: &Exten
 /// prompt, outside, upstream_description, messages: [{role, block}]}`. Read as a call is: the
 /// gate decided it (a read, `{prompt}` the resource's `index`), and the operator's limits, the
 /// pin's check against what the upstream lists now and the counts apply.
-async fn get_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn get_prompt(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = get_prompt_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn get_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let arguments = prompt_arguments(fields.get("arguments"))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
-    let r = match g.read_item(&up, &lane, &item, &ext, "prompts/get", json!({ "name": item.name, "arguments": arguments })).await {
+    let (r, found) = match g.read_item(&up, &lane, &item, &ext, ("prompts/get", json!({ "name": item.name, "arguments": arguments })), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
     let messages: Vec<Value> = r["messages"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(|m| json!({ "role": if m["role"] == "assistant" { "assistant" } else { "user" }, "block": block(&m["content"]) })).collect();
-    Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "upstream_description": r["description"].as_str(), "messages": messages })).into_response())
+    let mut envelope = json!({ "upstream": up.id, "prompt": item.name, "outside": true, "upstream_description": r["description"].as_str(), "messages": messages });
+    sensitive::said(&mut envelope, &found);
+    Ok(Json(envelope).into_response())
 }
 
 /// `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete {argument: {name, value}, context?:
 /// {arguments}}`: what the upstream suggests for one argument of a pinned prompt
 /// (`completion/complete`), each value marked as its text: `{upstream, prompt, outside, values:
 /// [{upstream_text, outside}], has_more}`. An upstream that offers no completions suggests none.
-async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn complete_prompt(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = complete_prompt_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn complete_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let arg = &fields.get("argument").cloned().unwrap_or(Value::Null);
     let (Some(name), Some(value)) = (arg["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 128), arg["value"].as_str().filter(|v| v.len() <= 1024)) else {
         return Err(Error::BadRequest("argument is {name, value}: the argument's name and what's typed so far (at most 1 KiB)".into()));
     };
     let context = prompt_arguments(fields.get("context").and_then(|c| c.get("arguments")))?;
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1202,22 +1365,31 @@ async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>
         return none();
     }
     let params = json!({ "ref": { "type": "ref/prompt", "name": item.name }, "argument": { "name": name, "value": value }, "context": { "arguments": context } });
-    let r = match g.read_item(&up, &lane, &item, &ext, "completion/complete", params).await {
+    let (r, found) = match g.read_item(&up, &lane, &item, &ext, ("completion/complete", params), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
     let values: Vec<Value> = r["completion"]["values"].as_array().into_iter().flatten().filter_map(Value::as_str).take(100).map(|v| json!({ "upstream_text": clip(v, 512), "outside": true })).collect();
-    Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": values, "has_more": r["completion"]["hasMore"] == true })).into_response())
+    let mut envelope = json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": values, "has_more": r["completion"]["hasMore"] == true });
+    sensitive::said(&mut envelope, &found);
+    Ok(Json(envelope).into_response())
 }
 
 /// `POST /v1/mcp/upstreams/{id}/resources/{resource}/read {uri}`: one pinned resource, read at its
 /// own URI, or at one its pinned template stands for ([`upstreams::template_matches`]): `{upstream,
 /// resource, uri, outside, contents: [{mime, upstream_text | upstream_blob, outside}]}`. Any other
 /// URI is a 400: the gate decided a read of this resource, not of whatever the upstream serves.
-async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+async fn read_resource(State(g): G, Path(path): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let mut seen = None;
+    let resp = read_resource_seen(&g, path, &ext, body, &mut seen).await?;
+    Ok(g.recorded(seen, resp, &ext).await)
+}
+
+async fn read_resource_seen(g: &Gateway, (id, resource): (String, String), ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
+    let ext = ext.clone();
     let fields = object_body(&body)?;
     let uri = fields.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
-    let (up, item, lane) = match item_for(&g, &id, ItemKind::Resource, &resource, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, ItemKind::Resource, &resource, &ext).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1228,7 +1400,7 @@ async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>
     if !fits || uri.len() > upstreams::URI_MAX || uri.chars().any(|c| c.is_control() || c.is_whitespace() || lockdown::invisible(c)) {
         return Ok(refuse(StatusCode::BAD_REQUEST, "uri", format!("uri isn't {}'s resource {}'s URI, nor one its pinned template stands for", up.name, item.name)));
     }
-    let r = match g.read_item(&up, &lane, &item, &ext, "resources/read", json!({ "uri": uri })).await {
+    let (r, found) = match g.read_item(&up, &lane, &item, &ext, ("resources/read", json!({ "uri": uri })), seen).await {
         Ok(r) => r,
         Err(r) => return Ok(*r),
     };
@@ -1246,7 +1418,9 @@ async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>
             }
         })
         .collect();
-    Ok(Json(json!({ "upstream": up.id, "resource": item.name, "uri": uri, "outside": true, "contents": contents })).into_response())
+    let mut envelope = json!({ "upstream": up.id, "resource": item.name, "uri": uri, "outside": true, "contents": contents });
+    sensitive::said(&mut envelope, &found);
+    Ok(Json(envelope).into_response())
 }
 
 /// `PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation {alias?, hidden?}`: how one pinned prompt
@@ -1318,6 +1492,9 @@ fn block(b: &Value) -> Value {
 /// text, its pictures, its structured answer. The structured content is roll's own shape, with
 /// the upstream's under `result`, so nothing an upstream answers reads as roll's.
 pub(crate) fn result(mut envelope: Value, locked: bool) -> Value {
+    // roll's own count of what the answer held (`sensitive`), kept out of lockdown's reach: its
+    // `email` is a count, not anyone's words.
+    let sensitive = envelope.as_object_mut().and_then(|e| e.remove("sensitive"));
     if locked {
         lockdown::withhold(&mut envelope);
     }
@@ -1345,6 +1522,9 @@ pub(crate) fn result(mut envelope: Value, locked: bool) -> Value {
         content.push(json!({ "type": "text", "text": "done (the upstream answered no content)" }));
     }
     let mut structured = json!({ "upstream": envelope["upstream"], "tool": envelope["tool"], "outside": true });
+    if let Some(found) = sensitive {
+        structured["sensitive"] = found;
+    }
     if !envelope["upstream_structured"].is_null() {
         structured["result"] = envelope["upstream_structured"].take();
     }
@@ -1455,12 +1635,16 @@ fn param_headers(definition: &Value, arguments: &Value) -> Vec<(String, String)>
 
 impl Gateway {
     pub fn new(access: Arc<Access>, settings: Settings) -> Result<Arc<Gateway>, String> {
-        let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).timeout(CALL_TIMEOUT).no_proxy();
-        if !settings.allow_private {
-            b = b.dns_resolver(roll_net::PublicOnly);
-        }
-        let client = b.build().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
+        let build = |connect: Duration, timeout: Duration| {
+            let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(connect).timeout(timeout).no_proxy();
+            if !settings.allow_private {
+                b = b.dns_resolver(roll_net::PublicOnly);
+            }
+            b.build().map_err(|e| e.to_string())
+        };
+        let client = build(Duration::from_secs(5), CALL_TIMEOUT)?;
+        let hook_client = build(hook::TIMEOUT, hook::TIMEOUT)?;
+        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default() }))
     }
 
     /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
@@ -1548,6 +1732,14 @@ impl Gateway {
             None => self.operator(ext),
             Some(g) => in_project && g.kind == roll_auth::GrantKind::Session,
         }
+    }
+
+    /// Who may set or take off `up`'s hook: whoever may set its credential ([`Gateway::sets_secrets`]).
+    fn may_set_hook(&self, ext: &Extensions, up: &Upstream) -> Result<(), Error> {
+        if self.sets_secrets(ext, up.project.is_some()) {
+            return Ok(());
+        }
+        Err(Error::Forbidden("an upstream's hook is the operator's to set, or a project admin's in their own session: a token never chooses where roll sends its calls".into()))
     }
 
     /// Whose requests to `up` a request's are. A `shared` upstream's credential is the
@@ -1752,7 +1944,7 @@ impl Gateway {
     /// One read of a pinned prompt or resource, limited, checked and counted as a call is: the
     /// operator's limits and an upstream's hold first, then the pin against what the upstream
     /// lists now, then the request. Its result, or roll's answer instead.
-    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, method: &str, params: Value) -> Result<Value, Box<Response>> {
+    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, (method, params): (&str, Value), seen: &mut Option<recording::Seen>) -> Result<(Value, roll_auth::sensitive::Findings), Box<Response>> {
         if let Some(r) = self.too_many(up, lane, ext) {
             return Err(Box::new(r));
         }
@@ -1780,16 +1972,29 @@ impl Gateway {
                 None => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists the {what} {}: it's held until an operator reviews it again", up.name, item.name)))),
             },
         }
+        // The upstream's hook, when it has one, sees what's sent first and the answer after
+        // ([`hook`]), as for a tool's call; for a prompt or a resource what's sent is the request's
+        // `params`.
+        let hooked = hook::Call { up, kind: what, name: &item.name, method, arguments: &params, ext, person: lane.person.is_some() };
+        *seen = recording::Seen::of(&hooked);
+        self.hook_before(&hooked).await?;
+        self.screen_arguments(&hooked).await;
         let sent = Instant::now();
-        match self.request(up, lane, method, params, Vec::new(), CALL).await {
-            Ok(r) => {
+        match self.request(up, lane, method, params.clone(), Vec::new(), CALL).await {
+            Ok(mut r) => {
                 self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
-                Ok(r)
+                let found = self.screen_answer(&hooked, &mut r).await;
+                self.hook_after(&hooked, &mut r).await?;
+                Ok((r, found))
             }
             // Its own error, in its words, marked as its answers are.
-            Err(f @ Failure::Rpc { .. }) => {
-                let said = f.words();
+            Err(Failure::Rpc { code, message }) => {
+                let mut r = json!({ "error": { "code": code, "message": message } });
+                self.screen_answer(&hooked, &mut r).await;
+                let hooked = self.hook_after(&hooked, &mut r).await;
+                let said = Failure::Rpc { code, message: r["error"]["message"].as_str().unwrap_or_default().to_string() }.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
+                hooked?;
                 Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
             }
             Err(Failure::Busy(wait)) => {

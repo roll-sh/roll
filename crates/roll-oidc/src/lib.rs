@@ -65,9 +65,13 @@ pub trait Fetch {
 /// identity of theirs names one tenant in its subject, literally, or anyone's job could log in as
 /// it. (issuer, subject prefix, whether the tenant is `owner/name`, the shape to show.) A prefix of
 /// "" means the whole subject is literal (Google's `sub` is an account's number).
-/// GitHub Actions' issuer.
-const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
-
+///
+/// Each is shared because one issuer URL signs every tenant's jobs: GitHub Actions' signs every
+/// repository's workflows, GitLab.com's every project's pipelines on gitlab.com, Terraform Cloud's
+/// (app.terraform.io) every organization's runs, Buildkite's every organization's agents, and
+/// Google's every account's ID tokens. Issuers one per organization or workspace, but shared by
+/// everything in it (Azure Pipelines, Entra, CircleCI, Bitbucket Pipelines), are in
+/// [`open_to_others`].
 pub const SHARED: &[(&str, &str, bool, &str)] = &[
     (GITHUB_ACTIONS, "repo:", true, "repo:<owner>/<repo>:… (GitHub Actions' sub)"),
     ("https://gitlab.com", "project_path:", true, "project_path:<group>/<project>:… (GitLab CI's sub)"),
@@ -75,6 +79,9 @@ pub const SHARED: &[(&str, &str, bool, &str)] = &[
     ("https://agent.buildkite.com", "organization:", false, "organization:<org>:… (Buildkite's sub)"),
     ("https://accounts.google.com", "", false, "the service account's numeric id, exactly (Google's sub)"),
 ];
+
+/// GitHub Actions' issuer.
+const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
 
 /// Whether `subject` names one tenant of a shared issuer literally.
 pub fn pinned(subject: &str, prefix: &str, owner_name: bool) -> bool {
@@ -95,6 +102,16 @@ const ENTRA: (&str, &str) = ("https://login.microsoftonline.com/", "/v2.0");
 /// Entra's v1.0 issuer (`https://sts.windows.net/<tenant>/`): an Azure VM's managed identity's
 /// tokens from IMDS, for every app and identity in the tenant too.
 const ENTRA_V1: &str = "https://sts.windows.net/";
+/// CircleCI's issuer: one per organization (`https://oidc.circleci.com/org/<organization id>`),
+/// signing for every project in it. Its `sub` is `org/<org id>/project/<project id>/user/<user
+/// id>[/vcs-origin/…/vcs-ref/…]`, or `org:<org id>:project:<project id>:user:…` in its v3 tokens,
+/// so an identity names one project there.
+const CIRCLECI: &str = "https://oidc.circleci.com/org/";
+/// Bitbucket Pipelines' issuer: one per workspace
+/// (`https://api.bitbucket.org/2.0/workspaces/<workspace>/pipelines-config/identity/oidc`), signing
+/// for every repository in it. Its `sub` is `{<repository uuid>}[:{<environment uuid>}]:{<step
+/// uuid>}`, so an identity names one repository's UUID first (`{…}:*`, AWS's per-repository rule).
+const BITBUCKET: (&str, &str) = ("https://api.bitbucket.org/2.0/workspaces/", "/pipelines-config/identity/oidc");
 
 /// Why an identity for `issuer` with `subject` would let other tenants in, if it would: a shared
 /// issuer's subject must name one tenant literally. Not optional: every identity is checked.
@@ -103,21 +120,24 @@ const ENTRA_V1: &str = "https://sts.windows.net/";
 /// pipeline, any app. So the subject names one pipeline or service connection (`p://` or `sc://`
 /// with an organization, a project and a name), or one Entra subject exactly.
 pub fn open_to_others(issuer: &str, subject: &str) -> Option<&'static str> {
-    // As a token's `iss` is compared (trailing slashes trimmed, `verify`), so a spelling of a
-    // shared issuer that verifies its tokens is that issuer here too: `…githubusercontent.com/`,
-    // `…/v2.0/`, and Google's scheme-less `accounts.google.com`, which its ID tokens also carry.
-    let issuer = issuer.trim().trim_end_matches('/');
-    let issuer = if issuer == "accounts.google.com" { "https://accounts.google.com" } else { issuer };
-    // GitHub's customized issuer for an enterprise (`…githubusercontent.com/<enterprise slug>`)
-    // signs for every repository in it: GitHub Actions' rule holds there too.
-    let issuer = match issuer.strip_prefix(GITHUB_ACTIONS).and_then(|r| r.strip_prefix('/')) {
-        Some(slug) if !slug.is_empty() && !slug.contains('/') => GITHUB_ACTIONS,
-        _ => issuer,
-    };
+    let issuer = canonical(issuer);
     if let Some(org) = issuer.strip_prefix(AZURE_DEVOPS) {
         let named = |prefix: &str| subject.strip_prefix(prefix).is_some_and(|r| r.splitn(3, '/').filter(|p| !p.is_empty()).count() == 3);
         let one = !org.is_empty() && !subject.contains('*') && (named("p://") || named("sc://"));
         return (!one).then_some("p://<organization>/<project>/<pipeline> or sc://<organization>/<project>/<service connection>, exactly (Azure Pipelines' sub)");
+    }
+    if issuer.strip_prefix(CIRCLECI).is_some_and(|org| !org.is_empty() && !org.contains('/')) {
+        // `org`, the org id, `project`, the project id: one project, literally, either spelling.
+        let named = |sep: char| {
+            let mut parts = subject.splitn(5, sep);
+            let mut take = || parts.next().filter(|p| !p.is_empty() && !p.contains('*'));
+            take() == Some("org") && take().is_some() && take() == Some("project") && take().is_some()
+        };
+        return (!(named('/') || named(':'))).then_some("org/<organization id>/project/<project id>/… or org:<organization id>:project:<project id>:… (CircleCI's sub)");
+    }
+    if issuer.strip_prefix(BITBUCKET.0).and_then(|r| r.strip_suffix(BITBUCKET.1)).is_some_and(|ws| !ws.is_empty() && !ws.contains('/')) {
+        let repo = subject.strip_prefix('{').and_then(|r| r.split_once('}')).filter(|(uuid, rest)| !uuid.is_empty() && !uuid.contains('*') && (rest.is_empty() || rest.starts_with(':')));
+        return repo.is_none().then_some("{<repository uuid>}:… (Bitbucket Pipelines' sub)");
     }
     let v1 = issuer.strip_prefix(ENTRA_V1).map(|t| t.trim_end_matches('/')).is_some_and(|t| !t.is_empty() && !t.contains('/'));
     if (v1 || issuer.strip_prefix(ENTRA.0).and_then(|r| r.strip_suffix(ENTRA.1)).is_some_and(|t| !t.is_empty() && !t.contains('/'))) && subject.contains('*') {
@@ -126,9 +146,42 @@ pub fn open_to_others(issuer: &str, subject: &str) -> Option<&'static str> {
     SHARED.iter().find(|(i, ..)| *i == issuer).filter(|(_, prefix, owner_name, _)| !pinned(subject, prefix, *owner_name)).map(|(.., shape)| *shape)
 }
 
+/// The issuer a spelling stands for. As a token's `iss` is compared (trailing slashes trimmed,
+/// `verify`), so a spelling of a shared issuer that verifies its tokens is that issuer here too:
+/// `…githubusercontent.com/`, `…/v2.0/`, and Google's scheme-less `accounts.google.com`, which its
+/// ID tokens also carry. GitHub's customized issuer for an enterprise
+/// (`…githubusercontent.com/<enterprise slug>`) signs for every repository in it, so it's GitHub
+/// Actions' too.
+fn canonical(issuer: &str) -> &str {
+    let issuer = issuer.trim().trim_end_matches('/');
+    let issuer = if issuer == "accounts.google.com" { "https://accounts.google.com" } else { issuer };
+    match issuer.strip_prefix(GITHUB_ACTIONS).and_then(|r| r.strip_prefix('/')) {
+        Some(slug) if !slug.is_empty() && !slug.contains('/') => GITHUB_ACTIONS,
+        _ => issuer,
+    }
+}
+
+/// The claims that pin a GitHub Actions identity to a repository by number.
+pub const GITHUB_ID_CLAIMS: [&str; 2] = ["repository_owner_id", "repository_id"];
+
+/// Whether a GitHub Actions identity trusts repositories by name only: neither its subject (a
+/// customized one, `…:repository_owner_id:<n>:…`) nor its claims pin one of
+/// [`GITHUB_ID_CLAIMS`] to a number. Names are reused (an owner renamed or deleted, then
+/// registered again by someone else, whose workflows would log in); the numbers never are. A
+/// warning for whoever reviews the identity, never a refusal: the subject already names one repo.
+pub fn github_names_only(issuer: &str, subject: &str, claims: &BTreeMap<String, String>) -> bool {
+    if canonical(issuer) != GITHUB_ACTIONS {
+        return false;
+    }
+    let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = subject.split(':').collect();
+    let pinned = |key: &str| parts.windows(2).any(|w| w[0] == key && number(w[1])) || claims.iter().any(|(k, v)| k.strip_prefix('/').unwrap_or(k) == key && number(v));
+    !GITHUB_ID_CLAIMS.iter().any(|k| pinned(k))
+}
+
 /// The longest token taken.
 pub const MAX_JWT_BYTES: usize = 16 * 1024;
-const MAX_JWKS_BYTES: usize = 256 * 1024;
+pub const MAX_JWKS_BYTES: usize = 256 * 1024;
 /// The largest pinned JWKS (stored with the identity).
 pub const MAX_PINNED_BYTES: usize = 64 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 64 * 1024;
@@ -140,35 +193,113 @@ const LEEWAY_S: i64 = 60;
 const LIFETIME_MAX_S: i64 = 86_400;
 const MAX_CACHED: usize = 1000;
 
-/// A public key from a JWKS.
+/// A public key from a JWKS, with the one algorithm its `alg` names, if it names one.
 #[derive(Clone, Debug)]
 enum Key {
-    Rsa { kid: Option<String>, n: Vec<u8>, e: Vec<u8> },
-    /// An uncompressed SEC1 point.
-    P256 { kid: Option<String>, point: Vec<u8> },
+    Rsa { kid: Option<String>, alg: Option<Alg>, n: Vec<u8>, e: Vec<u8> },
+    /// An uncompressed SEC1 point on P-256 (`p384`: false) or P-384.
+    Ec { kid: Option<String>, alg: Option<Alg>, p384: bool, point: Vec<u8> },
 }
 
 impl Key {
     fn kid(&self) -> Option<&str> {
         match self {
-            Key::Rsa { kid, .. } | Key::P256 { kid, .. } => kid.as_deref(),
+            Key::Rsa { kid, .. } | Key::Ec { kid, .. } => kid.as_deref(),
+        }
+    }
+
+    /// Whether the key may sign with `alg`: its type fits, and its own `alg`, if any, is it.
+    fn fits(&self, alg: Alg) -> bool {
+        match self {
+            Key::Rsa { alg: own, .. } => alg.is_rsa() && own.is_none_or(|a| a == alg),
+            Key::Ec { alg: own, p384, .. } => alg == if *p384 { Alg::Es384 } else { Alg::Es256 } && own.is_none_or(|a| a == alg),
         }
     }
 
     fn verify(&self, alg: Alg, msg: &[u8], sig: &[u8]) -> bool {
         use ring::signature;
-        match (self, alg) {
-            (Key::Rsa { n, e, .. }, Alg::Rs256) => signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }.verify(&signature::RSA_PKCS1_2048_8192_SHA256, msg, sig).is_ok(),
-            (Key::P256 { point, .. }, Alg::Es256) => signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point).verify(msg, sig).is_ok(),
-            _ => false,
+        if !self.fits(alg) {
+            return false;
+        }
+        match self {
+            Key::Rsa { n, e, .. } => {
+                let params: &signature::RsaParameters = match alg {
+                    Alg::Rs256 => &signature::RSA_PKCS1_2048_8192_SHA256,
+                    Alg::Rs384 => &signature::RSA_PKCS1_2048_8192_SHA384,
+                    Alg::Rs512 => &signature::RSA_PKCS1_2048_8192_SHA512,
+                    Alg::Ps256 => &signature::RSA_PSS_2048_8192_SHA256,
+                    Alg::Ps384 => &signature::RSA_PSS_2048_8192_SHA384,
+                    Alg::Ps512 => &signature::RSA_PSS_2048_8192_SHA512,
+                    _ => return false,
+                };
+                signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }.verify(params, msg, sig).is_ok()
+            }
+            Key::Ec { point, p384, .. } => {
+                let params = if *p384 { &signature::ECDSA_P384_SHA384_FIXED } else { &signature::ECDSA_P256_SHA256_FIXED };
+                signature::UnparsedPublicKey::new(params, point).verify(msg, sig).is_ok()
+            }
         }
     }
 }
 
+/// A JWS signature algorithm roll verifies. Never `none`; the HMAC ones only with a shared key a
+/// caller holds ([`Keyring::Hmac`]), never with a public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Alg {
+pub enum Alg {
     Rs256,
+    Rs384,
+    Rs512,
+    Ps256,
+    Ps384,
+    Ps512,
     Es256,
+    Es384,
+    Hs256,
+    Hs384,
+    Hs512,
+}
+
+impl Alg {
+    pub const ALL: [Alg; 11] = [Alg::Rs256, Alg::Rs384, Alg::Rs512, Alg::Ps256, Alg::Ps384, Alg::Ps512, Alg::Es256, Alg::Es384, Alg::Hs256, Alg::Hs384, Alg::Hs512];
+
+    /// The algorithm a JWS header's `alg` names (exactly, as RFC 7518 spells it).
+    pub fn parse(name: &str) -> Option<Alg> {
+        Alg::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Alg::Rs256 => "RS256",
+            Alg::Rs384 => "RS384",
+            Alg::Rs512 => "RS512",
+            Alg::Ps256 => "PS256",
+            Alg::Ps384 => "PS384",
+            Alg::Ps512 => "PS512",
+            Alg::Es256 => "ES256",
+            Alg::Es384 => "ES384",
+            Alg::Hs256 => "HS256",
+            Alg::Hs384 => "HS384",
+            Alg::Hs512 => "HS512",
+        }
+    }
+
+    fn is_rsa(self) -> bool {
+        matches!(self, Alg::Rs256 | Alg::Rs384 | Alg::Rs512 | Alg::Ps256 | Alg::Ps384 | Alg::Ps512)
+    }
+
+    /// An HMAC algorithm: verified with a shared secret, never a public key.
+    pub fn is_hmac(self) -> bool {
+        matches!(self, Alg::Hs256 | Alg::Hs384 | Alg::Hs512)
+    }
+
+    /// The fewest bytes an HMAC key of this algorithm has (its hash's size, RFC 7518 3.2).
+    pub fn min_hmac_key(self) -> usize {
+        match self {
+            Alg::Hs384 => 48,
+            Alg::Hs512 => 64,
+            _ => 32,
+        }
+    }
 }
 
 fn b64(s: &str) -> Option<Vec<u8>> {
@@ -187,25 +318,177 @@ fn parse_jwks(doc: &[u8]) -> std::result::Result<Vec<Key>, String> {
             continue;
         }
         let kid = s("kid").map(str::to_string);
-        match (s("kty"), s("alg")) {
-            (Some("RSA"), None | Some("RS256")) => {
+        // A key naming an algorithm roll doesn't verify is skipped, never used for another one.
+        let alg = match s("alg") {
+            None => None,
+            Some(a) => match Alg::parse(a).filter(|a| !a.is_hmac()) {
+                Some(a) => Some(a),
+                None => continue,
+            },
+        };
+        match s("kty") {
+            Some("RSA") if alg.is_none_or(Alg::is_rsa) => {
                 let (Some(n), Some(e)) = (s("n").and_then(b64), s("e").and_then(b64)) else { continue };
-                out.push(Key::Rsa { kid, n, e });
+                out.push(Key::Rsa { kid, alg, n, e });
             }
-            (Some("EC"), None | Some("ES256")) if s("crv") == Some("P-256") => {
+            Some("EC") => {
+                let (p384, size) = match s("crv") {
+                    Some("P-256") => (false, 32),
+                    Some("P-384") => (true, 48),
+                    _ => continue,
+                };
                 let (Some(x), Some(y)) = (s("x").and_then(b64), s("y").and_then(b64)) else { continue };
-                if x.len() != 32 || y.len() != 32 {
+                if x.len() != size || y.len() != size || alg.is_some_and(|a| a != if p384 { Alg::Es384 } else { Alg::Es256 }) {
                     continue;
                 }
                 let mut point = vec![4u8];
                 point.extend_from_slice(&x);
                 point.extend_from_slice(&y);
-                out.push(Key::P256 { kid, point });
+                out.push(Key::Ec { kid, alg, p384, point });
             }
             _ => {}
         }
     }
     Ok(out)
+}
+
+/// The usable public signing keys of a JWKS document, parsed once: what a caller that fetches
+/// and caches an issuer's keys itself hands [`check`] ([`Keyring::Jwks`]).
+#[derive(Clone, Debug)]
+pub struct KeySet(Vec<Key>);
+
+impl KeySet {
+    /// At most [`MAX_JWKS_BYTES`] of JSON; keys of other types, curves or algorithms are skipped.
+    pub fn parse(doc: &[u8]) -> std::result::Result<KeySet, String> {
+        if doc.len() > MAX_JWKS_BYTES {
+            return Err(format!("the JWKS is over {} KiB", MAX_JWKS_BYTES / 1024));
+        }
+        parse_jwks(doc).map(KeySet)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a key has id `kid`.
+    pub fn has_kid(&self, kid: &str) -> bool {
+        self.0.iter().any(|k| k.kid() == Some(kid))
+    }
+
+    /// Whether a key may sign with `alg`.
+    pub fn signs(&self, alg: Alg) -> bool {
+        self.0.iter().any(|k| k.fits(alg))
+    }
+}
+
+/// What a token's signature is checked with.
+pub enum Keyring<'a> {
+    /// Public keys: a key whose id is the token's `kid` (any key when either has none).
+    Jwks(&'a KeySet),
+    /// A shared HMAC secret (the HS algorithms only).
+    Hmac(&'a [u8]),
+}
+
+/// What [`check`] holds a token to besides its signature. The workload rules
+/// ([`Keys::verify`]) are one policy; a search cluster's JWT realm is another.
+pub struct Policy<'a> {
+    /// The issuer `iss` must be: exactly with `exact_issuer`, else a trailing `/` aside.
+    pub issuer: &'a str,
+    /// Match `iss` byte for byte (Elasticsearch's `allowed_issuer`); without it trailing slashes
+    /// are ignored on both sides (workload identities, whose Entra v1 tokens carry one).
+    pub exact_issuer: bool,
+    /// The token's `aud` (a string or a list) must hold one of these, exactly.
+    pub audiences: &'a [&'a str],
+    /// The algorithms taken; anything else is refused before any key is tried.
+    pub algs: &'a [Alg],
+    /// Clock skew allowed on `exp`, `nbf` and `iat`, in seconds.
+    pub leeway_s: i64,
+    /// The longest a token may still have to live (`exp` from now), if bounded.
+    pub max_lifetime_s: Option<i64>,
+    /// `iat` must be there, a number, and not in the future.
+    pub require_iat: bool,
+    /// The claim the audiences are read from: `aud`, or an access token's fallback (`scope`).
+    pub audience_claim: &'a str,
+}
+
+/// Checks `jwt` against `keys` and `policy` at `now_s` (Unix seconds): its algorithm first, then
+/// the issuer, the signature, `exp` (always required), `nbf`, `iat` and the audience. Reads
+/// nothing but its arguments: callers fetch and cache keys as they must.
+pub fn check(jwt: &Jwt<'_>, keys: Keyring<'_>, policy: &Policy<'_>, now_s: i64) -> Result<()> {
+    if !policy.algs.contains(&jwt.alg) {
+        let taken: Vec<&str> = policy.algs.iter().map(|a| a.name()).collect();
+        return Err(invalid(format!("the identity token is signed with {}: {} are taken", jwt.alg.name(), taken.join(" and "))));
+    }
+    let same_issuer = match jwt.str("iss") {
+        Some(iss) if policy.exact_issuer => iss == policy.issuer,
+        Some(iss) => iss.trim_end_matches('/') == policy.issuer.trim_end_matches('/'),
+        None => false,
+    };
+    if !same_issuer {
+        return Err(invalid("the identity token is from another issuer"));
+    }
+    let signed = jwt.signed.as_bytes();
+    let verified = match keys {
+        // An HMAC token never verifies against a public key, nor an RSA or EC one against a
+        // shared secret: the algorithm picks the keyring, never the other way round.
+        Keyring::Hmac(secret) => jwt.alg.is_hmac() && hmac_ok(jwt.alg, secret, signed, &jwt.signature),
+        Keyring::Jwks(set) => {
+            !jwt.alg.is_hmac()
+                && set
+                    .0
+                    .iter()
+                    .filter(|k| match (&jwt.kid, k.kid()) {
+                        (Some(want), Some(have)) => want == have,
+                        _ => true,
+                    })
+                    .any(|k| k.verify(jwt.alg, signed, &jwt.signature))
+        }
+    };
+    if !verified {
+        return Err(invalid("the identity token's signature doesn't verify"));
+    }
+    check_claims(jwt, policy, now_s)
+}
+
+fn hmac_ok(alg: Alg, secret: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use ring::hmac;
+    let algorithm = match alg {
+        Alg::Hs256 => hmac::HMAC_SHA256,
+        Alg::Hs384 => hmac::HMAC_SHA384,
+        Alg::Hs512 => hmac::HMAC_SHA512,
+        _ => return false,
+    };
+    // A short secret is guessable offline from one token: never verify with one.
+    secret.len() >= alg.min_hmac_key() && hmac::verify(&hmac::Key::new(algorithm, secret), msg, sig).is_ok()
+}
+
+fn check_claims(jwt: &Jwt<'_>, policy: &Policy<'_>, now_s: i64) -> Result<()> {
+    let leeway = policy.leeway_s;
+    let exp = jwt.time("exp")?.ok_or_else(|| invalid("the identity token has no exp"))?;
+    if now_s >= exp.saturating_add(leeway) {
+        return Err(invalid("the identity token has expired"));
+    }
+    if policy.max_lifetime_s.is_some_and(|max| exp.saturating_sub(now_s) > max) {
+        return Err(invalid("the identity token lives longer than a day"));
+    }
+    if jwt.time("nbf")?.is_some_and(|nbf| now_s.saturating_add(leeway) < nbf) {
+        return Err(invalid("the identity token isn't valid yet"));
+    }
+    if policy.require_iat {
+        let iat = jwt.time("iat")?.ok_or_else(|| invalid("the identity token has no iat"))?;
+        if now_s.saturating_add(leeway) < iat {
+            return Err(invalid("the identity token was issued in the future"));
+        }
+    }
+    let have = jwt.list(policy.audience_claim);
+    if !policy.audiences.iter().any(|a| have.contains(a)) {
+        return Err(invalid(format!("the identity token isn't for audience {}", policy.audiences.join(" or "))));
+    }
+    Ok(())
 }
 
 fn invalid(m: impl Into<String>) -> Error {
@@ -235,9 +518,7 @@ impl<'a> Jwt<'a> {
         };
         let header: Json = b64(h).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| invalid("the identity token's header isn't valid"))?;
         let alg = match header.get("alg").and_then(Json::as_str) {
-            Some("RS256") => Alg::Rs256,
-            Some("ES256") => Alg::Es256,
-            Some(a) => return Err(invalid(format!("the identity token is signed with {a}: RS256 and ES256 are taken"))),
+            Some(a) => Alg::parse(a).ok_or_else(|| invalid(format!("the identity token is signed with {a}, which roll doesn't verify")))?,
             None => return Err(invalid("the identity token's header has no alg")),
         };
         if header.get("crit").is_some() {
@@ -256,6 +537,16 @@ impl<'a> Jwt<'a> {
 
     pub fn str(&self, name: &str) -> Option<&str> {
         self.claims.get(name).and_then(Json::as_str)
+    }
+
+    /// The header's `alg`.
+    pub fn alg(&self) -> Alg {
+        self.alg
+    }
+
+    /// The header's `kid`, if any.
+    pub fn kid(&self) -> Option<&str> {
+        self.kid.as_deref()
     }
 
     /// The first of an identity's `claims` (name or pointer → pattern) the token doesn't match,
@@ -295,8 +586,14 @@ impl<'a> Jwt<'a> {
         }
     }
 
-    fn audiences(&self) -> Vec<&str> {
-        match self.claims.get("aud") {
+    /// `aud` as a list (a string is one).
+    pub fn audiences(&self) -> Vec<&str> {
+        self.list("aud")
+    }
+
+    /// A claim's strings as a list (a string is one; other values are none).
+    pub fn list(&self, name: &str) -> Vec<&str> {
+        match self.claims.get(name) {
             Some(Json::String(s)) => vec![s.as_str()],
             Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).collect(),
             _ => Vec::new(),
@@ -305,7 +602,7 @@ impl<'a> Jwt<'a> {
 }
 
 struct Cached {
-    keys: Arc<Vec<Key>>,
+    keys: Arc<KeySet>,
     fetched: Instant,
 }
 
@@ -321,16 +618,16 @@ pub struct Keys {
 }
 
 impl Keys {
-    fn download(&self, get: &dyn Fetch, issuer: &str) -> Result<Vec<Key>> {
+    fn download(&self, get: &dyn Fetch, issuer: &str) -> Result<KeySet> {
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let doc: Json = serde_json::from_slice(&get.get(&url, MAX_DISCOVERY_BYTES).map_err(Error::Fetch)?).map_err(|_| Error::Unavailable(format!("{url} isn't JSON")))?;
         let jwks = doc.get("jwks_uri").and_then(Json::as_str).ok_or_else(|| Error::Unavailable(format!("{url} has no jwks_uri")))?;
-        parse_jwks(&get.get(jwks, MAX_JWKS_BYTES).map_err(Error::Fetch)?).map_err(Error::Unavailable)
+        parse_jwks(&get.get(jwks, MAX_JWKS_BYTES).map_err(Error::Fetch)?).map(KeySet).map_err(Error::Unavailable)
     }
 
     /// An issuer's keys: cached, or fetched when they're old (or `refresh` and not fetched in the
     /// last 30 s).
-    fn keys(&self, get: &dyn Fetch, issuer: &str, refresh: bool) -> Result<Arc<Vec<Key>>> {
+    fn keys(&self, get: &dyn Fetch, issuer: &str, refresh: bool) -> Result<Arc<KeySet>> {
         let fresh = |c: &Cached| {
             let age = c.fetched.elapsed();
             age < TTL && !(refresh && age >= REFETCH_MIN)
@@ -352,8 +649,12 @@ impl Keys {
             Ok(keys) => {
                 let keys = Arc::new(keys);
                 let mut cache = self.cache.lock().unwrap();
-                if cache.len() >= MAX_CACHED {
-                    cache.clear();
+                // Full: the issuer fetched longest ago goes, not everyone's keys (a tenant with many
+                // issuers would otherwise make every login fetch again).
+                if cache.len() >= MAX_CACHED && !cache.contains_key(issuer)
+                    && let Some(oldest) = cache.iter().min_by_key(|(_, c)| c.fetched).map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
                 }
                 cache.insert(issuer.to_string(), Cached { keys: keys.clone(), fetched: Instant::now() });
                 self.failed.lock().unwrap().remove(issuer);
@@ -361,8 +662,10 @@ impl Keys {
             }
             Err(e) => {
                 let mut failed = self.failed.lock().unwrap();
-                if failed.len() >= MAX_CACHED {
-                    failed.clear();
+                if failed.len() >= MAX_CACHED && !failed.contains_key(issuer)
+                    && let Some(oldest) = failed.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+                {
+                    failed.remove(&oldest);
                 }
                 failed.insert(issuer.to_string(), Instant::now());
                 drop(failed);
@@ -378,48 +681,42 @@ impl Keys {
     }
 
     /// Verify `jwt`'s signature, issuer, audience and times at `now_s` (Unix seconds), with the
-    /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own.
+    /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own: the
+    /// workload policy (RS256 or ES256, one audience, 60 s of leeway, a day's lifetime at most).
     pub fn verify(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audience: &str, now_s: i64) -> Result<()> {
+        self.verify_any(get, pinned, jwt, issuer, &[audience], now_s)
+    }
+
+    /// [`Keys::verify`], for a token whose `aud` holds any one of `audiences` (spellings of one
+    /// audience: an authorization server's issuer with or without its `/`, or its token endpoint).
+    pub fn verify_any(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audiences: &[&str], now_s: i64) -> Result<()> {
+        let policy = Policy { issuer, exact_issuer: false, audiences, algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
         // Identities keep their issuer without a trailing `/`; Entra's v1 tokens (an Azure VM's
-        // managed identity, `https://sts.windows.net/<tenant>/`) carry one.
-        if jwt.str("iss").map(|i| i.trim_end_matches('/')) != Some(issuer.trim_end_matches('/')) {
-            return Err(invalid("the identity token is from another issuer"));
+        // managed identity, `https://sts.windows.net/<tenant>/`) carry one. Checked before any
+        // fetch, so a token from elsewhere never makes roll reach an issuer.
+        if !policy.algs.contains(&jwt.alg) || jwt.str("iss").map(|i| i.trim_end_matches('/')) != Some(issuer.trim_end_matches('/')) {
+            return check(jwt, Keyring::Jwks(&KeySet(Vec::new())), &policy, now_s);
         }
-        let matching = |keys: &[Key]| {
-            keys.iter()
-                .filter(|k| match (&jwt.kid, k.kid()) {
-                    (Some(want), Some(have)) => want == have,
-                    _ => true,
-                })
-                .any(|k| k.verify(jwt.alg, jwt.signed.as_bytes(), &jwt.signature))
-        };
-        let verified = match (pinned, get) {
-            (Some(doc), _) => matching(&parse_jwks(doc.as_bytes()).map_err(|_| invalid("the identity's keys don't parse"))?),
+        match (pinned, get) {
+            (Some(doc), _) => {
+                let set = parse_jwks(doc.as_bytes()).map(KeySet).map_err(|_| invalid("the identity's keys don't parse"))?;
+                check(jwt, Keyring::Jwks(&set), &policy, now_s)
+            }
             (None, Some(get)) => {
                 let keys = self.keys(get, issuer, false)?;
-                let known_kid = jwt.kid.as_ref().is_none_or(|want| keys.iter().any(|k| k.kid() == Some(want)));
-                matching(&keys) || (!known_kid && matching(&self.keys(get, issuer, true)?))
+                let keys: Arc<KeySet> = keys;
+                let first = check(jwt, Keyring::Jwks(&keys), &policy, now_s);
+                let known_kid = jwt.kid.as_ref().is_none_or(|want| keys.has_kid(want));
+                match first {
+                    Err(Error::Invalid(m)) if !known_kid && m.contains("signature") => {
+                        let fresh: Arc<KeySet> = self.keys(get, issuer, true)?;
+                        check(jwt, Keyring::Jwks(&fresh), &policy, now_s)
+                    }
+                    other => other,
+                }
             }
-            (None, None) => return Err(Error::Off),
-        };
-        if !verified {
-            return Err(invalid("the identity token's signature doesn't verify"));
+            (None, None) => Err(Error::Off),
         }
-        let exp = jwt.time("exp")?.ok_or_else(|| invalid("the identity token has no exp"))?;
-        if now_s >= exp + LEEWAY_S {
-            return Err(invalid("the identity token has expired"));
-        }
-        // A workload's token is short-lived; one good for days is a credential in its own right.
-        if exp - now_s > LIFETIME_MAX_S {
-            return Err(invalid("the identity token lives longer than a day"));
-        }
-        if jwt.time("nbf")?.is_some_and(|nbf| now_s + LEEWAY_S < nbf) {
-            return Err(invalid("the identity token isn't valid yet"));
-        }
-        if !jwt.audiences().contains(&audience) {
-            return Err(invalid(format!("the identity token isn't for audience {audience}")));
-        }
-        Ok(())
     }
 }
 
@@ -428,7 +725,7 @@ pub fn pinned_keys(doc: &str) -> std::result::Result<usize, String> {
     if doc.len() > MAX_PINNED_BYTES {
         return Err(format!("jwks is at most {} KiB", MAX_PINNED_BYTES / 1024));
     }
-    let n = parse_jwks(doc.as_bytes())?.len();
+    let n = parse_jwks(doc.as_bytes())?.iter().filter(|k| k.fits(Alg::Rs256) || k.fits(Alg::Es256)).count();
     if n == 0 {
         return Err("jwks has no RS256 or ES256 (P-256) signing key".into());
     }
@@ -545,6 +842,14 @@ impl Window {
     }
 }
 
+/// Whether a GitHub Actions token is a `pull_request_target` run's under rule `claims` that don't
+/// name `event_name`. Such a run is the base repository's workflow started by anyone's pull
+/// request (a fork's too) with the repository's own permissions, so a rule that names only the
+/// repository never takes one; naming the claim (`event_name: "*"`, or that event) does.
+pub fn unasked_pull_request_target(issuer: &str, jwt: &Jwt<'_>, claims: &BTreeMap<String, String>) -> bool {
+    issuer.trim_end_matches('/').starts_with(GITHUB_ACTIONS) && jwt.str("event_name") == Some("pull_request_target") && !claims.keys().any(|k| k == "event_name" || k == "/event_name")
+}
+
 /// Whether `text` matches `pattern`, where `*` stands for any run of characters (none too). No
 /// other wildcards; linear in practice (the classic two-pointer match, no recursion).
 pub fn wildcard(pattern: &str, text: &str) -> bool {
@@ -587,6 +892,60 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
+    /// `header.claims.signature` with `sign` over the first two parts.
+    fn signed(header: Json, claims: Json, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let si = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        format!("{si}.{}", b64(&sign(si.as_bytes())))
+    }
+
+    /// One policy, the rules every caller relies on: the algorithm picks the keyring (an HMAC
+    /// token never verifies against public keys, whatever bytes it was signed with), short HMAC
+    /// secrets never verify, a key's own `alg` binds it, and exp, iat and aud are checked.
+    #[test]
+    fn a_policy_holds_algorithms_keys_and_times() {
+        use super::{Alg, KeySet, Keyring, Policy, check};
+        use base64::Engine;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let point = pair.public_key().as_ref();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+        let set = KeySet::parse(jwks.as_bytes()).unwrap();
+        let now = 1_800_000_000;
+        let claims = json!({ "iss": "https://idp.example", "aud": ["a", "b"], "exp": now + 600, "iat": now - 5, "sub": "s" });
+        let es = |c: &Json, kid: &str| signed(json!({ "alg": "ES256", "kid": kid }), c.clone(), |m| pair.sign(&rng, m).unwrap().as_ref().to_vec());
+        let hs = |c: &Json, key: &[u8]| signed(json!({ "alg": "HS256" }), c.clone(), |m| ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), m).as_ref().to_vec());
+        let policy = Policy { issuer: "https://idp.example/", exact_issuer: false, audiences: &["b"], algs: &[Alg::Es256, Alg::Hs256], leeway_s: 60, max_lifetime_s: None, require_iat: true, audience_claim: "aud" };
+        let ok = |t: &str, keys: Keyring| check(&Jwt::parse(t).unwrap(), keys, &policy, now);
+        let secret = [7u8; 32];
+        assert!(ok(&es(&claims, "k1"), Keyring::Jwks(&set)).is_ok());
+        assert!(ok(&hs(&claims, &secret), Keyring::Hmac(&secret)).is_ok());
+        // Alg confusion: an HS256 token "signed" with the public key's bytes, against the JWKS.
+        assert!(ok(&hs(&claims, jwks.as_bytes()), Keyring::Jwks(&set)).is_err());
+        assert!(ok(&es(&claims, "k1"), Keyring::Hmac(&secret)).is_err(), "an ES256 token never checks against a secret");
+        assert!(ok(&hs(&claims, &secret[..16]), Keyring::Hmac(&secret[..16])).is_err(), "a 128-bit HMAC secret never verifies");
+        assert!(ok(&es(&claims, "k2"), Keyring::Jwks(&set)).is_err(), "another kid");
+        let es384 = KeySet::parse(jwks.replace("\"kid\"", "\"alg\":\"ES384\",\"kid\"").as_bytes()).unwrap();
+        assert!(es384.is_empty(), "a P-256 key naming ES384 is no key");
+        for bad in [json!({ "exp": now - 61 }), json!({ "iat": now + 120 }), json!({ "aud": "c" }), json!({ "iss": "https://other" })] {
+            let mut c = claims.clone();
+            c.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            assert!(ok(&es(&c, "k1"), Keyring::Jwks(&set)).is_err(), "{bad}");
+        }
+        let mut no_iat = claims.clone();
+        no_iat.as_object_mut().unwrap().remove("iat");
+        assert!(ok(&es(&no_iat, "k1"), Keyring::Jwks(&set)).is_err());
+        let exact = Policy { exact_issuer: true, ..policy };
+        assert!(check(&Jwt::parse(&es(&claims, "k1")).unwrap(), Keyring::Jwks(&set), &exact, now).is_err(), "an exact issuer takes no trailing slash");
+        let rs_only = Policy { algs: &[Alg::Rs256], ..exact };
+        assert!(check(&Jwt::parse(&es(&claims, "k1")).unwrap(), Keyring::Jwks(&set), &rs_only, now).is_err(), "an algorithm the policy doesn't take");
+        assert!(Jwt::parse(&format!("{}.e30.", b64(br#"{"alg":"none"}"#))).is_err());
+    }
+
     #[test]
     fn a_window_counts_each_key_apart() {
         let w = Window::default();
@@ -619,6 +978,29 @@ mod tests {
         assert!(open_to_others("https://token.actions.githubusercontent.com/acme-corp/", "repo:acme/web:ref:refs/heads/main").is_none());
     }
 
+    /// CircleCI: one issuer per organization, shared by its projects; the subject names one.
+    #[test]
+    fn a_circleci_identity_names_one_project() {
+        let org = "00000000-0000-0000-0000-0000000c1c1e";
+        let iss = format!("https://oidc.circleci.com/org/{org}");
+        assert!(open_to_others(&iss, &format!("org/{org}/project/00000000-0000-0000-0000-00000000f00d/user/*")).is_none());
+        assert!(open_to_others(&iss, &format!("org:{org}:project:00000000-0000-0000-0000-00000000f00d:*")).is_none());
+        for open in [format!("org/{org}/project/*"), format!("org/{org}/*"), format!("org:{org}:project::user:x"), "*".into()] {
+            assert!(open_to_others(&iss, &open).is_some(), "{open}");
+        }
+    }
+
+    /// Bitbucket Pipelines: one issuer per workspace, shared by its repositories; the subject
+    /// starts with one repository's UUID.
+    #[test]
+    fn a_bitbucket_identity_names_one_repository() {
+        let iss = "https://api.bitbucket.org/2.0/workspaces/acme-example/pipelines-config/identity/oidc";
+        assert!(open_to_others(iss, "{00000000-0000-0000-0000-0000000b0b0b}:*").is_none());
+        for open in ["{*}:*", "*", "{00000000-0000-0000-0000-0000000b0b0b}*", "{}:*"] {
+            assert!(open_to_others(iss, open).is_some(), "{open}");
+        }
+    }
+
     #[test]
     fn claim_rules_reach_nested_and_list_claims() {
         let t = jwt(json!({
@@ -638,6 +1020,19 @@ mod tests {
         assert!(!t.matches("/groups/01", "team-web") && !t.matches("/ref/0", "*"), "no leading zeros; a string has no elements");
         // Escapes: ~1 is /, ~0 is ~; anything else after ~ names nothing.
         assert!(t.matches("/a~1b/c~0d", "x") && !t.matches("/a/b/c~d", "x") && !t.matches("/a~2b/c~0d", "x"));
+    }
+
+    /// A `pull_request_target` run (a fork's pull request starting the base repo's workflow) is
+    /// taken only by a rule that names `event_name`.
+    #[test]
+    fn a_pull_request_target_run_is_taken_only_when_asked_for() {
+        let gh = "https://token.actions.githubusercontent.com";
+        let t = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "pull_request_target" }));
+        assert!(super::unasked_pull_request_target(gh, &t, &rules(&[("/repository_id", "1")])));
+        assert!(!super::unasked_pull_request_target(gh, &t, &rules(&[("event_name", "*")])));
+        assert!(!super::unasked_pull_request_target("https://gitlab.com", &t, &rules(&[])));
+        let push = jwt(json!({ "sub": "repo:acme/site:ref:refs/heads/main", "event_name": "push" }));
+        assert!(!super::unasked_pull_request_target(gh, &push, &rules(&[])));
     }
 
     #[test]

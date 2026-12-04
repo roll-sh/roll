@@ -11,8 +11,20 @@
 // dots, a select's options and anything under [data-roll-mask] too, and a password field's value
 // is never read at all, not for its length. No <script> or <noscript>, no event handler, no
 // javascript: URL, and none of roll's own toolbar (`skip`, its host element).
+//
+// Styles go in the recording itself, so a replay needs nothing from the preview (asleep, deleted,
+// private) and loads no stylesheet or font: every stylesheet is its rules as text (another host's
+// fetched where it allows it), with its imports in place, its relative URLs made whole, and its
+// fonts as data: URLs. The budgets, inside the recording's 2 MiB: CSS 256 KiB a stylesheet and
+// 384 KiB a snapshot, fonts 96 KiB each and 256 KiB in all (as base64, about a third more), a
+// snapshot with all of it 1.25 MiB, and 640 KiB of events a segment. A sheet whose rules change
+// through the CSS object model (a styled-components or Emotion app's `insertRule`) is sent again,
+// whole, half a second after at most (at once when a note takes the recording), and
+// `document.adoptedStyleSheets` are `<style>`s after everything else under `<html>`. Shadow roots
+// aren't recorded.
 (skip) => {
-  const MAX = 2 << 20, SNAP_MAX = 900 << 10, SEG_MAX = 1 << 20, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10, CSS_MAX = 256 << 10;
+  const MAX = 2 << 20, SNAP_MAX = 1280 << 10, SEG_MAX = 640 << 10, SEG_MS = 30000, PAST_MS = 60000, ATTR_MAX = 16 << 10;
+  const CSS_MAX = 256 << 10, CSS_ALL = 384 << 10, FONT_MAX = 96 << 10, FONTS_MAX = 256 << 10, FONT_WAIT = 3000;
   const SVG = "http://www.w3.org/2000/svg";
   const enc = new TextEncoder();
   const bytes = (s) => enc.encode(s).length;
@@ -51,7 +63,7 @@
       if (n.startsWith("on") || n === "srcdoc" || n === "value" || n === "checked" || n === "selected" || value.length > ATTR_MAX || runs(value)) continue;
       if (hide && (n === "src" || n === "srcset" || n === "poster" || n === "data" || n === "href")) continue;
       // An SVG attribute's name keeps its case (`viewBox`).
-      a[name] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : value;
+      a[name] = hide && (n === "alt" || n === "title" || n === "aria-label" || n === "placeholder" || n === "label") ? mask(value) : n === "style" ? whole(value, location.href) : value;
     }
     if (tag === "input") {
       const type = (el.getAttribute("type") || "text").trim().toLowerCase();
@@ -75,22 +87,245 @@
     if (el.scrollTop || el.scrollLeft) a["data-roll-scroll"] = `${Math.round(el.scrollLeft)},${Math.round(el.scrollTop)}`;
     return a;
   };
-  // A stylesheet's rules as text (a linked one's the page may read, or one made through the
-  // CSSOM, whose element is empty), its relative URLs made whole.
-  const css = (sheet) => {
-    let rules = null;
-    try { rules = sheet && sheet.cssRules; } catch { return null; }
-    if (!rules) return null;
-    let text = "";
-    for (const r of rules) {
-      text += r.cssText + "\n";
-      if (text.length > CSS_MAX) return null;
-    }
-    const base = sheet.href || location.href;
-    return text.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/g, (m, q, u) => {
+  // CSS's relative URLs made whole (an image's: roll keeps only https: and data: ones).
+  const whole = (text, base) =>
+    text.replace(/url\(\s*(["']?)([^"')]+)\1\s*\)/g, (m, q, u) => {
       if (/^(data:|#)/i.test(u)) return m;
       try { return `url("${new URL(u, base).href}")`; } catch { return m; }
     });
+
+  // Stylesheets of another host the page can't read, fetched once each where that host allows it
+  // (CORS, no cookies): href → their rules, parsed into a sheet of the recorder's, or null.
+  const remote = new Map();
+  const fetchSheet = async (href) => {
+    if (remote.has(href)) return;
+    remote.set(href, null);
+    try {
+      const r = await fetch(href, { mode: "cors", credentials: "omit" });
+      const text = r.ok ? await r.text() : "";
+      if (!text || text.length > CSS_MAX) return;
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(text);
+      remote.set(href, sheet);
+    } catch {}
+  };
+  // A sheet's rules and the URL its relative ones are against, or null when they can't be read.
+  const rulesOf = (sheet) => {
+    try { if (sheet && sheet.cssRules) return [sheet.cssRules, sheet.href || location.href]; } catch {}
+    const got = sheet && sheet.href ? remote.get(sheet.href) : null;
+    return got ? [got.cssRules, sheet.href] : null;
+  };
+  // Each readable sheet under `sheet` (its imports'), with `onFace` for each @font-face rule and
+  // `onRemote` for each href it can't read.
+  const eachSheet = (sheet, onRemote, onFace, depth = 0) => {
+    if (!sheet || depth > 4) return;
+    const got = rulesOf(sheet);
+    if (!got) return void (sheet.href && onRemote && onRemote(sheet.href));
+    for (const r of got[0]) {
+      if (r.type === 3) eachSheet(r.styleSheet, onRemote, onFace, depth + 1);
+      else if (r.type === 5 && onFace) onFace(r, got[1]);
+    }
+  };
+
+  // Fonts, fetched once each: url → a data: URL, or null when it isn't kept (not a font, refused,
+  // past its budget, or still on its way).
+  const fonts = new Map();
+  let fontBytes = 0;
+  const FONT_EXT = { woff2: "font/woff2", woff: "font/woff", ttf: "font/ttf", otf: "font/otf" };
+  const fontType = (url, type) => {
+    const t = (type || "").split(";")[0].trim().toLowerCase();
+    if (/^font\/(woff2|woff|ttf|otf|sfnt|collection)$/.test(t)) return t;
+    const ext = /\.([a-z0-9]+)$/i.exec(new URL(url).pathname);
+    return (ext && FONT_EXT[ext[1].toLowerCase()]) || null;
+  };
+  const dataUrl = (blob) => new Promise((ok) => { const f = new FileReader(); f.onload = () => ok(typeof f.result === "string" ? f.result : null); f.onerror = () => ok(null); f.readAsDataURL(blob); });
+  const fetchFont = async (url) => {
+    if (fonts.has(url)) return;
+    fonts.set(url, null);
+    try {
+      const r = await fetch(url, { credentials: "same-origin" });
+      const type = r.ok && fontType(url, r.headers.get("content-type"));
+      const len = Number(r.headers.get("content-length")) || 0;
+      if (!type || len > FONT_MAX || fontBytes + len > FONTS_MAX) return void (r.body && r.body.cancel());
+      const buf = await r.arrayBuffer();
+      // Counted the moment it's read, so fonts fetched together never pass the budget.
+      if (buf.byteLength > FONT_MAX || fontBytes + buf.byteLength > FONTS_MAX) return;
+      fontBytes += buf.byteLength;
+      fonts.set(url, await dataUrl(new Blob([buf], { type })));
+    } catch {}
+  };
+  // A list (`src`'s) split at its top-level commas.
+  const split = (s) => {
+    const parts = [];
+    let depth = 0, q = "", cur = "";
+    for (const c of s) {
+      if (q) { if (c === q) q = ""; }
+      else if (c === '"' || c === "'") q = c;
+      else if (c === "(") depth++;
+      else if (c === ")") depth--;
+      else if (c === "," && !depth) { parts.push(cur.trim()); cur = ""; continue; }
+      cur += c;
+    }
+    return [...parts, cur.trim()].filter(Boolean);
+  };
+  const URL_IN = /url\(\s*(["']?)(.*?)\1\s*\)/i;
+  // The font a face would load first (its first url()), made whole.
+  const firstFont = (r, base) => {
+    for (const part of split(r.style.getPropertyValue("src"))) {
+      const m = URL_IN.exec(part);
+      if (m) try { return new URL(m[2], base).href; } catch { return null; }
+    }
+    return null;
+  };
+  // Whether a face's unicode-range takes in "A" (no range: every character): its Latin face.
+  const latin = (range) =>
+    !range || range.split(",").some((r) => {
+      const m = /^\s*u\+([0-9a-f?]+)(?:-([0-9a-f]+))?\s*$/i.exec(r);
+      return !!m && parseInt(m[1].replace(/\?/g, "0"), 16) <= 0x41 && 0x41 <= parseInt(m[2] || m[1].replace(/\?/g, "f"), 16);
+    });
+  // Fetches what the next snapshot inlines: other hosts' stylesheets, then the fonts of the
+  // families the page has loaded a face of, Latin faces first, while the budget lasts.
+  const prefetch = async () => {
+    // What the page has loaded is known once it has.
+    if (document.readyState !== "complete") await new Promise((ok) => addEventListener("load", ok, { once: true }));
+    if (document.fonts) await document.fonts.ready;
+    const sheets = [];
+    for (const s of document.styleSheets) eachSheet(s, (href) => sheets.push(fetchSheet(href)), null);
+    await Promise.all(sheets);
+    const unq = (f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase();
+    const used = new Set();
+    for (const f of document.fonts || []) if (f.status === "loaded") used.add(unq(f.family));
+    const wanted = [];
+    for (const s of document.styleSheets)
+      eachSheet(s, null, (r, base) => {
+        const url = used.has(unq(r.style.getPropertyValue("font-family"))) && firstFont(r, base);
+        if (url && !/^data:/i.test(url) && !fonts.has(url)) wanted.push([latin(r.style.getPropertyValue("unicode-range")) ? 0 : 1, url]);
+      });
+    wanted.sort((a, b) => a[0] - b[0]);
+    for (const [, url] of wanted) await fetchFont(url);
+  };
+  const prefetched = () => Promise.race([prefetch().catch(() => {}), new Promise((ok) => setTimeout(ok, FONT_WAIT))]);
+
+  // A @font-face rule with its font as a data: URL (and its local() ones), or "" when its font
+  // isn't kept: the page's text then falls back to a system font. `withFonts`: off for a
+  // snapshot too big with them.
+  let withFonts = true;
+  const face = (r, base, got) => {
+    const url = firstFont(r, base);
+    const data = withFonts && url && (/^data:font\//i.test(url) ? url : fonts.get(url));
+    const src = split(r.style.getPropertyValue("src")).filter((p) => /^local\(/i.test(p));
+    if (data) {
+      const part = split(r.style.getPropertyValue("src")).find((p) => URL_IN.test(p));
+      src.unshift(part.replace(URL_IN, `url("${data}")`));
+      got.fonts += data.length;
+    } else if (url) got.dropped++;
+    if (!src.length) return "";
+    const decls = [];
+    for (let i = 0; i < r.style.length; i++) {
+      const p = r.style.item(i);
+      if (p !== "src") decls.push(`${p}: ${r.style.getPropertyValue(p)}`);
+    }
+    return `@font-face { ${[...decls, `src: ${src.join(", ")}`].join("; ")}; }`;
+  };
+  // A stylesheet's rules as text, its imports' in their place, or null when it can't be read or
+  // is past CSS_MAX. `got` counts its CSS's length (not its fonts'), fonts left out, imports
+  // skipped.
+  const rules = (sheet, got, depth) => {
+    const read = depth > 4 ? null : rulesOf(sheet);
+    if (!read) return null;
+    const [list, base] = read;
+    let text = "";
+    for (const r of list) {
+      let t;
+      if (r.type === 3) {
+        t = rules(r.styleSheet, got, depth + 1);
+        if (t === null) { got.imports++; continue; }
+        if (r.media && r.media.mediaText) t = `@media ${r.media.mediaText} {\n${t}}`;
+        if (r.supportsText) t = `@supports ${r.supportsText} {\n${t}}`;
+        if (r.layerName != null) t = `@layer${r.layerName ? " " + r.layerName : ""} {\n${t}}`;
+      } else if (r.type === 5) t = face(r, base, got);
+      else {
+        t = whole(r.cssText, base);
+        got.css += t.length;
+      }
+      text += t + "\n";
+      if (got.css > CSS_MAX) return null;
+    }
+    return text;
+  };
+  // What a snapshot (or a batch of mutations) has left of its CSS budget.
+  let cssLeft = CSS_ALL;
+  // A stylesheet as it's recorded: its text, with what was left out of it (`dropped`), or why
+  // there's none (`why`: "loading", "unreadable", another host's that doesn't allow it, or "too
+  // big").
+  const sheetText = (el) =>
+    // A `<style>` that isn't CSS (another `type`) has no sheet: its text as it is.
+    el.localName === "style" && !el.sheet ? { text: el.textContent } : cssOf(el.sheet);
+  const cssOf = (sheet) => {
+    const got = { css: 0, fonts: 0, dropped: 0, imports: 0 };
+    const text = sheet ? rules(sheet, got, 0) : null;
+    if (text === null) return { why: !sheet ? "loading" : got.css > CSS_MAX ? "too big" : "unreadable" };
+    if (got.css > cssLeft) return { why: "too big" };
+    cssLeft -= got.css;
+    const dropped = [got.dropped && `${got.dropped} font${got.dropped > 1 ? "s" : ""}`, got.imports && `${got.imports} import${got.imports > 1 ? "s" : ""}`].filter(Boolean).join(", ");
+    return { text, dropped };
+  };
+  // The `<style>` that stands for a stylesheet (a `<link>`'s, or a `<style>`'s own) and its text
+  // node, whose id says where its text goes when it changes.
+  const styles = new WeakMap();
+  const said = (s, a) => {
+    if (s.why) a["data-roll-skipped"] = s.why;
+    if (s.dropped) a["data-roll-dropped"] = s.dropped;
+    return a;
+  };
+  const styleNodes = (el, id, parent, at, a, into) => {
+    const s = sheetText(el);
+    said(s, a);
+    into.push({ i: id, p: parent, ...at, n: "style", a, ...(el.namespaceURI === SVG ? { s: 1 } : {}) });
+    const text = s.text ?? "";
+    const tid = styles.get(el) || next++;
+    styles.set(el, tid);
+    into.push({ i: tid, p: id, x: text });
+  };
+  // Sheets whose rules changed through the CSSOM since they were last sent (the top sheet, for an
+  // import's): sent again as their `<style>`'s text at the next flush.
+  const dirty = new Set();
+  // The document's adopted sheets as they were last sent, `[sheet, id, text id]` each: `<style>`s
+  // last under `<html>` (they cascade after every other sheet), made again when the list changes.
+  let adopted = [];
+  const adoptedNow = () => document.adoptedStyleSheets || [];
+  const adoptedMoved = () => {
+    const now = adoptedNow();
+    return now.length !== adopted.length || adopted.some(([sheet], i) => sheet !== now[i]);
+  };
+  const adoptedNodes = (into) => {
+    const root = ids.get(document.documentElement);
+    adopted = [];
+    if (!root) return;
+    for (const sheet of adoptedNow()) {
+      const s = cssOf(sheet), id = next++, tid = next++;
+      into.push({ i: id, p: root, n: "style", a: said(s, { "data-roll-adopted": "" }) });
+      into.push({ i: tid, p: id, x: s.text ?? "" });
+      adopted.push([sheet, id, tid]);
+    }
+  };
+  // What changed through the CSSOM, into mutation `e`: each changed sheet's rules again (a sheet
+  // now past its budget keeps the text it had, and says so), and the adopted sheets made again
+  // when they're other ones.
+  const restyle = (e) => {
+    for (const sheet of dirty) {
+      const el = sheet.ownerNode, own = adopted.find(([s]) => s === sheet);
+      let id, tid, s;
+      if (el && el.isConnected && styles.has(el) && !out(el)) [id, tid, s] = [ids.get(el), styles.get(el), sheetText(el)];
+      else if (!el && own) [id, tid, s] = [own[1], own[2], cssOf(sheet)];
+      else continue;
+      e.attr.push([id, "data-roll-skipped", s.why ?? null]);
+      if (s.text !== undefined) e.text.push([tid, s.text]);
+    }
+    dirty.clear();
+    if (!adoptedMoved()) return;
+    for (const [, id] of adopted) e.rm.push(id);
+    adoptedNodes(e.add);
   };
   // `node` and everything under it, in document order, into `into`.
   const walk = (node, parent, before, hide, into) => {
@@ -103,34 +338,28 @@
     if (node.nodeType !== 1) return;
     const tag = node.localName;
     if (tag === "script" || tag === "noscript") return;
+    // A stylesheet is its text (the replay loads none); no other link is kept.
+    const sheet = tag === "link" && /(^|\s)stylesheet(\s|$)/i.test(node.getAttribute("rel") || "");
+    if (tag === "link" && !sheet) return;
     const h = hide || region(node);
     const id = idOf(node);
     const svg = node.namespaceURI === SVG ? { s: 1 } : {};
     const at = before ? { b: before } : {};
-    if (tag === "link" && /(^|\s)stylesheet(\s|$)/i.test(node.getAttribute("rel") || "")) {
-      const text = css(node.sheet);
-      if (text !== null) {
-        const media = node.getAttribute("media");
-        into.push({ i: id, p: parent, ...at, n: "style", a: media ? { media } : {} }, { i: next++, p: id, x: text });
-        return;
-      }
+    if (sheet) {
+      const media = node.getAttribute("media");
+      return styleNodes(node, id, parent, at, media ? { media } : {}, into);
     }
+    if (tag === "style") return styleNodes(node, id, parent, at, attrs(node, false), into);
     into.push({ i: id, p: parent, ...at, n: tag, a: attrs(node, h), ...svg });
     if (tag === "textarea") return;
-    if (tag === "style") {
-      if (!node.textContent.trim()) {
-        const text = css(node.sheet);
-        if (text) into.push({ i: next++, p: id, x: text });
-        return;
-      }
-      for (let c = node.firstChild; c; c = c.nextSibling) walk(c, id, 0, false, into);
-      return;
-    }
     for (let c = node.firstChild; c; c = c.nextSibling) walk(c, id, 0, h, into);
   };
   const snapshot = () => {
     const nodes = [];
+    cssLeft = CSS_ALL;
     walk(document.documentElement, 0, 0, false, nodes);
+    adoptedNodes(nodes);
+    dirty.clear();
     return { k: "snap", t: now(), w: innerWidth, h: innerHeight, x: Math.round(scrollX), y: Math.round(scrollY), nodes };
   };
 
@@ -140,15 +369,24 @@
   const start = () => {
     rolling = false;
     if (dead) return;
+    // Fonts the page has loaded since, for the next snapshot.
+    prefetch().catch(() => {});
     let snap = null;
     try {
       flush(observer.takeRecords());
       snap = JSON.stringify(snapshot());
+      // Too big with its fonts: without them (a system font) rather than no recording.
+      if (bytes(snap) > SNAP_MAX) {
+        withFonts = false;
+        snap = JSON.stringify(snapshot());
+      }
     } catch { snap = null; }
+    withFonts = true;
     const size = snap ? bytes(snap) : Infinity;
     // A page too big to keep whole isn't recorded.
     if (size > SNAP_MAX) return stop();
-    segs.push({ t: now(), snap, events: [], bytes: size });
+    // `bytes`: its events' (the snapshot's are counted against SNAP_MAX).
+    segs.push({ t: now(), snap, events: [], bytes: 0 });
     if (segs.length > 2) segs.shift();
   };
   const push = (e) => {
@@ -176,9 +414,11 @@
   // Mutations, read at the end of each batch: what's gone, what's new (whole, once, in document
   // order, each before its next sibling that was there already), and what changed on the rest.
   const flush = (records) => {
-    if (dead || !records.length) return;
-    const gone = new Set(), fresh = new Set(), changed = new Map(), texts = new Set();
+    if (dead || (!records.length && !dirty.size && !adoptedMoved())) return;
+    const gone = new Set(), fresh = new Set(), changed = new Map(), texts = new Set(), restyled = new Set();
     for (const r of records) {
+      const style = r.type === "attributes" ? null : r.type === "childList" ? r.target : r.target.parentNode;
+      if (style && style.localName === "style") restyled.add(style);
       if (r.type === "childList") {
         for (const n of r.removedNodes) gone.add(n);
         for (const n of r.addedNodes) fresh.add(n);
@@ -187,6 +427,7 @@
         changed.get(r.target).add(r.attributeName);
       } else texts.add(r.target);
     }
+    cssLeft = CSS_ALL;
     const e = { k: "mut", t: now(), rm: [], add: [], attr: [], text: [] };
     for (const n of gone) if (ids.has(n) && (!n.isConnected || fresh.has(n))) e.rm.push(ids.get(n));
     const under = (n) => { for (let p = n.parentNode; p; p = p.parentNode) if (fresh.has(p)) return true; return false; };
@@ -205,8 +446,15 @@
     for (const n of texts) {
       const parent = n.parentElement;
       if (!n.isConnected || !ids.has(n) || !parent || fresh.has(n) || under(n) || out(n) || parent.localName === "textarea") continue;
-      e.text.push([ids.get(n), parent.localName !== "style" && hidden(parent) ? mask(n.nodeValue) : n.nodeValue]);
+      e.text.push([ids.get(n), hidden(parent) ? mask(n.nodeValue) : n.nodeValue]);
     }
+    // A `<style>` whose text changed: its rules again, as its one text node's.
+    for (const el of restyled) {
+      if (!el.isConnected || !styles.has(el) || fresh.has(el) || under(el) || out(el)) continue;
+      e.text.push([styles.get(el), sheetText(el).text ?? ""]);
+      dirty.delete(el.sheet);
+    }
+    restyle(e);
     for (const k of ["rm", "add", "attr", "text"]) if (!e[k].length) delete e[k];
     if (e.rm || e.add || e.attr || e.text) push(e);
   };
@@ -251,14 +499,18 @@
     if (attr.length) push({ k: "mut", t: now(), attr });
   };
   // A stylesheet added after the snapshot has no rules to keep until it loads: said again then,
-  // as its rules.
+  // as its rules, once its fonts are fetched too.
   const onLoad = (e) => {
     const el = e.target;
-    if (dead || !(el instanceof Element) || el.localName !== "link" || !ids.has(el) || !el.isConnected || out(el) || css(el.sheet) === null) return;
-    try { flush(observer.takeRecords()); } catch { return stop(); }
-    const add = [];
-    place(el, new Set(), add);
-    if (add.length) push({ k: "mut", t: now(), rm: [ids.get(el)], add });
+    if (dead || !(el instanceof Element) || el.localName !== "link" || !ids.has(el)) return;
+    prefetched().then(() => {
+      if (dead || !el.isConnected || out(el)) return;
+      try { flush(observer.takeRecords()); } catch { return stop(); }
+      const add = [];
+      cssLeft = CSS_ALL;
+      place(el, new Set(), add);
+      if (add.length) push({ k: "mut", t: now(), rm: [ids.get(el)], add });
+    });
   };
   const listen = (on) => {
     const f = on ? addEventListener : removeEventListener;
@@ -271,15 +523,49 @@
     f("input", onInput, true);
     f("change", onInput, true);
   };
+  // The CSSOM's writes, heard where a page makes them (rrweb's way): each marks its sheet changed
+  // and asks for a flush, half a second apart at most. Put back as they were when it stops.
+  const later = every(500, () => { if (!dead) try { flush(observer.takeRecords()); } catch { stop(); } });
+  const mark = (sheet) => {
+    let s = sheet;
+    while (s && s.parentStyleSheet) s = s.parentStyleSheet;
+    if (s && !dead) { dirty.add(s); later(); }
+  };
+  const patched = [];
+  const wrap = (proto, name, sheetOf) => {
+    const f = proto && Object.prototype.hasOwnProperty.call(proto, name) ? proto[name] : null;
+    if (typeof f !== "function") return;
+    const w = function (...a) {
+      const r = f.apply(this, a);
+      try {
+        if (r && typeof r.then === "function") r.then(() => mark(sheetOf(this)), () => {});
+        else mark(sheetOf(this));
+      } catch {}
+      return r;
+    };
+    proto[name] = w;
+    patched.push([proto, name, f, w]);
+  };
+  const W = window;
+  for (const name of ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]) wrap(W.CSSStyleSheet && CSSStyleSheet.prototype, name, (t) => t);
+  for (const name of ["insertRule", "deleteRule"]) wrap(W.CSSGroupingRule && CSSGroupingRule.prototype, name, (t) => t.parentStyleSheet);
+  // A new list of adopted sheets (one pushed to the list in place is seen at the next flush).
+  const adoptedSet = Object.getOwnPropertyDescriptor(Document.prototype, "adoptedStyleSheets");
+  if (adoptedSet && adoptedSet.set && adoptedSet.configurable)
+    Object.defineProperty(Document.prototype, "adoptedStyleSheets", { ...adoptedSet, set(v) { adoptedSet.set.call(this, v); if (this === document && !dead) later(); } });
   function stop() {
     dead = true;
     segs = [];
     observer.disconnect();
     listen(false);
+    for (const [proto, name, f, w] of patched) if (proto[name] === w) proto[name] = f;
+    patched.length = 0;
+    if (adoptedSet && adoptedSet.set && adoptedSet.configurable) Object.defineProperty(Document.prototype, "adoptedStyleSheets", adoptedSet);
   }
   observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
   listen(true);
-  start();
+  // The first snapshot waits for the page's fonts (FONT_WAIT at most).
+  prefetched().then(start);
 
   return {
     // How far back a recording sent now would go (s), or 0 when there's none.

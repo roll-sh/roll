@@ -121,7 +121,14 @@ CREATE TABLE IF NOT EXISTS note_tells (
     text TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER NOT NULL,
+    why TEXT NOT NULL DEFAULT 'thread',
     UNIQUE (review_id, to_handle)
+);
+-- Each person's own setting for the mail about notes (`notes::NoteMail`), by account (`usr_…`).
+CREATE TABLE IF NOT EXISTS note_mail_prefs (
+    person TEXT PRIMARY KEY,
+    mail TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 -- The notes guests left through a share link (their reviews on the change).
 CREATE TABLE IF NOT EXISTS guest_notes (
@@ -718,6 +725,7 @@ pub struct Tell {
     pub subject: String,
     pub text: String,
     pub attempts: i64,
+    pub why: crate::notes::Why,
 }
 
 /// A live share link, as [`Store::share_live`] finds it.
@@ -1244,6 +1252,10 @@ impl Store {
         }
         if !db.has_column("resources", "mask_digest")? {
             db.add_column("resources", "mask_digest", "TEXT")?;
+        }
+        // Why a tell's person is told (`notes::Why`): what their own setting weighs.
+        if !db.has_column("note_tells", "why")? {
+            db.add_column("note_tells", "why", "TEXT NOT NULL DEFAULT 'thread'")?;
         }
         // The branch's own schema lines as it was made (JSON), for `schema::diff_since`.
         // What an earlier push's copy of the data holds and costs (read with the branches').
@@ -2384,8 +2396,9 @@ impl Store {
         let projects: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT project_id FROM previews", params![], |r| r.get(0)))?;
         let mut out = Vec::new();
         for p in projects {
-            if let Some(cols) = self.settings(&p)?.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_base_digest(&p, cols));
+            let s = self.settings(&p)?;
+            if let Some(cols) = s.masking.get(&key).filter(|c| !c.is_empty()) {
+                out.push(crate::engine::mask_base_digest(&p, cols, s.relations_of(&key)));
             }
         }
         Ok(out)
@@ -3256,6 +3269,19 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// The signature of an unsubscribe link's `parts` (`notes` mail's one-click link), derived
+    /// from the store's key as a preview's SMTP password is: every node checks it, nothing kept.
+    pub fn unsubscribe_mac(&self, parts: &[&str]) -> Result<String> {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"unsubscribe:");
+        for p in parts {
+            m.update(p.as_bytes());
+            m.update(b"\n");
+        }
+        Ok(hex::encode(m.finalize().into_bytes()))
+    }
+
     /// Whether `user`/`password` are a live preview's SMTP sign-in (compared in constant time).
     pub fn mail_signs_in(&self, user: &str, password: &str) -> Result<bool> {
         let Ok(r) = self.row(user) else { return Ok(false) };
@@ -3370,7 +3396,11 @@ impl Store {
             let marks = vec!["?"; chunk.len()].join(", ");
             let rows: Vec<(String, crate::notes::Comment)> = self.db.read(|c| {
                 c.query(&format!("SELECT preview_id, id, by, body, at, outside FROM own_notes WHERE preview_id IN ({marks}) ORDER BY at, id"), chunk, |r| {
-                    Ok((r.get(0)?, crate::notes::Comment { id: r.get(1)?, by: r.get(2)?, body: r.get(3)?, at: r.get(4)?, outside: r.get::<_, i64>(5)? != 0 }))
+                    // Said in roll by a signed-in person (their handle); not a guest's, a token's
+                    // (`token:…`) or the operator's.
+                    let (by, outside): (String, bool) = (r.get(2)?, r.get::<_, i64>(5)? != 0);
+                    let person = !outside && !by.contains(':') && by != OPERATOR;
+                    Ok((r.get(0)?, crate::notes::Comment { id: r.get(1)?, by, body: r.get(3)?, at: r.get(4)?, outside, person }))
                 })
             })?;
             for (preview, comment) in rows {
@@ -4686,13 +4716,13 @@ impl Store {
         })?)
     }
 
-    /// Mail to send about review `review` (once per review and person).
-    pub fn add_tell(&self, id: &str, review: &str, to: &str, subject: &str, text: &str) -> Result<()> {
+    /// Mail to send about review `review` (once per review and person), told for `why`.
+    pub fn add_tell(&self, id: &str, review: &str, to: &str, subject: &str, text: &str, why: crate::notes::Why) -> Result<()> {
         let now = self.now_ms()?;
         self.db.write(|c| {
             c.execute(
-                "INSERT INTO note_tells (id, preview_id, review_id, to_handle, subject, text, next_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                params![format!("tel_{}", &new_token()[..12]), id, review, to, subject, text, now],
+                "INSERT INTO note_tells (id, preview_id, review_id, to_handle, subject, text, next_at, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                params![format!("tel_{}", &new_token()[..12]), id, review, to, subject, text, now, why.as_str()],
             )
             .map(drop)
         })?;
@@ -4705,9 +4735,9 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let due: Vec<Tell> = c.query(
-                "SELECT id, preview_id, to_handle, subject, text, attempts FROM note_tells WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+                "SELECT id, preview_id, to_handle, subject, text, attempts, why FROM note_tells WHERE next_at <= ? ORDER BY next_at LIMIT ?",
                 params![now, n as i64],
-                |r| Ok(Tell { id: r.get(0)?, preview: r.get(1)?, to: r.get(2)?, subject: r.get(3)?, text: r.get(4)?, attempts: r.get(5)? }),
+                |r| Ok(Tell { id: r.get(0)?, preview: r.get(1)?, to: r.get(2)?, subject: r.get(3)?, text: r.get(4)?, attempts: r.get(5)?, why: crate::notes::Why::parse(&r.get::<_, String>(6)?) }),
             )?;
             for d in &due {
                 c.execute("UPDATE note_tells SET next_at = ? WHERE id = ?", params![now + hold, d.id])?;
@@ -4719,6 +4749,61 @@ impl Store {
     /// The mail about a preview's notes still to send: `(to, attempts)`.
     pub fn pending_tells(&self, id: &str) -> Result<Vec<(String, i64)>> {
         Ok(self.db.read(|c| c.query("SELECT to_handle, attempts FROM note_tells WHERE preview_id = ? ORDER BY to_handle", [id], |r| Ok((r.get(0)?, r.get(1)?))))?)
+    }
+
+    /// Person `person`'s (`usr_…`) own setting for the mail about notes: everything until they
+    /// say otherwise.
+    pub fn note_mail(&self, person: &str) -> Result<crate::notes::NoteMail> {
+        let kept: Option<String> = self.db.read(|c| c.query_row("SELECT mail FROM note_mail_prefs WHERE person = ?", [person], |r| r.get(0)).optional())?;
+        Ok(kept.as_deref().and_then(crate::notes::NoteMail::parse).unwrap_or_default())
+    }
+
+    /// When `person` last changed their own setting (ms; 0: never). Their unsubscribe links sign
+    /// it, so a link made before a later change does nothing.
+    pub fn note_mail_changed(&self, person: &str) -> Result<i64> {
+        let at: Option<i64> = self.db.read(|c| c.query_row("SELECT updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| r.get(0)).optional())?;
+        Ok(at.unwrap_or(0))
+    }
+
+    /// Whether an unsubscribe link that signed `signed` as `person`'s last change still works:
+    /// their mail is off, or they haven't changed it since (what [`Self::unsubscribe_note_mail`]
+    /// decides, read only).
+    pub fn unsubscribe_works(&self, person: &str, signed: i64) -> Result<bool> {
+        let kept: Option<(String, i64)> = self.db.read(|c| c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(kept.is_none_or(|(mail, at)| mail == crate::notes::NoteMail::Off.as_str() || at <= signed))
+    }
+
+    /// An unsubscribe link's click: `person`'s mail about notes `off`, unless their setting
+    /// changed after `signed` (the link's moment of it): `false` then, and nothing changes. Off
+    /// already: left as it is (a second click answers the same), until they turn mail back on.
+    pub fn unsubscribe_note_mail(&self, person: &str, signed: i64) -> Result<bool> {
+        let now = self.now_ms()?;
+        let off = crate::notes::NoteMail::Off.as_str();
+        self.db.write(|c| {
+            let kept: Option<(String, i64)> = c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match kept {
+                Some((mail, _)) if mail == off => return Ok::<_, Error>(true),
+                Some((_, at)) if at > signed => return Ok(false),
+                _ => {}
+            }
+            c.execute(
+                "INSERT INTO note_mail_prefs (person, mail, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, updated_at = excluded.updated_at",
+                params![person, off, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn set_note_mail(&self, person: &str, mail: crate::notes::NoteMail) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO note_mail_prefs (person, mail, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, updated_at = excluded.updated_at",
+                params![person, mail.as_str(), now],
+            )
+            .map(drop)
+        })?;
+        Ok(())
     }
 
     /// A tell sent (or nobody to tell): gone. Not sent: tried again at `next_at`, or given up.
@@ -5194,6 +5279,7 @@ impl Store {
             screenshot_link,
             diff_link,
             note_links: Vec::new(),
+            open_notes: None,
             last_reset_at: r.last_reset_at,
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,

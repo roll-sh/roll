@@ -1750,6 +1750,68 @@ async fn a_person_exports_their_own_data() {
     assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/export", None).await.json["code"], "reauth_required");
 }
 
+/// SSH keys (docs/accounts.md, "SSH keys"): a person adds the line of their `.pub` file (sudo
+/// mode), roll apps' SSH listener finds them by its fingerprint, a key is on one account only, a
+/// private key is refused, and a removed key signs nobody in. Refused SSH connections count per
+/// address in the durable throttle.
+#[tokio::test]
+async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
+    let env = Env::new().await;
+    let line = |n: u8| {
+        let mut blob = Vec::new();
+        for part in [&b"ssh-ed25519"[..], &[n; 32][..]] {
+            blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            blob.extend_from_slice(part);
+        }
+        let fingerprint = format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&blob)));
+        (format!("ssh-ed25519 {} ada@laptop", base64::engine::general_purpose::STANDARD.encode(&blob)), fingerprint)
+    };
+    let (ada_key, ada_fp) = line(1);
+    let mut ada = Browser::default();
+    let invite = env.invite("ada@example.com").await;
+    env.email_sign_in(&mut ada, "ada@example.com", Some(&invite)).await;
+    let mut bob = Browser::default();
+    let invite = env.invite("bob@example.com").await;
+    env.email_sign_in(&mut bob, "bob@example.com", Some(&invite)).await;
+
+    let made = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
+    assert_eq!((made.json["name"].as_str(), made.json["fingerprint"].as_str()), (Some("ada@laptop"), Some(ada_fp.as_str())));
+    let ada_id = env.accounts.ssh_key_person(&ada_fp, true).unwrap().expect("the listener finds her");
+    // On one account only; never a private key.
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await.status, StatusCode::CONFLICT);
+    let private = env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n" }))).await;
+    assert_eq!(private.status, StatusCode::BAD_REQUEST, "{}", private.json);
+    let listed = env.call(&mut ada, Method::GET, "/v1/accounts/me/ssh-keys", None).await.json;
+    assert_eq!(listed["ssh_keys"].as_array().map(Vec::len), Some(1), "{listed}");
+    assert!(listed["ssh_keys"][0]["last_used_at"].is_i64(), "{listed}");
+    assert!(env.call(&mut bob, Method::GET, "/v1/accounts/me/ssh-keys", None).await.json["ssh_keys"].as_array().unwrap().is_empty());
+    // Bob can't remove hers; she can.
+    let id = made.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.call(&mut bob, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(env.call(&mut ada, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(env.accounts.ssh_key_person(&ada_fp, true).unwrap(), None);
+    assert!(ada_id.starts_with("usr_"));
+    // Adding one is sudo mode: an old session can't.
+    env.accounts.set_sudo_window(1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": line(2).0 }))).await.json["code"], "reauth_required");
+
+    // 30 refused connections from one address, then every key is refused there (not elsewhere).
+    let (here, there) = ("203.0.113.7".parse().unwrap(), "203.0.113.8".parse().unwrap());
+    for _ in 0..30 {
+        assert!(env.accounts.ssh_failed(here).unwrap());
+    }
+    assert!(!env.accounts.ssh_failed(here).unwrap());
+    assert!(!env.accounts.ssh_allowed(here).unwrap() && env.accounts.ssh_allowed(there).unwrap());
+    // An IPv6 client counts as its /64: another address of it is refused too, the next /64 isn't.
+    let (v6, same, next): (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) = ("2001:db8::1".parse().unwrap(), "2001:db8::ffff:2".parse().unwrap(), "2001:db8:0:1::1".parse().unwrap());
+    for _ in 0..=30 {
+        env.accounts.ssh_failed(v6).unwrap();
+    }
+    assert!(!env.accounts.ssh_allowed(same).unwrap() && env.accounts.ssh_allowed(next).unwrap());
+}
+
 /// A maker's root and an attestation certificate it signed for model `aaguid` (OU "Authenticator
 /// Attestation", FIDO's AAGUID extension), with the certificate's signing key: the root's PEM, the
 /// certificate's DER, the key.
@@ -2303,4 +2365,45 @@ async fn other_admins_are_told_of_security_changes() {
         std::fs::read_dir(&env.outbox).unwrap().filter_map(|e| e.ok()).map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).unwrap()).filter(|m| m["to"] == to && m["subject"].as_str().unwrap().contains("was made an admin")).count()
     };
     assert_eq!(mine("root@example.com"), 0);
+}
+
+/// A fresh second factor for one approval (docs/permissions.md, "A fresh second factor"): with
+/// neither a passkey nor an app there's none; a passkey's challenge is bound to its approval (a
+/// proof answered for one never decides another) and used once; without a passkey, an app's code
+/// counts once; someone with a passkey uses it.
+#[tokio::test]
+async fn a_fresh_factor_is_bound_to_its_approval() {
+    use roll_auth::{Factor, FactorProof, FreshFactor};
+    let env = Env::new().await;
+    let mut ada = Browser::default();
+    env.email_sign_in(&mut ada, "ada@example.com", Some(&env.invite("ada@example.com").await)).await;
+    let ada_id = env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.accounts.fresh_factor(&ada_id, "apr-a").unwrap(), FreshFactor::None);
+    assert!(env.accounts.check_fresh_factor(&ada_id, "apr-a", &FactorProof::Totp("123456".into())).unwrap().is_err(), "no factor, nothing counts");
+
+    // Ada's app: a code approves once.
+    let seed = roll_auth::totp::base32_decode(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp", None).await.json["secret"].as_str().unwrap()).unwrap();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let code = |s: i64| format!("{:06}", roll_auth::totp::totp(&seed, s));
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": code(step - 1) }))).await.status, StatusCode::OK);
+    assert_eq!(env.accounts.fresh_factor(&ada_id, "apr-a").unwrap(), FreshFactor::Totp);
+    let totp = FactorProof::Totp(code(step));
+    assert_eq!(env.accounts.check_fresh_factor(&ada_id, "apr-a", &totp).unwrap(), Ok(Factor::Totp));
+    assert!(env.accounts.check_fresh_factor(&ada_id, "apr-b", &totp).unwrap().is_err(), "a code works once");
+
+    // Bob's passkey: its challenge carries the approval it was made for.
+    let mut bob = Browser::default();
+    env.email_sign_in(&mut bob, "bob@example.com", Some(&env.invite("bob@example.com").await)).await;
+    let bob_id = env.call(&mut bob, Method::GET, "/v1/accounts/me", None).await.json["id"].as_str().unwrap().to_string();
+    let opts = env.call(&mut bob, Method::POST, "/v1/accounts/me/passkeys/options", None).await.json;
+    let mut key = Authenticator::new(0x04 | 0x10);
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/passkeys", Some(json!({ "id": opts["id"], "name": "Bob's key", "credential": key.create(&opts) }))).await.status, StatusCode::CREATED);
+    let FreshFactor::Passkey(o) = env.accounts.fresh_factor(&bob_id, "apr-a").unwrap() else { panic!("a passkey challenge") };
+    let proof = FactorProof::Passkey { id: o["id"].as_str().unwrap().into(), credential: key.get(&o, WEB) };
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-b", &proof).unwrap().is_err(), "another approval's proof");
+    assert_eq!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &proof).unwrap(), Ok(Factor::Passkey));
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &proof).unwrap().is_err(), "used once");
+    let FreshFactor::Passkey(o2) = env.accounts.fresh_factor(&bob_id, "apr-a").unwrap() else { panic!("a passkey challenge") };
+    assert_ne!(o2["publicKey"]["challenge"], o["publicKey"]["challenge"], "a new challenge each time");
+    assert!(env.accounts.check_fresh_factor(&bob_id, "apr-a", &FactorProof::Totp(code(step + 1))).unwrap().is_err(), "a passkey's holder uses it");
 }

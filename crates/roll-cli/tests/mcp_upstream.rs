@@ -1,7 +1,7 @@
 //! `roll mcp upstream …`, the real binary against the MCP gateway's routes behind rolld's gate in
 //! process (docs/mcp.md, "From the CLI"), with a fake upstream MCP server on loopback: an operator
 //! registers an upstream (its credential from stdin, never the command line), reads what it lists,
-//! pins it with the hashes that were read, limits its calls, and removes it.
+//! pins it with the hashes that were read, limits its calls, masks its answers, and removes it.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -167,10 +167,12 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     // looser one), its `repo` marked as what a call is about (an argument it doesn't take as a
     // string is refused), and `show` says so beside what the upstream listed.
     assert!(refused(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--resource-arg", "owner"], None)).contains("no such argument"));
-    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo"], Some("Open one issue.\n")));
-    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>)"), "{curated}");
+    let sets = r#"{"acme": {"repo": {"glob": "acme/*"}}}"#;
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete", "--resource-arg", "repo", "--constraints", sets], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write), a call is about its repo (a rule names values as create_issue:<value>), constrained (acme: repo {\"glob\":\"acme/*\"})"), "{curated}");
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+    assert!(shown.contains("    constraints: acme: repo {\"glob\":\"acme/*\"}"), "{shown}");
     assert!(shown.contains("  create_issue  offered  delete  ") && shown.contains("    action: you hold it at delete (its annotations say write)"), "{shown}");
 
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
@@ -188,6 +190,35 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
     assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
     assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
+    // What's masked in its answers: set, shown, and off (a kind roll doesn't know is refused).
+    assert!(out(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--kinds", "iban,card"], None)).contains("tracker: masks card, iban in its answers"));
+    assert!(out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None)).contains("mask: card, iban in its answers"));
+    assert!(refused(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--kinds", "passport"], None)).contains("kinds of sensitive data"));
+    assert!(out(&roll(&api, &["mcp", "upstream", "mask", "tracker", "--off"], None)).contains("tracker: masks nothing"));
+
+    // Its hook is set from the terminal: its secret is printed that once, `show` names where it
+    // is (never the secret), and --off takes it off. Anything but https is refused (plain http
+    // on loopback is this server's development switch).
+    assert!(refused(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--url", "ftp://hooks.example/roll"], None)).contains("https"));
+    let set = json_of(&roll(&api, &["--json", "mcp", "upstream", "hook", "tracker", "--url", "http://127.0.0.1:9/roll"], None));
+    let secret = set["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_") && set["hook"]["origin"] == "http://127.0.0.1:9", "{set}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("hook: http://127.0.0.1:9 (before each call") && !shown.contains(&secret), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "hook", "tracker", "--off"], None)).contains("tracker: no hook"));
+
+    // Its calls are recorded once it's on: the list says who called what and how it went, and
+    // --show prints what was sent and what came back, escaped (the upstream's words are outside
+    // roll's). Off records nothing more.
+    assert!(out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--on", "--retention-days", "7"], None)).contains("recorded from the next one, kept 7 days"));
+    let called = reqwest::Client::new().post(format!("{api}/v1/mcp/upstreams/tracker/tools/search/call")).bearer_auth(OPERATOR).header("content-type", "application/json").body(json!({ "arguments": { "q": "bugs\u{1b}[2J" } }).to_string()).send().await.unwrap();
+    assert!(called.status().is_success(), "{}", called.status());
+    let listed_now = out(&roll(&api, &["mcp", "upstream", "recordings", "tracker"], None));
+    assert!(listed_now.contains("tracker: recording, kept 7 days") && listed_now.contains("tool search  operator  tool_error"), "{listed_now}");
+    let rec = listed(&["--json", "mcp", "upstream", "recordings", "tracker"])["records"][0]["id"].as_str().unwrap().to_string();
+    let shown = out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--show", &rec], None));
+    assert!(shown.contains("tools/call: tool_error (HTTP 200)") && shown.contains(r#""q": "bugs\u001b[2J""#) && !shown.contains('\u{1b}'), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "recordings", "tracker", "--off"], None)).contains("tracker: its calls aren't recorded"));
 
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).

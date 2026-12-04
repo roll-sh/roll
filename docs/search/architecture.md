@@ -112,6 +112,81 @@ server.
 6. **Merges** (tiered policy, Lucene's defaults) run in the background only while a shard is
    being written. Merged segments are reordered (bipartite graph partitioning) when
    `index.sort` is not set, which shrinks postings and speeds up queries.
+   - **Threads.** A persistent shard with merges to do runs one on its *own* thread. At most
+     `cores - cores / 2` shards hold one at once on a node; a shard past that waits for the next
+     to free up. Merges beside a shard's own one (up to `clamp(cores / 2, 1, 4)` at once per
+     shard, Elasticsearch's `max_thread_count` default) each take a *pool* thread from the
+     node's `cores / 2` (`search_index::merge::budget`; `--merge-threads` on search-dev, 0 for one
+     merge thread per shard). A pool thread takes the shard's smallest queued merge and the own
+     thread the oldest, so pool threads turn over quickly and a max-sized merge runs on the own
+     thread. When the own merge ends first, a pool merge becomes the own one and its pool thread
+     goes back. A merge's fan-out (BP reordering's and HNSW graph building's threads, up to 8)
+     beyond its own thread is borrowed from the pool too, and a merge on a pool thread fans out
+     to none. Forced merges run on their request's thread (below). So a node runs at most
+     `cores + max(1, cores / 8)` merge threads: Elasticsearch 9.1's merge pool of `cores` plus its
+     `force_merge` pool. Workers start only when merges queue up and the budget would run one,
+     so a shard indexed slowly merges on one thread.
+   - **Fairness.** The pool is split evenly, rounding up, at each level of payer → tenant →
+     cluster → shard among those with a merge running. The payer is the person a cluster counts
+     toward (its owner, else who made it in a project; per-person caps and usage count the
+     same), the tenant its project, else that person; the operator's clusters are payers of
+     their own. With two people merging, neither holds more than half the pool, however many
+     projects and clusters each has. Own threads past the node's cap go to the waiter whose payer
+     holds the fewest; forced-merge slots too, and among payers holding equally few, to the one
+     granted a slot longest ago, so payers take turns however many calls one has queued. A share is checked when a merge or fan-out starts
+     and never taken away mid-merge: when a second person starts merging, the first one's pool
+     threads stop after their current merge, so a newcomer waits at most one (pool merges being
+     the small ones).
+   - **Memory.** A merge reserves what it may hold before it starts
+     (`search_index::merge::budget::merge_bytes`), and BP is held to its part:
+     - when it BP-reorders (2^18 documents and more), BP's forward index: the postings BP will
+       keep (those of terms in 4,096 documents or more) are counted from the inputs' term
+       dictionaries merged term by term (doc freqs, no postings; deleted documents count, so the
+       count is never low), BP's list is allocated for them with a quarter more room, and BP's RAM
+       budget is set to that (8 bytes a posting). BP never grows its list past the budget: past
+       it, the merge is written in its merge order and counted in `_stats`
+       (`merges.bp_skipped`, roll's own, shown once it happens). Capped at 768 MiB; plus about 28
+       bytes a document;
+     - the writer: up to 64 MiB in each of the five spill streams a segment writer grows side by
+       side, never more than the data it writes, and for vector fields the HNSW graph (about
+       `8m + 52` bytes a vector);
+     - BP frees its forward index before the writer starts, so a merge reserves the larger of the
+       two, plus 16 bytes a document of doc maps that both phases hold.
+
+     A merge starts only while every running merge's reservation and its own fit in an eighth of
+     the node's memory budget, except when no shard of the node is merging (one always may); a
+     shard refused waits like one refused an own thread. Forced merges always start (their slots
+     bound them) and count. The reservations count against the node's memory budget, so its
+     unloads see them, and an unload stops them (below). Measured on a merge of 2^18 documents:
+     docs/benchmarks/search.md, "Merge threads".
+   - **Unloads** stop a cluster's merges without waiting: none starts, running ones abort at
+     their next write or BP check and give back their threads and memory, and nothing they
+     produce is installed or left behind; the unload commits the segments as they are. A merge
+     creates its file under the shard's merge lock after checking the stop flag, so none
+     recreates a staging directory an unload removed. The same happens when the last handle to a
+     shard drops, and a shard gone while waiting for a thread leaves the wait list (a shard opened
+     again at its place, after `_close` and `_open`, waits anew).
+   - **Failures.** A merge that fails (an error, or a panic, which fails it alone) removes its
+     partial file and gives back its threads and memory, and its segments sit out of natural
+     merges while the shard's other merges go on. Each segment waits by its own count of failures
+     (1 s, doubling up to 17 min), and the segments of one failed merge come back by bisection:
+     those failed fewer times than the most-failed first, or with no difference, the lower half;
+     a segment a whole wait past its deadline comes back anyway (so once merges stop failing,
+     everything merges again). The healthy ones merge without a bad one, which keeps failing and
+     waits longer each time. Each failure logs one line and counts in `_stats` (`merges.failed` and
+     `merges.last_failure`, roll's own, shown only once a merge failed).
+   - **`_forcemerge`** waits for one of the node's `max(1, cores / 8)` forced-merge slots
+     (Elasticsearch's `force_merge` pool), handed out fairly by payer, only when there is
+     something to merge (otherwise it answers at once) and before it claims any segment. It waits
+     and merges off the async runtime's workers (`block_in_place`), so it never stalls other
+     requests, and reserves its memory and borrows its fan-out like any merge.
+   - **Billing.** Merges aren't metered: their CPU and memory are roll's cost (about a third of
+     indexing CPU when merges keep up: 105 µs a document against 68 on one thread,
+     docs/benchmarks/search.md, "Merge threads"). The fairness rule bounds how much of a node any
+     one person's indexing drives. Whether to bill them is a pricing decision still open.
+   - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
+     only a flush's commit (segments, live docs and the checkpoint captured in one critical
+     section) makes it durable in the manifest.
 
 ## Read path
 
@@ -235,14 +310,18 @@ the catalog before every pass. A node that writes a cluster it hasn't been told 
 default; the window only ever decides how much history is kept, never what a commit point holds.
 A window that grows keeps more only from then on: the catalog's `history_from` and the store's
 oldest retained state (`Store::history_floor_ms`) bound `at`, so a moment the shorter window
-pruned (its state, its WAL, a deleted index's history) is refused rather than read as empty.
+pruned is refused rather than read as empty. The store's floor sees cluster states only; a shard's
+history (an older commit point's WAL, a deleted index's tombstoned history) is kept by every node
+pruning by the fleet's largest window (`Store::set_node_windows`, from `search_node_history`), so
+`history_from` holds for it too.
 
 **Resetting in place to a moment** (`Control::reset_at`, README "Backups and history") is a
 point-in-time branch and a reset from a copy, run as one operation on the cluster's owner under
 its lease: the cluster is locked out and unloaded; its undo copy is branched from it as it is
 (a catalog row, `expires_at` set); a point-in-time copy of it at `at` is branched under a name no
-cluster can have (`reset_<id>`: `_` isn't allowed in names; the reset is marked on the cluster's
-row first, so what a crash leaves is found and removed); `Store::begin_reset` reads
+cluster can have (`reset_<id>_<ms>`: `_` isn't allowed in names; the reset is marked on the
+cluster's row first, with that time, so what a crash leaves is found and removed, by the purge
+sweep under the cluster's lease and operation); `Store::begin_reset` reads
 that copy and records the reset (its own copies of the commit points, cut where the copy's WAL
 ranges were cut, at `at`, so nothing written later replays); the point-in-time copy is deleted;
 the cluster's next load carries the reset out through the manifests' compare-and-swap. Security
@@ -354,8 +433,11 @@ Secrets a cluster stores for later use are sealed in its state (`search-es` `sea
 watch's HTTP passwords, headers (all but `Content-Type`, `Content-Length`, `Content-Encoding`,
 `Accept`/`Accept-*`, `User-Agent`, `Cache-Control` and `If-*`), URLs (path and params: webhook
 URLs carry their token in the path) and bodies that name a credential at their top level
-(`routing_key`, `token`, `secret`, `password`, an API key), connector secrets, Fleet secrets and
-inference endpoints' keys. AES-256-GCM under a key derived from the deployment's `ROLL_SECRET_KEY` (rolld;
+(`routing_key`, `token`, `secret`, `password`, an API key), connector secrets, Fleet secrets,
+inference endpoints' keys, and notification accounts' secure settings (Slack URLs, PagerDuty
+keys, SMTP passwords: Elasticsearch's and OpenSearch's keystore settings, taken through
+`PUT _cluster/settings` and kept apart from the other settings, each bound to its own name too:
+`notify/secure.rs`). AES-256-GCM under a key derived from the deployment's `ROLL_SECRET_KEY` (rolld;
 search-dev reads the same variable), a fresh nonce per value, and as associated data the
 value's kind bound to the cluster's id in the catalog (`<kind>:<cluster id>`, plus the entry's id
 for connector and Fleet secrets). The binding is per cluster (and per entry for those two), not

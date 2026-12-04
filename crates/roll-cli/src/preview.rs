@@ -383,7 +383,8 @@ pub enum Preview {
     Settings {
         project: String,
         /// `key=value`, dotted for nested keys (`enabled=true`, `secrets.base=staging`,
-        /// `branches=["feat/*"]`); values are JSON, or a string. A resource is branched as
+        /// `branches=["feat/*"]`, `notes=required`: open notes keep a change from landing); values
+        /// are JSON, or a string. A resource is branched as
         /// `branch`, `schema`, `subset` (Postgres: some rows, every foreign key holding) or `skip`:
         /// `resources={"postgres:prj_1":"subset"}`, with which rows in
         /// `subset={"postgres:prj_1":{"percent":10,"tables":{"public.countries":"all","public.orders":"where placed > now() - interval '30 days'"},"children":{"public.order_items":["public.orders"]}}}`.
@@ -408,6 +409,21 @@ pub enum Preview {
         project: String,
         #[arg(long)]
         apply: bool,
+    },
+
+    /// What a subset of one of a project's Postgres databases would keep under its rules, from
+    /// the database's statistics alone (never its rows): each table's rows kept (`whole`: all of
+    /// them), the total against the 10,000,000-row cap, and whether it's likely past the cap or
+    /// the 15-minute deadline. `--rules` estimates draft rules (JSON, as `subset`'s entry for it
+    /// in the settings) instead of the saved ones. `--estimate` is the only thing it does yet.
+    Subset {
+        project: String,
+        /// The database, `postgres:<ref>` or its ref.
+        resource: String,
+        #[arg(long)]
+        estimate: bool,
+        #[arg(long)]
+        rules: Option<String>,
     },
 
     /// A preview's errors, grouped (stack traces joined, the same error counted once), newest
@@ -674,10 +690,14 @@ impl Working {
         // handle can be (handles are `a-z0-9-`), so nobody shares its branches.
         let who = segment(me["user"]["handle"].as_str().or(me["as_user"].as_str()).unwrap_or("_operator"));
         let branch = format!("preview/{who}/{}", segment(&name));
-        let auth = api.key.as_ref().map(|k| {
-            use base64::Engine as _;
-            format!("Authorization: Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:{k}")))
-        });
+        let auth = match api.key.as_ref() {
+            Some(k) => {
+                use base64::Engine as _;
+                let k = crate::login::for_git(&api.base, k).await?;
+                Some(format!("Authorization: Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:{k}"))))
+            }
+            None => None,
+        };
         Ok(Working { top, repo, branch, who, clone_url, auth })
     }
 
@@ -1751,6 +1771,38 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             v
         }
 
+        Preview::Subset { project, resource, estimate, rules } => {
+            anyhow::ensure!(estimate, "roll preview subset only estimates for now: add --estimate");
+            let id = project_id(api, &project).await?;
+            let resource = if resource.contains(':') { resource } else { format!("postgres:{resource}") };
+            let mut body = json!({ "resource": resource });
+            if let Some(r) = rules {
+                body["rules"] = serde_json::from_str(&r).map_err(|e| anyhow::anyhow!("--rules isn't JSON: {e}"))?;
+            }
+            let v = api.call(reqwest::Method::POST, &format!("/v1/previews/projects/{id}/subset-estimate"), Some(body)).await?;
+            if !as_json {
+                println!("{:<40} {:>12} {:>12}  RULE", "TABLE", "ROWS", "KEPT");
+                for t in v["tables"].as_array().into_iter().flatten() {
+                    let rule = if t["whole"] == true { format!("{} (whole)", s(&t["rule"])) } else { s(&t["rule"]) };
+                    let own = if t["own"].is_null() { "  (own unknown)" } else { "" };
+                    println!("{:<40} {:>12} {:>12}  {rule}{own}", s(&t["table"]), t["rows"], t["kept"]);
+                }
+                let pct = v["of_cap"].as_f64().unwrap_or(0.0) * 100.0;
+                println!("about {} rows in all, {pct:.1}% of the {}-row cap; about {} s of its {} s deadline", v["total"], v["max_rows"], v["seconds"], v["deadline_s"]);
+                if v["over_cap"] == true {
+                    println!("likely over the cap: give its tables smaller shares or cheaper rules");
+                }
+                if v["over_deadline"] == true {
+                    println!("likely past the deadline: give its tables smaller shares, or index the keys it follows down");
+                }
+                for w in v["warnings"].as_array().into_iter().flatten() {
+                    eprintln!("{}", s(w));
+                }
+                return Ok(());
+            }
+            v
+        }
+
         Preview::Errors { preview, minutes } => {
             let v = api.get(&format!("/v1/previews/{preview}/errors?minutes={minutes}")).await?;
             if !as_json {
@@ -1999,6 +2051,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
 async fn swap_to(url: String, headers: Vec<(String, String)>, port: u16) -> anyhow::Result<()> {
     use http_body_util::{BodyExt, Full};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let headers = crate::login::with_proof("GET", &url, &headers);
     let mut req = url.as_str().into_client_request()?;
     for (k, v) in &headers {
         req.headers_mut().insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);

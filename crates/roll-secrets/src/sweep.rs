@@ -150,15 +150,22 @@ fn record_interrupted(c: &code_sql::Conn<'_>, keys: &crate::Keyring, kind: &str,
     let keys_named: Vec<String> = claim.key.iter().cloned().collect();
     let summary = format!("rotating {kind} {ref}'s credential failed, and it may have changed: {why}", ref = r#ref);
     crate::audit::record_event(c, keys, project, &Caller::consumer(&claim.by), "secrets.rotate", claim.env.as_deref(), claim.path.as_deref(), &keys_named, &summary, now, event)?;
-    // Kept on the key it was asked for, as a product's failure is (`note_rotation`): health lists
-    // it as failing until a rotation works.
     if let (Some(env), Some(path), Some(key)) = (&claim.env, &claim.path, &claim.key) {
-        let why: String = why.chars().take(300).collect();
-        c.execute(
-            "UPDATE secrets SET rotation_error = ?, rotation_failed_at = ? WHERE project_id = ? AND path = ? AND key = ? AND owner = '' AND env_id = (SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL)",
-            params![why, now, project, path, key, project, env],
-        )?;
+        keep_may_have_changed(c, (project, env, path, key), &why, now)?;
     }
+    Ok(())
+}
+
+/// A live rotation that failed and may have changed the credential (its node stopped, its product
+/// failed after the swap or didn't answer in time), kept on the key it was asked for (`place`), as
+/// a leak's failure is (`note_rotation`): health lists it as failing (`rotation_failing`) until a
+/// rotation works.
+fn keep_may_have_changed(c: &code_sql::Conn<'_>, (project, env, path, key): Place<'_>, why: &str, now: i64) -> Result<()> {
+    let why: String = why.chars().take(300).collect();
+    c.execute(
+        "UPDATE secrets SET rotation_error = ?, rotation_failed_at = ? WHERE project_id = ? AND path = ? AND key = ? AND owner = '' AND env_id = (SELECT id FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL)",
+        params![why, now, project, path, key, project, env],
+    )?;
     Ok(())
 }
 
@@ -288,6 +295,11 @@ impl Secrets {
         if until <= expires_at {
             return Err(Error::Conflict("conflict", format!("{id} can't live past 30 days from when it was issued: resolve again for a new credential")));
         }
+        // Renewed under an approval that ends (an elevation): never past its end.
+        let until = until.min(caller.approved_until().unwrap_or(i64::MAX));
+        if until <= expires_at {
+            return Err(Error::Conflict("conflict", format!("{id} can't outlive the approval that lets you renew it: it ends when that does")));
+        }
         let handle: Json = handle.and_then(|h| serde_json::from_str(&h).ok()).unwrap_or_default();
         // The product first: if recording fails, the old expiry stands and the sweeper revokes then.
         self.provider_for(&link.kind, &link.r#ref)?.renew(&link.r#ref, &handle, until)?;
@@ -411,7 +423,7 @@ impl Secrets {
     /// Rotate a managed link's credential (with every secret that shares it), or a live link's
     /// resource credential. A rotation doesn't need approval on a protected environment.
     pub fn rotate(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, caller, false, false);
+        let out = self.rotate_now(project, slug, path, key, caller, false, false, true);
         if out.is_ok() {
             self.note_rotation(project, slug, path, key, None, false);
         }
@@ -421,14 +433,46 @@ impl Secrets {
     /// A leaked key's rotation ("When a value leaks"): [`Secrets::rotate`] with no grace for the
     /// leaked credential, which is revoked as soon as its replacement is stored (a failed revoke
     /// is the sweeper's, at once); `rotation.succeeded` says `via: leak`. Its caller checks the
-    /// environment's approvals first: a rotation itself never asks for them.
-    pub(crate) fn rotate_leaked(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, caller, true, false);
+    /// environment's approvals first: a rotation itself never asks for them. `revoke`: whoever
+    /// reported it may also take back at its source a credential other environments hold (a
+    /// public certificate's: [`Secrets::may_revoke_for`]); otherwise that waits for an admin.
+    pub(crate) fn rotate_leaked(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, revoke: bool) -> Result<Applied> {
+        let out = self.rotate_now(project, slug, path, key, caller, true, false, revoke);
         match &out {
             Ok(_) => self.note_rotation(project, slug, path, key, None, true),
             Err(e) => self.note_rotation(project, slug, path, key, Some(&e.to_string()), true),
         }
         out
+    }
+
+    /// Whether a leak of `key` that `caller` reported may take back at its source what its link
+    /// shares with other environments (a public certificate's key): yes when they may reveal it in
+    /// every environment that links the same resource, so nobody revokes, from one copy, what
+    /// another environment serves and they can't read. A key whose link asks nothing more of a
+    /// linker ([`Secrets::link_needs`]): yes.
+    pub(crate) fn may_revoke_for(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<bool> {
+        let link: Option<String> = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            Ok::<_, Error>(c.query_row("SELECT link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| r.get(0)).optional()?.flatten())
+        })?;
+        let Some(link) = link.and_then(|l| serde_json::from_str::<Link>(&l).ok()) else { return Ok(true) };
+        self.may_revoke_link(project, slug, &link, caller)
+    }
+
+    /// [`Secrets::may_revoke_for`] for a link in `slug`.
+    fn may_revoke_link(&self, project: &str, slug: &str, link: &Link, caller: &Caller) -> Result<bool> {
+        if self.link_needs(project, slug, link)?.is_empty() {
+            return Ok(true);
+        }
+        let rows: Vec<(String, String)> = self.db.read(|c| {
+            Ok::<_, Error>(c.query(
+                "SELECT DISTINCT e.slug, s.link FROM secrets s JOIN environments e ON e.id = s.env_id WHERE s.project_id = ? AND s.link IS NOT NULL AND e.forgotten_at IS NULL",
+                [project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        let holders = rows.iter().filter(|(_, l)| serde_json::from_str::<Link>(l).is_ok_and(|l| l.kind == link.kind && l.r#ref == link.r#ref)).map(|(e, _)| e);
+        Ok(holders.chain([&slug.to_string()]).all(|e| caller.allows(Action::Reveal, &Scope::env(project, e))))
     }
 
     /// A scheduled or leaked key's rotation's failure, kept on the key for health
@@ -593,7 +637,7 @@ impl Secrets {
     /// A key linked to a public certificate takes the certificate its registration now holds
     /// (public_certs.rs: the background job, once it renewed).
     pub(crate) fn rotate_stored(&self, project: &str, slug: &str, path: &str, key: &str) -> Result<Applied> {
-        let out = self.rotate_now(project, slug, path, key, &Caller::consumer(ROTATION), false, true);
+        let out = self.rotate_now(project, slug, path, key, &Caller::consumer(ROTATION), false, true, true);
         if out.is_ok() {
             self.note_rotation(project, slug, path, key, None, false);
         }
@@ -604,17 +648,18 @@ impl Secrets {
     /// it, a public certificate's key asks for a renewal instead: ordering one is slow, so the
     /// background job does it, and rotates the key once it's in.
     #[allow(clippy::too_many_arguments)]
-    fn rotate_now(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, leak: bool, stored: bool) -> Result<Applied> {
+    fn rotate_now(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller, leak: bool, stored: bool, revoke: bool) -> Result<Applied> {
         let path = names::path(path)?;
         caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
         let dek = self.project(project)?;
-        let (env, link, state) = self.db.read(|c| {
+        let (env, link, state, linked_by) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            let row: Option<(Option<String>, Option<String>)> =
-                c.query_row("SELECT link, link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let (link, state) = row.ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
+            let row: Option<(Option<String>, Option<String>, String)> = c
+                .query_row("SELECT link, link_state, COALESCE(linked_by, updated_by) FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let (link, state, linked_by) = row.ok_or_else(|| Error::NotFound(format!("no secret {key} in {slug}:{path}")))?;
             let link: Link = link.and_then(|l| serde_json::from_str(&l).ok()).ok_or_else(|| Error::BadRequest(format!("{key} isn't linked: nothing to rotate")))?;
-            Ok::<_, Error>((env, link, state.and_then(|s| serde_json::from_str::<Json>(&s).ok())))
+            Ok::<_, Error>((env, link, state.and_then(|s| serde_json::from_str::<Json>(&s).ok()), linked_by))
         })?;
         if !self.members(project)?.contains(&(link.kind.clone(), link.r#ref.clone())) {
             return Err(Error::BadRequest(format!("{} {} isn't in this project any more", link.kind, link.r#ref)));
@@ -678,11 +723,20 @@ impl Secrets {
                     return Ok(Applied { change: None, items: vec![], warnings: notes, request: None, pending: None });
                 };
                 let why: String = error.to_string().chars().take(300).collect();
-                // A leak's and a scheduled run's failures are their callers' events
+                // A leak's and a scheduled run's failures are their callers' events and health's
                 // (`note_rotation`); a person's is this one.
+                let persons = !leak && caller.principal != ROTATION;
                 data["reason"] = serde_json::json!(why);
-                let event = (!leak && caller.principal != ROTATION).then(|| crate::events::Event::new(crate::events::Kind::RotationFailed, data));
+                let event = persons.then(|| crate::events::Event::new(crate::events::Kind::RotationFailed, data));
                 self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotating {} {}'s credential failed, and it may have changed: {why}", link.kind, link.r#ref), event);
+                // On health as an interrupted one is: they may have stopped waiting for it
+                // (`…/rotate` answers within a minute).
+                if persons {
+                    let kept = self.db.now_ms().map_err(Error::from).and_then(|now| self.db.write(|c| keep_may_have_changed(c, (project, slug, &path, key), &why, now)));
+                    if let Err(e) = kept {
+                        tracing::warn!(%project, env = %slug, %key, "keeping a rotation's outcome failed: {e}");
+                    }
+                }
                 Err(error)
             }
             Mode::Dynamic => Err(Error::BadRequest(format!("{key} is dynamic: every resolve issues a fresh credential"))),
@@ -700,9 +754,17 @@ impl Secrets {
                         return Err(Error::TooMany(crate::public_certs::leak_held_why(&name, next)));
                     }
                 }
-                let revoked = leaked.map(|serial| self.revoke_serial(project, &link.r#ref, serial, crate::public_certs::RevokeReason::KeyCompromise, caller).map(|()| serial));
+                // The certificate other environments serve (production's, often): revoked at the CA
+                // only for someone who could link it, the reporter and whoever rotates; else the
+                // revocation is held for an admin (Health, `…/revoke`) and only a renewal goes on.
+                let may_revoke = revoke && self.may_revoke_link(project, slug, &link, caller)?;
+                let hold = (!may_revoke).then(|| format!("{key} leaked from {slug}, reported by someone who may not reveal it in every environment that holds {name}: an admin revokes it (…/revoke)"));
+                let revoked = leaked.map(|serial| self.revoke_serial(project, &link.r#ref, serial, crate::public_certs::RevokeReason::KeyCompromise, caller, hold.as_deref()).map(|()| serial));
                 if let Some(Ok(serial)) = &revoked {
-                    warnings.push(format!("revoked {name}'s certificate {serial} at the CA"));
+                    warnings.push(match hold {
+                        Some(_) => format!("held the revocation of {name}'s certificate {serial} for an admin: whoever reported the leak may not reveal it in every environment that holds it"),
+                        None => format!("revoked {name}'s certificate {serial} at the CA"),
+                    });
                 }
                 self.request_renewal(project, &link.r#ref, caller, if leak { crate::public_certs::Renewal::Leak } else { crate::public_certs::Renewal::Asked })?;
                 if let Some(Err(e)) = revoked {
@@ -712,6 +774,16 @@ impl Secrets {
                 Ok(Applied { change: None, items: vec![], warnings, request: None, pending: None })
             }
             Mode::Managed => {
+                // A link that asks more than writing the key (a CA's certificate) is re-issued only
+                // while whoever wrote it still reaches that, as they are now: a scheduled run or a
+                // writer's `…/rotate` never stands in for them. Refused before anything's issued,
+                // and kept for health as a failing rotation until the link is written again.
+                let needs = self.link_needs(project, slug, &link)?;
+                if !needs.is_empty() && !self.maker_reaches(&linked_by, &needs)? {
+                    let why = format!("{linked_by} linked {key} to {} {} and may no longer link it: no new certificate is issued until someone who may links it again", link.kind, link.r#ref);
+                    self.note_rotation(project, slug, &path, key, Some(&why), leak);
+                    return Err(Error::Conflict("relink", why));
+                }
                 let cred = self.links.credential(&link).unwrap_or("default").to_string();
                 let old = state.as_ref().and_then(|s| s.get("credential")).and_then(Json::as_str).map(String::from);
                 // A leak's rotation is asked with no grace: a vendor that ends the old credential

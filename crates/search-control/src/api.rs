@@ -67,6 +67,7 @@ pub fn router(control: Arc<Control>) -> Router {
     Router::new()
         .route("/v1/search", get(info))
         .route("/v1/search/clusters", get(list).post(create))
+        .route("/v1/search/usage", get(usage_across))
         .route("/v1/search/clusters/{id}", get(show).patch(update).delete(remove))
         .route("/v1/search/clusters/{id}/branches", get(branches).post(branch))
         .route("/v1/search/clusters/{id}/password", post(rotate))
@@ -124,6 +125,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/tasks/{task}", get(cluster_task))
         .route("/v1/search/clusters/{id}/indices/{index}/suggestions", get(suggestions))
         .route("/v1/search/clusters/{id}/indices/{index}/suggestions/rebuild", post(rebuild_suggestions))
+        .route("/v1/search/clusters/{id}/indices/{index}/preset", post(index_preset))
         .route("/v1/search/clusters/{id}/saved-searches", get(saved_searches).post(save_search))
         .route("/v1/search/clusters/{id}/saved-searches/{search}", get(saved_search).put(update_saved_search).delete(delete_saved_search))
         .route("/v1/search/clusters/{id}/site-verifications", get(site_verifications).post(start_site_verification))
@@ -709,7 +711,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
     // list as it is kept (networks aren't secrets, and "to what?" is the next question). Every
     // field is named here: a new setting doesn't compile until it is.
-    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups } = &o;
+    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups, spend_cap_usd } = &o;
     let set: Vec<&str> = [
         ("flavor", flavor.is_some()),
         ("idle_timeout_s", idle_timeout_s.is_some()),
@@ -722,6 +724,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
         ("protected", protected.is_some()),
         ("history_s", history_s.is_some()),
         ("expires_at", expires_at.is_some()),
+        ("spend_cap_usd", spend_cap_usd.is_some()),
         // Refused on an update (create only); named so the entry says what was asked.
         ("backups", backups.is_some()),
     ]
@@ -729,7 +732,15 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     .filter_map(|(name, given)| given.then_some(name))
     .collect();
     let allowlist = ip_allowlist.is_some();
+    // The spend cap is money: from what to what goes in the entry of its own.
+    let cap_was = match spend_cap_usd {
+        Some(_) => Some(c.get(&id).await?.spend_cap_usd),
+        None => None,
+    };
     let d = c.update(&id, o, caller.caps(&c)).await?;
+    if let Some(from) = cap_was {
+        crate::audit::note(crate::audit::SPEND_CAP_SET, Some(json!({ "from": from, "to": d.spend_cap_usd, "reached": d.spend_capped_at.is_some() })));
+    }
     if allowlist {
         crate::audit::note(crate::audit::ALLOWLIST_SET, Some(json!({ "ip_allowlist": d.ip_allowlist.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>() })));
     }
@@ -1656,8 +1667,10 @@ async fn prune_parent_browser_keys(State(c): State<AppState>, Path(id): Path<Str
 }
 
 /// `POST /v1/search/clusters/{id}/browser-keys/{key}/rotate`: a derivable browser key's new
-/// signing secret, in this answer only; keys derived under the old one stop working at once.
-async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>) -> ApiResult<Value> {
+/// signing secret, in this answer only; keys derived under the old one stop working at once:
+/// `admin` (the catalogue's row), and `reveal` too for the answer.
+async fn rotate_browser_key_secret(State(c): State<AppState>, Path((id, key)): Path<(String, String)>, ext: Extensions) -> ApiResult<Value> {
+    answers_credential(&ext, || format!("a new signing secret of browser key {key} of cluster {id}"))?;
     Ok(Json(c.rotate_browser_key_secret(&id, &key).await?))
 }
 
@@ -1873,6 +1886,35 @@ struct UsageQuery {
     days: Option<i64>,
 }
 
+/// `GET /v1/search/usage?days=N`: usage and cost summed over the clusters the caller sees (a
+/// person's own, and their projects' as roll-access decides; every cluster for the operator),
+/// with each cluster's own and its spend cap.
+///
+/// Deleted clusters count too, kept for restoring or purged, for as long as their usage is in
+/// the window. A scoped token's answer has no `total`: the gate narrows `clusters` to what it
+/// reaches after this, and sums of the rest would tell what it may not see.
+async fn usage_across(State(c): State<AppState>, caller: Caller, ext: Extensions, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
+    use crate::spend::Counted;
+    let days = q.days.unwrap_or(30).clamp(1, 366);
+    // A cluster purged before the window, and before this month, costs nothing in it.
+    let now = crate::control::now();
+    let since = (now - days * 86_400).min(crate::store::month_start(now));
+    let counted = match &caller {
+        Caller::All => Counted { live: c.list().await?, deleted: c.store.list_deleted(None).await?, purged: c.store.purged(None, since).await? },
+        Caller::Person(u) => Counted { live: c.store.list_owned(u).await?, deleted: c.store.list_deleted(Some(u)).await?, purged: c.store.purged(Some(u), since).await? },
+        Caller::Member(u, _) => Counted {
+            live: caller.keep(c.list().await?, |c| c).await,
+            deleted: caller.keep(c.store.list_deleted(None).await?, |d| &d.cluster).await,
+            // Gone from every project: a person's own only.
+            purged: c.store.purged(Some(u), since).await?,
+        },
+    };
+    // Any grant's answer is narrowed by the gate after this (a token's, or a person's session or
+    // token), so its sums would count rows it doesn't get.
+    let narrowed = roll_auth::Grant::on(&ext).is_some() || roll_auth::SessionGrant::on(&ext).is_some();
+    Ok(Json(c.usage_across(counted, days, narrowed).await?))
+}
+
 async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<UsageQuery>) -> ApiResult<Usage> {
     Ok(Json(c.usage(&id, q.days.unwrap_or(30).clamp(1, 366)).await?))
 }
@@ -1931,6 +1973,19 @@ async fn analytics(State(c): State<AppState>, Path(id): Path<String>, Query(q): 
 async fn suggestions(State(c): State<AppState>, Path((id, index)): Path<(String, String)>) -> ApiResult<Value> {
     index_segment(&index, false)?;
     Ok(Json(c.suggestions(&id, &index).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetBody {
+    preset: String,
+}
+
+/// `POST …/indices/{index}/preset` (`{"preset": "app"}`): the index made with a preset's mappings
+/// and its search application ([`crate::control::app_preset`]).
+async fn index_preset(State(c): State<AppState>, Path((id, index)): Path<(String, String)>, Json(b): Json<PresetBody>) -> ApiResult<Value> {
+    index_segment(&index, false)?;
+    Ok(Json(c.create_preset_index(&id, &index, &b.preset).await?))
 }
 
 /// Rebuilds an index's suggestions index now.

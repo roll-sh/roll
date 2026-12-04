@@ -37,6 +37,7 @@ type accessPolicyModel struct {
 	OAuthClients        types.List   `tfsdk:"oauth_clients"`
 	ApprovalWaitMinutes types.Int64  `tfsdk:"approval_wait_minutes"`
 	FlowGuard           types.String `tfsdk:"flow_guard"`
+	Unusual             types.String `tfsdk:"unusual"`
 	Never               types.String `tfsdk:"never"`
 	ExemptAdmins        types.Bool   `tfsdk:"exempt_admins"`
 }
@@ -44,7 +45,7 @@ type accessPolicyModel struct {
 const accessPolicyPath = "/v1/access/policy"
 
 // The settings this resource writes. One roll has that isn't here (a newer roll's) is left as it is.
-var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard"}
+var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard", "unusual"}
 
 type accessPolicyResource struct{ c *client }
 
@@ -75,6 +76,7 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"oauth_clients":         schema.ListAttribute{Optional: true, ElementType: types.StringType, Description: "The OAuth clients that may connect (any when left out): a host (claude.ai, *.example.com), an exact https URL, localhost, an app's scheme (cursor:) or device."},
 			"approval_wait_minutes": schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 1440)}, Description: "How long a request that asks a person waits for one, in minutes (10 when left out)."},
 			"flow_guard":            schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("ask"), Validators: []validator.String{stringvalidator.OneOf("ask", "refuse", "off")}, Description: "What an agent's call that sends data out does once its token read outside text and private data in the last hour (docs/mcp.md, \"Flow guard\"): ask (a person; the default), refuse or off."},
+			"unusual":               schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("alert"), Validators: []validator.String{stringvalidator.OneOf("alert", "ask")}, Description: "What a token's unusual request does (docs/permissions.md, \"Unusual behaviour\": its first use in 30 days of a product, an action or an upstream tool, or a spike against its own month): alert (the default) or ask, which also asks a person first."},
 			"never":                 schema.StringAttribute{Optional: true, Description: `Guardrails: what nobody may do, whatever their token or role allows, admins included, as JSON: jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }]) (docs/permissions.md, "Guardrails"). Removing or changing one takes the operator's own token.`},
 			"exempt_admins":         flag("Admins pass the guardrails too, as the operator's token does. Turning it on takes the operator's own token."),
 		},
@@ -101,6 +103,9 @@ func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[s
 	b := map[string]any{"require_expiry": m.RequireExpiry.ValueBool(), "mcp_lockdown": m.MCPLockdown.ValueBool(), "mcp_read_only": m.MCPReadOnly.ValueBool(), "mcp_require_grant": m.MCPRequireGrant.ValueBool(), "exempt_admins": m.ExemptAdmins.ValueBool()}
 	if g := m.FlowGuard.ValueString(); g != "" {
 		b["flow_guard"] = g
+	}
+	if u := m.Unusual.ValueString(); u != "" {
+		b["unusual"] = u
 	}
 	for k, v := range map[string]types.Int64{"max_days": m.MaxDays, "max_idle_days": m.MaxIdleDays, "approval_wait_minutes": m.ApprovalWaitMinutes} {
 		if !v.IsNull() {
@@ -138,6 +143,10 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 	m.FlowGuard = types.StringValue("ask")
 	if g, ok := flat["flow_guard"].(string); ok {
 		m.FlowGuard = types.StringValue(g)
+	}
+	m.Unusual = types.StringValue("alert")
+	if u, ok := flat["unusual"].(string); ok {
+		m.Unusual = types.StringValue(u)
 	}
 	actions := []attr.Value{}
 	if xs, ok := flat["approve_people"].([]any); ok {

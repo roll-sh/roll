@@ -83,6 +83,11 @@ pub struct Policy {
     /// The longest a certificate lives, in days (397 at most, the browsers' limit).
     #[serde(default = "max_days")]
     pub max_days: u32,
+    /// The environments a link to it may be in, each linked by whoever may write that
+    /// environment. None: any environment, linked by whoever may write the whole project, as
+    /// `…/sign` asks (its names are every environment's services').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 fn max_days() -> u32 {
@@ -171,7 +176,7 @@ impl Policy {
         if !(1..=397).contains(&self.max_days) {
             return Err(Error::BadRequest("max_days is 1–397".into()));
         }
-        Ok(())
+        crate::links::check_environments(&self.environments)
     }
 
     /// Whether the CA signs for `name` (a DNS name, a wildcard one level under a domain, or an IP).
@@ -313,6 +318,15 @@ impl LinkProvider for Provider {
             }
         }
         Ok(())
+    }
+
+    /// What `…/sign` asks (write), on the whole project unless the CA names the environments it
+    /// links in: a link's certificates and keys are good for its names wherever they're served.
+    fn link_needs(&self, link: &Link, env: &str) -> Result<Option<crate::links::LinkNeeds>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT name, policy FROM cas WHERE id = ?", [&link.r#ref], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (name, policy) = row.ok_or_else(|| Error::Link(format!("CA {} doesn't exist any more", link.r#ref)))?;
+        let policy: Policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
+        crate::links::needs_in(&policy.environments, env, &[Action::Write], &format!("CA {name}"))
     }
 
     /// An intermediate's chain too.
@@ -1154,7 +1168,8 @@ impl Secrets {
     }
 
     fn sign_crl(&self, id: &str, now_ms: i64) -> Result<Vec<u8>> {
-        let revoked: Vec<(String, i64)> = self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?))?;
+        let revoked: Vec<(String, i64, Option<i64>)> =
+            self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))?;
         let ca = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
         let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
@@ -1168,7 +1183,7 @@ impl Secrets {
             issuing_distribution_point: None,
             revoked_certs: revoked
                 .iter()
-                .filter_map(|(s, t)| Some(rcgen::RevokedCertParams { serial_number: rcgen::SerialNumber::from_slice(&unhex(s)?), revocation_time: at(*t), reason_code: None, invalidity_date: None }))
+                .filter_map(|(s, t, reason)| Some(rcgen::RevokedCertParams { serial_number: rcgen::SerialNumber::from_slice(&unhex(s)?), revocation_time: at(*t), reason_code: crl_reason(*reason), invalidity_date: None }))
                 .collect(),
             key_identifier_method: rcgen::KeyIdMethod::Sha256,
         };
@@ -1184,3 +1199,23 @@ impl Secrets {
 fn chrono_day(ms: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(ms / 1000).map(|t| format!("{}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())).unwrap_or_default()
 }
+
+/// A revocation's RFC 5280 reason code as the CRL's entry carries it (`reasonCode`); none when roll
+/// doesn't know one.
+fn crl_reason(code: Option<i64>) -> Option<rcgen::RevocationReason> {
+    use rcgen::RevocationReason as R;
+    Some(match code? {
+        0 => R::Unspecified,
+        1 => R::KeyCompromise,
+        2 => R::CaCompromise,
+        3 => R::AffiliationChanged,
+        4 => R::Superseded,
+        5 => R::CessationOfOperation,
+        6 => R::CertificateHold,
+        8 => R::RemoveFromCrl,
+        9 => R::PrivilegeWithdrawn,
+        10 => R::AaCompromise,
+        _ => return None,
+    })
+}
+

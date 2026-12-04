@@ -88,7 +88,7 @@ pub struct Line {
 /// What a product's resource ids are, as its catalogue rows name them (`one(…, kind)`): the kind
 /// [`Access::resource_with`] resolves. Tasks' ids say their kind (`queue:emails`); `None`: the
 /// product has no resources by id (observability, access).
-fn kind(product: &str) -> Option<&'static str> {
+pub(crate) fn kind(product: &str) -> Option<&'static str> {
     Some(match product {
         "workspace" | "secrets" => "project",
         "postgres" => "postgres-project",
@@ -157,6 +157,11 @@ impl Access {
             r.environment = Some(self.resolvers.environment(&ask.product, id, e));
         }
         r.index = ask.index.clone();
+        // A tool of an upstream, asked about with no call's arguments: whoever reaches it for
+        // some arguments (a rule within one of its constraint sets) can, so they're listed.
+        if ask.product == "mcp" && r.index.is_some() {
+            r.args = roll_auth::scope::Args::Any;
+        }
         Ok(Target::One(r))
     }
 

@@ -69,6 +69,11 @@ pub struct Settings {
     /// and failing while one fails; `required` also keeps the change from landing in roll until
     /// they pass at its head.
     pub browser_checks: BrowserChecksRule,
+    /// Notes left on a change's preview's pages (Vercel's check for unresolved comments): `check`
+    /// posts `roll/notes` on the change's head, pending while any is open and passing once every
+    /// one is resolved; `required` also keeps the change from landing in roll until then. Every
+    /// open note counts, the team's and guests' (a share link's, a fork's preview's) alike.
+    pub notes: NotesRule,
     /// `catch` (the default): services send mail to roll's catcher (`SMTP_*` are roll's, mail
     /// providers' API keys are removed), listed on the preview, never delivered; `deliver`: the
     /// project's own mail settings reach previews.
@@ -175,6 +180,92 @@ pub struct Settings {
     /// Which rows a `subset` resource's branches keep: `"postgres:<ref>"` → its rules. A
     /// `subset` resource without an entry keeps [`SubsetRule::default`]'s.
     pub subset: BTreeMap<String, SubsetRule>,
+    /// Keys the database doesn't declare (an ORM's, with no foreign key constraint: Tonic's and
+    /// Neosync's virtual foreign keys): `"postgres:<ref>"` → its relations, at most
+    /// [`MAX_RELATIONS`]. A subset follows each as it follows a foreign key, and masking carries a
+    /// key's rule along each as along a foreign key `ON UPDATE NO ACTION`.
+    pub relations: BTreeMap<String, Vec<Relation>>,
+}
+
+/// A relation the database doesn't declare ([`Settings::relations`]): `from`'s columns hold
+/// values of `to`'s, pair by pair, as a foreign key's would. Each side is
+/// `"schema.table(column[, column…])"`, named as Postgres stores them (no quotes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    /// The referencing columns.
+    pub from: String,
+    /// The key they reference.
+    pub to: String,
+}
+
+/// One side of a [`Relation`], read: its table (`schema.table`) and columns.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelationSide {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+impl RelationSide {
+    /// `schema.table`, as subset rules name a table.
+    pub fn name(&self) -> String {
+        format!("{}.{}", self.schema, self.table)
+    }
+}
+
+impl std::fmt::Display for RelationSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}({})", self.schema, self.table, self.columns.join(", "))
+    }
+}
+
+/// The most relations one resource declares.
+pub const MAX_RELATIONS: usize = 100;
+
+impl Settings {
+    /// `key`'s relations (`"postgres:<ref>"`), none where it has none.
+    pub fn relations_of(&self, key: &str) -> &[Relation] {
+        self.relations.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Relation {
+    /// Its sides, `(from, to)`, or why it isn't one.
+    pub fn sides(&self) -> std::result::Result<(RelationSide, RelationSide), String> {
+        let (from, to) = (relation_side(&self.from)?, relation_side(&self.to)?);
+        if from.columns.len() != to.columns.len() {
+            return Err(format!("{self}: {} column(s) reference {} column(s): a relation pairs them one to one", from.columns.len(), to.columns.len()));
+        }
+        if from == to {
+            return Err(format!("{self}: its columns reference themselves"));
+        }
+        Ok((from, to))
+    }
+}
+
+impl std::fmt::Display for Relation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} → {}", self.from.trim(), self.to.trim())
+    }
+}
+
+/// `"schema.table(column[, column…])"`: Postgres's names as stored (at most 63 bytes each, none
+/// holding `.`, `(`, `)`, `,` or `"`), 1 to 32 columns (an index's most), none twice.
+fn relation_side(text: &str) -> std::result::Result<RelationSide, String> {
+    let bad = || format!("{text:?} isn't \"schema.table(column[, column…])\"");
+    let name = |n: &str| (1..=63).contains(&n.len()) && !n.contains(['.', '(', ')', ',', '"']) && !n.chars().any(char::is_control) && n.trim() == n;
+    let text = text.trim();
+    let (table, columns) = text.strip_suffix(')').and_then(|t| t.split_once('(')).ok_or_else(bad)?;
+    let (schema, table) = table.trim().split_once('.').ok_or_else(bad)?;
+    let columns: Vec<String> = columns.split(',').map(|c| c.trim().to_string()).collect();
+    if !name(schema) || !name(table) || !columns.iter().all(|c| name(c)) || columns.len() > 32 {
+        return Err(bad());
+    }
+    if let Some(twice) = columns.iter().enumerate().find_map(|(i, c)| columns[..i].contains(c).then_some(c)) {
+        return Err(format!("{text}: {twice} is there twice"));
+    }
+    Ok(RelationSide { schema: schema.into(), table: table.into(), columns })
 }
 
 /// The rows a Postgres branch made in `subset` mode keeps (Tonic's and Neosync's subsetting):
@@ -222,7 +313,8 @@ impl SubsetRule {
         self.tables.get(table).and_then(|r| parse_table_rule(r).ok()).unwrap_or(TableRule::Percent(self.percent))
     }
 
-    fn check(&self) -> std::result::Result<(), String> {
+    /// Whether the rules are well formed (a draft's, before it's saved): why not.
+    pub fn check(&self) -> std::result::Result<(), String> {
         if !self.percent.is_finite() || !(0.0..=100.0).contains(&self.percent) {
             return Err("percent: 0 to 100".into());
         }
@@ -345,6 +437,15 @@ pub enum RegressionsRule {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleaseChecksRule {
+    #[default]
+    Off,
+    Check,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotesRule {
     #[default]
     Off,
     Check,
@@ -929,8 +1030,9 @@ pub struct BypassIssuer {
     pub audience: String,
     /// The token's `sub`, or a pattern of it with `*`. A shared issuer's names one tenant
     /// (roll-oidc's rule: `repo:acme/web:*` for GitHub's). Left out, only for GitHub's issuer: the
-    /// preview's own repo on GitHub (`repo:<its mirror>:*`), so a preview opens only to its own
-    /// repo's jobs, and a repo with no GitHub mirror to none.
+    /// preview's own repo on GitHub (`repo:<its mirror>:*`, and GitHub's ids for it and its owner),
+    /// so a preview opens only to its own repo's jobs, and a repo with no connected GitHub mirror
+    /// to none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     /// Other claims the token must match (roll-oidc's claim rules: a name or a JSON pointer → a
@@ -948,18 +1050,54 @@ fn bypass_audience() -> String {
     "roll-previews".into()
 }
 
+/// What a token must say to open a preview by a `bypass_issuers` rule ([`BypassIssuer::identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// Its `sub`, or a pattern of it.
+    pub subject: String,
+    /// What its `repository_id` and `repository_owner_id` must be: GitHub's ids for the
+    /// preview's repo's mirror and its owner, under the default subject.
+    pub github_ids: Option<(u64, u64)>,
+}
+
 impl BypassIssuer {
-    /// The subject a token must match on a preview of a repo whose GitHub mirror is `github`
-    /// (`owner/name`): the rule's own, or for GitHub's issuer by default that repo's; `None`:
-    /// nothing opens it.
-    pub fn subject_for(&self, github: Option<&str>) -> Option<String> {
-        match &self.subject {
-            Some(s) => Some(s.clone()),
-            None if self.issuer == GITHUB_ACTIONS => github.map(|repo| format!("repo:{repo}:*")),
-            None => None,
+    /// What a token must say on a preview of a repo whose connected GitHub mirror is `github`:
+    /// the rule's own subject, or for GitHub's issuer by default that repo's (`repo:<owner/name>:*`)
+    /// pinned to GitHub's ids for it and its owner, which a rename never hands to whoever takes
+    /// the old name. `Err`: nothing opens it, with why when a person can do something about it.
+    pub fn identity(&self, github: Option<&crate::ports::GithubRepo>) -> Result<Identity, Option<&'static str>> {
+        match (&self.subject, github) {
+            (Some(s), _) => Ok(Identity { subject: s.clone(), github_ids: None }),
+            (None, _) if self.issuer != GITHUB_ACTIONS => Err(None),
+            (None, None) => Err(Some(OIDC_NO_MIRROR)),
+            (None, Some(g)) => match g.ids {
+                Some(ids) => Ok(Identity { subject: format!("repo:{}:*", g.full_name), github_ids: Some(ids) }),
+                None => Err(Some(OIDC_NO_IDS)),
+            },
         }
     }
 }
+
+impl BypassIssuer {
+    /// The rule as it stands on a preview of a repo whose connected GitHub mirror is `github`,
+    /// for a gate that checks it as written (roll apps'): [`BypassIssuer::identity`]'s subject,
+    /// and under GitHub's default the repo's and owner's ids as exact claims (`/repository_id`,
+    /// `/repository_owner_id`). `None`: it opens nothing there.
+    pub fn resolved(&self, github: Option<&crate::ports::GithubRepo>) -> Option<BypassIssuer> {
+        let id = self.identity(github).ok()?;
+        let mut claims = self.claims.clone();
+        if let Some((repo, owner)) = id.github_ids {
+            claims.insert("/repository_id".into(), repo.to_string());
+            claims.insert("/repository_owner_id".into(), owner.to_string());
+        }
+        Some(BypassIssuer { subject: Some(id.subject), claims, ..self.clone() })
+    }
+}
+
+/// Why a token GitHub signed didn't open a preview by a rule with no subject: no mirror.
+pub const OIDC_NO_MIRROR: &str = "CI's OIDC token wasn't let in: a bypass_issuers rule with no subject takes only the GitHub repository this preview's repo mirrors, and it has no connected GitHub mirror (connect it to GitHub again, or give the rule a subject)";
+/// ... a mirror connected before roll kept GitHub's ids for it.
+pub const OIDC_NO_IDS: &str = "CI's OIDC token wasn't let in: a bypass_issuers rule with no subject takes only the GitHub repository this preview's repo mirrors, by GitHub's ids for it, and roll doesn't know them yet (they're kept from GitHub's next delivery about it, such as a push)";
 
 /// The most flags a project names (`flags`).
 pub const MAX_FLAGS: usize = 20;
@@ -1113,6 +1251,7 @@ impl Default for Settings {
             visual_review: VisualReviewRule::Off,
             regressions: RegressionsRule::Off,
             browser_checks: BrowserChecksRule::Report,
+            notes: NotesRule::Off,
             mail: MailRule::Catch,
             traces: false,
             egress: EgressRule::Open,
@@ -1136,6 +1275,7 @@ impl Default for Settings {
             teardown: None,
             masking: BTreeMap::new(),
             subset: BTreeMap::new(),
+            relations: BTreeMap::new(),
         }
     }
 }
@@ -1199,6 +1339,23 @@ pub fn is_production(env: &str) -> bool {
 }
 
 impl Settings {
+    /// The rules that keep a change from landing in roll (`required`), named as roll code's
+    /// blockers are (`code_control::model::PREVIEW_RULES`): only those a preview can meet
+    /// (a visual review needs screenshots; a release check, a `release`).
+    pub fn required_rules(&self) -> Vec<String> {
+        [
+            ("visual", self.visual_review == VisualReviewRule::Required && self.github.screenshot),
+            ("notes", self.notes == NotesRule::Required),
+            ("release", self.release_checks == ReleaseChecksRule::Required && self.release.is_some()),
+            ("browser", self.browser_checks == BrowserChecksRule::Required),
+            ("regressions", self.regressions == RegressionsRule::Required),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(r, _)| r.to_string())
+        .collect()
+    }
+
     /// What a preview's code may reach: the project's rule, and for a fork's head (`trusted`
     /// false) `egress_forks` where the project's is open.
     pub fn egress_for(&self, trusted: bool) -> EgressRule {
@@ -1328,6 +1485,21 @@ impl Settings {
             }
             if let Err(e) = rule.check() {
                 return bad(format!("subset: {key}: {e}"));
+            }
+        }
+        for (key, relations) in &self.relations {
+            if key.strip_prefix("postgres:").is_none_or(str::is_empty) {
+                return bad(format!("relations: {key:?} isn't \"postgres:<ref>\" (only Postgres branches follow relations)"));
+            }
+            if relations.len() > MAX_RELATIONS {
+                return bad(format!("relations: {key}: at most {MAX_RELATIONS}"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for r in relations {
+                let sides = r.sides().map_err(|e| Error::BadRequest(format!("relations: {key}: {e}")))?;
+                if !seen.insert(sides) {
+                    return bad(format!("relations: {key}: {r} is there twice"));
+                }
             }
         }
         for (key, cols) in &self.masking {
@@ -1480,9 +1652,11 @@ impl Settings {
                 return bad(usage());
             }
             // A shared issuer's subject names one tenant (roll-oidc's rule, never optional): the
-            // default names the preview's own repo, checked as one.
-            let subject = b.subject_for(Some("owner/repo")).unwrap_or_default();
-            if let Err(why) = roll_oidc::check_identity(&b.issuer, &subject, &b.claims) {
+            // default names the preview's own repo, checked as one, with the ids it's pinned to
+            // counted among its claims, as roll apps' gate is sent it.
+            let mirror = crate::ports::GithubRepo { full_name: "owner/repo".into(), ids: Some((1, 1)) };
+            let r = b.resolved(Some(&mirror)).unwrap_or_else(|| b.clone());
+            if let Err(why) = roll_oidc::check_identity(&r.issuer, r.subject.as_deref().unwrap_or_default(), &r.claims) {
                 return bad(format!("bypass_issuers: {why}"));
             }
         }
@@ -1529,10 +1703,10 @@ fn merge(into: &mut Value, patch: &Value) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    // `resources`, `env`, `env_for`, `masking` and `subset` are maps: a patch replaces them
+                    // `resources`, `env`, `env_for`, `masking`, `subset` and `relations` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
                     // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "routes" | "replay_login") => merge(slot, v),
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "relations" | "routes" | "replay_login") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }
@@ -1622,6 +1796,25 @@ mod tests {
             json!({ "subset": { "postgres:p1": { "children": { "public.items": [] } } } }),
         ] {
             assert!(Settings::default().patched(&bad).is_err(), "{bad}");
+        }
+        // Relations the database doesn't declare: Postgres only, each side named, as many columns
+        // as the other, at most 100, none twice.
+        let rel = |from: &str, to: &str| json!({ "from": from, "to": to });
+        let with = Settings::default().patched(&json!({ "relations": { "postgres:p1": [rel("public.orders(user_id)", "public.users(id)"), rel(" app.Lines ( order_id , n ) ", "app.Orders(id, n)")] } })).unwrap();
+        let (from, to) = with.relations["postgres:p1"][1].sides().unwrap();
+        assert_eq!((from.name(), from.columns.clone(), to.to_string()), ("app.Lines".to_string(), vec!["order_id".to_string(), "n".to_string()], "app.Orders(id, n)".to_string()));
+        for bad in [
+            json!({ "nosql:n1": [rel("a.b(c)", "a.d(e)")] }),
+            json!({ "postgres:p1": [rel("orders(user_id)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id)", "public.users")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id, n)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(a, a)", "public.users(id, n)")] }),
+            json!({ "postgres:p1": [rel("public.orders(\"x\")", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.users(id)", "public.users(id)")] }),
+            json!({ "postgres:p1": [rel("public.orders(user_id)", "public.users(id)"), rel("public.orders( user_id )", "public.users(id)")] }),
+            json!({ "postgres:p1": (0..=MAX_RELATIONS).map(|i| rel(&format!("public.t{i}(a)"), "public.users(id)")).collect::<Vec<_>>() }),
+        ] {
+            assert!(Settings::default().patched(&json!({ "relations": bad })).is_err(), "{bad}");
         }
         assert!(Settings::default().patched(&json!({ "github": { "hide": ["time", ".clock, #ad"] } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());

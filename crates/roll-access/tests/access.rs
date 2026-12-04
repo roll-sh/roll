@@ -44,7 +44,16 @@ impl Resolver for DefaultBranch {
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
 /// The last: accounts' own lookups fail (its database didn't answer).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool, std::sync::Mutex<Factors>);
+
+/// People's second factors, as accounts checks them: who has which, the passkey challenges made
+/// (id → the binding it was made for, taken once), and the codes used.
+#[derive(Default)]
+struct Factors {
+    has: std::collections::HashMap<String, &'static str>,
+    challenges: std::collections::HashMap<String, String>,
+    used: std::collections::HashSet<String>,
+}
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
@@ -103,6 +112,34 @@ impl roll_auth::Sessions for People {
     }
     fn admins(&self) -> roll_auth::BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(vec!["usr_root".to_string()]) })
+    }
+    fn fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str) -> roll_auth::BoxFuture<'a, Result<roll_auth::FreshFactor, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match f.has.get(user).copied() {
+            Some("passkey") => {
+                let id = format!("pkc_{}", f.challenges.len());
+                f.challenges.insert(id.clone(), binding.to_string());
+                roll_auth::FreshFactor::Passkey(json!({ "id": id, "publicKey": { "challenge": binding } }))
+            }
+            Some(_) => roll_auth::FreshFactor::Totp,
+            None => roll_auth::FreshFactor::None,
+        };
+        Box::pin(async move { Ok(out) })
+    }
+    fn check_fresh_factor<'a>(&'a self, user: &'a str, binding: &'a str, proof: &'a roll_auth::FactorProof) -> roll_auth::BoxFuture<'a, Result<Result<roll_auth::Factor, String>, String>> {
+        let mut f = self.5.lock().unwrap();
+        let out = match (f.has.get(user).copied(), proof) {
+            (Some("passkey"), roll_auth::FactorProof::Passkey { id, credential }) => match f.challenges.get(id) {
+                Some(b) if b == binding && credential["challenge"] == binding => {
+                    f.challenges.remove(id);
+                    Ok(roll_auth::Factor::Passkey)
+                }
+                _ => Err("that passkey request was made for another approval".to_string()),
+            },
+            (Some("totp"), roll_auth::FactorProof::Totp(code)) if code == "123456" && f.used.insert(format!("{user}:{code}")) => Ok(roll_auth::Factor::Totp),
+            _ => Err("refused".to_string()),
+        };
+        Box::pin(async move { Ok(out) })
     }
 
     fn tell<'a>(&'a self, user: &'a str, subject: &'a str, _text: &'a str) -> roll_auth::BoxFuture<'a, Result<(), String>> {
@@ -1009,6 +1046,9 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     // Under a two-person rule a chat press counts only as the account the operator linked it to,
     // and never for that person's own token's request.
     let notify = json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1", "U3"], "people": { "U1": "usr_ana", "U3": "usr_ben" } } });
+    // Linked accounts count while they can sign in (a rule naming nobody: the people the operator chose).
+    d.people.add("usr_ana", "ana");
+    d.people.add("usr_ben", "ben");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U2": "usr_x" } } }))).await.0, StatusCode::BAD_REQUEST, "people are approvers");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(notify)).await.0, StatusCode::OK);
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
@@ -1025,6 +1065,88 @@ async fn approvals_are_posted_to_chat_and_decided_there() {
     assert!(d.access.expiry_digest().await.unwrap());
     assert!(chat.0.lock().unwrap().iter().any(|l| l.starts_with("notice chi_a C9 One roll token expires within a week: ci-deploy (")), "{:?}", chat.0.lock().unwrap());
     assert!(!d.access.expiry_digest().await.unwrap(), "once a day");
+}
+
+/// DPoP (RFC 9449): a client that proves a key at the token endpoint gets tokens bound to it. The
+/// access token works only as `DPoP` with a fresh proof by that key for that very request (never
+/// as Bearer, never a replayed proof, never one for another token, URL or key); its refresh token
+/// spends only with the key and keeps the binding; a bound token narrows only with the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn dpop_binds_a_connections_tokens_to_its_key() {
+    use roll_auth::dpop::Key;
+    let d = Daemon::new(50);
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["dpop_signing_alg_values_supported"].as_array().is_some_and(|a| a.iter().any(|v| v == "ES256")), "{meta}");
+    let redirect = "http://127.0.0.1:43111/callback";
+    let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "bound", "redirect_uris": [redirect] }))).await;
+    let client_id = client["client_id"].as_str().unwrap().to_string();
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] });
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let (key, other) = (Key::generate().unwrap(), Key::generate().unwrap());
+    const API: &str = "http://127.0.0.1:7070";
+    let token_url = format!("{API}/v1/access/oauth/token");
+    let token_req = |form: &[(&str, &str)], proof: Option<String>| {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let mut req = Request::builder().method(Method::POST).uri("/v1/access/oauth/token").header("content-type", "application/x-www-form-urlencoded");
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (s, tokens) = token_req(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client_id), ("code_verifier", verifier)], Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, tokens["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    // A request with the token (`DPoP <token>`, or Bearer) and a proof: its status and challenge.
+    let get = |token: &str, scheme: &str, proof: Option<String>| {
+        let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("{scheme} {token}"));
+        if let Some(p) = proof {
+            req = req.header("dpop", p);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let router = d.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            (resp.status(), resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string())
+        }
+    };
+    let projects = format!("{API}/v1/projects");
+    let proof = key.proof("GET", &projects, Some(&access));
+    assert_eq!(get(&access, "DPoP", Some(proof.clone())).await.0, StatusCode::OK, "a bound token with its proof");
+    let (s, challenge) = get(&access, "Bearer", None).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.starts_with("DPoP error=\"invalid_token\""), "as Bearer: {s} {challenge}");
+    let (s, challenge) = get(&access, "DPoP", Some(proof)).await;
+    assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof") && challenge.contains("jti"), "replayed: {s} {challenge}");
+    for (why, proof) in [
+        ("another token's ath", key.proof("GET", &projects, Some("rlo_someone_elses"))),
+        ("another URL", key.proof("GET", &format!("{API}/v1/projects/pa"), Some(&access))),
+        ("another key", other.proof("GET", &projects, Some(&access))),
+        ("no proof", String::new()),
+    ] {
+        let (s, challenge) = get(&access, "DPoP", Some(proof).filter(|p| !p.is_empty())).await;
+        assert!(s == StatusCode::UNAUTHORIZED && challenge.contains("invalid_dpop_proof"), "{why}: {s} {challenge}");
+    }
+    // The refresh token: only with the key (nothing spent otherwise), and the new pair is bound.
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client_id.as_str())];
+    assert_eq!(token_req(&form, None).await.1["error"], "invalid_dpop_proof");
+    assert_eq!(token_req(&form, Some(other.proof("POST", &token_url, None))).await.1["error"], "invalid_dpop_proof");
+    let (s, next) = token_req(&form, Some(key.proof("POST", &token_url, None))).await;
+    assert_eq!((s, next["token_type"].as_str()), (StatusCode::OK, Some("DPoP")), "{next}");
+    let fresh = next["access_token"].as_str().unwrap();
+    assert_eq!(get(fresh, "DPoP", Some(key.proof("GET", &projects, Some(fresh)))).await.0, StatusCode::OK);
+    assert_eq!(get(fresh, "Bearer", None).await.0, StatusCode::UNAUTHORIZED, "a refresh keeps the binding");
+    // Narrowing it (RFC 8693) takes the key too: a copy of the token alone makes no bearer child.
+    let exchange = [("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", fresh), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token")];
+    assert_eq!(token_req(&exchange, None).await.1["error"], "invalid_dpop_proof");
 }
 
 /// An MCP client connects with OAuth: it registers (at most 20 a minute from one network) or is
@@ -1086,6 +1208,7 @@ async fn oauth_connects_an_mcp_client() {
         assert_eq!(exchange(verifier, code).await.1["error"], "invalid_grant", "a code works once");
         let access = tokens["access_token"].as_str().unwrap().to_string();
         assert!(access.starts_with("rlo_"));
+        assert_eq!(tokens["token_type"], "Bearer", "no DPoP proof, a bearer token as before");
         // It asked for the MCP server (RFC 8707), so it works through that server only: the API
         // directly refuses it (lockdown, the credential guard and a read-only URL can't be stepped
         // around), and a token request for another resource is refused.
@@ -1181,6 +1304,114 @@ async fn oauth_connects_an_mcp_client() {
         assert!(d.access.store.list_clients().unwrap().is_empty(), "its client went with it");
         assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{scoped}"), None).await.0, StatusCode::OK, "a scoped token stays listed");
     }
+}
+
+/// Asking again when a client changes (docs/permissions.md, "When a client changes"): a
+/// connection remembers what its client said it was when its person consented. A metadata
+/// document read again unchanged changes nothing; once it says something else, the connection is
+/// held (its access token 401 `client_changed`, its refresh token unspent and answered with the
+/// approval), its audit row names the fields only, approving takes the client as it is now, and
+/// declining revokes it. A registered client's new `software_version` (RFC 7592) holds it too.
+#[tokio::test]
+async fn a_changed_client_holds_its_connection_for_its_person() {
+    let d = Daemon::with(0, |c| c.metadata_ttl = std::time::Duration::ZERO);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let id = format!("{base}/agent.json");
+    let version = Arc::new(std::sync::Mutex::new("1.0.0".to_string()));
+    let (v, id2) = (version.clone(), id.clone());
+    let docs = Router::new().route(
+        "/agent.json",
+        get(move || {
+            let (v, id) = (v.lock().unwrap().clone(), id2.clone());
+            async move { axum::Json(json!({ "client_id": id, "client_name": "Agent", "redirect_uris": ["http://127.0.0.1:43120/cb"], "software_id": "agent", "software_version": v })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, docs).await.unwrap() });
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let connect = |client: String, redirect: &'static str| {
+        let (d, rules) = (&d, rules.clone());
+        async move {
+            let consent = json!({ "client_id": client, "redirect_uri": redirect, "code_challenge": challenge, "rules": rules });
+            let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await;
+            assert_eq!(s, StatusCode::OK, "{out}");
+            let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+            let (s, tokens) = d.form("/v1/access/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client), ("code_verifier", verifier)]).await;
+            assert_eq!(s, StatusCode::OK, "{tokens}");
+            tokens
+        }
+    };
+    let refresh = |client: String, token: String| {
+        let d = &d;
+        async move { d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", &token), ("client_id", &client)]).await }
+    };
+    let works = |token: String| {
+        let d = &d;
+        async move { d.call(&token, Method::GET, "/v1/workspace/projects", None).await }
+    };
+    let tokens = connect(id.clone(), "http://127.0.0.1:43120/cb").await;
+    let grant = tokens["grant_id"].as_str().unwrap().to_string();
+
+    // Read again and the same: nothing changes (the refresh reads it, its cache being up).
+    let (s, tokens) = refresh(id.clone(), tokens["refresh_token"].as_str().unwrap().into()).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::OK);
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
+
+    // The agent was updated: its connection is held, its token says why and which approval.
+    *version.lock().unwrap() = "1.1.0".into();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
+    let (s, held) = refresh(id.clone(), refresh_token.clone()).await;
+    assert_eq!((s, held["error"].as_str()), (StatusCode::BAD_REQUEST, Some("client_changed")), "{held}");
+    assert_eq!(held["changed"], json!(["software_version"]));
+    let approval = held["approval"].as_str().unwrap().to_string();
+    let (s, denied) = works(tokens["access_token"].as_str().unwrap().into()).await;
+    assert_eq!((s, denied["code"].as_str(), denied["approval"].as_str()), (StatusCode::UNAUTHORIZED, Some("client_changed"), Some(approval.as_str())), "one approval per change: {denied}");
+    let (_, g) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!((g["client_changed"]["was"]["software_version"].as_str(), g["client_changed"]["now"]["software_version"].as_str()), (Some("1.0.0"), Some("1.1.0")), "{g}");
+    // Its audit row names the fields, never a value.
+    let log = d.audit_until("/v1/access/audit", |l| l.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT")).await;
+    let row = log.as_array().unwrap().iter().find(|e| e["method"] == "CLIENT").unwrap().clone();
+    assert_eq!((row["decision"].as_str(), row["args"].clone(), row["approval"].as_str()), (Some("ask"), json!({ "changed": ["software_version"] }), Some(approval.as_str())));
+    assert!(!row.to_string().contains("1.1.0") && !row.to_string().contains("1.0.0"), "{row}");
+
+    // Approved: the connection takes the client as it is now, and the refresh token it kept works.
+    let (s, a) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+    assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("used")), "{a}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::OK);
+    let (s, tokens) = refresh(id.clone(), refresh_token).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+
+    // Changed again and declined: the connection is revoked.
+    *version.lock().unwrap() = "2.0.0".into();
+    let (_, held) = refresh(id.clone(), tokens["refresh_token"].as_str().unwrap().into()).await;
+    let approval = held["approval"].as_str().unwrap().to_string();
+    assert_ne!(approval, a["id"].as_str().unwrap(), "a new version asks again");
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/deny"), None).await.0, StatusCode::OK);
+    let (_, g) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert!(g["revoked_at"].is_i64(), "{g}");
+    assert_eq!(works(tokens["access_token"].as_str().unwrap().into()).await.0, StatusCode::UNAUTHORIZED);
+    let decided = d.audit_until("/v1/access/audit", |l| l.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT" && e["decision"] == "revoke")).await;
+    assert!(decided.as_array().unwrap().iter().any(|e| e["method"] == "CLIENT" && e["decision"] == "revoke" && e["args"]["changed"] == json!(["software_version"])), "{decided}");
+
+    // A registered client's update (RFC 7592) with a new software_version holds its connection.
+    let (s, reg) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Cursor", "redirect_uris": ["http://127.0.0.1:43121/cb"], "software_id": "cursor", "software_version": "3.1" }))).await;
+    assert_eq!((s, reg["software_version"].as_str()), (StatusCode::CREATED, Some("3.1")), "{reg}");
+    let client = reg["client_id"].as_str().unwrap().to_string();
+    let tokens = connect(client.clone(), "http://127.0.0.1:43121/cb").await;
+    let path = url::Url::parse(reg["registration_client_uri"].as_str().unwrap()).unwrap().path().to_string();
+    let mut update = reg.clone();
+    update["software_version"] = json!("3.2");
+    for k in ["registration_access_token", "registration_client_uri", "client_id_issued_at"] {
+        update.as_object_mut().unwrap().remove(k);
+    }
+    assert_eq!(d.call("rlcr_wrong", Method::PUT, &path, Some(update.clone())).await.0, StatusCode::UNAUTHORIZED);
+    let (s, out) = d.call(reg["registration_access_token"].as_str().unwrap(), Method::PUT, &path, Some(update)).await;
+    assert_eq!((s, out["client_id"].as_str(), out["software_version"].as_str()), (StatusCode::OK, Some(client.as_str()), Some("3.2")), "{out}");
+    let (s, denied) = works(tokens["access_token"].as_str().unwrap().into()).await;
+    assert_eq!((s, denied["code"].as_str(), denied["changed"].clone()), (StatusCode::UNAUTHORIZED, Some("client_changed"), json!(["software_version"])), "{denied}");
 }
 
 /// Step-up (MCP's `insufficient_scope` challenge): an OAuth connection's refused MCP call records
@@ -1585,12 +1816,12 @@ impl roll_access::sinks::SinkTransport for FakeSink {
     fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
         sealed.strip_prefix(&format!("{id}|")).map(str::to_string).ok_or_else(|| "sealed for another sink".into())
     }
-    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<(), String>> {
+    fn post(&self, _url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
         let failing = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         if !failing {
             self.sent.lock().unwrap().push((headers, body));
         }
-        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(()) } })
+        Box::pin(async move { if failing { Err("siem.example answered 503".to_string()) } else { Ok(Vec::new()) } })
     }
 }
 
@@ -1753,15 +1984,115 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
     }
 }
 
-/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
-/// edited or deleted in the database shows, and retention's cut doesn't.
+/// Posts as rolld's sink transport does with `ROLL_ACCESS_SINK_ALLOW_PRIVATE` (no redirects, 10 s,
+/// the answer read to 64 KiB), to the test's own collector on 127.0.0.1.
+struct Loopback(reqwest::Client);
+
+impl roll_access::sinks::SinkTransport for Loopback {
+    fn check(&self, url: &str) -> Result<(), String> {
+        if url.starts_with("http://127.0.0.1:") { Ok(()) } else { Err("a sink is on this machine here".into()) }
+    }
+    fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
+        Ok(format!("{id}|{}", secret.chars().rev().collect::<String>()))
+    }
+    fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
+        let rest = sealed.strip_prefix(&format!("{id}|")).ok_or("sealed for another sink")?;
+        Ok(rest.chars().rev().collect())
+    }
+    fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
+        let mut req = self.0.post(url).body(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        Box::pin(async move {
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+            let status = resp.status();
+            let answer = resp.bytes().await.map_err(|e| e.to_string())?;
+            if status.is_success() { Ok(answer[..answer.len().min(64 << 10)].to_vec()) } else { Err(format!("answered {status}")) }
+        })
+    }
+}
+
+/// An audit sink of kind `otlp` (docs/permissions.md, "Audit sinks"): a collector gets OTLP/HTTP
+/// JSON logs, a record a row with its chain `seq` and `hash` and never its arguments, the hourly
+/// digest a record too, with its sealed header, which the sink's GET never shows; a 2xx whose
+/// `partialSuccess` rejected records fails, and the same batch goes again.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_audit_log_is_a_chain_roll_signs() {
+async fn audit_rows_reach_an_otlp_collector_with_its_sealed_header() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
-    let store = &d.access.store;
-    let (hour, days90) = (3_600_000, 90 * 86_400_000);
-    let now = code_sql::now_ms();
-    let row = |n: i64, at: i64| roll_access::store::AuditEvent {
+    let got: Arc<std::sync::Mutex<Vec<Sent>>> = Default::default();
+    let reject = Arc::new(AtomicBool::new(true));
+    let (g, r) = (got.clone(), reject.clone());
+    let collector = Router::new().route(
+        "/v1/logs",
+        post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+            g.lock().unwrap().push((headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string())).collect(), body.to_vec()));
+            let rejected = if r.load(SeqCst) { json!({ "partialSuccess": { "rejectedLogRecords": "2", "errorMessage": "over quota" } }) } else { json!({}) };
+            axum::Json(rejected)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10)).no_proxy().build().unwrap();
+    let _ = d.access.sinks.set(Arc::new(Loopback(client)));
+
+    let add = |body: Value| d.call(OPERATOR, Method::POST, "/v1/access/audit/sinks", Some(body));
+    assert_eq!(add(json!({ "url": url, "headers": { "Authorization": "Bearer k" } })).await.0, StatusCode::BAD_REQUEST, "a webhook is signed instead");
+    assert_eq!(add(json!({ "kind": "otlp", "url": url, "headers": { "Content-Type": "text/plain" } })).await.0, StatusCode::BAD_REQUEST, "roll sets it");
+    let (s, made) = add(json!({ "kind": "otlp", "url": url, "from_start": true, "headers": { "Authorization": "Bearer otlp-key-1" } })).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!((&made["secret"], &made["sink"]["kind"], &made["sink"]["headers"]), (&Value::Null, &json!("otlp"), &json!(["authorization"])), "{made}");
+    let id = made["sink"]["id"].as_str().unwrap().to_string();
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert!(!list.to_string().contains("otlp-key-1") && !made.to_string().contains("otlp-key-1"), "{list}");
+
+    // Two settled rows with arguments, then the hour's digest.
+    let old = code_sql::now_ms() - 60_000;
+    for n in 0..2 {
+        let mut row = audit_row(n, old + n);
+        row.args = Some(json!({ "sql": "select 'arg-value-1'" }));
+        d.access.store.audit(&row);
+    }
+    let days90 = 90 * 86_400_000;
+    assert!(d.access.store.sweep_audit_chain_at(old + 10, days90, days90).unwrap());
+
+    // Taken only in part: failed, kept, and sent again whole.
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
+    let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
+    assert_eq!((list[0]["status"].as_str(), list[0]["error"].as_str()), (Some("error"), Some("127.0.0.1 rejected 2 of 3 log records")), "{list}");
+    reject.store(false, SeqCst);
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/audit/sinks/{id}/retry"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (1, 0));
+    assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 0), "nothing twice");
+    let sent = got.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1, sent[1].1, "the same batch again");
+
+    let (headers, body) = &sent[1];
+    let h = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    assert_eq!((h("authorization"), h("content-type")), (Some("Bearer otlp-key-1"), Some("application/json")));
+    assert!(h("x-roll-signature-256").is_none() && h("x-roll-sink").is_none(), "the collector's key authenticates it");
+    assert!(!String::from_utf8_lossy(body).contains("arg-value-1"), "never arguments");
+    let logs: Value = serde_json::from_slice(body).unwrap();
+    let resource = &logs["resourceLogs"][0];
+    assert_eq!(resource["resource"]["attributes"], json!([{ "key": "service.name", "value": { "stringValue": "roll" } }]));
+    assert_eq!(resource["scopeLogs"][0]["scope"]["name"], "roll.access");
+    let records = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
+    let attr = |r: &Value, k: &str| r["attributes"].as_array().unwrap().iter().find(|a| a["key"] == k).map(|a| a["value"].clone());
+    // Their places in the chain, in order (the daemon's own first row is before them).
+    let seqs: Vec<i64> = records.iter().map(|r| attr(r, "seq").unwrap()["intValue"].as_str().unwrap().parse().unwrap()).collect();
+    assert_eq!(seqs, [seqs[0], seqs[0] + 1, seqs[0] + 2], "{logs}");
+    assert!(records.iter().all(|r| attr(r, "hash").is_some() && attr(r, "args").is_none()), "{logs}");
+    assert_eq!((&records[0]["timeUnixNano"], &records[0]["body"]), (&json!((i128::from(old) * 1_000_000).to_string()), &json!({ "stringValue": "allow tool postgres_query (200)" })));
+    assert_eq!((attr(&records[0], "id"), attr(&records[0], "status")), (Some(json!({ "stringValue": "aud_000" })), Some(json!({ "intValue": "200" }))));
+    assert!(attr(&records[2], "digest").is_some(), "the digest is a record too: {}", records[2]);
+}
+
+/// An MCP call's audit row, `aud_<n>` at `at`, as roll-access records one.
+fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
+    roll_access::store::AuditEvent {
         id: format!("aud_{n:03}"),
         at,
         grant_id: Some("tok_1".into()),
@@ -1783,7 +2114,49 @@ async fn the_audit_log_is_a_chain_roll_signs() {
         user: None,
         connection: Some("conn_1".into()),
         rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
-    };
+    }
+}
+
+/// rolld restarting keeps the audit log's chain: a store reopened on the same database with the
+/// deployment's key verifies what the last one wrote and chains on from its head; with another key
+/// nothing it signed is vouched for.
+#[test]
+fn the_audit_chain_verifies_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |secret: &str| roll_access::store::Store::with_audit_key(test_db(dir.path().join("access.db"), "access"), roll_access::audit_chain::AuditKey::new(secret)).unwrap();
+    let key = "deployment-key-0123456789abcdef-0123";
+    let now = code_sql::now_ms();
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    {
+        let store = open(key);
+        for n in 0..3 {
+            store.audit(&audit_row(n, now - hour + n));
+        }
+        assert!(store.sweep_audit_chain_at(now - hour + 10, days90, days90).unwrap());
+    }
+    let store = open(key);
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 4 && v.digests == 1, "what the last process wrote: {v:?}");
+    for n in 10..13 {
+        store.audit(&audit_row(n, now + n));
+    }
+    assert!(store.sweep_audit_chain_at(now + 20, days90, days90).unwrap());
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 8 && v.digests == 2 && v.through == Some(7), "chained on from its head: {v:?}");
+    drop(store);
+    let v = open("another-key-0123456789abcdef-01234567").verify_audit_chain().unwrap();
+    assert!(!v.ok && v.broken.is_some(), "another key vouches for nothing: {v:?}");
+}
+
+/// The audit log is a hash chain roll signs hourly (docs/permissions.md, "Tamper evidence"): a row
+/// edited or deleted in the database shows, and retention's cut doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_is_a_chain_roll_signs() {
+    let d = Daemon::with(50, |c| c.audit_key = roll_access::audit_chain::AuditKey::new("deployment-key-0123456789abcdef-0123"));
+    let store = &d.access.store;
+    let (hour, days90) = (3_600_000, 90 * 86_400_000);
+    let now = code_sql::now_ms();
+    let row = audit_row;
     // Three spells of rows, the sweeper signing after each (its clock moved): #1-3, digest #4,
     // #5-7, digest #8, #9-11, digest #12.
     for (i, at) in [now - 3 * hour, now - 3 * hour / 2, now].into_iter().enumerate() {
@@ -1943,7 +2316,7 @@ async fn a_token_asks_for_access_for_a_while() {
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({ "remember": "always" }))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(d.call(&token, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
     // Decided anywhere (chat decides through the same call), it's the rule at once.
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "approved");
     // Now it may, on that one database, for the hour; never another.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
@@ -1955,8 +2328,8 @@ async fn a_token_asks_for_access_for_a_while() {
     d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2, "approvers": ["operator", "usr_bob"] }] }))).await;
     let ask = json!({ "product": "postgres", "action": "delete", "resource": "pc", "for": "15m", "reason": "and this one" });
     let apr = d.call(&token, Method::POST, "/v1/access/requests", Some(ask)).await.1["id"].as_str().unwrap().to_string();
-    assert_eq!(d.access.decide(&apr, true, "operator", None).unwrap().state, "pending");
-    assert_eq!(d.access.decide(&apr, true, "usr_bob", None).unwrap().state, "approved");
+    assert_eq!(d.access.decide(&apr, true, "operator", None, None).unwrap().state, "pending");
+    assert_eq!(d.access.decide(&apr, true, "usr_bob", None, None).unwrap().state, "approved");
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pc", None).await.0, StatusCode::OK);
     // And the one approved by one person before the gate asks again.
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["code"], "approval_pending");
@@ -2040,6 +2413,84 @@ async fn two_people_approve_what_the_policy_names() {
     let (s, e) = d.as_user("usr_alice", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
     assert_eq!(d.as_user("usr_bob", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), Some(json!({}))).await.1["state"], "approved");
+}
+
+/// What `people` has been mailed, once `done` holds (mail goes out in the background).
+async fn mailed(people: &People, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    for _ in 0..100 {
+        if done(&people.1.lock().unwrap()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    people.1.lock().unwrap().clone()
+}
+
+/// A token with no person (the operator's) asks: nobody else can decide, so roll's admins are
+/// mailed, and the approval says which of its rules asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_personless_tokens_approval_mails_the_admins_and_names_the_rule_that_asked() {
+    let d = Daemon::new(0);
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    let apr = d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.1["approval"].as_str().unwrap().to_string();
+    let told = mailed(&d.people, |m| m.iter().any(|m| m.starts_with("usr_root: "))).await;
+    assert_eq!(told, vec!["usr_root: roll token \"agent\" waits on your approval".to_string()]);
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+    assert_eq!((a["asked_because"]["kind"].as_str(), a["asked_because"]["rule"]["kind"].as_str(), a["asked_because"]["rule"]["index"].as_u64()), (Some("rule"), Some("rule"), Some(1)), "{a}");
+}
+
+/// An approval the policy hands to named approvers mails them, never the person whose token asked
+/// (they don't count), and not the admins (someone named can decide).
+#[tokio::test(flavor = "multi_thread")]
+async fn named_approvers_are_mailed_and_the_requester_is_not() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_alice", "alice"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+    }
+    let rules = json!([{ "product": "workspace", "actions": ["delete"], "approvals": 1, "approvers": ["usr_carol", "usr_alice", "operator"] }]);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": rules }))).await.0, StatusCode::OK);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "write": "allow", "delete": "ask" } }]);
+    let (_, made) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+    let hers = made["token"].as_str().unwrap().to_string();
+    let (_, p) = d.call(&hers, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "scratch" }))).await;
+    let (_, asked) = d.call(&hers, Method::DELETE, &format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap()), None).await;
+    assert!(asked["approval"].is_string(), "{asked}");
+    mailed(&d.people, |m| m.iter().any(|m| m.contains("waits on your approval"))).await;
+    // A moment more for a mail that shouldn't come.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let told: Vec<String> = d.people.1.lock().unwrap().iter().filter(|m| m.contains("waits on your approval")).cloned().collect();
+    assert_eq!(told, vec!["usr_carol: roll token \"agent\" waits on your approval".to_string()], "{told:?}");
+}
+
+/// Two approvers deciding one two-person request at the same moment both count: it ends approved,
+/// never stuck pending with each write having missed the other (decided as elevations are,
+/// counted again when the approvals moved underneath).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_approvals_at_once_both_count() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_bob", "bob"), ("usr_carol", "carol")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "approval_rules": [{ "product": "postgres", "actions": ["delete"], "approvals": 2 }] }))).await;
+    d.access.policy();
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    for round in 0..8 {
+        let apr = d.call(&token, Method::DELETE, &format!("/v1/projects/race{round}"), None).await.1["approval"].as_str().unwrap().to_string();
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let decide = |who: &'static str| {
+            let (access, apr, both) = (d.access.clone(), apr.clone(), both.clone());
+            tokio::task::spawn_blocking(move || {
+                both.wait();
+                access.decide(&apr, true, who, None, None)
+            })
+        };
+        let (a, b) = tokio::join!(decide("usr_bob"), decide("usr_carol"));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        let (_, got) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{apr}"), None).await;
+        assert_eq!(got["state"], "approved", "round {round}: {got}");
+    }
 }
 
 /// A person's own token and machine client act as them: within their account's reach, theirs alone
@@ -2792,6 +3243,83 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     }
 }
 
+/// SEP-1933 (Workload Identity Federation), as its draft and the conformance suite's
+/// `auth/wif-jwt-bearer` scenario put it: a workload trades its platform's token with RFC 7523's
+/// `jwt-bearer` grant, `grant_type`, `assertion` and `resource` only, no client id; its `aud` names
+/// roll's authorization server (the issuer, with or without its `/`, or the token endpoint); an
+/// expired, misaddressed, foreign or untrusted token is `invalid_grant`.
+#[tokio::test]
+async fn a_workload_signs_in_as_sep_1933_profiles_it() {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let d = Daemon::new(50);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = |rng: &ring::rand::SystemRandom| {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
+        let point = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap().public_key().as_ref().to_vec();
+        (pkcs8.as_ref().to_vec(), point)
+    };
+    let ((key, point), (other_key, _)) = (pair(&rng), pair(&rng));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+    let (_, meta) = d.call("", Method::GET, "/.well-known/oauth-authorization-server", None).await;
+    assert!(meta["grant_types_supported"].as_array().unwrap().iter().any(|g| g == "urn:ietf:params:oauth:grant-type:jwt-bearer"), "{meta}");
+    let issuer = meta["issuer"].as_str().unwrap().trim_end_matches('/').to_string();
+    let endpoint = meta["token_endpoint"].as_str().unwrap().to_string();
+    // A cluster's own issuer (a Kubernetes service account), its keys pinned; the default audience.
+    let k8s = "https://k8s.example";
+    let sa = "system:serviceaccount:ci:deployer";
+    let rules = json!([{ "product": "search", "resources": [{ "id": "cl_1" }], "actions": { "read": "allow" } }]);
+    let (s, made) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mint = |key: &[u8], sub: &str, aud: &str, exp: i64| {
+        let claims = json!({ "iss": k8s, "sub": sub, "aud": aud, "exp": exp, "iat": now, "jti": format!("{sub}-{aud}-{exp}") });
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256), &claims, &jsonwebtoken::EncodingKey::from_ec_der(key)).unwrap()
+    };
+    let mcp = format!("{issuer}/v1/mcp");
+    let sign_in = |jwt: String, extra: Vec<(&'static str, String)>| {
+        let (d, mcp) = (&d, mcp.clone());
+        async move {
+            let mut form = vec![("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()), ("resource", mcp)];
+            if !jwt.is_empty() {
+                form.push(("assertion", jwt));
+            }
+            form.extend(extra);
+            let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            d.form("/v1/access/oauth/token", &form).await
+        }
+    };
+    // No client id: the one client that trusts the token. Each spelling of roll's own audience.
+    for aud in [issuer.clone(), format!("{issuer}/"), endpoint.clone()] {
+        let (s, got) = sign_in(mint(&key, sa, &aud, now + 300), vec![]).await;
+        assert_eq!((s, got["token_type"].as_str()), (StatusCode::OK, Some("Bearer")), "aud {aud}: {got}");
+        let token = got["access_token"].as_str().unwrap();
+        assert_eq!(d.call(token, Method::POST, "/v1/search/clusters/cl_1/indices/logs/search", Some(json!({}))).await.0, StatusCode::OK);
+    }
+    for (why, jwt, error) in [
+        ("another audience", mint(&key, sa, "https://wrong.example", now + 300), "invalid_grant"),
+        ("expired", mint(&key, sa, &issuer, now - 600), "invalid_grant"),
+        ("another key", mint(&other_key, sa, &issuer, now + 300), "invalid_grant"),
+        ("a workload nobody trusts", mint(&key, "system:serviceaccount:ci:intruder", &issuer, now + 300), "invalid_grant"),
+        ("malformed", "not.a.jwt".to_string(), "invalid_grant"),
+        ("no assertion", String::new(), "invalid_request"),
+    ] {
+        let (s, e) = sign_in(jwt, vec![]).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some(error)), "{why}: {e}");
+    }
+    let (_, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("resource", "https://elsewhere.example/mcp".into())]).await;
+    assert_eq!(e["error"], "invalid_target", "{e}");
+    // A second client trusting the same workload: the token alone can't say which, so it names one.
+    let (_, second) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer-2", "rules": rules, "oidc": { "issuer": k8s, "subject": sa, "jwks": jwks } }))).await;
+    let (s, e) = sign_in(mint(&key, sa, &issuer, now + 300), vec![]).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{e}");
+    assert!(e["error_description"].as_str().unwrap().contains("client_id"), "{e}");
+    let (s, got) = sign_in(mint(&key, sa, &issuer, now + 300), vec![("client_id", second["client_id"].as_str().unwrap().to_string())]).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+}
+
 /// What a request takes from another resource needs rights on it: a link hands over the linked
 /// resource's credentials (reveal on it), and a search branch copies its parent (write on it).
 #[tokio::test]
@@ -2964,7 +3492,7 @@ async fn gate_latency() {
 
 /// The access checkup names the tokens that need attention and why, each finding with its fix:
 /// admin over everything and never expiring; used for less than its rules allow; a well-scoped,
-/// expiring token that uses what it has is left alone.
+/// expiring token that uses what it has only wants a sponsor (the operator's tokens have none).
 #[tokio::test]
 async fn the_checkup_names_what_needs_attention() {
     let d = Daemon::new(50);
@@ -2995,9 +3523,9 @@ async fn the_checkup_names_what_needs_attention() {
     let kinds = |id: &str| -> Vec<String> {
         list.as_array().unwrap().iter().find(|e| e["grant"]["id"] == id).map(|e| e["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
     };
-    assert_eq!(kinds(&root), ["everything", "never_expires"], "{list}");
-    assert_eq!(kinds(&wide_id), ["narrower"], "{list}");
-    assert!(kinds(&fit_id).is_empty(), "{list}");
+    assert_eq!(kinds(&root), ["everything", "never_expires", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&wide_id), ["narrower", "no_sponsor"], "{list}");
+    assert_eq!(kinds(&fit_id), ["no_sponsor"], "{list}");
 
     // The hourly look keeps what it saw: the first only remembers; a token made broad since is new,
     // on the operator's alert feed with its fix; looking again finds nothing new.
@@ -3401,7 +3929,7 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     // on it.
     {
         use roll_access::store::{Client, Issuer, NewGrant};
-        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None };
+        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None, facts: None };
         let new = NewGrant { name: "Claude".into(), rules: serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
         d.access.store.issue_code(&client, &new, Issuer { created_by: "usr_alice", user: Some("usr_alice") }, "http://127.0.0.1:43114/cb", "challenge", None).unwrap();
     }
@@ -4359,6 +4887,10 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     d.people.add("usr_root", "root");
     d.people.set_admin("usr_root", true);
     refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
+    // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
+    // the grant and an admin alike, so a guardrail can't leave work half done.
+    assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -4459,7 +4991,9 @@ async fn join(d: &Daemon, by: &str, project: &str, user: &str, handle: &str, rol
 
 /// docs/members-v1-1.md, "Time-boxed elevation": an elevation is a grant's rules, not a second
 /// permission system. A developer reveals production only while elevated, through their session
-/// and their own token, and each such request names the approval and its end; the session's
+/// and `roll login`'s connection, never another token of theirs (D19), and each such request names
+/// the approval and its end; a refusal offers the elevation the policy allows, and a token of
+/// theirs may ask for them, named on the ask; approvers are mailed when it's asked for; the session's
 /// standing rules never have it, so a `.standing()` route (a review) refuses it; a guardrail still
 /// refuses it; at `until` the grant hasn't it (a test clock), and ending it early stops it on the
 /// next request. The audit log has the ask, each approval, the start and the end; the decided rule
@@ -4485,31 +5019,102 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     assert_eq!(d.as_user("usr_bob", Method::PUT, &policy, Some(json!({ "enabled": true }))).await.0, StatusCode::FORBIDDEN);
     let (s, pol) = d.as_user("usr_ada", Method::PUT, &policy, Some(json!({ "enabled": true, "protected_approvals": 1 }))).await;
     assert_eq!((s, pol["max_for"].as_str()), (StatusCode::OK, Some("8h")), "{pol}");
+    // Now a refusal offers what the policy lets him ask for.
+    let (s, refused) = d.as_user("usr_bob", Method::GET, &reveal, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!((refused["request"]["project"].as_str(), refused["request"]["role"].as_str(), &refused["request"]["environments"]), (Some(id.as_str()), Some("developer"), &json!(["production"])), "{refused}");
+    assert!(refused["request"]["url"].as_str().is_some_and(|u| u.contains("/members?elevate=developer&env=production")), "{refused}");
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "owner", "for": "1h", "reason": "x" }))).await.0, StatusCode::BAD_REQUEST, "never owner");
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "for": "1d", "reason": "x" }))).await.0, StatusCode::BAD_REQUEST, "past max_for");
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(ask.clone())).await;
     assert_eq!((s, e["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
     assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(ask)).await.1["id"], apr.as_str(), "asked again: the one waiting");
+    // Its approvers are mailed, once, never its requester.
+    let mailed = || d.people.1.lock().unwrap().iter().filter(|m| m.contains("asks for admin")).cloned().collect::<Vec<_>>();
+    for _ in 0..50 {
+        if mailed().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut to: Vec<String> = mailed().iter().map(|m| m.split(':').next().unwrap().to_string()).collect();
+    to.sort();
+    assert_eq!(to, ["usr_ada", "usr_cy"], "{:?}", mailed());
     assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::OK);
     let (_, e) = d.as_user("usr_bob", Method::GET, &format!("/v1/access/elevations/{apr}"), None).await;
     assert_eq!(e["state"], "active", "{e}");
     let until = e["until"].as_i64().unwrap();
 
-    // His session, and his own token within it, reveal production now, naming the approval.
+    // His session, and `roll login`'s connection, reveal production now, naming the approval.
     let (s, seen) = d.as_user("usr_bob", Method::GET, &reveal, None).await;
     assert_eq!(s, StatusCode::OK, "{seen}");
     assert_eq!(seen["approved"], json!({ "id": apr, "by": ["usr_cy"], "until": until }), "{seen}");
-    let (s, t) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cli", "rules": [{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }] }))).await;
+    let rules = json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]);
+    let (_, dev) = d.form("/v1/access/oauth/device_authorization", &[("client_id", roll_access::store::CLI_CLIENT_ID)]).await;
+    let code = dev["user_code"].as_str().unwrap_or_else(|| panic!("{dev}")).to_string();
+    let (s, ok) = d.as_user("usr_bob", Method::POST, &format!("/v1/access/oauth/devices/{code}"), Some(json!({ "rules": rules }))).await;
+    assert_eq!(s, StatusCode::OK, "{ok}");
+    let (s, login) = d.form("/v1/access/oauth/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", dev["device_code"].as_str().unwrap()), ("client_id", roll_access::store::CLI_CLIENT_ID)]).await;
+    assert_eq!(s, StatusCode::OK, "{login}");
+    let (cli, cli_grant) = (login["access_token"].as_str().unwrap().to_string(), login["grant_id"].as_str().unwrap().to_string());
+    let (s, seen) = d.call(&cli, Method::GET, &reveal, None).await;
+    assert_eq!((s, &seen["approved"]["id"]), (StatusCode::OK, &json!(apr)), "{seen}");
+    // D19: any other token of his acts within his standing rules, whatever its own say.
+    let (s, t) = d.as_user("usr_bob", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     let token = t["token"].as_str().unwrap().to_string();
-    let (s, seen) = d.call(&token, Method::GET, &reveal, None).await;
-    assert_eq!((s, &seen["approved"]["id"]), (StatusCode::OK, &json!(apr)), "{seen}");
+    let (s, refused) = d.call(&token, Method::GET, &reveal, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a plain token never gains an elevation");
+    assert!(refused.get("request").is_none(), "nor is offered one it wouldn't reach: {refused}");
+    // A token of his asks for him (an agent's access_request), named on the ask for its approvers.
+    let (s, asked) = d.call(&token, Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, asked["via"].as_str()), (StatusCode::ACCEPTED, Some("ci")), "{asked}");
+    assert!(asked["summary"].as_str().is_some_and(|m| m.contains("asked through their token ci")), "{asked}");
+    // It waits for him (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`): unconfirmed, his alone to see, and
+    // nobody's to approve until he confirms it in his own session.
+    let asked_id = asked["id"].as_str().unwrap().to_string();
+    assert_eq!(asked["state"], "unconfirmed", "{asked}");
+    assert!(asked["confirm_url"].as_str().is_some_and(|u| u.ends_with(&format!("members?confirm={asked_id}"))), "{asked}");
+    let cy_sees = || {
+        let (d, asked_id) = (&d, asked_id.clone());
+        async move { d.as_user("usr_cy", Method::GET, "/v1/access/elevations", None).await.1.to_string().contains(&asked_id) }
+    };
+    assert!(!cy_sees().await, "an approver doesn't see it yet");
+    assert_eq!(d.as_user("usr_cy", Method::GET, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/access/approvals/{asked_id}/approve"), None).await.0, StatusCode::NOT_FOUND, "nor approves it");
+    // The same ask from his own session is its own request, never merged into the token's draft.
+    let (s, own) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": "staging", "for": "15m", "reason": "check the deploy" }))).await;
+    assert_eq!((s, own["state"].as_str()), (StatusCode::ACCEPTED, Some("pending")), "{own}");
+    assert_ne!(own["id"].as_str(), Some(asked_id.as_str()), "{own}");
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{}", own["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
+    let confirm = format!("/v1/access/elevations/{asked_id}/confirm");
+    assert_eq!(d.call(&token, Method::POST, &confirm, None).await.0, StatusCode::FORBIDDEN, "his token never confirms it");
+    let (s, confirmed) = d.as_user("usr_bob", Method::POST, &confirm, None).await;
+    assert_eq!((s, confirmed["state"].as_str()), (StatusCode::OK, Some("pending")), "{confirmed}");
+    assert!(cy_sees().await, "confirmed, its approvers see it");
+    assert_eq!(d.call(&token, Method::DELETE, &format!("/v1/access/elevations/{asked_id}"), None).await.0, StatusCode::NO_CONTENT);
     // A change under it is audited naming the elevation's rule.
     assert_eq!(d.as_user("usr_bob", Method::PUT, &format!("/v1/secrets/projects/{id}/environments/production/secrets/STRIPE"), Some(json!({ "value": "x" }))).await.0, StatusCode::OK);
     // A review decides for others: standing rules only (D16), for his session and his token.
     let review = format!("/v1/secrets/projects/{id}/environments/production/requests/req_1/review");
     assert_eq!(d.as_user("usr_bob", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN);
+    // Reviewing is a person's own call: the same admin's token, however much its rules allow, is
+    // refused, and told where to review it signed in.
+    let admin_rules = json!([{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }]);
+    let (s, t) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "cy-agent", "rules": admin_rules }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let (s, refused) = d.call(t["token"].as_str().unwrap(), Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{refused}");
+    assert!(refused["url"].as_str().is_some_and(|u| u.ends_with(&format!("/dashboard/projects/{id}/secrets?env=production&tab=requests"))), "{refused}");
+    // Nor through roll's MCP server on her own session: an agent would act through her open session.
+    let (cookie, csrf) = ("roll_session=rls_usr_cy".to_string(), roll_auth::csrf_token("rls_usr_cy"));
+    let mut req = Request::builder().method(Method::POST).uri(&review).header("content-type", "application/json").header("cookie", &cookie).header("x-roll-csrf", &csrf).body(Body::from(json!({ "verdict": "approve" }).to_string())).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "secrets_review".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    let resp = d.router.clone().oneshot(req).await.unwrap();
+    let (s, body) = (resp.status(), resp.into_body().collect().await.unwrap().to_bytes());
+    let via_mcp: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!((s, via_mcp["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{via_mcp}");
     assert_eq!(d.as_user("usr_cy", Method::POST, &review, Some(json!({ "verdict": "approve" }))).await.0, StatusCode::OK, "a standing admin reviews");
     // The grant: standing rules apart, and nothing past `until`.
     let now = d.access.session_at("usr_bob", None, until - 1).unwrap();
@@ -4537,7 +5142,7 @@ async fn an_elevation_is_rules_on_the_session_for_a_while() {
     let log = d.audit_until("/v1/access/audit?user=usr_bob&product=secrets", |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["rule"]["kind"] == "elevation"))).await;
     let row = log.as_array().unwrap().iter().find(|e| e["rule"]["kind"] == "elevation").unwrap_or_else(|| panic!("{log}"));
     assert_eq!((row["approval"].as_str(), row["rule"]["approval"].as_str()), (Some(apr.as_str()), Some(apr.as_str())), "{row}");
-    assert!(log.as_array().unwrap().iter().any(|e| e["grant_name"] == "cli" && e["approval"] == apr.as_str()), "his token's reveal names it: {log}");
+    assert!(log.as_array().unwrap().iter().any(|e| e["grant_id"] == cli_grant.as_str() && e["approval"] == apr.as_str()), "roll login's reveal names it: {log}");
 }
 
 /// docs/members-v1-1.md, "Deciding": the requester never counts; two approvals need two people,
@@ -4559,7 +5164,17 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     let group = g["id"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/groups/{group}/members/usr_dee"), None).await.0, StatusCode::NO_CONTENT);
     let policy = json!({ "enabled": true, "approvers": ["role:admin", "role:owner", format!("group:{group}")] });
-    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // Only a group the project gives a role, or one its admin is in, approves (another tenant's
+    // never): ada isn't in oncall, so roll's operator names it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/workspace/projects/{id}/elevation-policy"), Some(policy)).await.0, StatusCode::OK);
+    // roll's own rule covers it too, naming no approvers: that's roll's admin accounts, never any
+    // signed-in person (58th review, item 2).
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rule = json!({ "approval_rules": [{ "product": "secrets", "actions": ["reveal"], "environments": ["production"], "approvals": 1 }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(rule)).await.0, StatusCode::OK);
+    d.access.policy();
     let (s, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "admin", "environment": "production", "for": "1h", "reason": "incident 42" }))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{e}");
     let apr = e["id"].as_str().unwrap().to_string();
@@ -4574,7 +5189,22 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     };
     // Never the requester, a stranger, a token or the operator's token; never remembered.
     assert_eq!(approve("usr_bob").await.1["code"], "own_request");
-    assert_eq!(approve("usr_eve").await.0, StatusCode::NOT_FOUND);
+    // Eve, in no project of theirs (another tenant), never learns it exists: 404 to read, approve,
+    // deny or withdraw it, and it's not in her list.
+    let strange = |m: Method, path: String| {
+        let d = &d;
+        async move { d.as_user("usr_eve", m, &path, None).await.0 }
+    };
+    for (m, path) in [(Method::GET, format!("/v1/access/elevations/{apr}")), (Method::POST, format!("/v1/access/approvals/{apr}/approve")), (Method::POST, format!("/v1/access/approvals/{apr}/deny")), (Method::GET, format!("/v1/access/approvals/{apr}")), (Method::DELETE, format!("/v1/access/elevations/{apr}"))] {
+        assert_eq!(strange(m.clone(), path.clone()).await, StatusCode::NOT_FOUND, "{m} {path}");
+    }
+    let listed = |who: &'static str| {
+        let d = &d;
+        async move { d.as_user(who, Method::GET, "/v1/access/elevations", None).await.1.to_string() }
+    };
+    assert!(!listed("usr_eve").await.contains(&apr), "not in a stranger's list");
+    let (_, theirs) = d.as_user("usr_eve", Method::GET, "/v1/access/approvals", None).await;
+    assert!(!theirs.to_string().contains(&apr), "nor among approvals: {theirs}");
     let (bobs, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
     assert_eq!(d.call(&bobs, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{apr}/approve"), None).await.1["code"], "not_approver");
@@ -4586,11 +5216,32 @@ async fn an_elevation_is_decided_as_change_requests_are() {
     assert_eq!(approve("usr_dee").await.0, StatusCode::OK, "a group: approver");
     let s = state().await;
     assert_eq!((s["state"].as_str(), &s["gates"][0]["approved"]), (Some("pending"), &json!(1)), "{s}");
-    // Bob can't see whom it's waiting for beyond his own; ada, an owner, approves: it starts.
+    // Ada, an owner, approves: the project's gate is met, roll's rule waits for an admin account.
     assert_eq!(approve("usr_ada").await.0, StatusCode::OK);
+    assert_eq!(state().await["state"], "pending");
+    // The outbox tells a start only once its hooks succeed (58th review, item 4): the first try
+    // fails, and a claim a stopped node held is retaken after `CLAIM_MS`.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    d.access.on_elevation(move |_, end| if !end && c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { Err("chain down".into()) } else { Ok(()) });
+    assert_eq!(approve("usr_root").await.0, StatusCode::OK);
     let s = state().await;
     assert_eq!(s["state"], "active", "{s}");
-    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada"]));
+    assert_eq!(s["approved_by"], json!(["usr_cy", "usr_dee", "usr_ada", "usr_root"]));
+    let starts = |at: i64| d.access.store.claim_untold_elevations(at).unwrap().into_iter().filter(|(r, end)| r.id == apr && !end).count();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "told once, and it failed");
+    let now = code_sql::now_ms();
+    assert_eq!(starts(now), 1, "still untold: a node claims it, then stops");
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "held by that node's claim");
+    assert_eq!(starts(now + roll_access::store::CLAIM_MS + 1), 1, "retaken once the claim is stale");
+    d.access.store.untell_elevation(&apr, false).unwrap();
+    d.access.tell_elevations();
+    d.access.tell_elevations();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "told, then never again");
+    // Live, a stranger still can't see or end it.
+    assert_eq!(strange(Method::DELETE, format!("/v1/access/elevations/{apr}")).await, StatusCode::NOT_FOUND);
+    assert!(!listed("usr_eve").await.contains(&apr));
     // At most 5 pending or active; a pending one expires after 24 hours.
     for env in ["a", "b", "c", "d"] {
         assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": id, "role": "developer", "environment": env, "for": "15m", "reason": "x" }))).await.0, StatusCode::ACCEPTED);
@@ -4676,4 +5327,429 @@ async fn a_quota_asks_once_its_count_is_spent() {
     let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
     let (_, c) = check(Some(tomorrow)).await;
     assert_eq!((c["decision"].as_str(), c["rule"]["kind"].as_str()), (Some("allow"), Some("rule")), "{c}");
+}
+
+/// A fresh second factor for risky approvals (docs/permissions.md, "A fresh second factor"):
+/// deleting a protected cluster is approved only with a passkey proof bound to that approval (one
+/// made for another approval never decides it), or a code once by someone with no passkey; never
+/// with the operator's token, from a chat button (that answers with the dashboard's link), or by
+/// someone with neither. The record and the audit row say which factor, never a code. Deleting an
+/// unprotected cluster, or reading the protected one, takes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_root", "root"), ("usr_ana", "ana"), ("usr_ben", "ben")] {
+        d.people.add(u, h);
+        d.people.set_admin(u, true);
+    }
+    d.people.5.lock().unwrap().has.extend([("usr_root".to_string(), "passkey"), ("usr_ana".to_string(), "totp")]);
+    let (s, _) = d.call(OPERATOR, Method::PUT, "/v1/access/notify", Some(json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": ["U1"], "people": { "U1": "usr_root" } } }))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (agent, _) = d.token(json!([{ "product": "search", "resources": "*", "actions": { "delete": "ask", "read": "ask" } }]), json!({})).await;
+    let ask = |method: Method, path: &'static str| {
+        let (d, agent) = (&d, agent.clone());
+        async move {
+            let (s, v) = d.call(&agent, method, path, None).await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{v}");
+            v["approval"].as_str().unwrap().to_string()
+        }
+    };
+    let approve = |id: &str, proof: Value| {
+        let (d, path) = (&d, format!("/v1/access/approvals/{id}/approve"));
+        async move { d.as_user("usr_root", Method::POST, &path, Some(json!({ "proof": proof }))).await }
+    };
+
+    let risky = ask(Method::DELETE, "/v1/search/clusters/cl_foreign").await;
+    let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{risky}"), None).await;
+    assert_eq!(a["fresh_factor_required"], true, "{a}");
+    // The operator's token, a chat button and a bare approve decide nothing; the chat press is told where.
+    let (s, v) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("fresh_factor_required")), "{v}");
+    let chat = d.access.decide_from_chat(risky.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
+    assert!(chat.contains(&format!("/dashboard/access/approvals?id={risky}")), "{chat}");
+    assert_eq!(d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/approve"), None).await.1["code"], "fresh_factor_required");
+    // Ben has no second factor: refused, and told to add one.
+    assert_eq!(d.as_user("usr_ben", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await.1["code"], "no_second_factor");
+
+    // Root's passkey: a proof made for another approval never decides this one.
+    let other = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=1").await;
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start["factor"], "passkey", "{start}");
+    let replayed = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    assert_eq!(approve(&risky, replayed.clone()).await.1["code"], "fresh_factor_refused");
+    let (_, start) = d.as_user("usr_root", Method::POST, &format!("/v1/access/approvals/{risky}/factor"), None).await;
+    let proof = json!({ "passkey": { "id": start["passkey"]["id"], "credential": { "challenge": start["passkey"]["publicKey"]["challenge"] } } });
+    let (s, a) = approve(&risky, proof).await;
+    assert_eq!((s, a["state"].as_str(), a["fresh_factors"].clone()), (StatusCode::OK, Some("approved"), json!({ "usr_root": "passkey" })), "{a}");
+    let approved = |e: &Value| e["route"] == "/v1/access/approvals/{id}/approve" && e["status"] == 200;
+    let log = d.audit_until(&format!("/v1/access/audit?source=access&resource={risky}"), |l| l.as_array().is_some_and(|l| l.iter().any(approved))).await;
+    let row = log.as_array().unwrap().iter().find(|e| approved(e)).unwrap().clone();
+    assert_eq!(row["args"], json!({ "by": "usr_root", "fresh_factor": "passkey" }), "{row}");
+
+    // Ana has no passkey: her app's code approves once.
+    let (_, start) = d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{other}/factor"), None).await;
+    assert_eq!(start, json!({ "factor": "totp" }));
+    let third = ask(Method::DELETE, "/v1/search/clusters/cl_foreign?force=2").await;
+    let by_ana = |id: String| {
+        let d = &d;
+        async move { d.as_user("usr_ana", Method::POST, &format!("/v1/access/approvals/{id}/approve"), Some(json!({ "proof": { "totp": "123456" } }))).await }
+    };
+    let (s, a) = by_ana(other.clone()).await;
+    assert_eq!((s, a["fresh_factors"].clone()), (StatusCode::OK, json!({ "usr_ana": "totp" })), "{a}");
+    assert_eq!(by_ana(third).await.1["code"], "fresh_factor_refused", "a code works once");
+
+    // Unprotected, or a read: no factor, approved as ever (from chat too).
+    for (method, path) in [(Method::DELETE, "/v1/search/clusters/cl_other"), (Method::GET, "/v1/search/clusters/cl_foreign")] {
+        let id = ask(method, path).await;
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{id}"), None).await;
+        assert!(a.get("fresh_factor_required").is_none(), "{a}");
+        d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
+    }
+}
+
+/// The policy what-if (docs/permissions.md, "What would change"): narrower rules for a token list
+/// the requests it would lose and wider ones those it would gain, each decided at its own time by
+/// the gate's own decision. A request whose decision would turn on what its row didn't keep (the
+/// environment its path named) is `may`, and the answer never carries an argument.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulation_lists_what_a_tokens_new_rules_would_change() {
+    let d = Daemon::new(50);
+    let pg = |actions: Value| json!({ "product": "postgres", "resources": "*", "actions": actions });
+    let secrets = json!({ "product": "secrets", "resources": "*", "actions": { "read": "allow" } });
+    let rules = json!([pg(json!({ "read": "allow" })), { "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "delete": "allow" } }, secrets]);
+    let (token, grant) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&token, Method::GET, "/v1/secrets/projects/prj_1/environments/production/secrets", None).await.0, StatusCode::OK);
+    // An agent's call: its row keeps its arguments, which no answer repeats.
+    let mut req = Request::builder().method(Method::GET).uri("/v1/projects").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "postgres_list".into(), args: Arc::new(json!({ "note": "hunter2" })), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
+    assert_eq!(d.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().filter(|r| r["method"] != "").count() >= 4)).await;
+    let simulate = |rules: Value| d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "token": grant, "rules": rules })));
+    let row = |out: &Value, route: &str, resource: &str| out["rows"].as_array().unwrap().iter().find(|r| r["route"] == route && r["resource"] == resource).cloned().unwrap_or_else(|| panic!("{route} {resource}: {out}"));
+
+    // Narrower: no delete, and secrets only in staging.
+    let (s, out) = simulate(json!([pg(json!({ "read": "allow" })), { "product": "secrets", "resources": "*", "environments": ["staging"], "actions": { "read": "allow" } }])).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let lost = row(&out, "DELETE /v1/projects/{id}", "pa");
+    assert_eq!((&lost["was"], &lost["would_be"], &lost["grant"], &lost["rule_was"]["index"]), (&json!("allow"), &json!("deny"), &json!(grant), &json!(1)), "{out}");
+    let may = row(&out, "GET /v1/secrets/projects/{project}/environments/{env}/secrets", "prj_1");
+    assert_eq!((&may["was"], &may["would_be"]), (&json!("allow"), &json!("may")), "{out}");
+    assert_eq!((&out["totals"]["lost"], &out["totals"]["gained"], &out["totals"]["may"], &out["capped"]), (&json!(1), &json!(0), &json!(1), &json!(false)), "{out}");
+    assert!(!out.to_string().contains("hunter2"), "no argument in an answer: {out}");
+
+    // Wider: delete anything.
+    let (_, out) = simulate(json!([pg(json!({ "read": "allow", "delete": "allow" })), secrets])).await;
+    let gained = row(&out, "DELETE /v1/projects/{id}", "pb");
+    assert_eq!((&gained["was"], &gained["would_be"]), (&json!("deny"), &json!("allow")), "{out}");
+    assert_eq!((&out["totals"]["gained"], &out["totals"]["lost"], &out["totals"]["may"]), (&json!(1), &json!(0), &json!(0)), "{out}");
+    // The same rules change nothing.
+    let (_, out) = simulate(rules).await;
+    assert_eq!(out["totals"]["changed"], json!(0), "{out}");
+}
+
+/// A guardrail simulated lists the requests it would refuse, an admin's too unless the policy
+/// exempts admins; simulating is an admin's (it reads every grant's requests).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_guardrail_lists_what_it_would_refuse() {
+    let d = Daemon::new(50);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    assert_eq!(d.as_user("usr_root", Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::OK);
+    d.audit_until("/v1/access/audit?action=delete", |l| l.as_array().is_some_and(|l| l.len() >= 2)).await;
+    let change = json!({ "policy": { "never": [{ "product": "postgres", "actions": ["delete"] }] }, "days": 1 });
+    let refused = |out: &Value| {
+        let mut who: Vec<String> = out["rows"].as_array().unwrap().iter().inspect(|r| assert_eq!((&r["was"], &r["would_be"], &r["rule_would_be"]["kind"]), (&json!("allow"), &json!("deny"), &json!("never")), "{out}")).map(|r| r["grant"].as_str().or(r["user"].as_str()).unwrap().to_string()).collect();
+        who.sort();
+        who
+    };
+    let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(refused(&out), vec![grant.clone(), "usr_root".to_string()], "{out}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "exempt_admins": true }))).await.0, StatusCode::OK);
+    let (_, out) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(change.clone())).await;
+    assert_eq!(refused(&out), vec![grant.clone()], "an exempt admin passes: {out}");
+
+    // Below admin, nobody simulates: a token that reads access, a person who isn't an admin.
+    let (reader, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&reader, Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    d.people.add("usr_bob", "bob");
+    assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/access/simulate", Some(change.clone())).await.0, StatusCode::FORBIDDEN);
+    let (admin, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&admin, Method::POST, "/v1/access/simulate", Some(change)).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Sponsors, suspending and access reviews": an operator's token has no
+/// sponsor until an admin names a person who can sign in (a person's own token takes none); its
+/// sponsor or an admin suspends it, and it's refused with 401 `suspended` from its next request,
+/// kept whole; whoever doesn't answer for it can't; resumed, it works again at once. An admin's
+/// suspension is an admin's to lift.
+#[tokio::test]
+async fn a_suspended_token_is_refused_at_once_and_works_again_when_resumed() {
+    let d = Daemon::new(50);
+    for (u, h) in [("usr_sam", "sam"), ("usr_eve", "eve"), ("usr_alice", "alice")] {
+        d.people.add(u, h);
+    }
+    let (tok, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let at = |what: &str| format!("/v1/access/tokens/{id}/{what}");
+    let (_, check) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert!(check.to_string().contains("no_sponsor"), "nobody answers for it yet: {check}");
+
+    // Only an admin names its sponsor, and only someone who can sign in.
+    assert_eq!(d.as_user("usr_sam", Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_gone" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, g) = d.call(OPERATOR, Method::PUT, &at("sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await;
+    assert_eq!((s, &g["sponsor"]), (StatusCode::OK, &json!("usr_sam")), "{g}");
+    // A person's own token is theirs: it takes no sponsor.
+    let (s, mine) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "mine", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{mine}");
+    assert!(mine["grant"]["sponsor"].is_null(), "{mine}");
+    let theirs = mine["grant"]["id"].as_str().unwrap();
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{theirs}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::CONFLICT);
+
+    // Someone who neither owns nor sponsors it doesn't see it; a token of no person's suspends only
+    // what it covers.
+    assert_eq!(d.as_user("usr_eve", Method::POST, &at("suspend"), None).await.0, StatusCode::NOT_FOUND);
+    let (manager, _) = d.token(json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&manager, Method::POST, &at("suspend"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+
+    // Its sponsor suspends it: refused at once, everything kept, the change audited.
+    let (s, g) = d.as_user("usr_sam", Method::POST, &at("suspend"), Some(json!({ "note": "looking into a leak" }))).await;
+    assert_eq!((s, &g["suspended"]["why"]), (StatusCode::OK, &json!("person")), "{g}");
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["code"]), (StatusCode::UNAUTHORIZED, &json!("suspended")), "{refused}");
+    assert_eq!(d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["rules"][0]["product"], "postgres", "kept whole");
+    let (_, sams) = d.as_user("usr_sam", Method::GET, "/v1/access/checkup", None).await;
+    assert!(sams.as_array().unwrap().iter().any(|e| e["grant"]["id"] == id.as_str() && e["findings"][0]["kind"] == "suspended"), "its sponsor's attention list: {sams}");
+    d.audit_until(&format!("/v1/access/audit?grant={id}"), |l| l.as_array().is_some_and(|a| a.iter().any(|e| e["decision"] == "suspend"))).await;
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("suspend"), None).await.0, StatusCode::CONFLICT, "already");
+
+    // Resumed by its sponsor, it works again at once.
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("resume"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+
+    // An admin's suspension: its sponsor can't lift it, a token never resumes one, an admin does.
+    assert_eq!(d.call(OPERATOR, Method::POST, &at("suspend"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.as_user("usr_sam", Method::POST, &at("resume"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&manager, Method::POST, &at("resume"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(OPERATOR, Method::POST, &at("resume"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Access reviews": with the policy's `reviews`, a sponsored token due for
+/// review is on its sponsor's attention list and alert feed once; confirming starts the clock
+/// again; a review missed by a quarter of the period suspends it (never revokes), with an alert;
+/// its sponsor's confirmation brings it back.
+#[tokio::test]
+async fn a_missed_access_review_suspends_the_token_with_an_alert() {
+    let d = Daemon::new(50);
+    d.people.add("usr_sam", "sam");
+    let (tok, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "reviews": { "every_days": 0 } }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, p) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "reviews": { "every_days": 4 } }))).await;
+    assert!(s == StatusCode::OK && p["reviews"]["since"].is_i64(), "{p}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::OK);
+    let (now, day) = (code_sql::now_ms(), 86_400_000);
+    assert_eq!(d.access.review_scan_at(now).unwrap(), (0, 0), "not due yet");
+
+    // Due: its sponsor hears once, and it's on their attention list.
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 1000).unwrap(), (1, 0));
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 2000).unwrap(), (0, 0), "once per due date");
+    let (_, feed) = d.as_user("usr_sam", Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "review_due" && e["grant"] == id.as_str()), "{feed}");
+    // Confirming starts the clock again (and it's news again when due again).
+    let before = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["reviewed_at"].as_i64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let (s, g) = d.as_user("usr_sam", Method::POST, &format!("/v1/access/tokens/{id}/confirm"), None).await;
+    assert!(s == StatusCode::OK && g["reviewed_at"].as_i64().unwrap() > before, "{g}");
+    assert_eq!(d.access.review_scan_at(now + 4 * day + 1000).unwrap(), (1, 0));
+
+    // Missed: past due and the grace (a day), it's suspended, not revoked, and the alerts say so.
+    assert_eq!(d.access.review_scan_at(now + 5 * day + 1000).unwrap(), (0, 1));
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["why"]), (StatusCode::UNAUTHORIZED, &json!("review_missed")), "{refused}");
+    let (_, ops) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(ops["events"].as_array().unwrap().iter().any(|e| e["kind"] == "suspended" && e["why"] == "review_missed" && e["grant"] == id.as_str()), "{ops}");
+    // Its sponsor confirms it, and it works again.
+    assert_eq!(d.as_user("usr_sam", Method::POST, &format!("/v1/access/tokens/{id}/confirm"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Sponsors": when a sponsor can no longer sign in, every token they sponsor
+/// is suspended (one they don't sponsor isn't), with an alert, until an admin names a new sponsor,
+/// which resumes it. Someone who only lost admin still answers for theirs.
+#[tokio::test]
+async fn a_sponsors_offboarding_suspends_what_they_sponsor() {
+    let d = Daemon::new(50);
+    d.people.add("usr_sam", "sam");
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }]);
+    let (tok, id) = d.token(rules.clone(), json!({})).await;
+    let (other, _) = d.token(rules, json!({})).await;
+    assert_eq!(d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_sam" }))).await.0, StatusCode::OK);
+    let a = d.access.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || a.sponsor_offboarded("usr_sam")).await.unwrap().unwrap(), 0, "sam can still sign in");
+
+    d.people.remove("usr_sam");
+    let a = d.access.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || a.sponsor_offboarded("usr_sam")).await.unwrap().unwrap(), 1);
+    let (s, refused) = d.call(&tok, Method::GET, "/v1/projects", None).await;
+    assert_eq!((s, &refused["why"]), (StatusCode::UNAUTHORIZED, &json!("sponsor_offboarded")), "{refused}");
+    assert_eq!(d.call(&other, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let (_, ops) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+    assert!(ops["events"].as_array().unwrap().iter().any(|e| e["kind"] == "suspended" && e["why"] == "sponsor_offboarded" && e["grant"] == id.as_str()), "{ops}");
+
+    // A new sponsor answers for it: it works again.
+    d.people.add("usr_ada", "ada");
+    let (s, g) = d.call(OPERATOR, Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": "usr_ada" }))).await;
+    assert!(s == StatusCode::OK && g["suspended"].is_null(), "{g}");
+    assert_eq!(d.call(&tok, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+}
+
+/// docs/permissions.md, "Suspending a grant": a request held for an approval is refused once its
+/// token is suspended or revoked while it waits, whoever approves it then; the approval ends with
+/// the token, and its card says why.
+#[tokio::test]
+async fn a_held_request_is_refused_once_its_token_is_suspended_or_revoked() {
+    for stop in ["suspend", "revoke"] {
+        let d = Daemon::new(5000);
+        let (token, id) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+        let pending = || async {
+            for _ in 0..200 {
+                let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+                if let Some(a) = list.as_array().and_then(|l| l.first()) {
+                    return a["id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no approval appeared");
+        };
+        let req = d.call(&token, Method::DELETE, "/v1/projects/pa", None);
+        let decide = async {
+            let approval = pending().await;
+            let stopped = match stop {
+                "suspend" => d.call(OPERATOR, Method::POST, &format!("/v1/access/tokens/{id}/suspend"), None).await,
+                _ => d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{id}"), None).await,
+            };
+            assert_eq!(stopped.0, StatusCode::OK, "{stop}: {}", stopped.1);
+            // An approver clicks afterwards: nothing runs.
+            let approved = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await;
+            (approval, approved)
+        };
+        let ((s, out), (approval, (approved, _))) = tokio::join!(req, decide);
+        let code = if stop == "suspend" { "suspended" } else { "invalid_token" };
+        assert_eq!((s, out["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(code)), "{stop}: {out}");
+        assert_eq!(approved, StatusCode::CONFLICT, "{stop}: the approval ended with its token");
+        let (_, a) = d.call(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+        assert_eq!(a["state"], "expired", "{a}");
+        assert!(a["reason"].as_str().is_some_and(|r| r.contains(if stop == "suspend" { "suspended" } else { "revoked" })), "{a}");
+    }
+}
+
+/// What a product asks before acting for an agent (roll apps' rollback with its data, asked
+/// through roll's MCP server, before it rewinds each database) meets the policy's agent rules, as
+/// the agent calling the restore route itself would: an agents-only `never` and `agents_ask`
+/// refuse it before anything changes, while the same token's own (non-agent) request passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn acting_for_an_agent_meets_the_agents_only_rules() {
+    let d = Daemon::new(50);
+    let (_, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    let restore = "/v1/projects/pa";
+    assert!(d.access.acting_may(&grant, true, "DELETE", restore, None).await, "no agent rule yet");
+    let never = json!({ "never": [{ "product": "postgres", "actions": ["delete"], "agents_only": true }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "an agents-only never holds an agent's rollback");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await, "the token's own request isn't an agent's");
+    let ask = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(ask)).await.0, StatusCode::OK);
+    assert!(!d.access.acting_may(&grant, true, "DELETE", restore, None).await, "agents_ask: an ask is a no");
+    assert!(d.access.acting_may(&grant, false, "DELETE", restore, None).await);
+}
+
+/// The `unusual` alerts on the operator's feed so far.
+async fn unusual_alerts(d: &Daemon, at_least: usize) -> Vec<Value> {
+    let mut found = Vec::new();
+    for _ in 0..50 {
+        let (_, feed) = d.call(OPERATOR, Method::GET, "/v1/access/alerts?after=0", None).await;
+        found = feed["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "unusual").cloned().collect();
+        if found.len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    found
+}
+
+/// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): nothing a token does in its first
+/// week is unusual. After it, its first delete on a product in 30 days is an `unusual` alert, told
+/// once a day per kind, and the request goes on (alert only by default); so is a day's count that
+/// reaches 10 times its median day and at least 100.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tokens_unusual_requests_are_told_after_its_first_week() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]);
+    let (old, grant) = d.token(rules.clone(), json!({})).await;
+    let reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    d.access.store.age_for_tests(&grant, 10, &reads).unwrap();
+    let (young, young_id) = d.token(rules.clone(), json!({})).await;
+    assert_eq!(d.call(&young, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(d.call(&old, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    }
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let a = &told[0];
+    assert_eq!((a["grant"].as_str(), a["unusual"].as_str(), a["product"].as_str(), a["action"].as_str(), a["asks"].as_bool()), (Some(grant.as_str()), Some("action"), Some("postgres"), Some("delete"), Some(false)), "{a}");
+    assert!(told.iter().all(|a| a["grant"] != young_id.as_str()), "{told:?}");
+    // A read a day for ten days, and 99 today: the 100th is a spike.
+    let (busy, busy_id) = d.token(rules, json!({})).await;
+    let mut reads: Vec<(i64, &str, &str, i64)> = (1..=10).map(|ago| (ago, "postgres", "read", 1)).collect();
+    reads.push((0, "postgres", "read", 99));
+    d.access.store.age_for_tests(&busy_id, 10, &reads).unwrap();
+    assert_eq!(d.call(&busy, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 2).await;
+    let spike = told.iter().find(|a| a["grant"] == busy_id.as_str()).unwrap_or_else(|| panic!("{told:?}"));
+    assert_eq!((spike["unusual"].as_str(), spike["today"].as_u64(), spike["median"].as_u64(), spike["threshold"].as_u64()), (Some("spike"), Some(100), Some(1), Some(100)), "{spike}");
+}
+
+/// With the policy's `unusual: "ask"`, a token's unusual request asks a person, and `/check` says
+/// so first; a yes runs it, and lets the same through for the rest of the day. The alert and the
+/// approval's `unusual` name what was new, never a value from the request. A person's own session
+/// is never held.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusual_request_asks_when_the_policy_says() {
+    let d = Daemon::new(50);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "unusual": "ask" }))).await.0, StatusCode::OK);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+    d.access.store.age_for_tests(&grant, 10, &[(1, "postgres", "read", 3)]).unwrap();
+    let path = "/v1/endpoints/ep_pa/query";
+    let write = json!({ "sql": "update users set password = 'hunter2'" });
+    let (_, c) = d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": write }))).await;
+    assert_eq!((c["decision"].as_str(), c["unusual"][0]["unusual"].as_str()), (Some("ask"), Some("action")), "{c}");
+    let (s, out) = d.call(&token, Method::POST, path, Some(write.clone())).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{out}");
+    assert!(out["unusual"].as_str().is_some_and(|w| w.contains("first write on postgres")), "{out}");
+    let id = out["approval"].as_str().unwrap().to_string();
+    let (s, approved) = d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await;
+    assert_eq!((s, approved["unusual"].is_string(), approved["asked_because"]["kind"].as_str()), (StatusCode::OK, true, Some("unusual")), "{approved}");
+    assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
+    // The yes covers the rest of the day.
+    assert_eq!(d.call(&token, Method::POST, path, Some(json!({ "sql": "insert into t values (2)" }))).await.0, StatusCode::OK);
+    let told = unusual_alerts(&d, 1).await;
+    assert_eq!((told.len(), told[0]["asks"].as_bool()), (1, Some(true)), "{told:?}");
+    // (The approval's `args` show the person the body, as every approval's do.)
+    assert!(!format!("{told:?}{}", approved["unusual"]).contains("hunter2"), "{told:?} {approved}");
+    let asked = |e: &Value| e["decision"] == "ask (unusual)" && e["approval"] == id.as_str();
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(asked))).await;
+    assert!(log.as_array().is_some_and(|l| l.iter().any(asked)), "{log}");
+    // A person signed in is never unusual: their first project and its first preview go on.
+    d.people.add("usr_ada", "ada");
+    let (s, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    assert!(s.is_success(), "{p}");
+    assert_eq!(d.as_user("usr_ada", Method::GET, &format!("/v1/previews/pv_in_{}", p["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
 }

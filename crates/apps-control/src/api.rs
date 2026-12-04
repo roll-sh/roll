@@ -75,6 +75,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/events", get(events))
         .route("/v1/apps/services/{id}/changes", get(changes))
         .route("/v1/apps/projects/{project}/notifications", get(targets).post(add_target))
+        .route("/v1/apps/projects/{project}/notifications/me", get(my_notifications).put(set_my_notifications))
         .route("/v1/apps/projects/{project}/limits", get(limits).put(set_limits))
         .route("/v1/apps/projects/{project}/activity", get(project_activity))
         .route("/v1/apps/projects/{project}/signing", get(signing).put(set_signing).delete(delete_signing))
@@ -131,6 +132,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
         .route(&format!("{env}/deploys/{{dep}}/rollout"), post(rollout_action))
         .route(&format!("{env}/rollback"), post(rollback_previous))
+        .route(&format!("{env}/data-rollback"), get(data_rollback))
         .route(&format!("{env}/deploys/{{dep}}/cancel"), post(cancel))
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
@@ -149,6 +151,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/diff"), get(env_diff))
         .route(&format!("{env}/pending"), get(pending))
         .route(&format!("{env}/variables/values"), get(reveal))
+        .route(&format!("{env}/variables/move"), post(move_variables))
         .route(&format!("{env}/logs"), get(env_logs))
         .route(&format!("{env}/metrics"), get(metrics))
         .route(&format!("{env}/advice"), get(advice))
@@ -176,6 +179,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/runs/{{run}}/logs"), get(run_logs))
         .route(&format!("{env}/runs/{{run}}/cancel"), post(cancel_run))
         .route(&format!("{env}/shell"), get(shell))
+        .route(&format!("{env}/exec"), get(exec))
         .route(&format!("{env}/tunnel"), get(tunnel))
         .route(&format!("{env}/shell/sessions"), post(open_session))
         .route(&format!("{env}/shell/sessions/{{sh}}"), axum::routing::delete(close_session))
@@ -184,6 +188,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/shell/sessions/{{sh}}/resize"), post(session_resize))
         .route(&format!("{env}/private-network"), get(private_network).put(set_private_network).delete(delete_private_network))
         .route(&format!("{env}/data/copy"), post(data_copy))
+        .route(&format!("{env}/data/copy/{{copy}}"), get(data_copy_status).delete(data_copy_cancel))
+        .route(&format!("{env}/data/copy/{{copy}}/cutover"), post(data_copy_cutover))
         .route(&format!("{env}/sandboxes"), get(sandboxes).post(create_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}"), get(get_sandbox).delete(delete_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}/exec"), post(sandbox_exec))
@@ -204,7 +210,11 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps", get(overview))
         .route("/v1/apps/plan", post(plan))
         .route("/v1/apps/quote", post(quote))
+        .route("/v1/apps/ssh", get(ssh_info))
         .route("/v1/apps/import", post(import))
+        // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
+        // token the only credential.
+        .route("/v1/apps/unsubscribe", get(unsubscribe_page).post(unsubscribe))
         .route("/v1/apps/services", get(list_services).post(create_service))
         .route("/v1/apps/projects/{project}/services", get(project_services).post(create_project_service))
         .merge(service_routes)
@@ -373,7 +383,7 @@ async fn quote(State(apps): S, b: Bytes) -> R {
 /// a Compose file turned into them, checked as `roll up --all` checks them. The dashboard's import
 /// plans against the project with it and makes what's missing through the usual routes.
 async fn import(State(apps): S, b: Bytes) -> R {
-    use apps_build::project::{VarSpec, compose_to_toml, entry_kind, entry_run, parse_project};
+    use apps_build::project::{VarSpec, compose_to_toml, entry_kind, entry_run, entry_source, parse_project};
     let v = body(&b)?;
     let text = |k: &str| v.get(k).and_then(Value::as_str);
     if [text("roll_toml"), text("compose"), text("render"), text("fly"), text("railway"), text("heroku"), text("procfile")].into_iter().flatten().any(|t| t.len() > 1 << 20) {
@@ -451,7 +461,8 @@ async fn import(State(apps): S, b: Bytes) -> R {
             let source = match entry_kind(a) {
                 "repo" => json!({ "kind": "repo", "repo": a.repo, "root": a.root }),
                 "git" => json!({ "kind": "git", "url": a.git, "root": a.root }),
-                "image" => json!({ "kind": "image", "image": a.image }),
+                // A template's is its image; the service is made with `template` too.
+                "image" => entry_source(a),
                 // A folder of the repository the file came from: built from it, at that folder
                 // (an upload would need `roll up`, and a link has no checkout to run it in).
                 _ if repo.is_some() => json!({ "kind": "repo", "repo": repo, "root": a.root.as_deref().filter(|r| *r != ".") }),
@@ -480,7 +491,7 @@ async fn import(State(apps): S, b: Bytes) -> R {
                 .map(|(e, env)| (e.clone(), json!({ "branch": env.branch, "run": env.run.as_ref().map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_else(|| json!({})), "variables": env.variables })))
                 .collect();
             let build = a.build.as_ref().map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_else(|| json!({}));
-            (n.clone(), json!({ "environments": environments, "source": source, "branch": branch, "run": entry_run(a), "build": build, "links": links, "variables": fixed, "generate": generate, "ask": ask }))
+            (n.clone(), json!({ "environments": environments, "source": source, "template": a.template, "branch": branch, "run": entry_run(a), "build": build, "links": links, "variables": fixed, "generate": generate, "ask": ask }))
         })
         .collect();
     ok(json!({ "roll_toml": toml_text, "notes": notes, "apps": apps, "databases": f.databases }))
@@ -862,6 +873,75 @@ async fn bind_chat(State(apps): S, Path(project): Path<String>, ext: Extensions,
     Ok((StatusCode::CREATED, Json(t)).into_response())
 }
 
+/// Who `…/notifications/me` is: the signed-in person, or the person whose own token it is. The
+/// operator, and a token that isn't a person's, get no project email: 400.
+fn me(ext: &Extensions) -> Result<String, Error> {
+    let none = || Error::BadRequest("no person: …/notifications/me is a person's own email (sign in, or use your own token); the operator gets none".into());
+    if let Some(g) = token(ext) {
+        return g.user.as_deref().filter(|u| u.starts_with("usr_")).map(str::to_string).ok_or_else(none);
+    }
+    ext.get::<roll_auth::SignedIn>().map(|u| u.user.clone()).ok_or_else(none)
+}
+
+async fn my_notifications(State(apps): S, Path(project): Path<String>, ext: Extensions) -> R {
+    ok(apps.my_notifications(&project, &me(&ext)?).await?)
+}
+
+async fn set_my_notifications(State(apps): S, Path(project): Path<String>, ext: Extensions, b: Bytes) -> R {
+    ok(apps.set_my_notifications(&project, &me(&ext)?, body(&b)?).await?)
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeQuery {
+    #[serde(default)]
+    t: String,
+}
+
+/// A small page of its own (no dashboard, no session), every value escaped.
+fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<&str>) -> Response {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let form = form.map_or(String::new(), |t| {
+        format!(
+            "<form method=\"post\" action=\"?t={}\"><input type=\"hidden\" name=\"List-Unsubscribe\" value=\"One-Click\"><button type=\"submit\">Unsubscribe</button></form>",
+            esc(t)
+        )
+    });
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
+         <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}\
+         @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}}}</style></head>\
+         <body><main><h1>{}</h1><p>{}</p>{form}</main></body></html>",
+        esc(heading),
+        esc(lead)
+    );
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], page).into_response()
+}
+
+fn bad_unsubscribe() -> Response {
+    unsubscribe_html(StatusCode::BAD_REQUEST, "This link doesn't work", "It isn't one roll made, or it's expired. Your notification settings in roll change what reaches you.", None)
+}
+
+/// `GET /v1/apps/unsubscribe?t=…`: what the link does and a button to do it. A GET never acts
+/// (mail scanners open links).
+async fn unsubscribe_page(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Response {
+    if apps.unsubscribe_token(&q.t).is_none() {
+        return bad_unsubscribe();
+    }
+    unsubscribe_html(StatusCode::OK, "Unsubscribe from this project's email?", "You won't get roll apps' email notifications from this project. Your notification settings in roll turn them back on.", Some(&q.t))
+}
+
+/// `POST /v1/apps/unsubscribe?t=…` (RFC 8058; a mail program's one click, or the page's button):
+/// the link's person gets none of the project's email now. The token is the credential and a POST
+/// is never a scanner's, so the body isn't read: mail programs send `List-Unsubscribe=One-Click`
+/// urlencoded or as `multipart/form-data` (RFC 8058's own example).
+async fn unsubscribe(State(apps): S, Query(q): Query<UnsubscribeQuery>) -> Response {
+    match apps.unsubscribe(&q.t).await {
+        Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "This project's roll apps email won't reach you. Your notification settings in roll turn it back on.", None),
+        Err(Error::BadRequest(_)) => bad_unsubscribe(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn update_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let patch = body(&b)?;
     let before = apps.targets(&project).await?.into_iter().find(|t| t.id == nid).map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_default();
@@ -1149,6 +1229,7 @@ fn with_override(mut b: Value, headers: &HeaderMap) -> crate::Result<Value> {
 /// JSON (`NewDeploy`), or a gzipped tar of the tree (`roll up`).
 async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let actor = actor(&ext);
+    let moved = apps.move_variables(&id, &env, asker(&ext), actor.clone(), true).await?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let key = match headers.get("idempotency-key") {
         Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
@@ -1176,7 +1257,24 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     };
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
-    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
+}
+
+/// A deploy's answer, with what moving the environment's variables into roll secrets did on the
+/// way (`variables_move`), when there's something to say.
+fn with_move<T: serde::Serialize>(d: &T, moved: Option<Value>) -> crate::Result<Value> {
+    let mut v = serde_json::to_value(d).map_err(|e| Error::Internal(e.to_string()))?;
+    if let (Some(m), Some(o)) = (moved, v.as_object_mut()) {
+        o.insert("variables_move".into(), m);
+    }
+    Ok(v)
+}
+
+/// `POST …/variables/move`: the environment's plain variables into the service's own roll secrets
+/// folder, as the caller (`Apps::move_variables`).
+async fn move_variables(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    let v = apps.move_variables(&id, &env, asker(&ext), actor(&ext), false).await?;
+    ok(v.unwrap_or_else(|| json!({})))
 }
 
 /// `GET …/deploys/{dep}/image`: its image as a tar for `docker load`. Layers can hold what the
@@ -1634,10 +1732,11 @@ async fn redeploy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: 
         Some(v) => Some(v.to_str().map_err(|_| Error::BadRequest("Idempotency-Key is printable ASCII".into()))?),
         None => None,
     };
+    let moved = apps.move_variables(&id, &env, asker(&ext), actor(&ext), true).await?;
     let d = apps.redeploy(&id, &env, with_override(if b.is_empty() { json!({}) } else { body(&b)? }, &headers)?, actor(&ext), key).await?;
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
-    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
 }
 
 async fn backups(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
@@ -1742,6 +1841,9 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 
 async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let o = with_override(body(&b)?, &headers)?;
+    if o.get("data") == Some(&Value::Bool(true)) && (o.get("no_traffic").is_some() || o.get("variables").is_some()) {
+        return Err(Error::BadRequest("data rolls back what's live with its databases; a view (no_traffic, variables) changes neither".into()));
+    }
     // A view with values of its own (roll previews' earlier pushes): never live.
     if let Some(vars) = o.get("variables").filter(|v| !v.is_null()) {
         if o.get("no_traffic") != Some(&Value::Bool(true)) {
@@ -1757,6 +1859,9 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
         return Err(Error::BadRequest("no_traffic on a rollback makes a view, with variables of its own".into()));
     }
     let (keep, over) = (o.get("keep_variables").and_then(Value::as_bool).unwrap_or(false), o.get("override").and_then(Value::as_bool).unwrap_or(false));
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, Some(&dep), None, &ext, keep, dry).await;
+    }
     let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
@@ -1782,8 +1887,61 @@ async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String
         Some(f) => Some(f.as_str().filter(|f| !f.is_empty() && f.len() <= 80).ok_or_else(|| Error::BadRequest("from is the deployment you saw live (dep_…)".into()))?),
         None => None,
     };
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, None, from, &ext, keep, dry).await;
+    }
     let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+/// `data: true` on a rollback (and `dry_run`): `Some(dry_run)`; `None` without data.
+fn with_data(o: &Value) -> Result<Option<bool>, Error> {
+    let flag = |k: &str| match o.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::BadRequest(format!("{k} is a boolean"))),
+    };
+    match (flag("data")?, flag("dry_run")?) {
+        (true, dry) => Ok(Some(dry)),
+        (false, true) => Err(Error::BadRequest("dry_run goes with data: true (it lists what a rollback with its data would rewind)".into())),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Who a request is, for another product's route roll apps calls for them: their own token, a
+/// signed-in person (as their session), or the operator (its token, an open daemon). Anyone else
+/// is refused: roll apps never calls another product with rights nobody showed. A token's call the
+/// gate decided as an agent's stays an agent's.
+fn acting(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
+    use crate::integrations::Acting;
+    if let Some(g) = token(ext) {
+        return Ok(match ext.get::<roll_auth::AgentCall>() {
+            Some(_) => Acting::Agent(g.id.to_string()),
+            None => Acting::Grant(g.id.to_string()),
+        });
+    }
+    if let Some(u) = ext.get::<roll_auth::SignedIn>() {
+        return Ok(Acting::Person(u.user.clone()));
+    }
+    match roll_auth::Operator::on(ext) || apps.cfg.open {
+        true => Ok(Acting::Operator),
+        false => Err(Error::Forbidden("a rollback with its data calls each database's restore route as you: sign in, or use a token".into())),
+    }
+}
+
+/// A rollback with its data (`crate::data_rollback`): what it would rewind (`dry_run`), or 202
+/// with its record as it began.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_with_data(apps: &Arc<Apps>, id: &str, env: &str, to: Option<&str>, from: Option<&str>, ext: &Extensions, keep: bool, dry_run: bool) -> R {
+    if dry_run {
+        return ok(apps.data_rollback_plan(id, env, to, from, &acting(apps, ext)?).await?);
+    }
+    let d = apps.start_data_rollback(id, env, to, from, acting(apps, ext)?, actor(ext), keep).await?;
+    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+async fn data_rollback(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.latest_data_rollback(&id, &env).await?)
 }
 
 async fn cancel(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>) -> R {
@@ -2094,6 +2252,46 @@ async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q)
     Ok(ws.on_upgrade(move |socket| apps.bridge_shell(socket, target, slot, (cols, rows), gone)).into_response())
 }
 
+/// `GET /v1/apps/ssh`: where the SSH listener is and its host key, for a person's
+/// `known_hosts` (`roll apps ssh-keyscan`).
+async fn ssh_info(State(apps): S) -> R {
+    let key = apps.ssh_host_key().await?;
+    ok(crate::ssh::info(&apps, &key))
+}
+
+#[derive(Deserialize)]
+struct ExecQuery {
+    instance: Option<String>,
+}
+
+/// `GET …/exec` (a WebSocket): a command or a shell streamed in a running instance, with its exit
+/// code (roll apps' SSH listener runs `ssh`, `scp`, `sftp` and `rsync` through it); see
+/// `Apps::bridge_exec`. Admin, behind roll secrets' reveal rule, as a shell is; each one is
+/// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
+/// which can hold a credential).
+async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    let gone = apps.open_stream(&id).await?;
+    apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
+    let slot = apps.shell_slot(&id, &env)?;
+    // A person's own share of them: one person's SSH sessions can't take every place.
+    let mine = ext.get::<roll_auth::SignedIn>().map(|u| apps.person_exec_slot(&id, &env, &u.user)).transpose()?;
+    let target = apps.shell_target(&id, &env, q.instance.as_deref()).await?;
+    let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
+    // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
+    let ws = ws.max_message_size(1 << 20).max_frame_size(1 << 20);
+    Ok(ws
+        .on_upgrade(move |socket| async move {
+            let instance = target.instance.clone();
+            // Opened now, ended below: a session cut short (the node going) still left a trail.
+            apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
+            let end = apps.clone().bridge_exec(socket, target, gone).await;
+            drop((slot, mine));
+            let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
+            apps.audit("exec.session", &id, &env, who, detail).await;
+        })
+        .into_response())
+}
+
 #[derive(Deserialize)]
 struct FilesQuery {
     path: String,
@@ -2331,12 +2529,41 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
 async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let body = body(&b)?;
     // What it was asked for: names, never the URL they hold.
-    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
+    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link"), "follow": body.get("follow").and_then(Value::as_bool).unwrap_or(false), "publication": body.get("publication") });
     let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
     let mut data = asked;
     data["job"] = json!(job.id);
     apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+/// `GET …/data/copy/{copy}`: a copy that follows its source, and how far behind it the target
+/// is; see `crate::data_follow`.
+async fn data_copy_status(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>) -> R {
+    ok(apps.data_copy(&id, &env, &copy).await?)
+}
+
+/// `POST …/data/copy/{copy}/cutover`: the environment moved onto the database the copy followed
+/// into, each step's outcome answered.
+async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let out = apps.cut_over(&id, &env, &copy, body(&b)?, actor(&ext)).await?;
+    apps.audit("data.copy_cutover", &id, &env, actor(&ext), json!({ "job": copy, "ok": out["ok"], "steps": out["steps"].as_array().map(|s| s.iter().map(|s| json!({ "step": s["step"], "ok": s["ok"] })).collect::<Vec<_>>()) })).await;
+    ok(out)
+}
+
+#[derive(Deserialize)]
+struct CancelCopyQuery {
+    /// A follow left with only the source's slot to drop, forgotten without reaching the source.
+    forget: Option<String>,
+}
+
+/// `DELETE …/data/copy/{copy}`: a follow canceled, its subscription and the source's slot dropped
+/// (`forget`: one whose source is gone for good, forgotten).
+async fn data_copy_cancel(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, Query(q): Query<CancelCopyQuery>, ext: Extensions) -> R {
+    let forget = truthy(&q.forget);
+    let out = apps.cancel_data_copy(&id, &env, &copy, forget).await?;
+    apps.audit("data.copy_canceled", &id, &env, actor(&ext), json!({ "job": copy, "ended": out["ended"], "forgotten": forget })).await;
+    ok(out)
 }
 
 async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

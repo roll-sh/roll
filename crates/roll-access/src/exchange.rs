@@ -27,8 +27,9 @@ fn invalid(why: impl Into<String>) -> Error {
     Error::OAuth("invalid_request", why.into())
 }
 
-/// A child of the subject token's grant, and its secret: what the token endpoint answers.
-pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, String>, ip: Option<std::net::IpAddr>) -> Result<(Grant, String), Error> {
+/// A child of the subject token's grant, and its secret: what the token endpoint answers. `jkt`:
+/// the DPoP key the request proved it holds (the child is bound to it).
+pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, String>, ip: Option<std::net::IpAddr>, jkt: Option<&str>) -> Result<(Grant, String), Error> {
     let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     if get("actor_token").is_some() || get("actor_token_type").is_some() {
         return Err(invalid("actor_token isn't supported: a child acts as its subject token does (one token, one person)"));
@@ -66,6 +67,13 @@ pub async fn exchange(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, S
     let (a2, s2) = (a.clone(), subject.clone());
     let (parent, in_grace) = tokio::task::spawn_blocking(move || Ok::<_, Error>((a2.store.by_secret(&s2)?, a2.store.in_grace(&s2)?))).await.map_err(|e| Error::Internal(e.to_string()))??;
     let Some(parent) = parent else { return Err(refused("the subject token isn't a live roll token")) };
+    // A DPoP-bound subject token is narrowed only with a proof by its key: a copy without the key
+    // would otherwise trade for a child that works without one.
+    if let Some(bound) = &parent.dpop_jkt
+        && jkt != Some(bound.as_str())
+    {
+        return Err(Error::OAuth("invalid_dpop_proof", "the subject token is bound to a DPoP key: send a DPoP proof made with it".into()));
+    }
     let now = code_sql::now_ms();
     match a.standing(&parent, now) {
         Standing::Honoured => {}

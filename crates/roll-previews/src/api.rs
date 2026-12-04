@@ -101,12 +101,18 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/usage", get(usage))
         .route("/v1/previews/projects/{project}/notes", get(project_notes))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
+        .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
+        // A person's own mail about notes (their session; rolld's gate lets no token here).
+        .route("/v1/previews/mail/me", get(my_mail).put(put_my_mail))
+        // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
+        // token the credential.
+        .route("/v1/previews/unsubscribe", get(unsubscribe_page).post(unsubscribe))
         .with_state(engine)
 }
 
@@ -1747,6 +1753,29 @@ async fn mask_suggestions(AxState(e): S, Path(project): Path<String>, grant: Opt
     e.mask_suggestions(&project, may_read).await.map(Json)
 }
 
+/// What a subset of one of the project's Postgres resources would keep, from its statistics:
+/// `{resource, rules?}`, `rules` a draft (the settings form's, before it's saved; else the saved
+/// ones). The route is `admin` on the project, as saving the rules is: a draft's `where` is SQL
+/// the parent's planner reads. A scoped token needs read on the resource too.
+async fn subset_estimate(AxState(e): S, Path(project): Path<String>, grant: Option<axum::Extension<roll_auth::Grant>>, b: Bytes) -> crate::Result<Json<crate::subset::Estimate>> {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Body {
+        resource: String,
+        rules: Option<crate::settings::SubsetRule>,
+    }
+    let Body { resource, rules } = body(&b)?;
+    if let Some(axum::Extension(g)) = &grant {
+        let r#ref = resource.strip_prefix("postgres:").unwrap_or(&resource);
+        let r = Resource { product: crate::Kind::Postgres.as_str().into(), id: Some(r#ref.into()), project: Some(project.clone()), ..Default::default() };
+        if g.allows(&r, Action::Read) != Outcome::Allow {
+            return Err(Error::Forbidden(format!("estimating a subset of {resource} needs read on it")));
+        }
+    }
+    e.subset_estimate(&project, &resource, rules).await.map(Json)
+}
+
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::Settings>> {
     let patch: Value = body(&b)?;
     let (p, check) = (project.clone(), patch.clone());
@@ -1896,6 +1925,85 @@ async fn delete_hook(AxState(e): S, Path((project, hook)): Path<(String, String)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The person a request is, for their own settings: a signed-in person's session, never the
+/// operator or a token (rolld's gate lets no token reach these routes).
+fn person(who: Option<axum::Extension<roll_auth::SignedIn>>) -> crate::Result<String> {
+    who.map(|axum::Extension(u)| u.user).ok_or_else(|| Error::BadRequest("only a signed-in person has their own previews mail settings".into()))
+}
+
+/// `GET /v1/previews/mail/me`: `{note_mail: "all" | "threads" | "off"}`, the caller's own setting
+/// for the mail about notes, in every project.
+async fn my_mail(AxState(e): S, who: Option<axum::Extension<roll_auth::SignedIn>>) -> crate::Result<Json<Value>> {
+    let user = person(who)?;
+    let mail = blocking(e, move |e| e.store.note_mail(&user)).await?;
+    Ok(Json(json!({ "note_mail": mail })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MyMailBody {
+    note_mail: crate::notes::NoteMail,
+}
+
+/// `PUT /v1/previews/mail/me` `{note_mail}`: what of the mail about notes reaches the caller.
+async fn put_my_mail(AxState(e): S, who: Option<axum::Extension<roll_auth::SignedIn>>, b: Bytes) -> crate::Result<Json<Value>> {
+    let user = person(who)?;
+    let MyMailBody { note_mail } = body(&b)?;
+    blocking(e, move |e| e.store.set_note_mail(&user, note_mail)).await?;
+    Ok(Json(json!({ "note_mail": note_mail })))
+}
+
+#[derive(Deserialize)]
+struct UnsubscribeQuery {
+    #[serde(default)]
+    t: String,
+}
+
+/// A small page of its own (no dashboard, no session), every value escaped, linking to the
+/// person's own settings (the Account page, a path on roll's own URL: rolld serves both).
+fn unsubscribe_html(status: StatusCode, heading: &str, lead: &str, form: Option<&str>) -> Response {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let form = form.map_or(String::new(), |t| {
+        format!(
+            "<form method=\"post\" action=\"?t={}\"><input type=\"hidden\" name=\"List-Unsubscribe\" value=\"One-Click\"><button type=\"submit\">Unsubscribe</button></form>",
+            esc(t)
+        )
+    });
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"robots\" content=\"noindex\"><title>roll</title>\
+         <style>body{{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:#000;color:#ededed}}main{{max-width:420px;margin:12vh auto;padding:0 16px}}h1{{font-size:20px;font-weight:600;letter-spacing:-0.04em;margin:0 0 8px}}p{{color:#a1a1a1;margin:0 0 20px}}button{{font:inherit;background:#ededed;color:#000;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}}a{{color:#4c8dff}}form{{margin:0 0 20px}}\
+         @media (prefers-color-scheme:light){{body{{background:#fff;color:#0a0a0a}}p{{color:#525252}}button{{background:#0a0a0a;color:#fff}}a{{color:#2065df}}}}</style></head>\
+         <body><main><h1>{}</h1><p>{}</p>{form}<p><a href=\"/dashboard/account\">Your previews mail settings</a></p></main></body></html>",
+        esc(heading),
+        esc(lead)
+    );
+    (status, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"), (axum::http::header::CACHE_CONTROL, "no-store")], page).into_response()
+}
+
+fn bad_unsubscribe() -> Response {
+    unsubscribe_html(StatusCode::BAD_REQUEST, "This link doesn't work", "It isn't one roll made, or it's expired. Your previews mail settings in roll change what reaches you.", None)
+}
+
+/// `GET /v1/previews/unsubscribe?t=…`: what the link does and a button to do it. A GET never
+/// acts (mail scanners open links).
+async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
+    if e.unsubscribe_person(&q.t).is_none() {
+        return bad_unsubscribe();
+    }
+    unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t))
+}
+
+/// `POST /v1/previews/unsubscribe?t=…` (RFC 8058; a mail program's one click, or the page's
+/// button): the link's person gets none of the mail about notes now. The token is the credential
+/// and a POST is never a scanner's, so the body isn't read.
+async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
+    match blocking(e, move |e| e.unsubscribe(&q.t)).await {
+        Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Err(Error::BadRequest(_)) => bad_unsubscribe(),
+        Err(e) => e.into_response(),
+    }
 }
 
 /// A deploy hook fired: 202 `{rebuilt: [preview ids], coalesced}`; anything but a live hook is

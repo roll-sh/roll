@@ -9,7 +9,7 @@
 //! handed to the edge's HTTP-01 orders and their state handed back).
 
 use apps_control::integrations::{DomainTls, Doh, EdgeTls, Landing, Minted, NoTls, Resources, Revision, Sources};
-use apps_control::model::{LinkKind, TlsStatus};
+use apps_control::model::{LinkKind, RestorePoint, TlsStatus};
 use apps_control::store::{Sealer, Store};
 use apps_control::{Apps, AppsConfig, Deps};
 use async_trait::async_trait;
@@ -63,6 +63,65 @@ pub struct AppsArgs {
     /// Custom domains' certificates (docs/apps/README.md, "Networking").
     #[arg(id = "apps_tls", long = "apps-tls", env = "ROLL_APPS_TLS", value_enum, default_value_t = AppsTls::None)]
     pub tls: AppsTls,
+    /// Plain SSH to instances: people's own `ssh`, `scp`, `sftp` and `rsync -e ssh`, signed in
+    /// with an SSH key on their roll account (docs/apps/README.md, "Plain SSH, scp and rsync").
+    /// Off unless set (`0.0.0.0:2222`).
+    #[arg(id = "apps_ssh_listen", long = "apps-ssh-listen", env = "ROLL_APPS_SSH_LISTEN")]
+    pub ssh_listen: Option<SocketAddr>,
+    /// Where people reach it, `host[:port]`, when that isn't `ROLL_PUBLIC_HOST` and the
+    /// listener's own port (a load balancer in front).
+    #[arg(id = "apps_ssh_public", long = "apps-ssh-public", env = "ROLL_APPS_SSH_PUBLIC")]
+    pub ssh_public: Option<String>,
+    /// Load balancers in front of the SSH listener, as CIDRs or addresses, comma separated: their
+    /// connections must start with a PROXY protocol v2 header, whose client address every limit,
+    /// the sign-in throttle and the gate's network rules use. Without it a balancer must keep
+    /// clients' addresses (AWS NLB's client IP preservation), or every client is the balancer.
+    #[arg(id = "apps_ssh_proxy_from", long = "apps-ssh-proxy-from", env = "ROLL_APPS_SSH_PROXY_FROM", value_delimiter = ',')]
+    pub ssh_proxy_from: Vec<String>,
+    /// Where Docker builds keep their layers (docs/apps/README.md, "A layer cache every node
+    /// reads"): `auto` reads and writes each project's in roll storage on a fleet whose nodes run
+    /// storage, else only each builder's own; `remote` and `local` choose.
+    #[arg(id = "apps_build_layers", long = "apps-build-layers", env = "ROLL_APPS_BUILD_LAYERS", value_enum, default_value_t = BuildLayers::Auto)]
+    pub build_layers: BuildLayers,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BuildLayers {
+    /// In roll storage on a fleet (several nodes) that runs it; each builder's own on one node.
+    #[default]
+    Auto,
+    /// In roll storage whenever this node runs it.
+    Remote,
+    /// Each builder's own only.
+    Local,
+}
+
+/// roll storage's control routes, in process as roll's own work in the operator's account (on a
+/// fleet they reach the metadata's owner): the layer cache's bucket, role, sessions and deletes.
+struct StorageRoutes(crate::secrets::Api);
+
+#[async_trait::async_trait]
+impl apps_control::layer_cache::StorageControl for StorageRoutes {
+    async fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> anyhow::Result<(u16, serde_json::Value)> {
+        let method = axum::http::Method::from_bytes(method.as_bytes())?;
+        let (status, v) = self.0.call_async(method, path, body).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok((status.as_u16(), v))
+    }
+}
+
+/// The layer cache's endpoint for this node's builds: its own S3 listener on loopback (every node
+/// running storage answers there), or None when builds keep only their builders' layers.
+fn layer_cache_endpoint(choice: BuildLayers, storage_here: bool, single: bool, listeners: &[(&'static str, std::net::SocketAddr)]) -> Option<String> {
+    let wanted = match choice {
+        BuildLayers::Local => false,
+        BuildLayers::Remote => true,
+        BuildLayers::Auto => !single,
+    };
+    let s3 = listeners.iter().find(|(n, _)| *n == "s3").map(|(_, a)| *a)?;
+    (wanted && storage_here).then(|| {
+        let ip = if s3.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { s3.ip() };
+        format!("http://{}", std::net::SocketAddr::new(ip, s3.port()))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -453,9 +512,38 @@ struct RollResources {
     /// What a search link reads and issues through: a cluster owned by someone outside the
     /// project it's at home in isn't linked (roll secrets' `SearchGuard`). None in tests.
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
+    /// roll-access, once rolld has opened it (after roll apps): what decides whether a caller may
+    /// rewind a database before a rollback with its data changes anything.
+    access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
+}
+
+/// A restore point's database: its product's restore route and the body that goes back to it.
+/// How long a rollback with its data waits for one database's restore route.
+const REWIND_WITHIN: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// `backup`: the name what it holds now is kept under (Postgres' backup branch, Redis' archive's
+/// suffix), so a retry with the same name keeps that one rather than making another.
+fn restore_call(p: &RestorePoint, backup: Option<&str>) -> anyhow::Result<(String, serde_json::Value)> {
+    match p.kind {
+        LinkKind::Postgres => {
+            let branch = p.branch.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point names no branch"))?;
+            let lsn = p.lsn.as_deref().ok_or_else(|| anyhow::anyhow!("its restore point has no WAL position"))?;
+            Ok((format!("/v1/projects/{}/branches/{branch}/restore", p.r#ref), serde_json::json!({ "lsn": lsn, "timeline": p.timeline, "backup_name": backup })))
+        }
+        LinkKind::Redis => Ok((format!("/v1/redis/databases/{}/restore", p.branch.as_deref().unwrap_or(&p.r#ref)), serde_json::json!({ "at": p.at, "archive": backup }))),
+        k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
+    }
 }
 
 impl RollResources {
+    /// The Postgres branch a link's restore point is on: the environment's own, else the main one.
+    async fn postgres_branch(&self, r#ref: &str, branch: Option<&str>) -> anyhow::Result<(Arc<pg_control::Control>, String)> {
+        match branch {
+            Some(b) => Ok((self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?, b.to_string())),
+            None => self.postgres_main(r#ref).await.map(|(c, main, _)| (c, main.id)),
+        }
+    }
+
     /// A Postgres project's main (root) branch and its primary endpoint's id, from roll
     /// postgres' own records: nothing here wakes the compute.
     async fn postgres_main(&self, r#ref: &str) -> anyhow::Result<(Arc<pg_control::Control>, pg_control::store::Branch, String)> {
@@ -466,6 +554,20 @@ impl RollResources {
             let main = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?;
             let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()).ok_or_else(|| anyhow::anyhow!("{r} has no endpoint"))?;
             Ok((c, main, ep.id))
+        })
+        .await
+    }
+
+    /// A followed copy's target: the project's main endpoint and its server's major version.
+    /// None: the project, its main branch or its endpoint is gone.
+    async fn follow_target(&self, r#ref: &str) -> anyhow::Result<Option<(Arc<pg_control::Control>, String, u32)>> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let r = r#ref.to_string();
+        blocking(move || {
+            let Some(project) = c.store.project(&r)? else { return Ok(None) };
+            let Some(main) = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()) else { return Ok(None) };
+            let Some(ep) = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()) else { return Ok(None) };
+            Ok(Some((c, ep.id, project.pg_version)))
         })
         .await
     }
@@ -546,12 +648,109 @@ struct Provided {
     issued: Vec<String>,
 }
 
+/// The connection a followed copy's subscription dials its source with, through `relay`
+/// (`RollResources::copy_subscribe`): always TLS (pg-control's `subscriptions::sslmode`). A
+/// source named by a host name is dialed as that name at the relay's address, so TLS checks (and
+/// SNI names) the real server; one named by an address, by the relay's name.
+fn follow_conninfo(source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<String> {
+    let named = source.host.trim_start_matches('[').trim_end_matches(']');
+    // `prefer` would fall back to plain text across the internet.
+    let sslmode = pg_control::subscriptions::sslmode(&source.sslmode).map_err(|e| anyhow::anyhow!(e))?;
+    let addr = relay.addr.to_string();
+    let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", sslmode), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
+    if named.parse::<std::net::IpAddr>().is_err() {
+        parts.extend([("host", named), ("hostaddr", addr.as_str())]);
+    } else {
+        parts.push(("host", relay.host.as_str()));
+    }
+    if !source.options.is_empty() {
+        parts.push(("options", source.options.as_str()));
+    }
+    // Verified against the server's own roots: there's no file of the tenant's on it.
+    if matches!(sslmode, "verify-ca" | "verify-full") {
+        parts.push(("sslrootcert", "system"));
+    }
+    pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// A roll tasks tenant's API under rolld's (the default tenant's is rolld's own `/v1/tasks`).
 fn tasks_prefix(tenant: &str) -> String {
     if tenant == "default" { String::new() } else { format!("/t/{}", urlencoding::encode(tenant)) }
 }
 
 impl RollResources {
+    /// The relay out the subscription `name` on `endpoint` (`ref`'s) dials `source` through,
+    /// running (`Control::open_egress`): it forwards to the address the copy checked, else (one
+    /// of roll's own, or private addresses allowed) the host's name resolved here. pg-control
+    /// checks it again.
+    async fn follow_relay(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<pg_control::Egress> {
+        let named = source.host.trim_start_matches('[').trim_end_matches(']');
+        let ip = match (source.hostaddr.parse::<std::net::IpAddr>(), named.parse::<std::net::IpAddr>()) {
+            (Ok(ip), _) | (_, Ok(ip)) => ip,
+            _ => {
+                let mut found: Vec<SocketAddr> = tokio::net::lookup_host((named, source.port)).await.map_err(|_| anyhow::anyhow!("the source's host didn't resolve"))?.collect();
+                found.sort_by_key(|a| !a.is_ipv4());
+                found.first().map(|a| a.ip()).ok_or_else(|| anyhow::anyhow!("the source's host didn't resolve"))?
+            }
+        };
+        let (c2, e) = (c.clone(), endpoint.to_string());
+        let project = blocking(move || Ok(c2.endpoint_or_404(&e)?.project_id)).await?;
+        c.open_egress(&project, name, SocketAddr::new(ip, source.port), source.allow_private).await.map_err(|e| anyhow::anyhow!("the source can't be followed from postgres {ref}: {e}"))
+    }
+
+    /// The subscription `name` made on `endpoint` (`ref`'s), dialing the source through `relay`
+    /// ([`Resources::copy_subscribe`]): disabled, its tables checked, then enabled.
+    #[allow(clippy::too_many_arguments)]
+    async fn subscribe_through(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<()> {
+        let endpoint = endpoint.to_string();
+        let conninfo = follow_conninfo(source, relay)?;
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let make = pg_control::subscriptions::create_sql(name, publication, &conninfo).map_err(|e| anyhow::anyhow!(e))?;
+        // One a try before this left goes first: a subscription's name is the database's once.
+        let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Its own batch goes first on the session: a statement is reported (pg_stat_activity) and
+        // logged whole before any SET beside it runs.
+        c.query_internal_after(&endpoint, pg_control::subscriptions::FIRST, &make).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        // Disabled until the tables it took are the app's own; whatever goes wrong from here, it goes.
+        let checked = async {
+            let refused = pg_control::subscriptions::refused_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            let rows: Vec<Vec<Option<String>>> = c.query(&endpoint, &refused, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?.into_iter().flat_map(|r| r.rows).filter(|r| r.len() == 4).collect();
+            if !rows.is_empty() {
+                // The target's own names, shown only as far as they're plain.
+                let plain = |v: &Option<String>| v.as_deref().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(63).collect::<String>();
+                let named: Vec<String> = rows
+                    .iter()
+                    .take(3)
+                    .map(|r| {
+                        let whose = match (r[2].as_deref(), r[3].as_deref()) {
+                            (_, Some("true")) => "a superuser's".to_string(),
+                            (None, _) => "no role's".to_string(),
+                            _ => format!("{}'s", plain(&r[2])),
+                        };
+                        format!("{}.{} ({whose})", plain(&r[0]), plain(&r[1]))
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "the source publishes {}{} that postgres {ref} has as a system table or as a role's other than the ones that own the app's tables, which a subscription must never write: publish only the app's tables (CREATE PUBLICATION … FOR TABLE …, then --publication)",
+                    named.join(", "),
+                    if rows.len() > 3 { ", …" } else { "" }
+                );
+            }
+            // roll never runs REFRESH PUBLICATION: the tables checked above are all it ever writes.
+            let enable = pg_control::subscriptions::enable_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            c.query(&endpoint, &enable, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        if let Err(e) = checked.await {
+            if let Err(dropped) = c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await {
+                warn!(endpoint = %endpoint, subscription = name, error = %dropped, "dropping a refused subscription");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+
     /// A tasks tenant's own call as the operator: its JSON answer, or why not (a tenant that
     /// isn't there is an error naming it).
     async fn tasks_call(&self, method: axum::http::Method, path: String, body: Option<serde_json::Value>) -> anyhow::Result<serde_json::Value> {
@@ -730,6 +929,101 @@ impl Resources for RollResources {
     /// An environment's own branch of a linked resource, named `name` (apps' own, unguessable):
     /// made through roll previews' adapter for its kind, connected with the branch's own
     /// credentials. `kept`: what deletes it again, the branch's id and name and what it kept.
+    /// Postgres: the branch's WAL position now, from its running compute (`pg_current_wal_lsn`, as
+    /// the project's superuser through `SqlAs::Internal`), else where its WAL in object storage
+    /// ends (a suspended compute writes nothing). Redis: the time now, which its point-in-time
+    /// restore goes back to. Neither copies anything.
+    async fn restore_point(&self, kind: LinkKind, r#ref: &str, branch: Option<&str>) -> anyhow::Result<Option<RestorePoint>> {
+        let at = code_sql::now_ms() / 1000;
+        match kind {
+            LinkKind::Postgres => {
+                let (c, b) = self.postgres_branch(r#ref, branch).await?;
+                let history = c.history(&b).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                let (c2, b2) = (c.clone(), b.clone());
+                let ep = blocking(move || c2.store.endpoint_for_branch(&b2)).await?.ok_or_else(|| anyhow::anyhow!("its branch has no endpoint"))?;
+                let live = match ep.state {
+                    pg_control::store::EndpointState::Running => {
+                        let r = c.query(&ep.id, "SELECT pg_catalog.pg_current_wal_lsn()::text", pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten())
+                    }
+                    _ => None,
+                };
+                let lsn = live.or(history.flush_lsn).ok_or_else(|| anyhow::anyhow!("its branch has no history yet"))?;
+                Ok(Some(RestorePoint { kind, r#ref: r#ref.to_string(), branch: Some(b), at, lsn: Some(lsn), timeline: history.timeline, error: None }))
+            }
+            LinkKind::Redis => {
+                let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
+                let db = branch.unwrap_or(r#ref).to_string();
+                blocking(move || c.get(&db).map(drop).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+                Ok(Some(RestorePoint { kind, r#ref: r#ref.to_string(), branch: branch.map(str::to_string), at, lsn: None, timeline: None, error: None }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Inside the product's history window: what its restore route would refuse, asked first.
+    async fn rewindable(&self, p: &RestorePoint) -> anyhow::Result<()> {
+        match p.kind {
+            LinkKind::Postgres => {
+                let (c, b) = self.postgres_branch(&p.r#ref, p.branch.as_deref()).await?;
+                let history = c.history(&b).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                match history.start {
+                    Some(start) if start <= p.at => Ok(()),
+                    Some(start) => anyhow::bail!("its history now starts at {start}, after the restore point"),
+                    None => anyhow::bail!("it has no history to rewind through"),
+                }
+            }
+            LinkKind::Redis => {
+                let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
+                let db = p.branch.clone().unwrap_or_else(|| p.r#ref.clone());
+                let (c2, db2) = (c.clone(), db.clone());
+                let d = blocking(move || c2.get(&db2).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+                let oldest = (code_sql::now_ms() / 1000 - d.history_retention_s).max(d.created_at);
+                anyhow::ensure!(p.at >= oldest, "its restore window now starts at {oldest}, after the restore point");
+                // Nothing written to it yet: nothing to go back through (and nothing to undo).
+                anyhow::ensure!(c.has_history(&db).await.map_err(|e| anyhow::anyhow!("{e}"))?, "it has no history yet (nothing has been written to it)");
+                Ok(())
+            }
+            k => anyhow::bail!("roll {} can't rewind it", k.as_str()),
+        }
+    }
+
+    /// roll-access decides it as it would `who`'s own request to the restore route (the
+    /// catalogue's row: `delete` on the database, since a rewind drops what came since).
+    async fn may_rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint) -> bool {
+        use apps_control::integrations::Acting as A;
+        let (acting, agent) = match who {
+            A::Operator => return true,
+            A::Person(u) => (u.clone(), false),
+            A::Grant(g) => (g.clone(), false),
+            A::Agent(g) => (g.clone(), true),
+        };
+        let (Some(access), Ok((path, body))) = (self.access.get().cloned(), restore_call(p, None)) else { return false };
+        access.acting_may(&acting, agent, "POST", &path, Some(&body)).await
+    }
+
+    /// The product's own restore route, as `who` through rolld's gate: Postgres keeps what the
+    /// branch held as a branch named `backup`, Redis as an archive to branch from
+    /// (`<database>.<backup>`). Asked again with the same name, each keeps the first.
+    /// Waited for [`REWIND_WITHIN`] at most: the call goes on in its own task past that (a restore
+    /// cut off midway could leave its branch suspended), and the rollback fails, in maintenance,
+    /// naming the backup a retry keeps.
+    async fn rewind(&self, who: &apps_control::integrations::Acting, p: &RestorePoint, backup: &str) -> anyhow::Result<String> {
+        let (path, body) = restore_call(p, Some(backup))?;
+        let (products, who) = (self.products.clone(), who.clone());
+        let call = tokio::spawn(async move { products.post_as(&path, body, &who).await });
+        let (status, answer) = match tokio::time::timeout(REWIND_WITHIN, call).await {
+            Ok(Ok(answered)) => answered.map_err(|e| anyhow::anyhow!("{e}"))?,
+            Ok(Err(e)) => anyhow::bail!("its restore call stopped: {e}"),
+            Err(_) => anyhow::bail!("its product didn't answer within {} minutes (it may still finish; what it held is kept as {backup})", REWIND_WITHIN.as_secs() / 60),
+        };
+        anyhow::ensure!(status.is_success(), "its product answered {}: {}", status.as_u16(), answer["error"].as_str().unwrap_or("no reason given"));
+        Ok(match p.kind {
+            LinkKind::Postgres => format!("branch {} ({})", answer["backup_branch"]["name"].as_str().unwrap_or("?"), answer["backup_branch"]["id"].as_str().unwrap_or("?")),
+            _ => format!("archive {} (branch from it to get it back)", answer["previous_state"].as_str().unwrap_or("?")),
+        })
+    }
+
     async fn branch(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<Minted>> {
         let Some(b) = self.brancher(kind) else { return Ok(None) };
         let made = b.branch(r#ref, name, roll_previews::Mode::Branch).await?;
@@ -795,6 +1089,110 @@ impl Resources for RollResources {
         let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
         let (internal, handle) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?);
         blocking(move || crate::secrets::postgres_end_copy_role(&internal, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// A followed copy's subscription (roll apps' `data copy --follow`): made as the project's
+    /// superuser through pg-control's internal path (`SqlAs::Internal`, its SQL starting with
+    /// `NO_TRIGGERS`), so it's roll's, never the app's role's: that role can't read its
+    /// connection (the source's password: `pg_subscription.subconninfo` is a superuser's to read
+    /// on 16, 17 and 18) or alter it. Computes have no route out: the subscription dials a relay
+    /// pg-control makes for it on the project's network (`Control::open_egress`), which forwards
+    /// to the one address the copy checked (`hostaddr`; with private addresses allowed, local
+    /// development, the host's name resolved here), an IP literal. A source named by a host
+    /// name is dialed as that name at the relay's address (`host`, `hostaddr`), so TLS checks
+    /// and names the real server; one named by an address, by the relay's name. The relay goes
+    /// with the subscription. Nothing here logs the connection, and an error never holds the
+    /// password.
+    ///
+    /// Only into Postgres 18 or later, and only onto the app's own tables: it's made disabled,
+    /// and refused (dropped) if the source publishes a table the target has as a system one or
+    /// as anyone's but the roles that own the app's objects (pg-control's `subscriptions`
+    /// module says why), then enabled. roll never refreshes its publication.
+    async fn copy_subscribe(&self, kind: LinkKind, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<()> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, version) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        anyhow::ensure!(
+            version >= 18,
+            "postgres {ref} runs Postgres {version}, and a copy follows its source only into Postgres 18 or later (before 18 a source could have the subscription write the system catalogs): copy once instead (without --follow), with the old app in maintenance"
+        );
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
+        let made = self.subscribe_through(&c, &endpoint, r#ref, name, publication, source, &relay).await;
+        if made.is_err()
+            && let Err(e) = c.close_egress(name).await
+        {
+            warn!(subscription = name, error = %e, "removing a relay out");
+        }
+        made
+    }
+
+    /// The relay out the subscription `name` dials through, opened again (made if it's gone), and
+    /// the subscription pointed at it again where its address moved (a relay made anew, its
+    /// old address taken, or one from before relays' addresses were fixed): `ALTER SUBSCRIPTION … CONNECTION`, after the same QUIET batch as
+    /// at create time. Whether the connection changed.
+    async fn copy_redial(&self, kind: LinkKind, r#ref: &str, name: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<bool> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(false);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(false) };
+        let relay = self.follow_relay(&c, &endpoint, r#ref, name, source).await?;
+        let sql = pg_control::subscriptions::redial_sql(name, &follow_conninfo(source, &relay)?).map_err(|e| anyhow::anyhow!(e))?;
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let results = c.query_internal_after(&endpoint, pg_control::subscriptions::FIRST, &sql).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        Ok(results.into_iter().flat_map(|r| r.rows).any(|r| r.len() == 1 && r[0].as_deref() == Some("true")))
+    }
+
+    async fn copy_unsubscribe(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let Some(c) = self.postgres.clone() else { return Ok(()) };
+        // A database that's gone took its subscription with it.
+        if let Some((c, endpoint, _)) = self.follow_target(r#ref).await? {
+            let sql = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+                Ok(_) | Err(pg_control::control::ControlError::NotFound(_)) => {}
+                Err(e) => anyhow::bail!("{e}"),
+            }
+        }
+        // Then its relay out, with nothing left to use it.
+        c.close_egress(name).await.map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    async fn copy_subscription(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Subscription>> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(None);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(None) };
+        let sql = pg_control::subscriptions::state_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        let rows: Vec<Vec<Option<String>>> = match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+            Ok(results) => results.into_iter().flat_map(|r| r.rows).collect(),
+            Err(pg_control::control::ControlError::NotFound(_)) => return Ok(None),
+            Err(e) => anyhow::bail!("{e}"),
+        };
+        let Some(row) = rows.into_iter().find(|r| r.len() == 7) else { return Ok(None) };
+        let int = |i: usize| row[i].as_deref().and_then(|v| v.parse::<i64>().ok());
+        Ok(Some(apps_control::integrations::Subscription {
+            enabled: row[0].as_deref() == Some("true"),
+            worker: row[1].as_deref() == Some("true"),
+            received_lsn: row[2].clone(),
+            applied_lsn: row[3].clone(),
+            behind_bytes: int(4),
+            last_message_at: int(5).map(|s| s * 1000),
+            apply_errors: int(6).unwrap_or(0),
+        }))
+    }
+
+    async fn copy_sequences(&self, kind: LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<apps_control::integrations::SequencesSet> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, _) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        let results = c.query(&endpoint, &pg_control::subscriptions::setval_sql(values), pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let row = results.into_iter().flat_map(|r| r.rows).rfind(|r| r.len() == 3).ok_or_else(|| anyhow::anyhow!("postgres {ref} didn't say what it set"))?;
+        let int = |i: usize| row[i].as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        Ok(apps_control::integrations::SequencesSet {
+            set: int(0),
+            skipped: int(1),
+            skipped_names: row[2].as_deref().unwrap_or("").split(", ").filter(|n| !n.is_empty()).map(str::to_string).collect(),
+        })
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
@@ -1031,7 +1429,11 @@ impl Resources for RollResources {
 pub struct AppsNode {
     pub apps: Arc<Apps>,
     listen: SocketAddr,
+    ssh_listen: Option<SocketAddr>,
+    ssh_proxy_from: Vec<ipnet::IpNet>,
     ports_host: std::net::IpAddr,
+    /// roll-access for roll apps' links, set once rolld opens it.
+    pub access: Arc<std::sync::OnceLock<Arc<roll_access::Access>>>,
 }
 
 /// The variable-sealing key: the deployment key (`Args::secret_key`), else a key of this node's
@@ -1074,6 +1476,7 @@ pub async fn start(
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
     open: bool,
     listeners: &[(&'static str, std::net::SocketAddr)],
+    storage_here: bool,
 ) -> anyhow::Result<AppsNode> {
     let a = &args.apps;
     let single = cluster.backend_name() == "memory";
@@ -1092,6 +1495,10 @@ pub async fn start(
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     cfg.web_url = Some(args.web_url.trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    // Where a mail's one-click unsubscribe link reaches rolld (roll secrets' public API's too):
+    // HTTPS only, as RFC 8058 needs (mail programs ignore anything else, and the token would
+    // travel in the clear). Without one, mail carries no such link.
+    cfg.api_url = args.code_public_url.as_deref().filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string());
     // Traces' address: `ROLL_APPS_OTLP_URL` (a fleet's public apps address), else the apps
     // listener on loopback, which the runtime makes reachable from instances. Never the API:
     // what an instance reaches through a relay is the node's, and the API's loopback is open.
@@ -1148,6 +1555,23 @@ pub async fn start(
         cfg.udp_ports = Some((lo, hi));
         cfg.tcp_host = args.public_host.clone();
     }
+    let mut ssh_proxy_from = Vec::new();
+    for entry in a.ssh_proxy_from.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        let net = entry.parse::<ipnet::IpNet>().or_else(|_| entry.parse::<std::net::IpAddr>().map(ipnet::IpNet::from)).map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PROXY_FROM: {entry:?} isn't an address or a CIDR"))?;
+        ssh_proxy_from.push(net);
+    }
+    if let Some(l) = a.ssh_listen {
+        if a.ssh_public.as_deref().is_some_and(|p| !p.trim().is_empty()) && ssh_proxy_from.is_empty() {
+            warn!("apps: ROLL_APPS_SSH_PUBLIC names a load balancer but ROLL_APPS_SSH_PROXY_FROM is unset: unless the balancer keeps clients' addresses, every SSH client counts as the balancer (one address's limits and sign-in throttle for everyone); send PROXY protocol v2 and set ROLL_APPS_SSH_PROXY_FROM");
+        }
+        cfg.ssh = Some(match a.ssh_public.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => match p.rsplit_once(':').filter(|(h, _)| !h.contains(':') || h.ends_with(']')) {
+                Some((h, port)) => (h.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PUBLIC: {p:?} is host or host:port"))?),
+                None => (p.trim_matches(['[', ']']).to_string(), l.port()),
+            },
+            None => (args.public_host.clone(), l.port()),
+        });
+    }
     let objects = match storage {
         // A local directory is this node's alone: logs stay with it.
         pg_storage::StorageConfig::Local(_) if !single => None,
@@ -1173,6 +1597,10 @@ pub async fn start(
     // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it), after what a probe of a
     // process stopped mid-probe left is removed.
     runtime.check_node().await?;
+    let access_slot = Arc::new(std::sync::OnceLock::new());
+    // Swept for relays out once apps is up.
+    let relays_of = postgres.clone();
+    let products_for_layers = products.clone();
     let deps = Deps {
         runtime,
         builder,
@@ -1190,6 +1618,7 @@ pub async fn start(
             products,
             branches: Some(Arc::new(crate::previews::Api::new(args.api))),
             search_guard,
+            access: access_slot.clone(),
         }),
         resolver: Arc::new(Doh::new(&a.doh)),
         tls: domain_tls(args, single)?,
@@ -1198,6 +1627,10 @@ pub async fn start(
         workspace: Some(workspace),
     };
     let apps = Apps::new(cfg, store, deps);
+    if let Some(endpoint) = layer_cache_endpoint(a.build_layers, storage_here, single, listeners).filter(|_| on_docker) {
+        info!(endpoint, "apps: builds read and write their project's layers in roll storage");
+        apps.set_layer_cache(apps_control::layer_cache::LayerCache::new(Arc::new(StorageRoutes(products_for_layers)), endpoint));
+    }
     apps.set_dns_writer(Arc::new(CloudflareDns));
     // The issuers whose CI tokens open a preview (roll previews' `bypass_issuers`): their keys
     // through the guarded client roll secrets' identities use, as roll previews' runtime's are.
@@ -1211,11 +1644,23 @@ pub async fn start(
         c.on_github_event(Arc::new(move |event: &str, body: &[u8]| a.github_event(event, body)));
     }
     apps.start();
+    // Relays out a process before this left for subscriptions no follow holds any more.
+    if let Some(pg) = relays_of {
+        let a = apps.clone();
+        tokio::spawn(async move {
+            let keep = move |id: &str| a.store.copy_follows().map_or(true, |all| all.iter().any(|f| f.name == id));
+            match pg.sweep_egress(&keep).await {
+                Ok(0) => {}
+                Ok(n) => info!(removed = n, "postgres: relays out no followed copy holds, removed"),
+                Err(e) => warn!(error = %e, "postgres: relays out couldn't be swept"),
+            }
+        });
+    }
     if on_docker && !apps_control::runtime::docker::available().await {
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
+    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()), access: access_slot })
 }
 
 impl AppsNode {
@@ -1241,9 +1686,19 @@ impl AppsNode {
         let ports = self.serve_ports();
         tokio::spawn(self.apps.clone().serve_tcp_ports(self.listen.ip()));
         tokio::spawn(self.apps.clone().serve_udp_ports(self.listen.ip()));
+        let ssh = async {
+            match self.ssh_listen {
+                Some(addr) => {
+                    info!(listen = %addr, "apps: plain SSH to instances on {addr}");
+                    self.apps.clone().serve_ssh(crate::listen::bind(addr)?, self.ssh_proxy_from.clone()).await
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             r = main => Ok(r?),
             r = ports => r,
+            r = ssh => r,
         }
     }
 
@@ -1283,6 +1738,29 @@ impl AppsNode {
     pub async fn shutdown(&self) {
         self.apps.shutdown().await;
         self.apps.flush_meters(true).await;
+    }
+}
+
+/// People's SSH keys, for roll apps' SSH listener: roll-accounts' keys (a person who can't sign
+/// in has none) and its durable sign-in throttle.
+pub struct AccountsSsh(pub Arc<roll_accounts::Accounts>);
+
+#[async_trait]
+impl apps_control::integrations::SshKeys for AccountsSsh {
+    async fn person(&self, fingerprint: &str, used: bool) -> anyhow::Result<Option<String>> {
+        let (a, f) = (self.0.clone(), fingerprint.to_string());
+        Ok(tokio::task::spawn_blocking(move || a.ssh_key_person(&f, used)).await??)
+    }
+
+    async fn failed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_failed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
+    }
+
+    // Not known (the database didn't answer): refused.
+    async fn allowed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_allowed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
     }
 }
 
@@ -1330,8 +1808,14 @@ impl apps_control::integrations::Mailbox for AccountsMail {
         self.0.mail_available()
     }
 
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
-        self.0.mail_user(user, subject, text).await
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()> {
+        match unsubscribe {
+            Some(url) => {
+                let list = format!("<{url}>");
+                self.0.mail_user_with(user, subject, text, &[("List-Unsubscribe", &list), ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")]).await
+            }
+            None => self.0.mail_user(user, subject, text).await,
+        }
     }
 
     async fn github_account(&self, github_id: u64) -> Option<String> {
@@ -1502,7 +1986,7 @@ mod tests {
         ] });
         let st = http.post(format!("{base}/v1/streams/{sid}/topics/orders/records")).json(&sent).send().await.unwrap().status();
         assert!(st.is_success(), "{st}");
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         let got = r.read_group(&sid, "orders", "web", "c1", 1000, 10).await.unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         let first = got.iter().find(|x| x.partition == 0).unwrap();
@@ -1548,7 +2032,7 @@ mod tests {
             );
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Bucket, "photos", "svc_a", &Default::default()).await.unwrap().expect("credentials of its own");
         // Only what it issued is kept with the link: the rest is read at each deploy.
         assert_eq!(m.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
@@ -1587,7 +2071,7 @@ mod tests {
             }));
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (String::new(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Queue, "orders", "svc_a", &Default::default()).await.unwrap().expect("a user of its own");
         let url = &m.vars.iter().find(|(k, _)| k == "AMQP_URL").expect("AMQP_URL").1;
         assert!(url.starts_with("amqp://roll-") && url.ends_with("@127.0.0.1:5672/orders") && !url.contains("admin"), "{url}");
@@ -1613,7 +2097,7 @@ mod tests {
             let st = post("/v1/queues/vhosts/orders/publish", serde_json::json!({ "routing_key": "jobs", "body": format!("job {i}") })).await.unwrap().status();
             assert!(st.is_success(), "{st}");
         }
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         assert_eq!(r.depth("orders", "jobs").await.unwrap(), 3);
         assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
@@ -1635,7 +2119,7 @@ mod tests {
         let run = |cmd: serde_json::Value| http.post(format!("{base}/v1/redis/databases/{id}/command")).json(&serde_json::json!({ "command": cmd })).send();
         assert!(run(serde_json::json!(["RPUSH", "queue:default", "a", "b", "c"])).await.unwrap().status().is_success());
         assert!(run(serde_json::json!(["ZADD", "retry", "1", "due", "99999999999", "later"])).await.unwrap().status().is_success());
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None, access: Default::default() };
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:default".into())).await.unwrap(), 3);
         assert_eq!(r.redis_length(&id, &RedisLength::List("queue:none".into())).await.unwrap(), 0, "an empty queue");
         assert_eq!(r.redis_length(&id, &RedisLength::Due("retry".into())).await.unwrap(), 1, "only the job whose time has come");
@@ -1672,7 +2156,7 @@ mod tests {
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
         let products = crate::secrets::Api::default();
         products.set(router);
-        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None };
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default() };
         let m = r.link(LinkKind::Tasks, "shop", "svc_a", &Default::default()).await.unwrap().expect("a key of its own");
         assert_eq!(m.vars, [("ROLL_TASKS_TOKEN".to_string(), "rtk_own".to_string())]);
         let vars: std::collections::BTreeMap<String, String> = r.link_vars_as(LinkKind::Tasks, "shop", &m.vars).await.unwrap().into_iter().collect();

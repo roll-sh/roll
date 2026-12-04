@@ -196,11 +196,44 @@ pub trait SecretSource: Send + Sync {
         Ok(None)
     }
 
+    /// [`SecretSource::digest`] of what `service` reads: the environment's root and its own
+    /// folder (`/services/<id>`). The root's alone while the folder holds nothing, so a service
+    /// that never used one keeps the digest its deployments went live with.
+    async fn digest_for(&self, project: &str, env: &str, _service: &str) -> anyhow::Result<Option<String>> {
+        self.digest(project, env).await
+    }
+
     /// The digest once it differs from `since`, or as it is after `wait` (at most 25 s): roll
     /// secrets long-polls it, so a redeploy can follow a change within a second or two. By
     /// default, the digest at once.
     async fn wait_digest(&self, project: &str, env: &str, _since: &str, _wait: std::time::Duration) -> anyhow::Result<Option<String>> {
         self.digest(project, env).await
+    }
+
+    /// [`SecretSource::wait_digest`] of [`SecretSource::digest_for`]: either folder moving wakes it.
+    async fn wait_digest_for(&self, project: &str, env: &str, _service: &str, since: &str, wait: std::time::Duration) -> anyhow::Result<Option<String>> {
+        self.wait_digest(project, env, since, wait).await
+    }
+
+    /// Whether `service`'s variables in `env` can live in roll secrets: roll secrets is on, has
+    /// the project's `env`, and the project stands for the service. No: they stay roll apps' own.
+    async fn folder_available(&self, _project: &str, _env: &str, _service: &str) -> bool {
+        false
+    }
+
+    /// Write `set` and delete `unset` in `service`'s own folder of `env` (`/services/<id>`), as
+    /// one change made as `who` (their grant: never the operator for them), so it's audited as
+    /// theirs and approved wherever a protected environment or a folder policy asks (then a change
+    /// request is opened as them, [`FolderWrite::Requested`]). An error says why in words that
+    /// hold no value.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_folder(&self, _who: Asker<'_>, _project: &str, _env: &str, _service: &str, _set: Vec<FolderVar>, _unset: Vec<String>, _message: &str) -> anyhow::Result<FolderWrite> {
+        anyhow::bail!("roll secrets isn't on this node")
+    }
+
+    /// Where a change request [`SecretSource::write_folder`] opened stands (read as roll apps).
+    async fn folder_request(&self, _project: &str, _env: &str, _id: &str) -> anyhow::Result<RequestState> {
+        anyhow::bail!("roll secrets isn't on this node")
     }
 
     /// A variable's `roll://ENV[/folder…]/KEY` value (`env`'s own) for `service`: read as the
@@ -493,6 +526,22 @@ pub trait Explainer: Send + Sync {
     async fn ask(&self, repo: &str, system: &str, user: &str, schema: &serde_json::Value) -> crate::Result<Option<(serde_json::Value, String)>>;
 }
 
+/// People's SSH keys, for roll apps' SSH listener (docs/apps/README.md, "Plain SSH, scp and
+/// rsync"): rolld fills it with roll accounts' keys and its durable sign-in throttle. Unset: the
+/// listener takes nobody.
+#[async_trait]
+pub trait SshKeys: Send + Sync {
+    /// The person (`usr_…`) whose roll account holds the public key with this fingerprint
+    /// (OpenSSH's `SHA256:…`), if one does and they can still sign in. Looked up every time, and
+    /// marked used when `used`.
+    async fn person(&self, fingerprint: &str, used: bool) -> anyhow::Result<Option<String>>;
+    /// One failed sign-in from `ip` counted, durably and for every node: whether `ip` is still
+    /// within the limit.
+    async fn failed(&self, ip: std::net::IpAddr) -> bool;
+    /// Whether `ip` is within the limit now (nothing counted).
+    async fn allowed(&self, ip: std::net::IpAddr) -> bool;
+}
+
 /// roll code's chat ops, for a project's `chat` targets (docs/apps/README.md, "Answering from
 /// Slack or Discord"): rolld fills it with roll code's installs. Unset: no chat targets.
 #[async_trait]
@@ -573,8 +622,9 @@ pub struct ChatError {
 pub trait Mailbox: Send + Sync {
     /// Whether mail goes out.
     fn on(&self) -> bool;
-    /// Mail `user` (`usr_…`) at their own account's address.
-    async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()>;
+    /// Mail `user` (`usr_…`) at their own account's address. `unsubscribe`: the mail's one-click
+    /// unsubscribe link (RFC 8058), sent as `List-Unsubscribe` with `List-Unsubscribe-Post`.
+    async fn send(&self, user: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<()>;
     /// The account (`usr_…`) that linked GitHub user `github_id` (GitHub's numeric id, which a
     /// rename doesn't change) to sign in, when it can sign in: an `author` email's person.
     async fn github_account(&self, github_id: u64) -> Option<String> {
@@ -619,6 +669,10 @@ pub struct SecretVar {
     /// A closed environment's placeholder: the hosts it's bound to (sorted, `,` between). What
     /// decides whether a deployment is stale, never the placeholder's text (a new one each time).
     pub binding: Option<String>,
+    /// From the service's own folder (`/services/<id>`, [`crate::model::service_folder`]), not
+    /// the environment's root: where the listing says it comes from, and the folder a reveal of it
+    /// asks about.
+    pub folder: bool,
 }
 
 impl std::fmt::Debug for SecretVar {
@@ -630,6 +684,7 @@ impl std::fmt::Debug for SecretVar {
             .field("sensitive", &self.sensitive)
             .field("plain", &self.plain)
             .field("binding", &self.binding)
+            .field("folder", &self.folder)
             .finish()
     }
 }
@@ -648,12 +703,49 @@ pub struct Asker<'a> {
 /// What a reveal would show of the variables roll secrets gave ([`SecretSource::may_reveal`]).
 #[derive(Clone, Copy, Default)]
 pub struct Reveal<'a> {
-    /// Keys of the environment's secrets (at its root, as the service reads them).
+    /// Keys of the environment's secrets at its root, as the service reads them.
     pub keys: &'a [String],
+    /// Keys of the service's own folder (`/services/<id>`), as the service reads them.
+    pub folder_keys: &'a [String],
     /// `roll://` references the service's own variables hold.
     pub refs: &'a [String],
     /// Sensitive values too: a shell or a job's output shows the container's environment.
     pub sensitive: bool,
+}
+
+/// One variable written into a service's own folder ([`SecretSource::write_folder`]). Its `Debug`
+/// never shows the value.
+#[derive(Clone)]
+pub struct FolderVar {
+    pub name: String,
+    pub value: String,
+    /// A sealed variable: roll secrets' `sensitive` (runtimes read it, nothing shows it, for good).
+    pub sensitive: bool,
+}
+
+impl std::fmt::Debug for FolderVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FolderVar").field("name", &self.name).field("value", &"<redacted>").field("sensitive", &self.sensitive).finish()
+    }
+}
+
+/// What a write into a service's folder did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderWrite {
+    /// Written, as roll secrets' change `seq`.
+    Applied { seq: i64 },
+    /// The environment (or a folder policy) asks for approval: a change request (`req_…`) was
+    /// opened as the writer, and nothing changes until it's applied.
+    Requested { id: String },
+}
+
+/// Where a change request a folder write opened stands ([`SecretSource::folder_request`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    Applied,
+    Open,
+    /// Closed or declined: nothing of it was written.
+    Ended,
 }
 
 /// No project secrets (until roll secrets is on this node): services use their own variables.
@@ -776,6 +868,35 @@ pub trait Resources: Send + Sync {
     async fn roll_database(&self, _url: &url::Url) -> Option<String> {
         None
     }
+    /// A logical-replication subscription `name` on the linked database (its main branch) to
+    /// `publication` on a copy's `source`, on the source's slot of the same name, copying no rows
+    /// (`crate::data_follow`): roll's own, so the app's role can't read its connection (the
+    /// source's password) or change it, and applying as each table's owner. The password is in
+    /// no log, error or record of roll's. A product that follows no source refuses.
+    async fn copy_subscribe(&self, kind: LinkKind, _ref: &str, _name: &str, _publication: &str, _source: &FollowSource) -> anyhow::Result<()> {
+        anyhow::bail!("{} follows no source", kind.as_str())
+    }
+    /// The relay the subscription `name` dials `source` through opened again, and the
+    /// subscription pointed at it again if its address moved (a relay made anew): the
+    /// minute's pass asks while its worker isn't running. Whether its connection changed.
+    async fn copy_redial(&self, _kind: LinkKind, _ref: &str, _name: &str, _source: &FollowSource) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// The subscription [`Resources::copy_subscribe`] made, dropped without the source (its slot
+    /// is the copy's to drop there). One that isn't there, or a database that's gone, is done.
+    async fn copy_unsubscribe(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// How the subscription `name` is doing, as the linked database sees it. None: it isn't
+    /// there (or the database is gone).
+    async fn copy_subscription(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Subscription>> {
+        Ok(None)
+    }
+    /// Each sequence (schema, name, the source's `last_value`) set in the linked database where
+    /// it has one of that name that no superuser owns: a cutover's.
+    async fn copy_sequences(&self, kind: LinkKind, _ref: &str, _values: &[(String, String, i64)]) -> anyhow::Result<SequencesSet> {
+        anyhow::bail!("{} follows no source", kind.as_str())
+    }
     /// How far `group` is behind on `stream` (messages, every partition): what a worker with
     /// `run.scale` follows.
     async fn backlog(&self, _stream: &str, _group: &str) -> anyhow::Result<u64> {
@@ -810,6 +931,65 @@ pub trait Resources: Send + Sync {
     async fn produce(&self, _stream: &str, _topic: &str, _record: &StreamRecord) -> anyhow::Result<()> {
         anyhow::bail!("roll streams isn't on this node")
     }
+    /// Where a linked database is now (`branch`: an environment's own branch of it, as
+    /// [`Resources::branch`] named it), for [`Resources::rewind`] to put it back there later
+    /// (`crate::data_rollback`): read, never copied, in one round trip at most. None: a kind
+    /// whose product can't rewind it.
+    async fn restore_point(&self, _kind: LinkKind, _ref: &str, _branch: Option<&str>) -> anyhow::Result<Option<crate::model::RestorePoint>> {
+        Ok(None)
+    }
+    /// Why the product can't rewind to `point` any more (it's past its history's window), if so.
+    async fn rewindable(&self, _point: &crate::model::RestorePoint) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Whether `who` may rewind `point`'s database now: roll-access decides it as it would their
+    /// own request to the product's restore route (never roll apps' rights). Asked of every
+    /// database before any is rewound.
+    async fn may_rewind(&self, who: &Acting, _point: &crate::model::RestorePoint) -> bool {
+        *who == Acting::Operator
+    }
+    /// Rewind `point`'s database through its product's own restore route, called as `who` through
+    /// the gate: what keeps the state it had until now (a branch, an archive), named. `backup`
+    /// names it; asked again with the same name, the product keeps the first one it made.
+    async fn rewind(&self, _who: &Acting, point: &crate::model::RestorePoint, _backup: &str) -> anyhow::Result<String> {
+        anyhow::bail!("roll {} isn't on this node", point.kind.as_str())
+    }
+}
+
+/// Who roll apps acts as on another product, for someone who asked (a rollback with its data):
+/// kept with the work, so a resumed one acts as them again, as they are then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acting {
+    /// The operator (its token, an open daemon).
+    Operator,
+    /// A person (`usr_…`), as their session would be.
+    Person(String),
+    /// A roll-access grant (`tok_…`), as its rules are.
+    Grant(String),
+    /// A grant's agent: asked through roll's MCP server (`roll_auth::AgentCall`), so the policy's
+    /// agent rules hold what's done for it too, as they held the request.
+    Agent(String),
+}
+
+impl Acting {
+    /// As it's kept: `operator`, `usr_…`, `token:tok_…`, `agent:tok_…`.
+    pub fn as_kept(&self) -> String {
+        match self {
+            Acting::Operator => "operator".into(),
+            Acting::Person(u) => u.clone(),
+            Acting::Grant(g) => format!("token:{g}"),
+            Acting::Agent(g) => format!("agent:{g}"),
+        }
+    }
+
+    pub fn from_kept(s: &str) -> Option<Acting> {
+        match s {
+            "operator" => Some(Acting::Operator),
+            u if u.starts_with("usr_") => Some(Acting::Person(u.into())),
+            a if a.starts_with("agent:") => a.strip_prefix("agent:").map(|g| Acting::Agent(g.into())),
+            t => t.strip_prefix("token:").map(|g| Acting::Grant(g.into())),
+        }
+    }
 }
 
 /// One record of a roll stream, as `run.push` delivers it.
@@ -829,6 +1009,60 @@ pub struct StreamRecord {
 pub struct Minted {
     pub vars: Vec<(String, String)>,
     pub kept: String,
+}
+
+/// A followed copy's source as the linked database's server dials it
+/// ([`Resources::copy_subscribe`]): libpq's parts, the password among them. `hostaddr` is the
+/// address roll checked (empty for one of roll's own databases, or where the operator allows
+/// private ones). Its `Debug` shows none of it.
+#[derive(Clone, PartialEq)]
+pub struct FollowSource {
+    pub host: String,
+    pub hostaddr: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub sslmode: String,
+    pub channel_binding: String,
+    pub options: String,
+    /// The operator allows private addresses (`ROLL_APPS_ALLOW_PRIVATE`, local development): the
+    /// relay out may forward to one.
+    pub allow_private: bool,
+}
+
+impl std::fmt::Debug for FollowSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FollowSource(<redacted>)")
+    }
+}
+
+/// What a cutover's sequences came to ([`Resources::copy_sequences`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SequencesSet {
+    pub set: u64,
+    /// Those of that name a superuser owns, left as they are.
+    pub skipped: u64,
+    /// Up to three of them (`schema.name`).
+    pub skipped_names: Vec<String>,
+}
+
+/// A followed copy's subscription as the linked database reads it ([`Resources::copy_subscription`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Subscription {
+    pub enabled: bool,
+    /// Its apply worker runs (it's connected to the source, or trying to).
+    pub worker: bool,
+    /// The last position it received from the source (keepalives carry the source's position).
+    pub received_lsn: Option<String>,
+    /// The last position it applied and told the source about.
+    pub applied_lsn: Option<String>,
+    /// The bytes between the two.
+    pub behind_bytes: Option<i64>,
+    /// When it last heard from the source (Unix ms).
+    pub last_message_at: Option<i64>,
+    /// Errors applying a change (a row that broke a constraint, a table it doesn't have).
+    pub apply_errors: i64,
 }
 
 /// A data copy's own login ([`Resources::copy_login`]). Its `Debug` never shows the URL.

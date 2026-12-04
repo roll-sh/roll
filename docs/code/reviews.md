@@ -94,7 +94,12 @@ reviewer:                        # roll's own reviewer
 
 `Code::mergeable` adds these blockers: `needs_approval`, `needs_codeowner` (with the owners
 named), `changes_requested`, `unresolved_threads` (when required, outdated threads included) and
-`review_pending`.
+`review_pending`. roll previews' `required` rules add `visual`, `notes`, `release`, `browser` and
+`regressions`: every project's with the repo on its canvas, kept on the repo (never read from
+the change), from a change's first head, whether it has a preview or not, and each at the
+change's head (a visual acceptance of an earlier head doesn't count) (docs/previews.md, "A
+`required` rule holds a change with no preview"); only an admin lands over them
+(`preview_bypass`).
 
 - **Auto-approval:** an auto-approved change needs no approvals or code owners, but requested
   changes and pending required reviews still block it.

@@ -590,7 +590,11 @@ impl Node {
 
     /// Restore database `id` in place to `until`. Clients are disconnected; the current history
     /// is kept under a new id (returned) so the restore itself can be undone by branching from it.
-    pub async fn restore_in_place(&self, id: &str, until: persist::Until) -> anyhow::Result<String> {
+    /// `name`: that id's suffix, chosen by the caller (`<id>.<name>`; default the time). An archive
+    /// of that name there already is this restore's own, asked again (a retry after a lost answer
+    /// or a crash): kept as it is, holding the history from before the first try, and the database
+    /// goes back to the same point from it again.
+    pub async fn restore_in_place(&self, id: &str, until: persist::Until, name: Option<&str>) -> anyhow::Result<String> {
         let Some(shipper) = &self.shipper else { anyhow::bail!("restores need object storage") };
         // Disconnect clients and flush (no-op when not loaded).
         self.evict(id).await?;
@@ -607,9 +611,12 @@ impl Node {
         if let Some(log) = &current.node {
             persist::fence_log(&shipper.objects, log, current.after_seq).await?;
         }
-        let archive = format!("{id}.{}", redis_engine::util::now_ms());
+        let archive = match name {
+            Some(n) => format!("{id}.{n}"),
+            None => format!("{id}.{}", redis_engine::util::now_ms()),
+        };
         let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, ..current.clone() };
-        if !persist::create_manifest(&shipper.objects, &archive, &frozen).await? {
+        if !persist::create_manifest(&shipper.objects, &archive, &frozen).await? && name.is_none() {
             anyhow::bail!("restore archive {archive} exists already; retry");
         }
         let scratch = Database::new(&archive, Config::default(), 1);

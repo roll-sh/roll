@@ -323,9 +323,11 @@ pub(crate) struct Current {
     pub link: Option<Link>,
     pub link_state: Option<Json>,
     pub expires_at: Option<i64>,
+    /// Who wrote its link (`Caller::did`), kept while the link stays as it is.
+    pub linked_by: Option<String>,
 }
 
-const CURRENT_COLUMNS: &str = "id, version, value, fp, comment, tags, link, link_state, expires_at";
+const CURRENT_COLUMNS: &str = "id, version, value, fp, comment, tags, link, link_state, expires_at, linked_by";
 
 /// [`CURRENT_COLUMNS`], from column `at` on.
 fn current_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Current> {
@@ -339,6 +341,7 @@ fn current_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Current> {
         link: r.get::<_, Option<String>>(at + 6)?.and_then(|s| serde_json::from_str(&s).ok()),
         link_state: r.get::<_, Option<String>>(at + 7)?.and_then(|s| serde_json::from_str(&s).ok()),
         expires_at: r.get(at + 8)?,
+        linked_by: r.get(at + 9)?,
     })
 }
 
@@ -496,6 +499,7 @@ struct Write<'i> {
     expires_at: Option<i64>,
     weak: Option<&'static str>,
     public: Option<String>,
+    linked_by: Option<String>,
 }
 
 fn text(s: &Option<String>) -> ValueRef<'_> {
@@ -664,6 +668,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     expires_at: cur.expires_at,
                     weak: None,
                     public: None,
+                    linked_by: None,
                 });
                 gone.push(cur.id.clone());
                 // A decoy ends with its key (its token is revoked after the write: `end_decoys`).
@@ -767,6 +772,13 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 if cur.is_none() {
                     folders.extend(names::parents(&item.path).into_iter().chain([item.path.clone()]));
                 }
+                // Who vouches for the link: whoever wrote it, through any later change that keeps
+                // it (a comment, tags, a rotation), so a rotation never becomes its writer.
+                let linked_by = match (&link_now, link_changed) {
+                    (None, _) => None,
+                    (Some(_), true) => Some(caller.did().to_string()),
+                    (Some(_), false) => cur.as_ref().and_then(|c| c.linked_by.clone()),
+                };
                 writes.push(Write {
                     item,
                     id,
@@ -783,6 +795,7 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                     expires_at: expires_now,
                     weak,
                     public,
+                    linked_by,
                 });
                 let open = !names::sensitive(&tags_now) && !cur.as_ref().is_some_and(|c| names::sensitive(&c.tags));
                 diffs.push(ItemDiff { key: item.key.clone(), path: item.path.clone(), kind: kind_of, what, from_fp: cur.map(|c| c.fp).filter(|_| open), to_fp: open.then_some(fp), owner: item.owner.clone() });
@@ -805,17 +818,23 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
         steps.in_list_then(&recheck, &[], &gone, ")");
         // A key's row keeps its id: an existing one is updated in place.
         steps.insert(
-            "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public)",
+            "INSERT INTO secrets (id, project_id, env_id, path, key, owner, version, value, fp, comment, tags, link, link_state, refs, updated_at, updated_by, expires_at, weak, public, linked_by)",
             " ON CONFLICT (id) DO UPDATE SET version = excluded.version, value = excluded.value, fp = excluded.fp, comment = excluded.comment, tags = excluded.tags, link = excluded.link,
-               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public",
-            19,
+               link_state = excluded.link_state, refs = excluded.refs, updated_at = excluded.updated_at, updated_by = excluded.updated_by, expires_at = excluded.expires_at, weak = excluded.weak, public = excluded.public, linked_by = excluded.linked_by",
+            20,
             &sets,
             |w, v| {
                 let i = w.item;
                 v.extend([Text(&w.id), Text(project), Text(env_id), Text(&i.path), Text(&i.key), Text(&i.owner), Int(w.version), w.value.as_deref().map_or(Null, Blob), text(&w.fp)]);
-                v.extend([Text(&w.comment), Text(&w.tags), text(&w.link), text(&w.link_state), Text(&w.refs), Int(now), Text(by), int(w.expires_at), w.weak.map_or(Null, Text), text(&w.public)]);
+                v.extend([Text(&w.comment), Text(&w.tags), text(&w.link), text(&w.link_state), Text(&w.refs), Int(now), Text(by), int(w.expires_at), w.weak.map_or(Null, Text), text(&w.public), text(&w.linked_by)]);
             },
         );
+        // What each link names, for products' changes to it (syncs::due_for_source).
+        for w in &sets {
+            if let Some((kind, r#ref)) = w.link.as_deref().and_then(link_ref) {
+                c.execute("INSERT INTO link_refs (link_kind, link_ref, project_id) VALUES (?, ?, ?) ON CONFLICT (link_kind, link_ref, project_id) DO NOTHING", code_sql::params![kind, r#ref, project])?;
+            }
+        }
         steps.insert("INSERT INTO folders (env_id, path, created_at)", " ON CONFLICT (env_id, path) DO NOTHING", 3, &folders, |p, v| v.extend([Text(env_id), Text(p), Int(now)]));
         steps.insert(
             "INSERT INTO versions (secret_id, version, seq, project_id, env_id, path, key, owner, op, what, value, fp, comment, tags, link, at, by, expires_at)",
@@ -1031,8 +1050,8 @@ impl Secrets {
     /// Issue the managed credentials `items` link to (outside any transaction), and check every
     /// link: its kind, field, mode, and that the resource is in the project.
     pub(crate) fn prepare(&self, project: &str, env_slug: &str, items: &[Item], caller: &Caller) -> Result<Prepared> {
-        let _ = caller;
         let mut out = Prepared { items: items.to_vec(), fresh: vec![] };
+        self.keeps_links_reached(project, env_slug, items, caller)?;
         let wants_link = items.iter().any(|i| matches!(&i.action, ItemAction::Set { link: Some(Some(_)), .. }));
         if !wants_link {
             return Ok(out);
@@ -1061,7 +1080,7 @@ impl Secrets {
                 result = Err(Error::BadRequest(self.not_linkable(project, &link.kind, &link.r#ref)));
                 break;
             }
-            if let Err(e) = self.links.check(&link) {
+            if let Err(e) = self.links.check(&link).and_then(|()| self.may_link(project, env_slug, &item.key, &link, caller)) {
                 result = Err(e);
                 break;
             }
@@ -1125,6 +1144,57 @@ impl Secrets {
             return Err(e);
         }
         Ok(out)
+    }
+
+    /// What linking `link` in `env` asks beyond writing the key ([`crate::links::LinkProvider::link_needs`]),
+    /// as (action, scope) pairs: none for most kinds.
+    pub(crate) fn link_needs<'a>(&self, project: &'a str, env: &'a str, link: &Link) -> Result<Vec<(Action, Scope<'a>)>> {
+        let Some(n) = self.links.get(&link.kind)?.link_needs(link, env)? else { return Ok(vec![]) };
+        let at = if n.in_env { Scope::env(project, env) } else { Scope::project(project) };
+        Ok(n.actions.iter().map(|a| (*a, at)).collect())
+    }
+
+    /// Refuse `caller` writing `link` on `key` in `env` unless they reach what linking it asks: a
+    /// CA's links ask what signing with it directly does.
+    fn may_link(&self, project: &str, env: &str, key: &str, link: &Link, caller: &Caller) -> Result<()> {
+        let needs = self.link_needs(project, env, link)?;
+        let Some((action, at)) = needs.iter().find(|(a, at)| !caller.allows(*a, at)) else { return Ok(()) };
+        // Not found for a project the caller can't see, as `need` answers.
+        if let Err(e @ Error::NotFound(_)) = caller.need(*action, at) {
+            return Err(e);
+        }
+        let name = self.links.get(&link.kind).ok().and_then(|p| p.name(&link.r#ref)).unwrap_or_else(|| link.r#ref.clone());
+        let asks: Vec<&str> = needs.iter().map(|(a, _)| a.as_str()).collect();
+        let place = if at.env.is_some() { format!("environment {env}") } else { "the whole project".to_string() };
+        Err(Error::Forbidden(format!(
+            "{key}: linking {} {name} takes {} on {place}, as signing with it directly does (its certificates are good wherever it's trusted){}",
+            link.kind,
+            asks.join(" and "),
+            if at.env.is_some() { "" } else { ", or its admin names the environments it links in" }
+        )))
+    }
+
+    /// A write to a key that keeps a link [`Secrets::link_needs`] guards (a comment, tags) makes
+    /// `caller` the row's writer, who vouches for the link when it issues: refused unless they may
+    /// link it themselves.
+    fn keeps_links_reached(&self, project: &str, env: &str, items: &[Item], caller: &Caller) -> Result<()> {
+        if !items.iter().any(|i| matches!(i.action, ItemAction::Set { link: None, .. })) {
+            return Ok(());
+        }
+        let linked: BTreeMap<(String, String, String), Link> = self.db.read(|c| {
+            let Ok(env) = envs::by_slug(c, project, env) else { return Ok::<_, Error>(BTreeMap::new()) };
+            let rows: Vec<(String, String, String, String)> =
+                c.query("SELECT path, key, owner, link FROM secrets WHERE env_id = ? AND link IS NOT NULL", [&env.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.into_iter().filter_map(|(p, k, o, l)| Some(((p, k, o), serde_json::from_str(&l).ok()?))).collect())
+        })?;
+        for i in items {
+            if let ItemAction::Set { link: None, .. } = i.action
+                && let Some(l) = linked.get(&(i.path.clone(), i.key.clone(), i.owner.clone()))
+            {
+                self.may_link(project, env, &i.key, l, caller)?;
+            }
+        }
+        Ok(())
     }
 
     /// A linked key's field, when its provider says it's secret: `a postgres password`.
@@ -1422,7 +1492,7 @@ impl Secrets {
         let (here, others) = self.db.read(|c| {
             let here = envs::by_slug(c, project, env)?;
             let others: Vec<(String, String, i64)> = c.query(
-                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link LIKE ?",
+                "SELECT s.link, e.slug, e.protected FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL WHERE s.project_id = ? AND s.owner = '' AND s.env_id <> ? AND s.link IS NOT NULL AND s.link LIKE ?",
                 params![project, here.id, format!("%\"kind\":\"{}\"%", crate::public_certs::KIND)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
@@ -1852,6 +1922,12 @@ pub(crate) fn open_parts(dek: &Dek, project: &str, state: &Json) -> Result<BTree
 
 pub(crate) fn plural(n: usize, w: &str) -> String {
     format!("{n} {w}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A stored link's kind and ref (`link_refs`).
+pub(crate) fn link_ref(link: &str) -> Option<(String, String)> {
+    let l: serde_json::Value = serde_json::from_str(link).ok()?;
+    Some((l.get("kind")?.as_str()?.to_string(), l.get("ref")?.as_str()?.to_string()))
 }
 
 #[cfg(test)]

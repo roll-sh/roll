@@ -1,5 +1,6 @@
 //! `roll search …`: Elasticsearch-compatible search clusters.
 
+use crate::login::RollAuth as _;
 use crate::{Api, ago, bytes, s};
 use anyhow::{Context, bail};
 use clap::Subcommand;
@@ -71,6 +72,12 @@ pub enum Search {
     /// One document of an index: get, put, add, delete.
     #[command(subcommand, alias = "doc")]
     Docs(Docs),
+    /// Usage and roll's cost estimate summed over every cluster you reach, each cluster's own,
+    /// its month so far and its spend cap.
+    Usage {
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+    },
     /// API keys: a client's own credential instead of the cluster's password.
     #[command(subcommand, alias = "key")]
     Keys(Keys),
@@ -167,7 +174,8 @@ pub enum Alerts {
     Create {
         cluster: String,
         /// p99_ms, p95_ms, error_rate (5xx, % of requests), throttle_rate (429s, %),
-        /// request_rate (a second) or month_cost_usd.
+        /// request_rate (a second), month_cost_usd, or spend_cap_pct (this month's cost as a % of
+        /// the cluster's spend cap: rules at 50, 80 and 100 warn before and when it stops).
         #[arg(long)]
         metric: String,
         /// >, >=, < or <=.
@@ -175,7 +183,7 @@ pub enum Alerts {
         op: String,
         #[arg(long, allow_hyphen_values = true)]
         threshold: f64,
-        /// Whole minutes from 1m to 24h (none for month_cost_usd).
+        /// Whole minutes from 1m to 24h (none for month_cost_usd and spend_cap_pct).
         #[arg(long)]
         window: Option<String>,
         #[arg(long)]
@@ -199,6 +207,28 @@ pub enum Alerts {
 
 #[derive(Subcommand)]
 pub enum BrowserKeys {
+    /// A key a web page can ship: read-only, on one search application (it can then only run
+    /// that application's search) or on named indices, rate limited. Printed once.
+    Create {
+        cluster: String,
+        name: String,
+        /// The search application it may search (`<index>-search` for an app preset index).
+        #[arg(long, conflicts_with = "indices", required_unless_present = "indices")]
+        application: Option<String>,
+        /// Or the indices it may read.
+        #[arg(long, value_delimiter = ',')]
+        indices: Vec<String>,
+        /// Stop working after this long (1h, 30d).
+        #[arg(long)]
+        expires_in: Option<String>,
+        /// Its requests per minute from all pages together (default 600).
+        #[arg(long)]
+        per_minute: Option<u64>,
+        /// Its requests per minute from one visitor's address (default 60: search as you type
+        /// sends one a keystroke, and an office shares one address).
+        #[arg(long)]
+        per_ip_per_minute: Option<u64>,
+    },
     /// A browser key's requests, 429s by reason and other refusals over time, with a derived
     /// key's top users and the top refused origins.
     Usage {
@@ -476,8 +506,18 @@ pub enum Keys {
 pub enum Index {
     /// Mappings, settings and aliases.
     Show { cluster: String, index: String },
-    /// Create an index (`{"mappings": …, "settings": …}`).
-    Create { cluster: String, index: String, body: Option<String> },
+    /// Create an index (`{"mappings": …, "settings": …}`), or with `--preset app` one that makes
+    /// any JSON pushed to it searchable (typos, prefixes, facets, highlights) with no mapping
+    /// written, and its search application `<index>-search`.
+    Create {
+        cluster: String,
+        index: String,
+        #[arg(conflicts_with = "preset")]
+        body: Option<String>,
+        /// app: app search with no mapping written (docs/search/guides/app-search.md).
+        #[arg(long, value_parser = ["app"])]
+        preset: Option<String>,
+    },
     /// Delete an index and its documents.
     Delete { cluster: String, index: String },
     /// Add fields to the mapping (`{"properties": …}`).
@@ -772,6 +812,13 @@ pub enum Clusters {
         /// Let any address reach the endpoint again (clears the allowlist).
         #[arg(long)]
         allow_any: bool,
+        /// The most a UTC month may cost, in US dollars: past it the endpoint answers 429 until
+        /// the month ends or the cap goes up (off unless set).
+        #[arg(long, value_name = "USD", conflicts_with = "no_spend_cap")]
+        spend_cap: Option<f64>,
+        /// Remove the spend cap.
+        #[arg(long)]
+        no_spend_cap: bool,
         /// How far back it can be reset or branched (90m, 7d; up to the node's maximum), or
         /// `default` for the node's.
         #[arg(long)]
@@ -1032,6 +1079,62 @@ fn print_cluster(c: &Value) {
     );
 }
 
+/// A cluster's spend cap, after its month so far: ` of a $5.00 cap (reached)`.
+fn cap_text(c: &Value) -> String {
+    match c["spend_cap_usd"].as_f64() {
+        Some(cap) => format!(" of a ${cap:.2} cap{}", if c["spend_capped_at"].is_i64() { " (reached: its endpoint answers 429)" } else { "" }),
+        None => String::new(),
+    }
+}
+
+/// `GET /v1/search/usage` as text: the sums, then a line per cluster.
+fn print_usage_across(u: &Value) {
+    let f = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let rows = u["clusters"].as_array().cloned().unwrap_or_default();
+    // A scoped token's answer has no total (the gate narrowed the rows): the rows' sums.
+    let t = if u["total"].is_object() {
+        u["total"].clone()
+    } else {
+        let sum = |k: &str| rows.iter().map(|r| f(&r[k])).sum::<f64>();
+        json!({
+            "requests": sum("requests"), "request_cpu_seconds": sum("request_cpu_seconds"), "inference_cpu_seconds": sum("inference_cpu_seconds"),
+            "stored_bytes": sum("stored_bytes"), "cost_usd": rows.iter().map(|r| f(&r["cost"]["total_usd"])).sum::<f64>(), "month_usd": sum("month_usd"),
+        })
+    };
+    let t = &t;
+    println!("all clusters — last {} days (AWS cost estimate)", s(&u["days"]));
+    println!(
+        "  requests {}   request CPU {:.1} s   inference CPU {:.1} s   stored {}   cost ${:.4}   this month ${:.4}",
+        s(&t["requests"]),
+        f(&t["request_cpu_seconds"]),
+        f(&t["inference_cpu_seconds"]),
+        bytes(f(&t["stored_bytes"])),
+        f(&t["cost_usd"]),
+        f(&t["month_usd"])
+    );
+    println!("\n{:<24} {:>12} {:>12} {:>10} {:>12}  CAP", "CLUSTER", "REQUESTS", "CPU-S", "COST", "MONTH");
+    for c in &rows {
+        let cap = match c["spend_cap_usd"].as_f64() {
+            Some(v) if c["spend_capped_at"].is_i64() => format!("${v:.2} reached"),
+            Some(v) => format!("${v:.2}"),
+            None => "-".into(),
+        };
+        let name = match (c["purged"].as_bool(), c["deleted_at"].is_i64()) {
+            (Some(true), _) => format!("{} (purged)", s(&c["name"])),
+            (_, true) => format!("{} (deleted)", s(&c["name"])),
+            _ => s(&c["name"]),
+        };
+        println!(
+            "{:<24} {:>12} {:>12.1} {:>10} {:>12}  {cap}",
+            name,
+            s(&c["requests"]),
+            f(&c["request_cpu_seconds"]),
+            format!("${:.4}", f(&c["cost"]["total_usd"])),
+            format!("${:.4}", f(&c["month_usd"]))
+        );
+    }
+}
+
 fn print_credentials(c: &Value) {
     let (user, pw) = (s(&c["username"]), s(&c["password"]));
     println!("\nurl       {}", s(&c["url"]));
@@ -1061,7 +1164,7 @@ async fn cluster_call(api: &Api, as_json: bool, method: reqwest::Method, cluster
     let path = format!("/v1/search/clusters/{}{rest}{q}", urlencoding::encode(&s(&c["id"])));
     let mut req = api.http.request(method, format!("{}{path}", api.base));
     if let Some(k) = &api.key {
-        req = req.bearer_auth(k);
+        req = req.roll_auth(k);
     }
     for (k, v) in &api.headers {
         req = req.header(k, v);
@@ -1105,7 +1208,21 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
         Search::Index(cmd) => {
             return match cmd {
                 Index::Show { cluster, index } => index_call(api, as_json, Method::GET, &cluster, &index, "", (vec![], None)).await,
-                Index::Create { cluster, index, body } => index_call(api, as_json, Method::PUT, &cluster, &index, "", (vec![], body.map(json_body).transpose()?)).await,
+                Index::Create { cluster, index, preset: Some(preset), .. } => {
+                    let c = find(api, &cluster).await?;
+                    let v = api.post(&format!("/v1/search/clusters/{}/indices/{}/preset", urlencoding::encode(&s(&c["id"])), urlencoding::encode(&index)), json!({ "preset": preset })).await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&v)?);
+                        return Ok(());
+                    }
+                    let app = s(&v["application"]);
+                    println!("index        {index} (preset {preset}: push any JSON, no mapping)\napplication  {app}\n");
+                    println!("push         roll search index bulk {cluster} {index} @{index}.ndjson --refresh");
+                    println!("search       roll search request {cluster} POST /_application/search_application/{app}/_search '{{\"params\":{{\"q\":\"…\"}}}}'");
+                    println!("browser key  roll search browser-keys create {cluster} {index}-page --application {app}");
+                    return Ok(());
+                }
+                Index::Create { cluster, index, body, preset: None } => index_call(api, as_json, Method::PUT, &cluster, &index, "", (vec![], body.map(json_body).transpose()?)).await,
                 Index::Delete { cluster, index } => index_call(api, as_json, Method::DELETE, &cluster, &index, "", (vec![], None)).await,
                 Index::Mapping { cluster, index, body } => index_call(api, as_json, Method::PUT, &cluster, &index, "/mapping", (vec![], Some(json_body(body)?))).await,
                 Index::Search { cluster, index, body, q, size } => {
@@ -1437,6 +1554,37 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
             }
         }
+        Search::BrowserKeys(BrowserKeys::Create { cluster, name, application, indices, expires_in, per_minute, per_ip_per_minute }) => {
+            let c = find(api, &cluster).await?;
+            let mut body = json!({ "name": name });
+            if let Some(a) = &application {
+                body["application"] = json!(a);
+            } else {
+                body["indices"] = json!(indices);
+            }
+            if let Some(e) = expires_in.as_deref() {
+                body["expires_in_s"] = json!(crate::storage::duration(e)?);
+            }
+            if per_minute.is_some() || per_ip_per_minute.is_some() {
+                body["rate_limit"] = json!({ "per_minute": per_minute, "per_ip_per_minute": per_ip_per_minute });
+            }
+            let v = api.post(&format!("/v1/search/clusters/{}/browser-keys", urlencoding::encode(&s(&c["id"]))), body).await?;
+            if !as_json {
+                println!("browser key {} ({}) of {}", s(&v["id"]), s(&v["name"]), s(&c["name"]));
+                println!("api_key   {}   (shown once; safe in a page: read-only, rate limited)", s(&v["api_key"]));
+                println!("limits    {}/min in all, {}/min per visitor address", v["rate_limit"]["per_minute"], v["rate_limit"]["per_ip_per_minute"]);
+                if let Some(at) = v["expires_at"].as_i64() {
+                    println!("expires   {}", key_time(at * 1000));
+                }
+                let (path, example) = match &application {
+                    Some(a) => (format!("/_application/search_application/{}/_search", urlencoding::encode(a)), r#"{"params":{"q":"…"}}"#),
+                    None => (format!("/{}/_search", indices.join(",")), r#"{"query":{"query_string":{"query":"…"}}}"#),
+                };
+                println!("\ncurl -H 'Authorization: ApiKey {}' -H 'content-type: application/json' {}{path} -d '{example}'", s(&v["api_key"]), s(&v["url"]));
+                return Ok(());
+            }
+            v
+        }
         Search::BrowserKeys(BrowserKeys::Usage { cluster, key, window }) => {
             let c = find(api, &cluster).await?;
             let v = api
@@ -1585,6 +1733,14 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 json!({ "revoked": id })
             }
         },
+        Search::Usage { days } => {
+            let u = api.get(&format!("/v1/search/usage?days={days}")).await?;
+            if !as_json {
+                print_usage_across(&u);
+                return Ok(());
+            }
+            u
+        }
         Search::Esql { cluster, query, index } => {
             let c = find(api, &cluster).await?;
             let id = urlencoding::encode(&s(&c["id"])).into_owned();
@@ -1712,7 +1868,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
                 v
             }
-            Clusters::Set { cluster, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, allow, allow_any, history, keep } => {
+            Clusters::Set { cluster, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, allow, allow_any, spend_cap, no_spend_cap, history, keep } => {
                 let c = find(api, &cluster).await?;
                 let mut body = json!({
                     "flavor": flavor, "idle_timeout_s": idle, "max_in_flight": max_in_flight, "max_body_mb": max_body_mb,
@@ -1720,6 +1876,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 });
                 if allow_any || !allow.is_empty() {
                     body["ip_allowlist"] = allow_rules(&allow);
+                }
+                if spend_cap.is_some() || no_spend_cap {
+                    body["spend_cap_usd"] = json!(spend_cap);
                 }
                 match history.as_deref() {
                     None => {}
@@ -1844,13 +2003,18 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     println!("  loaded         {:>10.1} h", f(&u["loaded_seconds"]) / 3600.0);
                     println!("  memory         {:>10.4} GiB-h   ${:.4}", f(&u["loaded_gib_hours"]), f(&cost["memory_usd"]));
                     println!("  requests       {:>10}         ${:.4}", s(&u["requests"]), f(&cost["requests_usd"]));
+                    println!("  request CPU    {:>10.1} CPU-s   ${:.4}", f(&u["request_cpu_seconds"]), f(&cost["request_cpu_usd"]));
                     println!("  inference      {:>10.1} CPU-s   ${:.4}", f(&u["inference_cpu_seconds"]), f(&cost["inference_usd"]));
                     println!("  model tokens   {:>10} in      {} out (billed by the provider)", s(&u["input_tokens"]), s(&u["output_tokens"]));
                     println!("  storage        {:>10.4} GiB-mo  ${:.4}  (now {})", f(&u["stored_gib_months"]), f(&cost["storage_usd"]), bytes(f(&u["stored_bytes"])));
-                    println!("  total                           ${:.4}", f(&cost["total_usd"]));
-                    println!("  Elastic Cloud                   ${:.2}", f(&cost["elastic_cloud_usd"]));
+                    println!("  total (AWS cost estimate)       ${:.4}", f(&cost["total_usd"]));
+                    println!("  this month so far               ${:.4}{}", f(&u["month_usd"]), cap_text(&c));
+                    println!("  Elastic Cloud Hosted (2 zones)  ${:.2}", f(&cost["elastic_cloud_usd"]));
+                    if let Some(v) = cost["elastic_serverless_usd"].as_f64() {
+                        println!("  Elastic Cloud Serverless        ${v:.2}");
+                    }
                     println!("  Amazon OpenSearch Service       ${:.2}", f(&cost["opensearch_service_usd"]));
-                    println!("  OpenSearch Serverless           ${:.2}", f(&cost["opensearch_serverless_usd"]));
+                    println!("  OpenSearch Serverless (NextGen) ${:.2}", f(&cost["opensearch_serverless_usd"]));
                     return Ok(());
                 }
                 u

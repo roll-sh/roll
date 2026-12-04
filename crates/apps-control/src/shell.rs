@@ -125,6 +125,25 @@ impl Apps {
         Ok(slot)
     }
 
+    /// A place for one more of `person`'s execs in an environment (`…/exec`, what SSH runs): at
+    /// most [`PER_PERSON_EXECS`] of its [`MAX_SESSIONS`] shell places, so one person can't take
+    /// them all. Held until the exec ends, with its [`Apps::shell_slot`].
+    pub fn person_exec_slot(&self, service: &str, env: &str, person: &str) -> Result<Slot> {
+        let (count, n) = {
+            let mut people = self.exec_people.lock();
+            // Counters no slot holds any more go (under the lock, so none is being taken).
+            people.retain(|_, c| Arc::strong_count(c) > 1);
+            let count = people.entry((crate::env_key(service, env), person.to_string())).or_default().clone();
+            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            (count, n)
+        };
+        let slot = Slot(count);
+        if n > PER_PERSON_EXECS {
+            return Err(Error::Refused(Code::LimitReached, format!("you have {PER_PERSON_EXECS} sessions open in {env} (of its {MAX_SESSIONS} shell places): close one first")));
+        }
+        Ok(slot)
+    }
+
     /// Copy between the WebSocket and the shell until either closes, nothing crosses it for
     /// [`IDLE`], or the service goes to another owner (`gone`: its [`Apps::open_stream`]).
     pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, (cols, rows): (u16, u16), gone: tokio_util::sync::CancellationToken) {
@@ -155,6 +174,8 @@ impl Apps {
             let _ = ws_tx.send(Message::Close(None)).await;
         };
         let (runtime, id) = (self.deps.runtime.clone(), shell.id.clone());
+        let resizes = Resizes::new();
+        let resizer = resizes.run(&runtime, &id, (cols, rows));
         let keys = async {
             while let Some(Ok(m)) = ws_rx.next().await {
                 *used.lock() = std::time::Instant::now();
@@ -170,7 +191,7 @@ impl Apps {
                             resize: (u16, u16),
                         }
                         if let Ok(Resize { resize: (c, r) }) = serde_json::from_str(&t) {
-                            let _ = runtime.resize_shell(&id, c.clamp(10, 1000), r.clamp(2, 500)).await;
+                            resizes.ask(c, r);
                         }
                     }
                     Message::Close(_) => break,
@@ -189,10 +210,263 @@ impl Apps {
         tokio::select! {
             _ = screen => {}
             _ = keys => {}
+            _ = resizer => {}
             _ = idle => {}
             _ = gone.cancelled() => {}
         }
+        self.hang_up(shell.id.clone());
         drop((target, slot));
+    }
+
+    /// The end of a shell's or an exec's session (`id`) before its command's: SIGHUP to what it
+    /// runs, then SIGKILL after [`HANG_UP_GRACE`] to whatever is left of it, children that
+    /// ignored the SIGHUP too ([`crate::runtime::Runtime::exec_hang_up`]). Docker doesn't end an
+    /// exec when its attach closes, so without this a command would outlive its session, its
+    /// shell place and its limits.
+    pub(crate) fn hang_up(&self, id: String) {
+        let runtime = self.deps.runtime.clone();
+        tokio::spawn(async move {
+            if let Err(e) = runtime.exec_hang_up(&id, HANG_UP_GRACE).await {
+                tracing::warn!(error = %e, "apps: an exec outlived its session and couldn't be killed");
+            }
+        });
+    }
+}
+
+/// How long a session's command has between SIGHUP and SIGKILL once the session ended.
+const HANG_UP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+// ── a command streamed (`GET …/exec`, a WebSocket: what roll apps' SSH listener runs) ──
+
+/// What starts an exec: its first message.
+#[derive(serde::Deserialize)]
+struct ExecStart {
+    /// None: a login shell.
+    command: Option<String>,
+    #[serde(default)]
+    tty: bool,
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+/// A client's message after the first one, as text.
+#[derive(serde::Deserialize)]
+struct ExecControl {
+    resize: Option<(u16, u16)>,
+    #[serde(default)]
+    eof: bool,
+    /// `HUP`, `INT` or `TERM` to the command (SSH's `signal` request).
+    signal: Option<String>,
+}
+
+/// The most often a client's signals go to its command ([`Apps::bridge_exec`]).
+const SIGNAL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The most often a terminal's size goes to the runtime ([`Resizes`]).
+const RESIZE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A terminal's resizes, coalesced (each is a call to the node's Docker): the latest size wins,
+/// one goes at most every [`RESIZE_EVERY`], and one the same as the last sent is dropped.
+struct Resizes {
+    next: parking_lot::Mutex<Option<(u16, u16)>>,
+    wake: tokio::sync::Notify,
+}
+
+impl Resizes {
+    fn new() -> Resizes {
+        Resizes { next: parking_lot::Mutex::new(None), wake: tokio::sync::Notify::new() }
+    }
+
+    fn ask(&self, cols: u16, rows: u16) {
+        *self.next.lock() = Some((cols.clamp(10, 1000), rows.clamp(2, 500)));
+        self.wake.notify_one();
+    }
+
+    /// Sends them to shell `id`, whose size is `last`, until the session ends (never returns).
+    async fn run(&self, runtime: &Arc<dyn crate::runtime::Runtime>, id: &str, mut last: (u16, u16)) {
+        loop {
+            self.wake.notified().await;
+            let Some(size) = self.next.lock().take() else { continue };
+            if size == last {
+                continue;
+            }
+            if let Err(e) = runtime.resize_shell(id, size.0, size.1).await {
+                tracing::debug!(error = %e, "apps: a terminal's resize");
+            }
+            last = size;
+            tokio::time::sleep(RESIZE_EVERY).await;
+        }
+    }
+}
+
+/// The longest an exec runs, however busy it is.
+pub const EXEC_MAX: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
+/// The most of a command's text an exec takes (a long `rsync --server` line fits many times).
+const COMMAND_MAX: usize = 16 << 10;
+
+/// How an exec ended, for its audit entry.
+#[derive(Default)]
+pub struct ExecEnd {
+    pub tty: bool,
+    pub command: bool,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub exit: Option<i32>,
+}
+
+impl Apps {
+    /// An exec over a WebSocket (`GET …/exec`): its first text message says what runs
+    /// ([`ExecStart`]); then binary messages are its stdin and `{"eof":true}` ends it,
+    /// `{"resize":[cols,rows]}` resizes a terminal, `{"signal":"INT"}` (`HUP`, `TERM`) signals the
+    /// command. What it writes comes as binary messages whose
+    /// first byte is the stream (1 stdout, 2 stderr; a terminal's is all 1), and it ends with
+    /// `{"exit":<code or null>}` (or `{"error":…}` when it didn't start). It ends when the client
+    /// goes, after [`IDLE`] without a byte either way, after [`EXEC_MAX`], or when the service goes
+    /// to another owner (`gone`); a command still running then is hung up ([`Apps::hang_up`]).
+    pub async fn bridge_exec(self: Arc<Self>, socket: WebSocket, target: Target, gone: tokio_util::sync::CancellationToken) -> ExecEnd {
+        let (mut ws_tx, mut ws_rx) = socket.split();
+        let mut end = ExecEnd::default();
+        let start = match tokio::time::timeout(std::time::Duration::from_secs(30), ws_rx.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<ExecStart>(&t).ok(),
+            _ => None,
+        };
+        let refuse = |why: String| serde_json::json!({ "error": why }).to_string();
+        let Some(start) = start.filter(|s| s.command.as_deref().is_none_or(|c| !c.trim().is_empty() && c.len() <= COMMAND_MAX && !c.contains('\0'))) else {
+            let _ = ws_tx.send(Message::Text(refuse(format!("the first message is {{\"command\":…,\"tty\":…}}, a command of at most {COMMAND_MAX} bytes")).into())).await;
+            return end;
+        };
+        (end.tty, end.command) = (start.tty, start.command.is_some());
+        let (cols, rows) = (start.cols.unwrap_or(80).clamp(10, 1000), start.rows.unwrap_or(24).clamp(2, 500));
+        let runtime = self.deps.runtime.clone();
+        // A terminal (a shell, or a command in one), else the command's streams apart.
+        let (id, mut input, mut output): (String, Box<dyn tokio::io::AsyncWrite + Unpin + Send>, tokio::sync::mpsc::Receiver<(u8, bytes::Bytes)>) = if start.tty {
+            match runtime.shell(&target.instance, start.command.as_deref(), cols, rows).await {
+                Ok(sh) => {
+                    let (mut out, inp) = tokio::io::split(sh.io);
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 << 10];
+                        while let Ok(n) = out.read(&mut buf).await {
+                            if n == 0 || tx.send((1u8, bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    (sh.id, Box::new(inp), rx)
+                }
+                Err(e) => {
+                    let _ = ws_tx.send(Message::Text(refuse(format!("the shell didn't start: {e:#}")).into())).await;
+                    return end;
+                }
+            }
+        } else {
+            match runtime.exec(&target.instance, start.command.as_deref().unwrap_or("if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh -l; fi")).await {
+                Ok(x) => (x.id, x.stdin, x.output),
+                Err(e) => {
+                    let _ = ws_tx.send(Message::Text(refuse(format!("the command didn't start: {e:#}")).into())).await;
+                    return end;
+                }
+            }
+        };
+        let used = parking_lot::Mutex::new(std::time::Instant::now());
+        let (bytes_in, bytes_out) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+        // What it writes, to its end: then its exit code.
+        let screen = async {
+            while let Some((stream, b)) = output.recv().await {
+                *used.lock() = std::time::Instant::now();
+                bytes_out.fetch_add(b.len() as u64, Ordering::Relaxed);
+                let mut m = Vec::with_capacity(b.len() + 1);
+                m.push(stream);
+                m.extend_from_slice(&b);
+                if ws_tx.send(Message::Binary(m.into())).await.is_err() {
+                    return (ws_tx, false);
+                }
+            }
+            (ws_tx, true)
+        };
+        let resize_id = id.clone();
+        let resizes = Resizes::new();
+        let resizer = resizes.run(&runtime, &resize_id, (cols, rows));
+        // A client's signals, one at a time and at most one each [`SIGNAL_EVERY`] (each is an
+        // inspect and maybe an exec in the instance): one sent while another is on its way waits,
+        // and a newer one waiting takes its place.
+        let signal = (parking_lot::Mutex::new(None::<crate::runtime::ExecSignal>), tokio::sync::Notify::new());
+        let signaller = async {
+            loop {
+                signal.1.notified().await;
+                let Some(sig) = signal.0.lock().take() else { continue };
+                if let Err(e) = runtime.exec_signal(&resize_id, sig).await {
+                    tracing::debug!(error = %e, "apps: a client's signal");
+                }
+                tokio::time::sleep(SIGNAL_EVERY).await;
+            }
+        };
+        let keys = async {
+            // Whether the command still takes input: one that stopped reading (or exited) has the
+            // rest dropped, and its output and exit still come.
+            let mut taking = true;
+            while let Some(Ok(m)) = ws_rx.next().await {
+                *used.lock() = std::time::Instant::now();
+                match m {
+                    Message::Binary(b) => {
+                        bytes_in.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        taking = taking && input.write_all(&b).await.is_ok();
+                    }
+                    Message::Text(t) => match serde_json::from_str::<ExecControl>(&t) {
+                        Ok(ExecControl { eof: true, .. }) => {
+                            let _ = input.shutdown().await;
+                        }
+                        Ok(ExecControl { resize: Some((c, r)), .. }) if start.tty => resizes.ask(c, r),
+                        Ok(ExecControl { signal: Some(name), .. }) => {
+                            if let Some(sig) = crate::runtime::ExecSignal::from_client(&name) {
+                                *signal.0.lock() = Some(sig);
+                                signal.1.notify_one();
+                            }
+                        }
+                        _ => {}
+                    },
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            // The client went: nobody reads its output or its exit, and its shell place is free.
+        };
+        let idle = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                if used.lock().elapsed() > IDLE {
+                    break;
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            r = screen => Some(r),
+            _ = keys => None,
+            _ = signaller => None,
+            _ = resizer => None,
+            _ = idle => None,
+            _ = tokio::time::sleep(EXEC_MAX) => None,
+            _ = gone.cancelled() => None,
+        };
+        end.bytes_in = bytes_in.load(Ordering::Relaxed);
+        end.bytes_out = bytes_out.load(Ordering::Relaxed);
+        if let Some((mut ws_tx, true)) = outcome {
+            // The streams end a moment before the runtime says it exited.
+            for _ in 0..20 {
+                end.exit = runtime.exec_exit(&id).await;
+                if end.exit.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let _ = ws_tx.send(Message::Text(serde_json::json!({ "exit": end.exit }).to_string().into())).await;
+            let _ = ws_tx.send(Message::Close(None)).await;
+        }
+        if end.exit.is_none() {
+            self.hang_up(id);
+        }
+        drop(target);
+        end
     }
 }
 
@@ -202,6 +476,8 @@ impl Apps {
 const SCROLLBACK: usize = 256 << 10;
 /// Shells open at once per environment.
 const MAX_SESSIONS: usize = 8;
+/// Of those, one person's execs (`…/exec`, SSH's sessions) at once.
+const PER_PERSON_EXECS: usize = 4;
 /// A session nobody reads and nobody types in for this long is closed.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -306,6 +582,7 @@ impl Apps {
                 }
             }
             sess.closed.cancel();
+            this.hang_up(sess.exec.clone());
             this.sessions.lock().remove(&sid);
         });
         Ok(id)

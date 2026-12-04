@@ -152,7 +152,9 @@ impl Engine {
         let project = match self.workspace.get(roll_workspace::Scope::All, project_id) {
             Ok(p) => p,
             Err(roll_workspace::Error::NotFound(_)) => {
-                // The project is gone: so are its previews (their branches go with them).
+                // The project is gone: so are its rules (first) and its previews (their branches
+                // go with them).
+                self.tell_holds(project_id, &[], None).await;
                 for r in self.store.rows(Some(project_id))? {
                     self.mark_deleted(&r.id, "the project was deleted")?;
                 }
@@ -165,6 +167,8 @@ impl Engine {
         // Only repos the project stands for (`Workspace::trusts`): anyone may put any repo on their
         // own canvas, and a preview runs a change's code with the project's secrets.
         let repos: Vec<String> = project.resources.iter().filter(|r| r.kind == roll_workspace::Kind::Repo && self.workspace.trusts(&project, r.kind, &r.r#ref)).map(|r| r.r#ref.clone()).collect();
+        // Its rules hold the changes of those repos from their first head, before any preview.
+        self.tell_holds(project_id, &repos, Some(s)).await;
         let now = self.store.now_ms()?;
         let mut open: HashMap<String, ChangeInfo> = HashMap::new();
         let mut heads: HashMap<String, Option<String>> = HashMap::new();
@@ -547,6 +551,30 @@ impl Engine {
             self.store.log(&r.id, &format!("the project's baseline: its changes' screenshots are compared with {default}'s (github.baseline)"))?;
         }
         Ok(())
+    }
+
+    /// Tell roll code which of the project's rules (`s`; `None`: none, its previews off or the
+    /// project gone) hold the changes of the repos it stands for (`repos`), told again only when
+    /// that changes (or after a restart, or after discovering was another node's job). A failure is
+    /// told again on the next pass.
+    pub(super) async fn tell_holds(&self, project_id: &str, repos: &[String], s: Option<&Settings>) {
+        let rules = s.map(|s| s.required_rules()).unwrap_or_default();
+        let mut repos = if rules.is_empty() { Vec::new() } else { repos.to_vec() };
+        repos.sort();
+        repos.dedup();
+        let now = (repos, rules);
+        if self.holds_told.lock().get(project_id) == Some(&now) {
+            return;
+        }
+        match self.source.hold(project_id, &now.0, &now.1).await {
+            Ok(()) => {
+                self.holds_told.lock().insert(project_id.to_string(), now);
+            }
+            Err(e) => {
+                warn!(project = %project_id, error = %e, "previews: telling roll code the rules that hold the project's changes");
+                self.want(project_id);
+            }
+        }
     }
 
     pub fn mark_deleted(&self, id: &str, why: &str) -> Result<Row> {

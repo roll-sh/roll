@@ -1,7 +1,8 @@
 //! docs/code/test-coverage.md maps every feature to its tests. This keeps the map complete:
 //! every route the API serves, every MCP tool and every event kind has a row there that names at
 //! least one test, and every test the map names exists. The CLI's commands are checked the same
-//! way in `roll-cli` (`main.rs`, `every_code_command_is_in_the_coverage_map`).
+//! way in `roll-cli` (`main.rs`, `every_code_command_is_in_the_coverage_map`). roll-access's,
+//! roll-mcp's and rolld's auth tests are each named there too (`access_and_mcp_tests_are_in_the_map`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -151,6 +152,50 @@ fn every_test_the_map_names_exists() {
     }
     assert!(checked > 200, "checked only {checked} references");
     assert!(wrong.is_empty(), "docs/code/test-coverage.md names tests that don't exist:\n  {}", wrong.join("\n  "));
+}
+
+/// The test functions a file declares (`#[test]`, `#[tokio::test…]`, ignored ones too).
+fn test_fns(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut armed = false;
+    for line in src.lines().map(str::trim) {
+        if line.starts_with("#[test]") || line.starts_with("#[tokio::test") {
+            armed = true;
+        } else if armed && let Some(rest) = line.strip_prefix("async fn ").or_else(|| line.strip_prefix("fn ")) {
+            out.push(rest.split('(').next().unwrap_or("").to_string());
+            armed = false;
+        }
+    }
+    out
+}
+
+/// Every integration test of roll-access and roll-mcp, and rolld's auth tests, is named in the map
+/// by its path (`roll-access/tests/access.rs::name`), so a flow they guard has a row; the names are
+/// checked to exist by `every_test_the_map_names_exists`.
+#[test]
+fn access_and_mcp_tests_are_in_the_map() {
+    let doc = read("docs/code/test-coverage.md");
+    let mut files: Vec<String> = vec!["rolld/tests/auth.rs".into()];
+    for c in ["roll-access", "roll-mcp"] {
+        for e in std::fs::read_dir(root().join("crates").join(c).join("tests")).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".rs") {
+                files.push(format!("{c}/tests/{name}"));
+            }
+        }
+    }
+    let mut checked = 0;
+    let mut missing = Vec::new();
+    for f in &files {
+        for name in test_fns(&read(&format!("crates/{f}"))) {
+            checked += 1;
+            if !doc.contains(&format!("`{f}::{name}`")) {
+                missing.push(format!("{f}::{name}"));
+            }
+        }
+    }
+    assert!(checked > 100, "found only {checked} tests: is the parser still right?");
+    assert!(missing.is_empty(), "tests docs/code/test-coverage.md's \"Access and MCP\" section doesn't name (add each to its flow's row, or a row for a new flow):\n  {}", missing.join("\n  "));
 }
 
 /// Every dashboard or desktop test file the map names (`src/…/x.test.tsx`, relative to its app or

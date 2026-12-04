@@ -1,0 +1,557 @@
+{
+  "description": "a search application's dictionary: its keywords checked when it's saved (non-negative integer and number keywords, a string pattern) and when it's searched (Java's ASCII \\d and \\s, lengths, unique and minimum items)",
+  "steps": [
+    {
+      "req": "PUT /compat-xpack-dict",
+      "body": {},
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "compat-xpack-dict"
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "array",
+                "maxItems": -1
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:172] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:172] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:172] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.maxItems: must have a minimum value of 0;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "array",
+                "maxItems": "3"
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:173] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:173] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:173] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.maxItems: string found, integer expected;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "array",
+                "maxItems": 2.5
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:173] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:173] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:173] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.maxItems: number found, integer expected;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "number",
+                "multipleOf": 0
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:174] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:174] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:174] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.multipleOf: must have a exclusive minimum value of 0;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "number",
+                "minimum": "1"
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:173] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:173] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:173] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.minimum: string found, number expected;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "string",
+                "pattern": 5
+              }
+            }
+          }
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "x_content_parse_exception",
+              "reason": "[1:171] [search_template] failed to parse field [dictionary]"
+            }
+          ],
+          "type": "x_content_parse_exception",
+          "reason": "[1:171] [search_application] failed to parse field [template]",
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:171] [search_template] failed to parse field [dictionary]",
+            "caused_by": {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.properties.p.pattern: integer found, string expected;"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "string",
+                "pattern": "^\\d+$",
+                "maxLength": 3
+              }
+            }
+          }
+        }
+      },
+      "status": 201,
+      "response": {
+        "result": "created"
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": "123"
+        }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": "٣"
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p: does not match the regex pattern ^\\d+$;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p: does not match the regex pattern ^\\d+$;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": "1234"
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p: may only be 3 characters long;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p: may only be 3 characters long;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": "12a"
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p: does not match the regex pattern ^\\d+$;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p: does not match the regex pattern ^\\d+$;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-dict-app",
+      "body": {
+        "indices": [
+          "compat-xpack-dict"
+        ],
+        "template": {
+          "script": {
+            "source": {
+              "query": {
+                "match_all": {}
+              }
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "p": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "[^\\s]x",
+                  "minLength": 2
+                },
+                "uniqueItems": true,
+                "minItems": 1
+              }
+            }
+          }
+        }
+      },
+      "status": 200,
+      "response": {
+        "result": "updated"
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": [
+            "ax"
+          ]
+        }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "total": {
+            "value": 0,
+            "relation": "eq"
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": [
+            " x"
+          ]
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p[0]: does not match the regex pattern [^\\s]x;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p[0]: does not match the regex pattern [^\\s]x;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": [
+            "ax",
+            "ax"
+          ]
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p: the items in the array must be unique;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p: the items in the array must be unique;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-dict-app/_search?filter_path=hits.total,error.reason",
+      "body": {
+        "params": {
+          "p": []
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.p: there must be a minimum of 1 items in the array;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.p: there must be a minimum of 1 items in the array;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "DELETE /_application/search_application/compat-xpack-dict-app",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "DELETE /compat-xpack-dict",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    }
+  ]
+}

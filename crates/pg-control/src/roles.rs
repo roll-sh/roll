@@ -116,6 +116,20 @@ $roll_fp$; "#
 /// [`forget_passwords!`] as a value.
 pub const FORGET_PASSWORDS: &str = forget_passwords!();
 
+/// What runs on a session, as a batch of its own, before any internal SQL that carries a secret
+/// (a subscription's password, previews' mask salt): `pg_stat_activity` doesn't show the
+/// statement, no line of the server's log holds it, an error's neither, and `pg_stat_statements`
+/// keeps none of it. It sets no timeout: each caller adds its own (a subscription's batch waits a
+/// minute at most, `subscriptions::FIRST`). Send it with `Control::query_internal_after`.
+macro_rules! quiet {
+    () => {
+        "SET track_activities = off; SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET log_min_duration_statement = -1; SET pg_stat_statements.track_utility = off;"
+    };
+}
+pub(crate) use quiet;
+/// [`quiet!`] as a constant.
+pub const QUIET: &str = quiet!();
+
 /// Takes every event trigger's function back from a role that isn't a superuser, and disables the
 /// trigger. An event trigger is the superuser's, and its function runs as the superuser whose
 /// statement fires it, so the function is the superuser's too; but `ROLE_SQL` and `OWNER_SQL`
@@ -342,7 +356,8 @@ pub const TOOK_BACK: &str = "01R0L";
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
 /// transaction. It starts by forgetting the statements that set a password
 /// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
-/// and superusers' tables' triggers' and rules' functions ([`take_back!`]).
+/// and superusers' tables' triggers' and rules' functions ([`take_back!`]); and it ends by
+/// forgetting its own, which holds the role's verifier.
 pub const ROLE_SQL: &str = concat!(
     no_triggers!(),
     forget_passwords!(),
@@ -374,7 +389,8 @@ BEGIN
   FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
-    "  END LOOP;\nEND\n$roll$;"
+    "  END LOOP;\nEND\n$roll$; ",
+    forget_passwords!()
 );
 
 /// The database's owner role (`roll_owner`, no login, never a superuser): it takes the

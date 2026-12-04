@@ -51,6 +51,14 @@ impl Apps {
     /// `image` to deploy another image), or of `upload` (a `roll up` tree).
     /// With `key` (an `Idempotency-Key`), a retry answers the deployment the first call queued.
     pub async fn deploy(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>) -> Result<Deployment> {
+        self.deploy_as(service, env, body, by, upload, key, false).await
+    }
+
+    /// [`Self::deploy`]; one that `follows` its branch's head (a landing, a new service's first
+    /// deploy) answers the environment's newest queued, building or live deployment when that
+    /// one already has the revision, instead of building it again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deploy_as(self: &Arc<Self>, service: &str, env: &str, body: Value, by: By, upload: Option<Bytes>, key: Option<&str>, follows: bool) -> Result<Deployment> {
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let mut o = body.as_object().cloned().unwrap_or_default();
@@ -197,7 +205,12 @@ impl Apps {
         if no_traffic && (svc.run.kind != RunType::Web || svc.run.one_writer()) {
             return Err(Error::BadRequest("no_traffic is for a web service without a volume (its deployment runs next to the live one)".into()));
         }
-        let dep = self.db(move |s| s.create_deployment(&sid, &e, d, "", k.as_deref())).await?;
+        let (dep, made) = self.db(move |s| s.queue_deployment(&sid, &e, d, "", k.as_deref(), follows)).await?;
+        if !made && follows {
+            let sha = dep.revision.as_deref().map_or("", |r| &r[..r.len().min(12)]);
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{sha} not deployed again: {} has it", dep.id));
+            return Ok(dep);
+        }
         self.changed(service);
         if let Some(up) = ours {
             let id = dep.id.clone();
@@ -554,6 +567,12 @@ impl Apps {
     /// `from`: the deployment the caller saw live (a crash loop's card in chat): only while it
     /// still is, with no rollback on its way, so what was asked once walks back once.
     pub async fn rollback_previous(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>, keep_variables: bool, from: Option<&str>) -> Result<Deployment> {
+        let id = self.previous_target(service, env, from).await?;
+        self.rollback(service, env, &id, actor, keep_variables, false).await
+    }
+
+    /// The deployment [`Apps::rollback_previous`] goes back to.
+    pub(crate) async fn previous_target(self: &Arc<Self>, service: &str, env: &str, from: Option<&str>) -> Result<String> {
         let (sid, e) = (service.to_string(), env.to_string());
         let (row, all) = self.db(move |s| Ok((s.environment(&sid, &e)?, s.deployments(&sid, &e, 100, None)?))).await?;
         let Some(active) = row.active.and_then(|a| all.iter().find(|d| d.id == a).cloned()) else {
@@ -588,8 +607,7 @@ impl Apps {
             .filter(|d| d.status == DeployStatus::Inactive)
             .max_by_key(|d| d.created_at)
             .ok_or_else(|| Error::Conflict(format!("{env} has no earlier deployment to roll back to")))?;
-        let id = target.id.clone();
-        self.rollback(service, env, &id, actor, keep_variables, false).await
+        Ok(target.id.clone())
     }
 
     pub async fn cancel(self: &Arc<Self>, service: &str, env: &str, dep: &str) -> Result<Deployment> {
@@ -746,6 +764,8 @@ impl Apps {
         d.git = self.db(move |s| s.upload_git(&id)).await?;
         let id = dep.to_string();
         d.release = self.db(move |s| s.release_wait(&id)).await?;
+        let id = dep.to_string();
+        d.restore_points = self.db(move |s| s.restore_points(&id)).await?.unwrap_or_default();
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         d.url = self.deployment_url(&svc, &row, &d);
@@ -997,9 +1017,9 @@ impl Apps {
         still
     }
 
-    /// The leader's deployment a push's deploy goes live after (`run.release_after`): one made
-    /// for the same push (its revision, a push too) in the same environment, which it waits for
-    /// at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
+    /// The leader's deployment a push's deploy goes live after (`run.release_after`): its newest
+    /// of the same revision in the same environment, whatever made it (a push, or a manual or
+    /// API deploy the landing matched), which it waits for at `ready`. None when it follows nobody, or nothing of its leader's was made for this push
     /// (a deploy of its own, a rollback): it goes live as it would.
     async fn leader_of(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, run: &Run, log: &LogSink) -> anyhow::Result<Option<Release>> {
         let Some(name) = run.release_after.clone() else { return Ok(None) };
@@ -1013,7 +1033,7 @@ impl Apps {
                     return Ok(None);
                 }
                 let Some(leader) = s.services(Some(&project))?.into_iter().find(|x| x.name == n && x.id != sid) else { return Ok(Some(Err(()))) };
-                Ok(Some(Ok((leader.clone(), s.push_deployment(&leader.id, &env, &rev)?, s.now()?))))
+                Ok(Some(Ok((leader.clone(), s.leader_deployment(&leader.id, &env, &rev)?, s.now()?))))
             })
             .await?;
         let sys = log.stream(Stream::System);
@@ -1422,6 +1442,11 @@ impl Apps {
             }
             _ => None,
         };
+        // Where each linked database is before anything of this deployment can change it: what
+        // a rollback with its data to the deployment before goes back to.
+        if !no_traffic && !env.ephemeral {
+            self.record_restore_points(&svc.id, &env.name, &d.id, log).await;
+        }
         if let Some(cmd) = tpl.run.pre_deploy.clone().filter(|_| !no_traffic) {
             match &shared {
                 Some(r) => log.stream(Stream::System).line(format!("pre-deploy: {}'s release ran the same command ({}): not run again", r.leader_name, r.leader)),
@@ -2026,9 +2051,23 @@ impl Apps {
             true => Vec::new(),
             false => self.build_cache_vars(&svc.project, &crate::build_cache::scope(&svc.source, &svc.id, &d.environment)).await?.into_iter().filter(|(k, _)| !resolved.vars.iter().any(|(v, _)| v == k || (k.starts_with("TURBO_") && v.starts_with("TURBO_")) || (k.starts_with("NX_SELF_HOSTED") && v.starts_with("NX_SELF_HOSTED")))).collect(),
         };
+        // The project's layer cache in roll storage (`layer_cache`): a session for its prefix
+        // alone. Never a closed build's: a fork's code would write layers trusted builds run, and
+        // read what trusted builds made with their secrets.
+        let layer_grant = match (self.layer_cache.get(), env_row.egress.closed()) {
+            (Some(c), false) if self.deps.builder.takes_remote_layers() => match c.grant(&svc.project, self.cfg.build_timeout + std::time::Duration::from_secs(15 * 60)).await {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    log.line(format!("the project's layer cache in roll storage isn't available ({e:#}): this build reads only this node's"));
+                    None
+                }
+            },
+            _ => None,
+        };
         // Its secret values never reach the build's log, whatever a step prints.
         let mut hidden = resolved.secret_values();
         hidden.extend(cache_vars.iter().filter(|(k, _)| k.ends_with("TOKEN")).map(|(_, v)| v.clone()));
+        hidden.extend(layer_grant.iter().flat_map(crate::layer_cache::Grant::secrets));
         self.logs.redact(&format!("build:{}", d.id), &d.id, hidden);
         let closed_vars = env_row.egress.closed().then(|| resolved.without_secrets());
         let mut build_env = resolved.vars;
@@ -2050,6 +2089,21 @@ impl Apps {
             // Never on the default network instead: a node that can't build it closed fails it.
             true => Some(self.deps.runtime.build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("a closed build's network: {e:#}"))?.ok_or_else(|| anyhow::anyhow!("this node can't build a closed environment (it needs Docker here)"))?),
             false => self.deps.runtime.open_build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("the build's network: {e:#}"))?,
+        };
+        let remote_layers = match (layer_grant, &build_egress) {
+            (Some(mut grant), Some(e)) => match self.deps.runtime.reach_from_build(e, &grant.endpoint).await {
+                Ok((endpoint, direct)) => {
+                    grant.endpoint = endpoint;
+                    let (import, export) = layer_manifests(&svc.id, &d.environment, ephemeral);
+                    log.line("layers: read from and written to the project's cache in roll storage, which every node reads");
+                    Some(crate::runtime::RemoteLayers { grant, direct, import, export })
+                }
+                Err(e) => {
+                    log.line(format!("the project's layer cache isn't reachable from this build ({e:#}): it reads only this node's"));
+                    None
+                }
+            },
+            _ => None,
         };
         match (&build_egress, env_row.egress.closed()) {
             (Some(_), true) => log.line("a closed environment builds on a network of its own: out only through roll's proxy, to public hosts"),
@@ -2245,6 +2299,7 @@ impl Apps {
             layers,
             egress: build_egress,
             priority: !ephemeral,
+            remote_layers,
         };
         // The same inputs built before in this project (Railway's skipped builds): the same tree,
         // Dockerfile, target and build variables, and its image still kept. Never with `no_cache`.
@@ -2620,6 +2675,8 @@ impl Apps {
         // A transfer accepted here whose after-steps a crash left: finished first, so what ran
         // with its old project's secrets is stopped before anything of it is kept.
         self.settle_transfers(service).await;
+        // A rollback with its data a crash left midway: driven on from its last step.
+        self.settle_data_rollbacks(service);
         // The database's now: what started before is a previous owner's (or nobody's).
         let Ok(took) = self.db(|s| s.now()).await else { return };
         let mut known: Vec<String> = self.lives().iter().filter(|l| l.service == service).flat_map(|l| l.instances().into_iter().map(|i| i.name.clone())).collect();
@@ -3287,7 +3344,7 @@ impl Apps {
                     let always = svc.run.kind != RunType::Web || floor;
                     let sid = svc.id.clone();
                     // Pending deploys, or the GitHub App's events waiting to run there.
-                    let pending = self.db(move |s| Ok(!s.pending_deployments(&sid)?.is_empty() || s.has_github_events(&sid)?)).await.unwrap_or(false);
+                    let pending = self.db(move |s| Ok(!s.pending_deployments(&sid)?.is_empty() || s.has_github_events(&sid)? || !s.unfinished_data_rollbacks(&sid)?.is_empty())).await.unwrap_or(false);
                     if !(always || pending) {
                         continue;
                     }
@@ -3295,6 +3352,11 @@ impl Apps {
                     let mine = self.deps.cluster.preferred(&key).is_none_or(|n| n.id == self.deps.cluster.node_id());
                     if mine && !self.deps.cluster.owns(&key) {
                         let _ = self.deps.cluster.lease(&key).await;
+                    }
+                    // A rollback with its data that nothing here drives (its driver gave up on a
+                    // store error): driven on.
+                    if self.deps.cluster.owns(&key) {
+                        self.settle_data_rollbacks(&svc.id);
                     }
                 }
             }
@@ -3457,7 +3519,7 @@ impl Apps {
                     let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
-                    match self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await {
+                    match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
                         Ok(d) => {
                             // Who pushed it, as a deploy made in the webhook's call notes.
                             if let Some(id) = w.pusher {
@@ -3605,7 +3667,7 @@ impl Apps {
                 let body = hold.body(serde_json::json!({ "revision": l.revision.sha, "message": l.revision.message.lines().next().unwrap_or("") }));
                 // The owner queues it (it may be another node: the queue is in the store).
                 let key = format!("landing:{}", l.seq);
-                match self.deploy(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key)).await {
+                match self.deploy_as(&svc.id, &e.name, body, By { trigger: Trigger::Push, actor: l.author.as_ref().map(|a| format!("git:{a}")) }, None, Some(&key), true).await {
                     Ok(_) => info!(service = %svc.id, env = %e.name, revision = %l.revision.sha, "apps: deploying a push"),
                     Err(err) => {
                         warn!(service = %svc.id, env = %e.name, error = %err, "apps: a push's deploy didn't queue");
@@ -3791,10 +3853,12 @@ impl Apps {
         self.heartbeats_pass(&services, now).await;
         self.rescan_pass(&services, now).await;
         self.pause_pass(&services, now).await;
+        self.restart_every_pass(now).await;
         if now - self.logs_expired.load(std::sync::atomic::Ordering::Relaxed) >= 3_600_000 {
             self.logs_expired.store(now, std::sync::atomic::Ordering::Relaxed);
             self.expire_logs_pass(&services, now).await;
             self.build_cache_pass(&services, now).await;
+            self.layer_cache_pass(&services, now).await;
             self.source_pass(now).await;
             self.next_cache_pass(now).await;
         }
@@ -3803,6 +3867,7 @@ impl Apps {
             self.refresh_intercepts(&services, now).await;
             self.retry_orphan_branches().await;
             self.retry_copy_logins().await;
+            self.follow_pass(now).await;
             self.reap_sandboxes(now).await;
             self.peering_pass().await;
         }
@@ -4199,6 +4264,16 @@ fn build_failure(lines: &[String]) -> Option<String> {
 
 
 /// How long a build may take: the service's `build.timeout_s`, held to the node's own limit.
+/// The layer cache's manifests a build reads, then writes: its environment's, then its service's,
+/// which only a lasting environment's builds write, so a new preview starts from what the
+/// service's other builds made.
+pub fn layer_manifests(service: &str, env: &str, ephemeral: bool) -> (Vec<String>, Vec<String>) {
+    let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect::<String>();
+    let (own, shared) = (format!("{}.{}", clean(service), clean(env)), clean(service));
+    let export = if ephemeral { vec![own.clone()] } else { vec![own.clone(), shared.clone()] };
+    (vec![own, shared], export)
+}
+
 fn build_timeout(own: Option<u32>, node: Duration, log: &LogSink) -> Duration {
     match own.map(|s| Duration::from_secs(s.into())) {
         Some(t) if t > node => {

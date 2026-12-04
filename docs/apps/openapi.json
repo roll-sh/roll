@@ -808,6 +808,72 @@
         "x-roll-action": "reveal for a webhook (its secret comes back), admin for email `to: \"admins\"` or `\"members\"` (it mails people, as a chat install posts as them), write for Slack, Discord, other email, PagerDuty and Opsgenie"
       }
     },
+    "/v1/apps/projects/{project}/notifications/me": {
+      "get": {
+        "description": "Answers `MyNotifications & { member: boolean; targets: { id; to; host; events; environments; previews }[] /* those of NotifyTarget, nothing else */; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email).",
+        "operationId": "getProjectsProjectNotificationsMe",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`MyNotifications & { member: boolean; targets: { id; to; host; events; environments; previews }[] /* those of NotifyTarget, nothing else */; project_environments: string[] }`: what the caller asked of the project's email (nothing set: everything, `updated_at` absent), whether they have a role on it, its email targets that reach them now, and the names of its services' environments to pick from (previews left out) (by `to` and their role; `author` ones when they start a deploy). The caller is the signed-in person (a member who isn't an admin too: the one route of these their session reaches, decided by their memberships' grant) or the person whose own token it is; the operator, or a token that's no one's, 400 (no person: the operator gets no project email)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get me",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read"
+      },
+      "put": {
+        "description": "Answers as `GET`.",
+        "operationId": "putProjectsProjectNotificationsMe",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ none?: boolean, events?: string[], environments?: string[] }` (replaces; `{}` is everything again: what the targets send; `events` some of a target's event names, `environments` names, each at most 50; `none` with either is a 400)"
+        },
+        "responses": {
+          "200": {
+            "description": "as `GET`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Set me",
+        "tags": [
+          "projects"
+        ],
+        "x-roll-action": "read (it only narrows the project's email to the caller, never widens it)"
+      }
+    },
     "/v1/apps/projects/{project}/notifications/{nid}": {
       "delete": {
         "description": "Answers 204.",
@@ -2399,9 +2465,46 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/data-rollback": {
+      "get": {
+        "description": "Answers `DataRollback`: the environment's newest rollback with its data; 404 when it has had none.",
+        "operationId": "getServicesIdEnvironmentsEnvDataRollback",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`DataRollback`: the environment's newest rollback with its data; 404 when it has had none"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get data rollback",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/data/copy": {
       "post": {
-        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it.",
+        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a follow's last line says it follows; a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it.",
         "operationId": "postServicesIdEnvironmentsEnvDataCopy",
         "parameters": [
           {
@@ -2429,11 +2532,11 @@
               }
             }
           },
-          "description": "`{ from_var | from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to, or with a `redis://`/`rediss://` source a Redis' keys into the linked roll Redis: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there. A Redis copy: `link` names one of the linked Redis databases; every key `DUMP`ed and `RESTORE`d with what's left of its time to live by a tool in a container of the official `python` image (pinned by digest) on the environment's network, not one transaction (a failure keeps the keys copied); a target with keys fails the job with exit code 64 unless `into_existing`, which keeps the target's keys and never replaces one; a key's `DUMP` over 256 MiB or more than 64 GiB from the source stops it with 71; the source's only parameter is `ssl_cert_reqs` (`none`, `required`); 400 for a service with no Redis link)"
+          "description": "`{ from_var | from_secret_ref, into_existing?, link?, follow?, publication? }` (a Postgres database copied into the one the service is linked to, or with a `redis://`/`rediss://` source a Redis' keys into the linked roll Redis: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; `follow`: the copy then follows the source (logical replication) until a cutover: a publication for all tables made on the source (`publication`: one of the source's own instead, which the source's role may not make), a slot made with its snapshot exported and the dump taken at it, then a subscription on the target (roll's own, applying as each table's owner, `copy_data = false`); refused, exit code 71, for a source whose `wal_level` isn't `logical` (each platform's fix said), one older than 10, a table with no primary key or replica identity (under a publication for all tables an `UPDATE` on it fails on the source), a missing `publication`, a role that can't make the publication or the slot, a target older than Postgres 18, or a published table the target has as a system table or as a role's other than the app's owners (the subscription dialing the source through a relay of its own: the target's compute has no route out); 400 too for `follow` in an environment with data of its own. 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there or one follows its source there. A Redis copy: `link` names one of the linked Redis databases; every key `DUMP`ed and `RESTORE`d with what's left of its time to live by a tool in a container of the official `python` image (pinned by digest) on the environment's network, not one transaction (a failure keeps the keys copied); a target with keys fails the job with exit code 64 unless `into_existing`, which keeps the target's keys and never replaces one; a key's `DUMP` over 256 MiB or more than 64 GiB from the source stops it with 71; the source's only parameter is `ssl_cert_reqs` (`none`, `required`); 400 for a service with no Redis link, and for `follow`)"
         },
         "responses": {
           "202": {
-            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it"
+            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a follow's last line says it follows; a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2444,6 +2547,149 @@
           "services"
         ],
         "x-roll-action": "deploy*"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}": {
+      "delete": {
+        "description": "Answers `{ id, ended, subscription?, source?, said?, forgotten? }`: the follow stopped: the target's subscription dropped (without the source, so it works with the source or the target gone), then the source's slot (its sender ended first) and the publication the copy made, from a container on the environment's network. `ended` false with each side's outcome when one couldn't be dropped: roll tries again every 10 minutes, and `said` on `GET` names the SQL to run on the source yourself. A copy still copying is canceled as its job is (`ended` false; its end drops what it made). `forget=1`: a follow whose subscription is dropped and whose source's slot can't be (its source gone for good) is forgotten without reaching the source (`forgotten`; `said` names what to drop there should it come back), so its service and environment can be deleted; 409 for any other. 409 during a cutover. Audited as `audit.data.copy_canceled` (`forgotten`).",
+        "operationId": "deleteServicesIdEnvironmentsEnvDataCopyCopy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ id, ended, subscription?, source?, said?, forgotten? }`: the follow stopped: the target's subscription dropped (without the source, so it works with the source or the target gone), then the source's slot (its sender ended first) and the publication the copy made, from a container on the environment's network. `ended` false with each side's outcome when one couldn't be dropped: roll tries again every 10 minutes, and `said` on `GET` names the SQL to run on the source yourself. A copy still copying is canceled as its job is (`ended` false; its end drops what it made). `forget=1`: a follow whose subscription is dropped and whose source's slot can't be (its source gone for good) is forgotten without reaching the source (`forgotten`; `said` names what to drop there should it come back), so its service and environment can be deleted; 409 for any other. 409 during a cutover. Audited as `audit.data.copy_canceled` (`forgotten`)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*"
+      },
+      "get": {
+        "description": "Answers `CopyFollow`: a copy that follows its source (`{copy}` is its job), and how far behind it the target is now, as the target's subscription reads it (`lag`, null while it copies or ends). 404 for a copy that doesn't follow, or once it's cut over or canceled.",
+        "operationId": "getServicesIdEnvironmentsEnvDataCopyCopy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`CopyFollow`: a copy that follows its source (`{copy}` is its job), and how far behind it the target is now, as the target's subscription reads it (`lag`, null while it copies or ends). 404 for a copy that doesn't follow, or once it's cut over or canceled"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover": {
+      "post": {
+        "description": "Answers `{ id, ok, steps: { step, ok, said }[] }`, the steps in order, stopping at the first that fails: `maintenance` (nothing of the environment's writes: a web service's maintenance on, its instances scaled to zero (paused) as a worker's or a cron's are, its schedules paused), `caught_up` (the source's position read, then waited for until the slot confirms it), `sequences` (each sequence the source used set to its `last_value` in the target), `source_quiet` (the source's next transaction id read again: a transaction started since `caught_up` means something still writes to it, and the cutover stops; its position is compared instead when one was running as `caught_up` began), `ended` (the subscription, slot and publication dropped), `redeployed` (the environment's own variable named the link's `DATABASE_URL`, the old database's, removed, then redeployed and followed until live), `serving` (what it stopped started again: schedules on, maintenance lifted, resumed). A failure before `ended` puts the environment back (`put_back`) and the copy follows again; after it, maintenance stays on. 409 unless the copy follows now. Audited as `audit.data.copy_cutover` (each step's outcome).",
+        "operationId": "postServicesIdEnvironmentsEnvDataCopyCopyCutover",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ timeout_s? }` (how long to wait for the target to catch up: 1–600, default 60)"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ id, ok, steps: { step, ok, said }[] }`, the steps in order, stopping at the first that fails: `maintenance` (nothing of the environment's writes: a web service's maintenance on, its instances scaled to zero (paused) as a worker's or a cron's are, its schedules paused), `caught_up` (the source's position read, then waited for until the slot confirms it), `sequences` (each sequence the source used set to its `last_value` in the target), `source_quiet` (the source's next transaction id read again: a transaction started since `caught_up` means something still writes to it, and the cutover stops; its position is compared instead when one was running as `caught_up` began), `ended` (the subscription, slot and publication dropped), `redeployed` (the environment's own variable named the link's `DATABASE_URL`, the old database's, removed, then redeployed and followed until live), `serving` (what it stopped started again: schedules on, maintenance lifted, resumed). A failure before `ended` puts the environment back (`put_back`) and the copy follows again; after it, maintenance stays on. 409 unless the copy follows now. Audited as `audit.data.copy_cutover` (each step's outcome)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cutover copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/deploys": {
@@ -2483,7 +2729,7 @@
         "x-roll-action": "read"
       },
       "post": {
-        "description": "Answers 202 `Deployment`.",
+        "description": "Answers 202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again).",
         "operationId": "postServicesIdEnvironmentsEnvDeploys",
         "parameters": [
           {
@@ -2515,7 +2761,7 @@
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`"
+            "description": "202 `Deployment`, with `variables_move: VariablesMove` when moving the environment's variables into roll secrets did something on the way (the caller's: `POST …/variables/move`'s, which a deploy goes on from whatever it says; an environment roll secrets doesn't hold stays quiet, and a request that ended unapplied isn't asked again)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -3023,7 +3269,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollback": {
       "post": {
-        "description": "Answers 202 `Deployment` (a view's `url` is its own).",
+        "description": "Answers 202 `Deployment` (a view's `url` is its own); with `data`, 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`).",
         "operationId": "postServicesIdEnvironmentsEnvDeploysDepRollback",
         "parameters": [
           {
@@ -3059,11 +3305,11 @@
               }
             }
           },
-          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited"
+          "description": "`{ keep_variables? }` (default false: the variables come back as they were when it was live); a build waiting at `ready` goes live only while it's still what's next (409 once a newer deployment went live after it, while it's live or on its way there already, or while it waits for its leader's release); `X-Roll-Override: 1` puts a never-live `ready` build live during a freeze, or an older one back over a newer, audited; or `{ no_traffic: true, variables: {NAME: value} }`: a view of `dep` at its own URL with some of the environment's variables given values of its own (1–50 of its names, each ≤ 64 KiB; `variables` without `no_traffic`, or `no_traffic` without `variables`, is a 400): sealed, never listed, never put live (no `deploy.ready`), not counted toward what's kept, pruned a day after its URL was last visited; or `{ data: true, dry_run?, keep_variables? }`: [a rollback with its data](#a-rollback-with-its-data)"
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment` (a view's `url` is its own)"
+            "description": "202 `Deployment` (a view's `url` is its own); with `data`, 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -3073,7 +3319,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`"
+        "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`; with `data`, each database's restore route as the caller too"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/rollout": {
@@ -3718,6 +3964,53 @@
           "services"
         ],
         "x-roll-action": "write"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/exec": {
+      "get": {
+        "description": "Answers a command streamed in the instance a shell would get (or `instance`), as the SSH listener runs `ssh`, `scp`, `sftp` and `rsync`: the first text message is `{ command?: string /* sh -c; none: a login shell; at most 16 KiB */, tty?: boolean, cols?, rows? }`; then binary messages are its stdin, text `{\"eof\":true}` closes it, `{\"resize\":[cols,rows]}` resizes a terminal and `{\"signal\":\"INT\"}` (`HUP`, `TERM`) signals the command. What it writes comes as binary messages whose first byte is the stream (1 stdout, 2 stderr; a terminal's all 1), and it ends with text `{\"exit\": number | null}` (null: no code, killed), or `{\"error\"}` when it didn't start. Ends when the client goes, after 10 idle minutes or 8 hours, and a command still running then gets SIGHUP, then SIGKILL 5 s later (its processes carry `ROLL_EXEC_SESSION`, by which they're found); each one is `audit.exec.opened` when it starts and `audit.exec.session` when it ends (who, the instance, the address, start and end, bytes each way, `tty`, `exit`, whether a command was given; never the command). One of the environment's 8 shell places, at most 4 of them a signed-in person's (409 `limit_reached`); 403 under roll secrets' reveal rule, as a shell.",
+        "operationId": "getServicesIdEnvironmentsEnvExec",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "WebSocket"
+        },
+        "responses": {
+          "200": {
+            "description": "a command streamed in the instance a shell would get (or `instance`), as the SSH listener runs `ssh`, `scp`, `sftp` and `rsync`: the first text message is `{ command?: string /* sh -c; none: a login shell; at most 16 KiB */, tty?: boolean, cols?, rows? }`; then binary messages are its stdin, text `{\"eof\":true}` closes it, `{\"resize\":[cols,rows]}` resizes a terminal and `{\"signal\":\"INT\"}` (`HUP`, `TERM`) signals the command. What it writes comes as binary messages whose first byte is the stream (1 stdout, 2 stderr; a terminal's all 1), and it ends with text `{\"exit\": number | null}` (null: no code, killed), or `{\"error\"}` when it didn't start. Ends when the client goes, after 10 idle minutes or 8 hours, and a command still running then gets SIGHUP, then SIGKILL 5 s later (its processes carry `ROLL_EXEC_SESSION`, by which they're found); each one is `audit.exec.opened` when it starts and `audit.exec.session` when it ends (who, the instance, the address, start and end, bytes each way, `tty`, `exit`, whether a command was given; never the command). One of the environment's 8 shell places, at most 4 of them a signed-in person's (409 `limit_reached`); 403 under roll secrets' reveal rule, as a shell"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get exec",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "admin (a shell runs anything with the environment's variables, as agents' shells)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/fetch": {
@@ -4659,7 +4952,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/redeploy": {
       "post": {
-        "description": "Answers 202 `Deployment` (trigger `settings`).",
+        "description": "Answers 202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's.",
         "operationId": "postServicesIdEnvironmentsEnvRedeploy",
         "parameters": [
           {
@@ -4691,7 +4984,7 @@
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment` (trigger `settings`)"
+            "description": "202 `Deployment` (trigger `settings`), with `variables_move` as a deploy's"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4743,7 +5036,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/rollback": {
       "post": {
-        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it).",
+        "description": "Answers 202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it). With `{ data: true, dry_run? }`: [a rollback with its data](#a-rollback-with-its-data), 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`).",
         "operationId": "postServicesIdEnvironmentsEnvRollback",
         "parameters": [
           {
@@ -4771,11 +5064,11 @@
               }
             }
           },
-          "description": "`{ keep_variables?, from?: string /* the deployment the caller saw live */ }`"
+          "description": "`{ keep_variables?, from?: string /* the deployment the caller saw live */, data?: boolean, dry_run?: boolean }`"
         },
         "responses": {
           "202": {
-            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it)"
+            "description": "202 `Deployment`: back to the deployment live before what runs, walking back through rollbacks (after B → A the next goes before A, never forward to B); 409 when there's none, and with `from` when that deployment isn't what's live any more or a rollback is on its way (so asking twice walks back once: a crash loop's card in chat sends it). With `{ data: true, dry_run? }`: [a rollback with its data](#a-rollback-with-its-data), 202 `DataRollback` (`dry_run`: 200 `DataRollbackPlan`)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -4785,7 +5078,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*"
+        "x-roll-action": "deploy*; with `data`, each database's restore route as the caller too"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/routes": {
@@ -6098,6 +6391,43 @@
         "x-roll-action": "deploy*"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/variables/move": {
+      "post": {
+        "description": "Answers `VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value).",
+        "operationId": "postServicesIdEnvironmentsEnvVariablesMove",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`VariablesMove`: the environment's plain variables written into the service's own roll secrets folder, `/services/<service id>`, as one change made as the caller (roll secrets' `write` there, by their grant; never the operator's for them), each sealed one as a `sensitive` key; on a protected environment or under a folder policy, a change request opened as them (`requested`: the variables stay roll apps' until it's applied, which the next call or deploy notices). `kept` names what stays roll apps' own, with why: `${{ … }}` and `roll://` references, files, runtime-only ones, ones another service's `${{ <this>.NAME }}` reads. Written, they're read from the folder (`moved`); roll apps' sealed copies are deleted when an instance's variables next resolve from it (`folder`), and from then a plain variable `PATCH …/variables` sets (a new one, or one only the folder has) is written there as the caller (403 when roll secrets refuses them; `request` in the answer when it opened a change request), an unset deletes it there. 403 when roll secrets refuses the move, in its words (no value), with the variables untouched; 400 for a preview's environment; 409 where roll secrets doesn't hold the environment for the service. Audited as `audit.variables.moved`, `.move_requested` or `.move_refused` (names, never a value)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Move environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/variables/values": {
       "get": {
         "description": "Answers `{[name]: value}`, never a sealed variable (nor a reference that reads one); 403 naming them when some come from roll secrets and roll secrets wouldn't show them to the caller (`SecretSource::may_reveal`: each key read as the caller, its base, imports and `${env.KEY}` references only as far as they may reveal), never a partial answer.",
@@ -6971,6 +7301,25 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/ssh": {
+      "get": {
+        "description": "Answers `{ listening, host, port, host_key, fingerprint, known_hosts }`: the SSH listener (`ROLL_APPS_SSH_LISTEN`; README \"Plain SSH, scp and rsync\"): where people reach it (`host`, `port`, `known_hosts`: null when it's off), its Ed25519 host key as an `authorized_keys`-style line and its `SHA256:` fingerprint, the same on every node.",
+        "operationId": "getSsh",
+        "responses": {
+          "200": {
+            "description": "`{ listening, host, port, host_key, fingerprint, known_hosts }`: the SSH listener (`ROLL_APPS_SSH_LISTEN`; README \"Plain SSH, scp and rsync\"): where people reach it (`host`, `port`, `known_hosts`: null when it's off), its Ed25519 host key as an `authorized_keys`-style line and its `SHA256:` fingerprint, the same on every node"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get ssh",
+        "tags": [
+          "ssh"
+        ],
+        "x-roll-action": "read (any grant: nothing in it is a secret)"
+      }
+    },
     "/v1/apps/transfers/{tid}/accept": {
       "post": {
         "description": "Answers `{ id, project, transfer, dropped: string[], left_out: string[], domains: string[], paused: string[], source }`: the service is the target project's (on the service's owner node), stopped. `paused` is its environments, each paused until its new owner resumes it; `dropped` counts its links either way and names what was its own (logins, deploy hooks, followed tags, a Git URL's followed branch, bypass tokens, visitors' ways in, heartbeats, its instances' address tokens, a roll code repo source), `left_out` its `roll://` variables and a count of the old project's secrets, `domains` its custom domains, pending again until their new tokens' TXT records are in DNS, `source` what it deploys from now (a Git URL's environments follow no branch until given one). Nothing of the old owner's is named. Its open streams (log follows, `…/changes`, shells, tunnels) end, and a rollback restores no variables from before it. 409 when it isn't pending (accepted, cancelled, expired), the service moved or was deleted since, or something holds it (what holds it in the target project named; what holds it on its old owner's side, and tokens that name it by id, counted); 403 for a scoped token or session without admin on apps in the target project; an accept that failed after its write answers 5xx and is finished by accepting again, which answers this (409 once it's finished); until then resuming one of its environments is a 503.",
@@ -7027,6 +7376,52 @@
           "transfers"
         ],
         "x-roll-action": "admin on the service or on either project"
+      }
+    },
+    "/v1/apps/unsubscribe": {
+      "get": {
+        "description": "Answers 200 `text/html`: what the link does and an Unsubscribe button, which POSTs it; it never acts (mail scanners open links). 400 `text/html` for a token roll didn't sign or that expired, said the same whatever is wrong: nothing is looked up before the signature checks.",
+        "operationId": "getUnsubscribe",
+        "responses": {
+          "200": {
+            "description": "200 `text/html`: what the link does and an Unsubscribe button, which POSTs it; it never acts (mail scanners open links). 400 `text/html` for a token roll didn't sign or that expired, said the same whatever is wrong: nothing is looked up before the signature checks"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get unsubscribe",
+        "tags": [
+          "unsubscribe"
+        ],
+        "x-roll-action": "none (the token)"
+      },
+      "post": {
+        "description": "Answers 200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` for a bad token (read up to 1 KiB). A signed-in person's session isn't looked up (a public route), so the page's plain form needs no CSRF header. Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL` when it's `https://` (RFC 8058); without one, mail carries no such link.",
+        "operationId": "postUnsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`List-Unsubscribe=One-Click`, urlencoded or `multipart/form-data` (RFC 8058: what a mail program's one click sends; the page's button sends it too). The body isn't read: the token is the credential"
+        },
+        "responses": {
+          "200": {
+            "description": "200 `text/html`: the token's person gets none of its project's email (`MyNotifications.none`) until they change it back; 400 `text/html` for a bad token (read up to 1 KiB). A signed-in person's session isn't looked up (a public route), so the page's plain form needs no CSRF header. Every apps mail has its person's link as `List-Unsubscribe: <…>` with `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, and in its text: `t` is `base64url(person \\n project \\n \"email\" \\n expiry ms) . hex(HMAC-SHA256(key, …))` (128 bits), the key derived from the sealing key (`ROLL_SECRET_KEY`), good for 90 days on any node, compared in constant time. No API token (rolld's `RULES` let it through); the link's base is `ROLL_CODE_PUBLIC_URL` when it's `https://` (RFC 8058); without one, mail carries no such link"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Unsubscribe",
+        "tags": [
+          "unsubscribe"
+        ],
+        "x-roll-action": "none (the token)"
       }
     }
   },

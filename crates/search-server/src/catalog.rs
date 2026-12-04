@@ -105,6 +105,10 @@ pub struct ClusterSpec {
     pub catalog_id: Option<String>,
     /// Who it belongs to (`search_es::ClusterConfig::owner`), when known.
     pub owner: Option<String>,
+    /// The person it counts toward for what's billed and capped per person (its owner, else who
+    /// made it in a project), when known: the top level of the node's merge fairness
+    /// (`search_index::merge::budget`).
+    pub payer: Option<String>,
     /// The parent's catalog id on a new branch's first load (`search_es::ClusterConfig::branch_of`).
     pub branch_of: Option<String>,
     /// The parent's catalog id on every load of a branch (`search_es::ClusterConfig::parent`).
@@ -112,6 +116,11 @@ pub struct ClusterSpec {
     /// The cluster's own `reindex.remote.whitelist` (`host:port` patterns); `None`: the node
     /// setting's ([`search_es::Cluster::reindex_whitelist`]).
     pub reindex_whitelist: Option<Vec<String>>,
+    /// The cluster reached its spend cap (the control plane's, `search_control`): why, as clients
+    /// are told. Its data plane then answers 429 with this before authenticating anyone further
+    /// or waking it; only roll's own in-process requests (the control plane's reads) still run.
+    /// `None`: not capped.
+    pub spend_capped: Option<String>,
     /// Its point-in-time window (`None`: the store's, `manifest_retain_ms`): how long its replaced
     /// commit points and states stay ([`search_store::Store::set_history_window`]).
     pub history: Option<Duration>,
@@ -135,9 +144,11 @@ impl ClusterSpec {
             browser_per_minute: None,
             catalog_id: None,
             owner: None,
+            payer: None,
             branch_of: None,
             parent: None,
             reindex_whitelist: None,
+            spend_capped: None,
             history: None,
         }
     }

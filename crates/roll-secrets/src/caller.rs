@@ -98,7 +98,7 @@ impl Secrets {
             // A workload token an identity's login got is that identity in the audit log, and
             // reads as one: never past a freeze, whatever its rules.
             return Ok(match self.login_of(&g.id)? {
-                Some(identity) => Caller::acting(format!("identity:{identity}"), grants),
+                Some(identity) => Caller::acting(format!("identity:{identity}"), grants).login(&g.id),
                 // A connection its person signed in themselves (the consent screen, a device
                 // code they approved) is them for personal values too. A token they made
                 // (`rlt_…`), a machine client's, or an app their company's identity provider
@@ -133,7 +133,9 @@ impl Secrets {
         Ok(match (&g.user, g.kind) {
             (_, roll_auth::GrantKind::Session) => Arc::new(grant),
             (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => {
-                let session = if standing { self.standing_grants_now(user)? } else { self.session_grants_now(user)? };
+                // D19: within their live elevations only for `roll login`'s connection (roll-access
+                // decides which: `Grants::try_within`), their standing rules for any other token.
+                let session = if standing { self.standing_grants_now(user)? } else { self.within_grants_now(g, user)? };
                 Arc::new(crate::access::Within(grant, session))
             }
             _ => Arc::new(grant),
@@ -177,6 +179,34 @@ impl Secrets {
         Ok(caller.allows(action, at) && self.standing_caller(caller)?.allows(action, at))
     }
 
+    /// The approval whose end ends what `caller` is issued at `at` (docs/members-v1-1.md, "Ending"),
+    /// decided per check: the gate's (`Caller::approval`, when it has an end and isn't one of the
+    /// person's elevations: a token's remembered rule), else, when only a live time-boxed elevation
+    /// of the caller's person lets them `action` there (their standing rules don't), the
+    /// latest-ending one whose rules reach `at`, whichever let the request itself through. A reference into production read
+    /// from development is clamped by the elevation production needed, not by the request's own.
+    /// An elevation lookup that fails is an error: never issued as if nothing ended it.
+    pub(crate) fn approval_for(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<Option<crate::access::Approval>> {
+        let own = caller.approval.as_ref().filter(|a| a.until.is_some());
+        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.clone()) } else { caller.maker.clone().filter(|_| caller.principal.starts_with("token:")) };
+        let (Some(person), Some(grants)) = (person, &self.grants) else { return Ok(own.cloned()) };
+        let live = grants.try_elevations(&person).map_err(|e| Error::Internal(format!("looking up a person's elevations: {e}")))?;
+        // The request's own approval when it isn't one of the person's elevations (a token's
+        // remembered rule): it let this request through. An elevation counts only where its rules
+        // reach `at` (59th review, item 2): never another environment's, which may end later.
+        if let Some(a) = own.filter(|a| !live.iter().any(|e| e.approval == a.id)) {
+            return Ok(Some(a.clone()));
+        }
+        if self.standing_allows(caller, action, at)? {
+            return Ok(None);
+        }
+        let allows = |rules: &[roll_auth::scope::Rule]| {
+            let g = roll_auth::Grant { id: "elevation".into(), name: "elevation".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(rules.to_vec())), user: Some(person.as_str().into()), ask_otherwise: false, consented: false };
+            crate::access::Grants::allows(&crate::access::GrantGrants(g, self.protected()), action, at)
+        };
+        Ok(live.into_iter().filter(|e| allows(&e.rules)).max_by_key(|e| e.until).map(|e| crate::access::Approval { id: e.approval, by: e.by, until: Some(e.until) }))
+    }
+
     /// `caller` with its person's standing rules only (D16): a person's session as their roles
     /// alone, a token of theirs within those. Anyone else (the operator, an admin account, a
     /// token with no person, a runtime) as it is.
@@ -194,6 +224,15 @@ impl Secrets {
             };
         }
         Ok(standing)
+    }
+
+    /// The session grant person `user`'s token `g` acts within now (D19, `Grants::try_within`).
+    fn within_grants_now(&self, g: &roll_auth::Grant, user: &str) -> Result<crate::access::GrantGrants> {
+        let found = match &self.grants {
+            Some(gs) => gs.try_within(g).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
+            None => None,
+        };
+        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
     }
 
     /// The session grant of someone who reaches nothing.

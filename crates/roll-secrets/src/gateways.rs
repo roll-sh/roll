@@ -51,6 +51,7 @@ pub fn rule(gateway: &str) -> roll_auth::scope::Rule {
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: std::collections::BTreeMap::from([(scope::Action::Write, scope::Effect::Allow)]),
     }
 }
@@ -363,8 +364,9 @@ impl Secrets {
         }
     }
 
-    /// A gateway's project (for the identity that logs it in).
-    pub(crate) fn gateway_project(&self, id: &str) -> Result<Option<String>> {
+    /// A gateway's project: for the identity that logs it in, and rolld's gate (a person's gateway
+    /// token acts within their session, whose rules are on projects).
+    pub fn gateway_project(&self, id: &str) -> Result<Option<String>> {
         Ok(self.db.read(|c| c.query_row("SELECT project_id FROM gateways WHERE id = ?", [id], |r| r.get(0)).optional())?)
     }
 

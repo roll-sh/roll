@@ -104,7 +104,7 @@ fn tls() -> Result<Arc<tokio_rustls::rustls::ClientConfig>, LinkError> {
     if roots.is_empty() {
         return Err(LinkError::Config("no system root certificates found for wss://".into()));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| LinkError::Config(e.to_string()))?

@@ -29,6 +29,20 @@ pub const APPROVAL_HEADER: &str = "x-roll-approval";
 /// person's approval of an `ask`, so the owner, which doesn't ask again, knows it was approved
 /// rather than allowed (an older owner reads no grant there and decides again: it fails closed).
 const ASKED: &str = ":asked";
+/// Last in a forward's signed decision: the node that decided it decided an agent's call (a call
+/// through roll's MCP server), so the owner holds it by the policy's agent rules too and tells its
+/// product so ([`roll_auth::AgentCall`]). An older owner reads no grant there and decides again.
+const AGENT: &str = ":agent";
+
+/// A forward's signed decision for `grant`: whether it's this grant's, passed on an approval, and
+/// was an agent's.
+fn decided_for(d: Option<&str>, grant: &str) -> (bool, bool, bool) {
+    let Some(d) = d else { return (false, false, false) };
+    let (d, agent) = d.strip_suffix(AGENT).map_or((d, false), |d| (d, true));
+    let (d, asked) = d.strip_suffix(ASKED).map_or((d, false), |d| (d, true));
+    let ours = d == grant;
+    (ours, ours && asked, ours && agent)
+}
 /// Names the workspace project a create goes in.
 pub const PROJECT_HEADER: &str = "x-roll-project";
 
@@ -77,6 +91,10 @@ pub struct DecidedPin {
     /// The call's body as the gate parsed it, when it's JSON. The handler takes its `arguments`
     /// from here, never from a second parse of the bytes: what was decided is what's sent.
     pub body: Option<Arc<Value>>,
+    /// The pin's argument constraint sets then (`upstreams::Curation::constraints`), which the
+    /// call's arguments in `body` were checked against: the handler runs it only while they're
+    /// still these.
+    pub constraints: crate::constraints::Constraints,
 }
 
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
@@ -179,10 +197,108 @@ fn invalid_token(access: &Access) -> Response {
 /// isn't revoked (the policy may allow it again), it just doesn't work.
 pub(crate) const CLIENT_NOT_ALLOWED: &str = "roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients)";
 
+/// 401 `client_changed`: a held connection's access token (docs/permissions.md, "When a client
+/// changes"), naming the fields that changed and the approval its person decides. An MCP client
+/// reads `invalid_token` in the challenge, so it refreshes, and its refresh is held too.
+pub(crate) fn client_changed(access: &Access, g: &crate::store::Grant, approval: &crate::store::Approval) -> Response {
+    let fields = g.client_changed.as_ref().map(|c| c.fields.clone()).unwrap_or_default();
+    let url = access.approval_url(&approval.id);
+    let mut r = deny(
+        StatusCode::UNAUTHORIZED,
+        "client_changed",
+        format!("this connection is held: its client changed since its person consented ({}). They approve it to keep it, or deny it to revoke it, at {url}", fields.join(", ")),
+        json!({ "approval": approval.id, "url": url, "changed": fields }),
+    );
+    let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
+    if let Ok(v) = HeaderValue::from_str(&meta) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// 401 `suspended` (docs/permissions.md, "Suspending a grant"). No `invalid_token` challenge:
+/// signing in again wouldn't help, a person resumes it.
+fn suspended(g: &crate::store::Grant) -> Response {
+    let s = g.suspended.as_ref();
+    deny(StatusCode::UNAUTHORIZED, "suspended", "this token is suspended: it's refused until someone resumes it (its page, or roll token resume)".into(), json!({ "suspended_at": s.map(|s| s.at), "why": s.map(|s| s.why.as_str()) }))
+}
+
+/// A held request's grant read again once its approval is decided: the gate's refusal when the
+/// grant, or an ancestor it was exchanged from, is no longer honoured (suspended, revoked, expired
+/// while the request waited). An approval never lets through what the gate would refuse now. A
+/// person's session isn't a stored grant: its standing is its person's, read on the next request.
+async fn still_honoured(ctx: &Ctx) -> Result<(), Box<Response>> {
+    if ctx.grant.kind == "session" {
+        return Ok(());
+    }
+    let (a, id) = (ctx.access.clone(), ctx.grant.id.clone());
+    let now = code_sql::now_ms();
+    let found = blocking(move || {
+        let g = a.store.get(&id)?;
+        let lineage = a.store.lineage_holds(&g, now)?;
+        Ok::<_, crate::Error>((g, lineage))
+    })
+    .await;
+    let refused = match found {
+        Err(crate::Error::NotFound(_)) => Some(invalid_token(&ctx.access)),
+        Err(e) => return Err(Box::new(e.into_response())),
+        Ok((g, lineage)) => match ctx.access.standing(&g, now) {
+            crate::Standing::Honoured | crate::Standing::ClientChanged if lineage => None,
+            crate::Standing::Suspended => Some(suspended(&g)),
+            crate::Standing::ClientNotAllowed => Some(invalid_token_because(&ctx.access, CLIENT_NOT_ALLOWED)),
+            _ => Some(invalid_token(&ctx.access)),
+        },
+    };
+    refused.map_or(Ok(()), |r| Err(Box::new(r)))
+}
+
 fn invalid_token_because(access: &Access, why: &str) -> Response {
     let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", why.into(), json!({}));
     let meta = format!("Bearer error=\"invalid_token\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"", access.config.api_url.trim_end_matches('/'));
     if let Ok(v) = HeaderValue::from_str(&meta) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    r
+}
+
+/// A request's DPoP proof (its one `DPoP` header) for a token bound to `jkt`: for this method and
+/// URL (roll's public API URL and the path), this token and that key. Its `jti` is remembered
+/// later ([`remember_proof`]), once the grant's own request limit has counted it.
+fn dpop_ok(access: &Access, req: &Request, token: &str, jkt: &str) -> Result<crate::dpop::Proof, &'static str> {
+    let proof = crate::dpop::header(req.headers()).ok_or("a DPoP-bound token needs one DPoP proof (the DPoP header) with each request")?;
+    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
+    let htu = format!("{}{path}", access.config.api_url.trim_end_matches('/'));
+    let now = code_sql::now_ms() / 1000;
+    let p = crate::dpop::check(proof, req.method().as_str(), &htu, Some(token), now)?;
+    if !roll_auth::constant_eq(p.jkt.as_bytes(), jkt.as_bytes()) {
+        return Err("the DPoP proof's key isn't the one this token is bound to");
+    }
+    Ok(p)
+}
+
+/// A checked proof's `jti`, new for this token, remembered in its family's share of the node's
+/// replay cache (the token and those exchanged from it: one tenant fills only its own share).
+async fn remember_proof(access: &Arc<Access>, grant: &Grant, token: &str, p: &crate::dpop::Proof) -> Result<(), &'static str> {
+    let family = match crate::store::parent_of(grant) {
+        None => grant.id.clone(),
+        Some(_) => {
+            let (a, g) = (access.clone(), grant.clone());
+            tokio::task::spawn_blocking(move || a.store.family_root(&g)).await.unwrap_or_else(|_| grant.id.clone())
+        }
+    };
+    access.dpop_seen.first(&family, &crate::dpop::ath(token), p, code_sql::now_ms() / 1000)
+}
+
+/// A 401 for a DPoP-bound token (RFC 9449 7.1): `invalid_token` sent as Bearer, or
+/// `invalid_dpop_proof`, with the algorithms a proof may use.
+fn dpop_refused(access: &Access, error: &str, why: &str) -> Response {
+    let mut r = deny(StatusCode::UNAUTHORIZED, error, why.into(), json!({}));
+    let challenge = format!(
+        "DPoP error=\"{error}\", error_description=\"{why}\", algs=\"{}\", resource_metadata=\"{}/.well-known/oauth-protected-resource/v1/mcp\"",
+        crate::dpop::ALGS.join(" "),
+        access.config.api_url.trim_end_matches('/')
+    );
+    if let Ok(v) = HeaderValue::from_str(&challenge) {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     r
@@ -208,7 +324,11 @@ pub(crate) fn project_from_body(row: &Row, target: &mut Target, body: Option<&Va
 /// it (absent is `/`), or why the request is refused before anyone is asked.
 pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Value>) -> Result<(), String> {
     let (Some(field), Target::One(r)) = (row.path_body, target) else { return Ok(()) };
-    let named = match body.and_then(|b| b.get(field)) {
+    // A folder of the environment the body names (a share's `from`): none without one.
+    if matches!(row.env, EnvFrom::Body(_)) && row.env_in_body(body).is_none() {
+        return Ok(());
+    }
+    let named = match body.and_then(|b| catalog::body_field(b, field)) {
         None | Some(Value::Null) => "/",
         Some(Value::String(p)) => p.as_str(),
         Some(_) => return Err(format!("{field} is a folder: / or /folder/…")),
@@ -217,10 +337,12 @@ pub(crate) fn folder_from_body(row: &Row, target: &mut Target, body: Option<&Val
     Ok(())
 }
 
-/// What a request is about, from its row and path. `person`: a person's grant decides it (their
-/// session, or a token of theirs), which a canvas's project reaches only where it trusts the
-/// resource ([`Access::resource_as`]).
-pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, person: bool) -> Target {
+/// What a request is about, from its row and path (and the environment its body names,
+/// [`Row::env_in_body`]). `person`: a person's grant decides it (their session, or a token of
+/// theirs), which a canvas's project reaches only where it trusts the resource
+/// ([`Access::resource_as`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, String)], query: Option<&str>, headers: &axum::http::HeaderMap, body_env: Option<String>, person: bool) -> Target {
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let product = row.product.to_string();
     // Storage acts in the account a request names. Bucket names repeat across accounts, so a
@@ -252,6 +374,12 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                     r.protected = access.resolvers.protected(row.product, &id, e);
                     r.environment = Some(e.into());
                 }
+                EnvFrom::Body(_) => {
+                    if let Some(e) = &body_env {
+                        r.protected = access.resolvers.protected(row.product, &id, e);
+                        r.environment = Some(access.resolvers.environment(row.product, &id, e));
+                    }
+                }
                 EnvFrom::None => {}
             }
             r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
@@ -275,6 +403,7 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
             let environment = match row.env {
                 EnvFrom::Param(p) => param(p),
                 EnvFrom::Fixed(e) => Some(e.into()),
+                EnvFrom::Body(_) => body_env,
                 EnvFrom::None => None,
             };
             Target::Create { product, project, environment }
@@ -355,6 +484,8 @@ struct Ctx {
     session: bool,
     /// Whose row a session's request is, when it's one ([`crate::audit::By::of`]).
     by: Option<crate::audit::By>,
+    /// The id the next row takes, when it was named before the route ran (`roll_auth::AuditRow`).
+    row_id: Option<String>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -386,11 +517,13 @@ impl Ctx {
                 client: self.client.as_deref(),
             };
             // A time-boxed elevation's approval, when only it allowed the request.
-            crate::audit::write(&self.access, AuditEvent { rule, approval: approval.map(Into::into), ..e.event() });
+            let e = e.event();
+            let id = self.row_id.clone().unwrap_or(e.id.clone());
+            crate::audit::write(&self.access, AuditEvent { id, rule, approval: approval.map(Into::into), ..e });
             return;
         }
         let e = AuditEvent {
-            id: new_id("aud"),
+            id: self.row_id.clone().unwrap_or_else(|| new_id("aud")),
             at: code_sql::now_ms(),
             grant_id: Some(self.grant.id.clone()),
             grant_name: Some(self.grant.name.clone()),
@@ -465,6 +598,12 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                 return invalid_token(&access);
             }
             crate::Standing::ClientNotAllowed => return invalid_token_because(&access, CLIENT_NOT_ALLOWED),
+            // Kept whole and refused (docs/permissions.md, "Suspending a grant"), before any rule.
+            // No `invalid_token` challenge: signing in again wouldn't help, a person resumes it.
+            crate::Standing::Suspended => return suspended(&g),
+            // Held for its person (docs/permissions.md, "When a client changes"): answered once a
+            // bound token's proof has passed, below.
+            crate::Standing::ClientChanged => g,
             // Unused longer than the operator's policy allows, it stops (making it again is a
             // person's choice, not an agent's).
             crate::Standing::Unusable | crate::Standing::Idle => return invalid_token(&access),
@@ -486,6 +625,32 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         }
         Err(e) => return e.into_response(),
     };
+    // DPoP (RFC 9449; `crate::dpop`): a token bound to a key works only as `DPoP <token>` with a
+    // fresh proof by that key for this very request, checked before anything is decided; a
+    // failure is a 401, never another answer. roll's own calls for it (an MCP tool's, a hop
+    // another node decided) were checked where the request came in.
+    let mut proof = None;
+    if acting.is_none() {
+        let inner = req.extensions().get::<McpCall>().is_some() || decided_for(req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref()), &grant.id).0;
+        match (&grant.dpop_jkt, roll_auth::dpop_bound(req.headers()).is_some()) {
+            (Some(_), false) => return dpop_refused(&access, "invalid_token", "this token is bound to a DPoP key: send it as Authorization: DPoP <token>, with a DPoP proof"),
+            (None, true) => return invalid_token_because(&access, "this token isn't bound to a DPoP key: send it as Authorization: Bearer <token>"),
+            (Some(jkt), true) if !inner => match dpop_ok(&access, &req, &token, jkt) {
+                Ok(p) => proof = Some(p),
+                Err(why) => return dpop_refused(&access, "invalid_dpop_proof", why),
+            },
+            _ => {}
+        }
+    }
+    // Held for its person (docs/permissions.md, "When a client changes"): the approval it waits
+    // on, asked once per version of the client. After the proof, so a bad one is still a bad one.
+    if grant.client_changed.is_some() {
+        let (a, g2) = (access.clone(), grant.clone());
+        return match blocking(move || a.hold(&g2)).await {
+            Ok(approval) => client_changed(&access, &grant, &approval),
+            Err(e) => e.into_response(),
+        };
+    }
     let ip = client_ip(&req, &access.config);
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     // A secret a rotation left working for a while (it may have leaked: that's why one rotates)
@@ -500,8 +665,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // Forwarded by a node that decided it for this grant already (a signed hop to an owner): a
     // person isn't asked twice, and the first node logs it. Everything else is decided again.
     let decided = req.extensions().get::<roll_cluster::Forwarded>().and_then(|f| f.decided.as_deref());
-    let decided_before = decided.is_some_and(|d| d.strip_suffix(ASKED).unwrap_or(d) == grant.id.as_str());
-    let approved_before = decided.and_then(|d| d.strip_suffix(ASKED)) == Some(grant.id.as_str());
+    let (decided_before, approved_before, agent_before) = decided_for(decided, &grant.id);
     // A token for roll's MCP server (an MCP client's, RFC 8707) works there and in the calls that
     // server makes for it (or a hop another node decided), never on the API directly: what the
     // server adds (lockdown, the credential guard, a read-only connection URL) can't be stepped
@@ -526,7 +690,14 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false };
+    // A proof's `jti` is remembered after the grant's own limit counted the request: a flood is
+    // its own grant's to pay for first, and fills only its family's share of the replay cache.
+    if let Some(p) = &proof
+        && let Err(why) = remember_proof(&access, &grant, &token, p).await
+    {
+        return dpop_refused(&access, "invalid_dpop_proof", why);
+    }
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -588,19 +759,22 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     }
     // A person's token acts within their session too (docs/members.md, "Evaluation"): their
     // memberships as they are now, so removing someone stops every token of theirs at once.
-    // With their live elevations (docs/members-v1-1.md): a token reaches them too, inside its rules.
+    // With their live elevations (docs/members-v1-1.md) only for `roll login`'s connection (D19):
+    // any other token of theirs acts within their standing rules.
+    let reach = crate::elevation::reaches(&ctx.grant);
     let elevated = match person.as_ref().filter(|_| as_user) {
         Some(p) => {
             let (a, u) = (access.clone(), p.user.clone());
             match blocking(move || a.session(&u, None)).await {
-                Ok(s) => Some(s),
+                Ok(s) if reach => Some(s),
+                Ok(s) => Some(s.without_elevations()),
                 Err(e) => return e.into_response(),
             }
         }
         None => None,
     };
     let within = elevated.as_ref().map(|s| s.grant.clone());
-    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, limit, person, within, elevated }).await
+    judge(ctx, req, next, Judge { session: false, as_user, decided_before, approved_before, agent_before, limit, person, within, elevated }).await
 }
 
 /// How [`judge`] decides: for a token (a person's acts `within` their session), or for a person's
@@ -611,6 +785,8 @@ struct Judge {
     decided_before: bool,
     /// The node that decided it let it through on a person's approval of an `ask` ([`ASKED`]).
     approved_before: bool,
+    /// The node that decided it decided an agent's call ([`AGENT`]).
+    agent_before: bool,
     limit: Option<(u32, u32, std::time::Duration)>,
     person: Option<roll_auth::SignedIn>,
     within: Option<roll_auth::Grant>,
@@ -656,8 +832,8 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
-    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
+    judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, agent_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
 /// A refusal for a person's session or their token's session: a project they aren't a member of
@@ -665,7 +841,10 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
 /// what their role lacks. `named`: the resource as the path names it. A 404 echoes only that (or
 /// the project the caller named), never the id it resolved to or the project it's in, so a
 /// stranger's resource answers exactly as a missing one.
-fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>) -> Response {
+///
+/// `offer`: the time-boxed elevation the project's policy would let them ask for (docs/members-v1-1.md,
+/// "Asking"), carried as `request` on the 403.
+fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, named: Option<&str>, offer: Option<Value>) -> Response {
     let gone = |what: String| (StatusCode::NOT_FOUND, axum::Json(json!({ "error": format!("no {what}") }))).into_response();
     let project = match target {
         // A resource in none of their projects (or in one that doesn't trust it): its project
@@ -691,15 +870,31 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
                 Some(r) => format!(": {} {} may; a project admin changes members' roles", if r == Role::Admin { "an" } else { "a" }, r.as_str()),
                 None => String::new(),
             };
-            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), json!({ "needs": { "product": about, "action": action, "resource": p } }))
+            let mut more = json!({ "needs": { "product": about, "action": action, "resource": p } });
+            if let Some(o) = offer {
+                more["request"] = o;
+            }
+            deny(StatusCode::FORBIDDEN, "forbidden", format!("your role in project {p} can't {action} {about} there{would}"), more)
         }
         (None, _) => deny(StatusCode::FORBIDDEN, "forbidden", format!("your roles can't {action} {about}"), json!({ "needs": { "product": about, "action": action } })),
     }
 }
 
+/// The elevation a refused person could ask for instead (`refuse_session`'s `offer`): only for a
+/// person (never the operator or an admin account), through what an elevation reaches (D19: their
+/// session, `roll login`'s connection), never an agent's call through roll's MCP server.
+async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_auth::SignedIn>, target: &Target, action: Action, product: &'static str) -> Option<Value> {
+    let p = person.filter(|p| !p.admin)?;
+    if ctx.mcp.is_some() || !crate::elevation::reaches(&ctx.grant) {
+        return None;
+    }
+    let (a, user, target) = (access.clone(), p.user.clone(), target.clone());
+    blocking(move || Ok(a.elevation_offer(&user, &target, action, product))).await.ok().flatten()
+}
+
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
-    let Judge { session, as_user, decided_before, approved_before, limit, person, mut within, elevated } = j;
+    let Judge { session, as_user, decided_before, approved_before, agent_before, limit, person, mut within, elevated } = j;
     let access = ctx.access.clone();
     ctx.person = as_user;
     // A nested service (storage) sees its path without the prefix: the original has it.
@@ -768,7 +963,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // session is a person, never an agent). roll's unattended work for the grant (a webhook
     // delivery, a completion, `roll_find`'s lookups) is held too; a quiet probe whose answer
     // reaches nobody (the credential guard's scan) isn't.
-    let agent = !session && ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended);
+    // So is a forward of a call the first node decided as an agent's.
+    let agent = !session && (agent_before || ctx.mcp.as_ref().is_some_and(|m| !m.quiet || m.unattended));
     // The guardrails (the policy's `never`): everyone's, admins' tokens too unless they're exempt.
     let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && person.as_ref().is_some_and(|p| p.admin));
     let now = code_sql::now_ms();
@@ -785,6 +981,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
         }
     };
+    // A person's own call (a review of someone else's change request): their session decides it,
+    // never a token, whoever holds it (their own, `roll login`'s, an agent's, a workload's), and
+    // never a call through roll's MCP server, even on their session: an agent would be acting
+    // through the person's open session.
+    if let Some(only) = row.session_only.filter(|_| !session || parts.extensions.get::<McpCall>().is_some()) {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
+        return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
+    }
     // The resource as the path names it, for a refusal that answers as if it didn't exist.
     let named: Option<String> = match row.target {
         Tgt::Param(names, _) => Some(names.iter().filter_map(|n| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())).collect::<Vec<_>>().join("/")),
@@ -804,14 +1008,6 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    let mut target = {
-        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
-        let params = params.clone();
-        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, as_user)).await {
-            Ok(t) => t,
-            Err(e) => return Error::Internal(e.to_string()).into_response(),
-        }
-    };
     ctx.list_prefix = storage_account(row, original.query(), &parts.headers);
     // The body, when the action depends on it.
     let mut buffered: Option<bytes::Bytes> = None;
@@ -827,6 +1023,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", if row.array_body { "the body is a JSON array".into() } else { "the body is a JSON object".into() }, json!({}));
     }
+    let mut target = {
+        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
+        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_ref()));
+        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
+            Ok(t) => t,
+            Err(e) => return Error::Internal(e.to_string()).into_response(),
+        }
+    };
     // A create that names its project in its body is decided by it (and by nothing else).
     if let Err(why) = project_from_body(row, &mut target, json_body.as_ref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_ref())) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
@@ -871,8 +1075,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     // reaches the tool for some value, as any other tool it can't call otherwise.
                     None => r.filters_index = no_value.is_some(),
                 }
+                // Which of its constraint sets the arguments meet, from the same parse: a rule
+                // within a set reaches the call only when they do (docs/mcp.md, "Argument
+                // constraints").
+                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]))));
             }
-            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new) });
+            let constraints = p.curation.constraints.clone();
+            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new), constraints });
         }
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
@@ -912,6 +1121,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // Which rule decided the request's own action (its index in `scope`): its audit row names it.
     let (mut outcome, mut action, mut own_rule) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0], None) } else { weakest(&needs, &scope, &target) };
+    // The constraint sets a call's arguments didn't meet that kept a stronger rule from
+    // deciding: its refusal, approval and audit row name them (never the values).
+    let unmet = crate::decided::unmet(&scope, &target, action, outcome);
     for need in &needs {
         guard.check(&target, *need);
     }
@@ -1021,6 +1233,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(own.0, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 }),
                 _ => None,
@@ -1044,7 +1257,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (o, a, _) = weakest(&needs, &w.scope, &target);
         if o != Outcome::Allow {
             ctx.audit(Some(row), Some(a), describe(&target), "deny", None, StatusCode::FORBIDDEN);
-            return refuse_session(&w.scope, &target, a, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, a, row.product).await;
+            return refuse_session(&w.scope, &target, a, row.product, named.as_deref(), offer);
         }
     }
     // What it hands this resource from others (a branch's parent, a remote) its session must
@@ -1072,7 +1286,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
         } else if outcome == Outcome::Deny {
-            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref());
+            let offer = elevation_offer(&access, &ctx, person.as_ref(), &target, action, row.product).await;
+            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref(), offer);
             // The row says what decided it, as a token's refusal does (a lent resource, when one did).
             ctx.about = lent.as_ref().map(|(p, _)| *p);
             ctx.audit(Some(row), Some(action), lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target)), "deny", None, refusal.status());
@@ -1084,6 +1299,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     ctx.about = lent.as_ref().map(|(p, _)| *p);
     // An agent asks a person first for what the policy says agents always ask about, whatever its
     // token allows; roll's unattended work for the grant is refused rather than asked.
+    let mut agent_asked = false;
     if outcome == Outcome::Allow && agent {
         let env = match &target {
             Target::One(r) => r.environment.clone(),
@@ -1091,6 +1307,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         };
         if policy.agent_asks(about, action, env.as_deref(), Some(now)) {
             outcome = Outcome::Ask;
+            agent_asked = true;
         }
     }
     // Daily quotas (docs/permissions.md, "Quotas"): a request the rules allow is counted against
@@ -1143,8 +1360,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // no approval, remembered or not, gets past it (docs/permissions.md, "Guardrails").
     if let Some((index, n)) = guard.hit() {
         let allowed_by = if outcome == Outcome::Deny { None } else { decided(rule) };
-        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by)));
-        return crate::guardrails::refusal(index, n);
+        let outside = crate::guardrails::outside(n, &target);
+        ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by, outside.clone())));
+        return crate::guardrails::refusal(index, n, outside.as_ref());
     }
     // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
     // private data in the last hour asks before a call that sends data out. It only ever turns an
@@ -1181,11 +1399,56 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             Err(e) => return e.into_response(),
         }
     }
+    // Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
+    // in its month of a product, an action or an upstream tool, or a spike against its own days,
+    // is an alert; with the policy's `unusual: ask` it asks a person first, as the flow guard does.
+    // It only ever turns an allow into an ask: a guardrail's refusal above wins. A person's
+    // session, roll's quiet probes and a hop's owner (decided for already) aren't held, and roll's
+    // own work for a grant is told about but never asks.
+    let mut unusual: Option<(String, Vec<String>)> = None;
+    let held = !session && !decided_before && !matches!(row.target, Tgt::AnyGrant) && ctx.mcp.as_ref().is_none_or(|m| !m.quiet || m.unattended);
+    if held && (outcome == Outcome::Allow || flow.is_some()) {
+        let tool = crate::unusual::tool_of(row.route, own.1.as_deref());
+        let asks = policy.unusual == crate::unusual::Unusual::Ask && outcome == Outcome::Allow && !ctx.grant.read_only && ctx.mcp.as_ref().is_none_or(|m| !m.unattended);
+        let mut found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, false).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, grant = %ctx.grant.id, "reading a grant's month for unusual behaviour");
+            Vec::new()
+        });
+        // Read again before asking anyone: another node's count, or a person's yes, may be newer.
+        if asks && !found.is_empty() {
+            found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, true).await.unwrap_or(found);
+        }
+        if !found.is_empty() {
+            access.tell_unusual(&ctx.grant, &found, asks, now);
+        }
+        let mut goes_on = outcome == Outcome::Allow;
+        if asks && !found.is_empty() {
+            let keys: Vec<String> = found.iter().map(crate::unusual::Finding::pass).collect();
+            let (a, g, k) = (access.clone(), ctx.grant.id.clone(), keys.clone());
+            match blocking(move || a.store.unusual_passes(&g, &k)).await {
+                // A person let it through today: allowed, their approval named.
+                Ok((passes, Some((apr, until)))) if passes.len() == keys.len() => {
+                    let (a, id) = (access.clone(), apr.clone());
+                    let by = blocking(move || a.store.approval(&id)).await.map(|a| approvers(&a)).unwrap_or_default();
+                    passed = Some(roll_auth::Approved { id: apr.into(), by, until: Some(until) });
+                }
+                Ok(_) => {
+                    outcome = Outcome::Ask;
+                    goes_on = false;
+                    unusual = Some((crate::unusual::why(&found), keys));
+                }
+                Err(e) => return e.into_response(),
+            }
+        }
+        if goes_on {
+            access.unusual_used(&ctx.grant.id, row.product, own.0, tool.as_deref(), now);
+        }
+    }
     let mut approved: Option<roll_auth::Approved> = None;
     let mut approved_rule: Option<roll_auth::scope::Rule> = None;
     match outcome {
         Outcome::Deny => {
-            ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
+            ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, crate::decided::with_unmet(None, &unmet));
             let what = resource.as_deref().map_or_else(|| about.to_string(), |r| format!("{about} {r}"));
             // Where a person can allow it: the token's page with this rule proposed (they decide;
             // nothing widens by itself). Not for a workload's token, which is fixed.
@@ -1251,6 +1514,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 };
                 let mut wider = (*scope).clone();
@@ -1264,16 +1528,20 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             } else {
                 None
             };
-            let message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
+            let mut message = match keys_only(&scope, &target, &needs, own_outcome, lent.is_some() || asked_env.is_some(), &ctx.route) {
                 Some(m) => m,
                 None => format!("this token can't {action} {what}"),
             };
-            return deny(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                message,
-                json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up }),
-            );
+            // A rule would have allowed it within the operator's constraints: which, and how the
+            // arguments missed them (never their values).
+            if !unmet.is_empty() {
+                message.push_str(&format!(" with these arguments ({})", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
+            }
+            let mut extra = json!({ "needs": { "product": about, "action": action, "resource": resource }, "widen": widen, "request": request, "step_up": step_up });
+            if !unmet.is_empty() {
+                extra["unmet"] = json!(unmet);
+            }
+            return deny(StatusCode::FORBIDDEN, "forbidden", message, extra);
         }
         Outcome::Ask if decided_before => {}
         Outcome::Ask => {
@@ -1319,7 +1587,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: quota_decided.clone().or_else(|| decided(rule)), flow: flow.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))) };
+            let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -1381,7 +1650,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // owner skips asking either way, and only this says which it was.
     if !session {
         let approved = outcome == Outcome::Ask && (!decided_before || approved_before);
-        let decision = if approved { format!("{}{ASKED}", ctx.grant.id) } else { ctx.grant.id.to_string() };
+        let decision = format!("{}{}{}", ctx.grant.id, if approved { ASKED } else { "" }, if agent { AGENT } else { "" });
         parts.extensions.insert(roll_cluster::Decided(decision));
     } else if let Some(by) = &ctx.by {
         // A person's change is logged here: the owner it's sent on to writes no second row.
@@ -1404,6 +1673,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || scope.outcome(&target, *a) == Outcome::Allow).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));
+    }
+    if agent {
+        parts.extensions.insert(roll_auth::AgentCall);
     }
     // A route that answers only the indices the grant reaches of its resource: which they are, as
     // the gate decided it (the resource's project and all), the token's held within the person's
@@ -1499,6 +1771,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Some(b), false) => Body::from(b),
         _ => body.take().unwrap_or_default(),
     };
+    // The row this request's allow is written as, named before the route runs, so what the route
+    // keeps about it can say which row is its (`roll_auth::AuditRow`). A person's read writes none.
+    let mut row_id = (!decided_before && (!session || ctx.by.is_some())).then(|| new_id("aud"));
+    if let Some(id) = &row_id {
+        parts.extensions.insert(roll_auth::AuditRow(id.clone()));
+    }
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some()) {
@@ -1524,13 +1802,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         // the approval named all the same.
         let decision = match approved.as_ref().is_some_and(|a| a.until.is_none()) {
             true if flow.is_some() => crate::flow::ASKED,
+            true if unusual.is_some() => crate::unusual::ASKED,
             true => "ask",
             false => "allow",
         };
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
-        ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), quota_decided.clone().or_else(|| decided(own_rule)));
+        ctx.row_id = row_id.take();
+        ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
+        ctx.row_id = None;
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {
@@ -1683,6 +1964,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     keys: l.key.clone().map(|k| vec![k]),
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(l.action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1699,6 +1981,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     keys: None,
                     hours: None,
                     quota: None,
+                    within: None,
                     actions: [(Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1875,10 +2158,15 @@ struct Asked<'a> {
     /// The flow guard asks (crate::flow): why, and the destination its approval lets through for
     /// the guard's hour.
     flow: Option<(String, String)>,
+    /// Unusual for its grant (crate::unusual): why, and what its approval lets through for the
+    /// rest of the day.
+    unusual: Option<(String, Vec<String>)>,
     /// The rule that asked (a pending approval's audit row names it).
     rule: Option<crate::decided::Decided>,
     /// Over a daily quota: the quota in words and as JSON (crate::store::Over).
     quota: Option<(String, Value)>,
+    /// Why it asks (kept on the approval).
+    because: crate::decided::AskedBecause,
 }
 
 /// A secrets folder in the query that roll secrets would refuse (`//`, `/a//b`, `..`, too deep):
@@ -1896,7 +2184,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, quota } = req;
+    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow, unusual, quota, because } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -1918,7 +2206,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         None => None,
     };
     // Approved by fewer people than roll's policy asks now (a gate came since): it asks again.
-    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| g.met(&approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
+    let approval = approval.filter(|a| a.state != "approved" || access.policy_now().gates(a).iter().all(|g| access.rule_met(g, &approvers(a).iter().map(|b| b.to_string()).collect::<Vec<_>>())));
     let approval = match approval {
         Some(found) => found,
         None => {
@@ -1927,7 +2215,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             // Every place an approval shows (the page, a chat card, an email) says the guard asked.
             let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
             let summary = if quota.is_some() { format!("over quota: {summary}") } else { summary };
+            let summary = if unusual.is_some() { format!("unusual: {summary}") } else { summary };
             let why = flow.as_ref().map(|(w, _)| w.clone());
+            let unusual_why = unusual.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
             let grant = ctx.grant.clone();
             let (product, method, route, path, tool) =
@@ -1954,6 +2244,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     wait_ms,
                     also: also.as_ref(),
                     flow: why.as_deref(),
+                    asked_because: because,
+                    unusual: unusual_why.as_deref(),
                 })
             })
             .await
@@ -1963,13 +2255,26 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     };
     let max = if ctx.mcp.as_ref().is_some_and(|m| m.elicits) { std::time::Duration::ZERO } else { access.config.approval_wait };
     let decided = wait(access, &approval.id, max).await.map_err(|e| Box::new(e.into_response()))?;
+    // Suspended or revoked while it waited (an incident's cut-off): refused as the gate would
+    // refuse it now, whatever a person decided.
+    still_honoured(ctx).await?;
     let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());
-            // A flow guard's yes lets this destination through for the guard's hour too.
-            let pass = flow.as_ref().map(|(_, key)| (key.clone(), code_sql::now_ms() + crate::flow::WINDOW_MS));
-            if blocking(move || a.store.consume(&id, &g, &h, pass.as_ref().map(|(k, u)| (k.as_str(), *u)))).await.map_err(|e| Box::new(e.into_response()))? {
+            // A flow guard's yes lets this destination through for the guard's hour too; an unusual
+            // request's lets the same through for the rest of the day.
+            let now = code_sql::now_ms();
+            let passes: Vec<(String, i64)> = flow
+                .iter()
+                .map(|(_, key)| (key.clone(), now + crate::flow::WINDOW_MS))
+                .chain(unusual.iter().flat_map(|(_, keys)| keys.iter().map(|k| (k.clone(), crate::store::resets_at(now)))))
+                .collect();
+            let consumed = blocking(move || {
+                let passes: Vec<(&str, &str, i64)> = passes.iter().map(|(k, u)| (g.as_str(), k.as_str(), *u)).collect();
+                a.store.consume(&id, &g, &h, &passes)
+            });
+            if consumed.await.map_err(|e| Box::new(e.into_response()))? {
                 Ok(decided)
             } else {
                 Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_used", format!("{} was already used", decided.id), json!({ "approval": decided.id }))))
@@ -1981,9 +2286,19 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             Err(Box::new(deny(StatusCode::FORBIDDEN, "denied", format!("a person denied this request{why}"), json!({ "approval": decided.id }))))
         }
         "pending" => {
-            let decision = if flow.is_some() { crate::flow::ASKED } else { "ask" };
+            let decision = if flow.is_some() {
+                crate::flow::ASKED
+            } else if unusual.is_some() {
+                crate::unusual::ASKED
+            } else {
+                "ask"
+            };
             ctx.audit_decided(Some(row), Some(action), resource, decision, Some(&decided.id), StatusCode::FORBIDDEN, req_rule);
             let guard = flow.as_ref().map(|(why, _)| format!("roll's flow guard asks: {why}. ")).unwrap_or_default();
+            let guard = match &unusual {
+                Some((why, _)) => format!("{guard}roll asks because this is {why}. "),
+                None => guard,
+            };
             let guard = match &quota {
                 Some((words, _)) => format!("{guard}this token is {words}, so it asks. "),
                 None => guard,
@@ -1991,6 +2306,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             let mut extra = json!({ "approval": decided.id, "url": url });
             if let Some((why, _)) = &flow {
                 extra["flow"] = json!(why);
+            }
+            if let Some((why, _)) = &unusual {
+                extra["unusual"] = json!(why);
             }
             if let Some((_, q)) = &quota {
                 extra["quota"] = q.clone();

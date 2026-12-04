@@ -142,12 +142,12 @@ pub(crate) const SYNCS: Table = Table {
     what: "sync",
     prefix: "syn",
     len: 16,
-    plain: &["env_id", "path", "kind", "target", "keys", "prefix", "state", "remote_id"],
-    sealed: &[("secret", |p, id, _| crate::syncs::secret_aad(p, id))],
+    plain: &["env_id", "path", "kind", "target", "keys", "prefix", "state", "remote_id", "template", "keep_removed"],
+    sealed: &[("secret", |p, id, _| crate::syncs::secret_aad(p, id)), ("urls", |p, id, _| crate::syncs::urls_aad(p, id))],
 };
 
 /// A CA's certificates (`ca_certs`), as its CRL and OCSP read them.
-const CA_CERTS: &[&str] = &["serial", "names", "source", "not_after", "issued_at", "issued_by", "revoked_at", "revoked_by"];
+const CA_CERTS: &[&str] = &["serial", "names", "source", "not_after", "issued_at", "issued_by", "revoked_at", "revoked_by", "reason"];
 
 /// Registrations a backup doesn't carry: their trust names the project they were made in (an AWS
 /// role's ExternalId, a cloud's federated subject), or they hold a token of the server's own (a

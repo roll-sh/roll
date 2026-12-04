@@ -95,6 +95,23 @@ CREATE TABLE IF NOT EXISTS trace_ingest (
     sealed TEXT NOT NULL,
     PRIMARY KEY (service, env)
 ) WITHOUT ROWID;
+-- Where an environment's variables live once they move into roll secrets, the service's own folder
+-- (docs/apps/README.md, roll secrets as the env store): `requested` (a change request opened as
+-- the person who deployed, waiting), `moved` (written: the moved rows are marked and read from the
+-- folder, kept until a deploy resolves from it), `folder` (confirmed: the rows are gone, and new
+-- plain variables are written there) or `declined` (its request ended unapplied: roll apps' own,
+-- and deploys don't ask again). No row: roll apps' own, as before.
+CREATE TABLE IF NOT EXISTS env_stores (
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    state TEXT NOT NULL,
+    names TEXT NOT NULL,
+    request TEXT,
+    seq INTEGER,
+    by TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (service, env)
+) WITHOUT ROWID;
 -- Who chose a variable's roll:// reference into another environment (roll secrets' maker): each
 -- deploy reads it as them.
 CREATE TABLE IF NOT EXISTS variable_makers (
@@ -258,6 +275,15 @@ CREATE TABLE IF NOT EXISTS notify_mail (
     sent INTEGER NOT NULL,
     PRIMARY KEY (project, hour)
 ) WITHOUT ROWID;
+-- Each person's own email from a project (`…/notifications/me`): a `MyNotifications` as JSON,
+-- which only narrows what the project's email targets send them.
+CREATE TABLE IF NOT EXISTS notify_prefs (
+    project TEXT NOT NULL,
+    person TEXT NOT NULL,
+    pref TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, person)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -354,6 +380,28 @@ CREATE TABLE IF NOT EXISTS deploy_secrets (
     deployment TEXT PRIMARY KEY,
     digest TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Where each linked roll Postgres branch and Redis was before a deployment's pre-deploy ran
+-- (`data_rollback.rs`): a JSON list of `RestorePoint`s.
+CREATE TABLE IF NOT EXISTS deploy_restore_points (
+    deployment TEXT PRIMARY KEY,
+    points TEXT NOT NULL
+) WITHOUT ROWID;
+-- Rollbacks with their data (`data_rollback.rs`): `body` is the `DataRollback` as its GET answers,
+-- `acting` who its products' restore routes are called as (`Acting::as_kept`), `stopped` what it
+-- stopped of the environment (`data_follow::Stopped` as JSON: maintenance, the pause, its
+-- schedules), kept before any of it is stopped, so a resumed one puts back exactly that.
+-- `finished` is 0 until it's done or failed; until then nothing else deploys there.
+CREATE TABLE IF NOT EXISTS data_rollbacks (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    acting TEXT NOT NULL,
+    stopped TEXT,
+    finished INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    body TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS data_rollbacks_env ON data_rollbacks (service, env, started_at);
 CREATE TABLE IF NOT EXISTS status_pages (
     project TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
@@ -513,6 +561,27 @@ CREATE TABLE IF NOT EXISTS copy_logins (
     at INTEGER NOT NULL,
     PRIMARY KEY (kind, ref, kept)
 ) WITHOUT ROWID;
+-- Data copies that follow their source (`data_follow`): made before anything is made on either
+-- side, forgotten once the subscription and the source's slot are both gone. `source` is the
+-- source's URL sealed; `slot`: the source's slot (and the publication, when the copy made it) may
+-- be there; `subscribed`: the target's subscription may be there.
+CREATE TABLE IF NOT EXISTS copy_follows (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    name TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    made_publication INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    slot INTEGER NOT NULL DEFAULT 0,
+    subscribed INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL,
+    following_since INTEGER,
+    warned INTEGER NOT NULL DEFAULT 0,
+    said TEXT
+);
 -- Environments whose schedules don't run (scheduled: false): a cron's and run.schedules.
 CREATE TABLE IF NOT EXISTS env_unscheduled (
     service TEXT NOT NULL,
@@ -870,9 +939,10 @@ CREATE INDEX IF NOT EXISTS service_transfers_from ON service_transfers (from_pro
 
 /// Variable values at rest: AES-256-GCM under a key derived from `ROLL_SECRET_KEY` (or the node's
 /// own key file), with the row's identity as associated data. Stored as base64 of
-/// `rav1 ‖ nonce ‖ ciphertext`.
+/// `rav1 ‖ nonce ‖ ciphertext`. It also holds the key mails' unsubscribe links are signed with,
+/// derived from the same secret (so every node checks a link any node made).
 #[derive(Clone)]
-pub struct Sealer(Aes256Gcm);
+pub struct Sealer(Aes256Gcm, [u8; 32]);
 
 impl std::fmt::Debug for Sealer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -884,7 +954,13 @@ impl Sealer {
     pub fn new(secret: &str) -> anyhow::Result<Sealer> {
         anyhow::ensure!(secret.trim().len() >= 32, "the apps sealing key must be at least 32 characters");
         let key = Sha256::digest(format!("roll-apps-variables:{}", secret.trim()).as_bytes());
-        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key")))
+        let links = Sha256::digest(format!("roll-apps-unsubscribe:{}", secret.trim()).as_bytes());
+        Ok(Sealer(Aes256Gcm::new_from_slice(&key).expect("32-byte key"), links.into()))
+    }
+
+    /// The key an email notification's one-click unsubscribe link is signed with.
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        &self.1
     }
 
     fn seal(&self, aad: &str, value: &str) -> String {
@@ -908,6 +984,96 @@ impl Sealer {
         let pt = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map_err(|_| bad())?;
         String::from_utf8(pt).map_err(|_| bad())
     }
+}
+
+/// Where a followed copy is (`copy_follows.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowState {
+    /// The first copy runs (or the process that ran it stopped).
+    Copying,
+    /// The subscription streams the source's changes.
+    Following,
+    /// A cutover runs.
+    CuttingOver,
+    /// Its subscription and the source's slot are being dropped (a cancel, a cutover's end, a
+    /// copy that failed, an abandoned follow), tried again each minute until both are gone.
+    Ending,
+}
+
+impl FollowState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowState::Copying => "copying",
+            FollowState::Following => "following",
+            FollowState::CuttingOver => "cutting_over",
+            FollowState::Ending => "ending",
+        }
+    }
+
+    fn parse(s: &str) -> Result<FollowState> {
+        Ok(match s {
+            "copying" => FollowState::Copying,
+            "following" => FollowState::Following,
+            "cutting_over" => FollowState::CuttingOver,
+            "ending" => FollowState::Ending,
+            other => return Err(Error::Internal(format!("a followed copy in state {other}"))),
+        })
+    }
+}
+
+/// A row of `copy_follows` (its sealed source apart: [`Store::copy_follow_source`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyFollow {
+    /// The copy's job.
+    pub id: String,
+    pub service: String,
+    pub env: String,
+    /// The linked Postgres database it copies into.
+    pub target_ref: String,
+    /// The subscription's and the source's slot's name (`roll_copy_…`).
+    pub name: String,
+    pub publication: String,
+    /// The copy made the publication (and so drops it).
+    pub made_publication: bool,
+    pub state: FollowState,
+    pub slot: bool,
+    pub subscribed: bool,
+    pub started: i64,
+    pub following_since: Option<i64>,
+    pub warned: bool,
+    pub said: Option<String>,
+    /// The cutover that holds it: while `CuttingOver`, the one running; while `Ending`, one
+    /// that ended the follow and has the environment's redeploy onto the target left to do.
+    pub cutover: Option<String>,
+    /// What that cutover stopped of the environment's, to put back (bits: 1 maintenance,
+    /// 2 paused, 4 its schedules).
+    pub stopped: u8,
+}
+
+const FOLLOW_COLS: &str = "id, service, env, ref, name, publication, made_publication, state, slot, subscribed, started, following_since, warned, said, cutover, stopped";
+
+fn follow_row(r: &code_sql::Row<'_>) -> code_sql::Result<Result<CopyFollow>> {
+    let state: String = r.get(7)?;
+    let row = CopyFollow {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        env: r.get(2)?,
+        target_ref: r.get(3)?,
+        name: r.get(4)?,
+        publication: r.get(5)?,
+        made_publication: r.get::<_, i64>(6)? != 0,
+        state: FollowState::Copying,
+        slot: r.get::<_, i64>(8)? != 0,
+        subscribed: r.get::<_, i64>(9)? != 0,
+        started: r.get(10)?,
+        following_since: r.get(11)?,
+        warned: r.get::<_, i64>(12)? != 0,
+        said: r.get(13)?,
+        cutover: r.get(14)?,
+        stopped: r.get::<_, i64>(15)? as u8,
+    };
+    Ok(FollowState::parse(&state).map(|state| CopyFollow { state, ..row }))
 }
 
 /// A row of `environments`.
@@ -1043,6 +1209,9 @@ pub struct ServiceRow {
     pub build: Build,
     pub run: Run,
     pub created_at: i64,
+    /// The template it was made from (`mysql`), kept for its life: it stays private, and a link
+    /// to it reads its credentials ([`crate::template::Template`]).
+    pub template: Option<String>,
 }
 
 /// What a new deployment is.
@@ -1166,7 +1335,7 @@ pub struct Store {
 pub type PreviewDomainRow = (String, DomainStatus, String, Option<String>, i64);
 pub type StatusDomainRow = (String, DomainStatus, String, Option<String>, TlsStatus, Option<String>, i64);
 
-const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at";
+const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at, template";
 /// An environment's (or any row with a `service` column's) service isn't deleted.
 /// What a hand-on ticket ([`Store::put_pass_ticket`]) holds where a dashboard's holds the SHA-256
 /// of its browser's state: never one, so neither kind is taken as the other.
@@ -1363,6 +1532,7 @@ fn service_row(r: &code_sql::Row<'_>) -> code_sql::Result<ServiceRow> {
         build: json(&r.get::<_, String>(4)?)?,
         run: json(&r.get::<_, String>(5)?)?,
         created_at: r.get(6)?,
+        template: r.get(7)?,
     })
 }
 
@@ -1506,6 +1676,7 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         git: None,
         url: None,
         release: None,
+        restore_points: Vec::new(),
     })
 }
 
@@ -1607,6 +1778,8 @@ impl Store {
         // Whether other builders' files name its commands when its build doesn't say
         // (`build.read_builder_files`): a service made before they were read keeps its build.
         db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
+        // The template a service was made from (`mysql`).
+        db.add_column("services", "template", "TEXT")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
         // Targets made before filters follow every environment, previews too, as they did.
@@ -1628,6 +1801,12 @@ impl Store {
         // or was deleted for good.
         db.add_column("events", "project", "TEXT")?;
         db.add_column("events", "actor", "TEXT")?;
+        // The cutover that runs (or ran) on a followed copy, and what it stopped of the
+        // environment's (bits: 1 maintenance, 2 paused, 4 its schedules), written before each is
+        // stopped: what puts the environment back, or finishes its redeploy, after the process
+        // that ran it stopped.
+        db.add_column("copy_follows", "cutover", "TEXT")?;
+        db.add_column("copy_follows", "stopped", "INTEGER NOT NULL DEFAULT 0")?;
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
@@ -1673,6 +1852,9 @@ impl Store {
         // sealed value (a reference isn't secret): roll secrets' reach reads it without opening
         // anything. NULL: set before this column, marked by `mark_references` when the store opens.
         db.add_column("variables", "reference", "TEXT")?;
+        // Moved into the service's roll secrets folder (`env_stores`), kept until a deploy resolved
+        // from it: read by nothing.
+        db.add_column("variables", "moved", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("services", "build_cache", "TEXT")?;
         db.add_column("environments", "pages", "TEXT")?;
         db.add_column("environments", "redeploy_on_secrets", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1920,14 +2102,14 @@ impl Store {
     /// A service, deleted or not, and when it was deleted.
     pub fn service_any(&self, id: &str) -> Result<(ServiceRow, Option<i64>)> {
         self.db
-            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(7)?)))
+            .query_row(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE id = ?"), [id], |r| Ok((service_row(r)?, r.get(8)?)))
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no service {id}")))
     }
 
     /// The deleted services (of `project`, or all), newest first, with when each was deleted.
     pub fn deleted_services(&self, project: Option<&str>) -> Result<Vec<(ServiceRow, i64)>> {
-        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(7)?));
+        let row = |r: &code_sql::Row<'_>| Ok((service_row(r)?, r.get(8)?));
         Ok(match project {
             Some(p) => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE project = ? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC"), [p], row)?,
             None => self.db.query(&format!("SELECT {SERVICE_COLS}, deleted_at FROM services WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"), (), row)?,
@@ -1951,8 +2133,8 @@ impl Store {
                 return Err(Error::Refused(Code::NameTaken, name_taken(&s.name, deleted)));
             }
             c.execute(
-                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
-                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at],
+                &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+                params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at, s.template],
             )?;
             c.execute("UPDATE services SET builder_files = 1 WHERE id = ?", [&s.id])?;
             Ok(())
@@ -2150,6 +2332,10 @@ impl Store {
                 c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
             }
             c.execute("DELETE FROM variable_makers WHERE service = ?", [service])?;
+            // Its folders are the old project's: its variables there stay there (named with the
+            // old project's secrets below), and a deploy here starts as roll apps' own.
+            c.execute("DELETE FROM variables WHERE service = ? AND moved = 1", [service])?;
+            c.execute("DELETE FROM env_stores WHERE service = ?", [service])?;
             let mut left_out: Vec<String> = references.iter().map(|(e, n)| format!("{e} variable {n} (a roll:// reference)")).collect();
             let mut named_left = left_out.clone();
             if !secrets.is_empty() {
@@ -2348,13 +2534,14 @@ impl Store {
                 [id],
             )?;
             c.execute("DELETE FROM deploy_steps WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
+            c.execute("DELETE FROM deploy_restore_points WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_closed WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_overrides WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits"] {
+            for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -2494,7 +2681,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
+            for t in ["variables", "env_stores", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.
@@ -3179,6 +3366,14 @@ impl Store {
     /// Queue a deployment (superseding queued ones). With `key`, a second call with the same
     /// key answers the first one's deployment instead.
     pub fn create_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>) -> Result<Deployment> {
+        self.queue_deployment(service, env, d, vars_hash, key, false).map(|(d, _)| d)
+    }
+
+    /// [`Self::create_deployment`], and whether it made one. One that `follows` its branch's head
+    /// (a landing, a new service's first deploy) of the revision the environment's newest queued,
+    /// building or live deployment already has makes none: that one is answered (a landing read
+    /// again, or one that landed just before its service was made).
+    pub fn queue_deployment(&self, service: &str, env: &str, d: NewDeployment, vars_hash: &str, key: Option<&str>, follows: bool) -> Result<(Deployment, bool)> {
         let id = new_id("dep");
         let now = self.now()?;
         self.db.write(|c| {
@@ -3192,8 +3387,39 @@ impl Store {
             if let Some(k) = key {
                 let had: Option<String> = c.query_row("SELECT deployment FROM deploy_keys WHERE service = ? AND env = ? AND key = ?", params![service, env, k], |r| r.get(0)).optional()?;
                 if let Some(had) = had {
-                    return Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?);
+                    return Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&had], deploy_row)?, false));
                 }
+            }
+            // The key is kept for the one answered too: it says only that this landing was
+            // handled, so a landing read again after a crash (the follower's cursor is saved per
+            // page) answers it, never queueing this revision again over a newer one.
+            if follows && d.revision.is_some() {
+                let newest = c
+                    .query_row(
+                        &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND status IN ('queued', 'building', 'deploying', 'active') AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                        params![service, env],
+                        deploy_row,
+                    )
+                    .optional()?;
+                if let Some(have) = newest.filter(|have| have.revision == d.revision) {
+                    if let Some(k) = key {
+                        c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, have.id, now])?;
+                    }
+                    return Ok((have, false));
+                }
+            }
+            // A rollback with its data going in the environment: nothing else deploys there until
+            // it's done or failed (a pre-deploy would migrate a half-rewound database, and a new
+            // deployment would replace the image it rolls back), whichever way it comes (a push, a
+            // landing, a person, the API). Only its own image's rollback is made then.
+            if let Some((going, body)) = c.query_row("SELECT id, body FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", params![service, env], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+                let own = serde_json::from_str::<crate::model::DataRollback>(&body)
+                    .is_ok_and(|r| r.state == crate::model::DataRollbackState::Deploying && r.deployment.is_none() && d.trigger == Trigger::Rollback && d.rollback_of.as_deref() == Some(r.to.as_str()));
+                if !own {
+                    return Err(Error::Conflict(format!("a rollback with its data ({going}) is going in {env}: nothing else deploys there until it's done or has failed (GET …/environments/{env}/data-rollback)")));
+                }
+            }
+            if let Some(k) = key {
                 c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
             }
             // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
@@ -3239,7 +3465,7 @@ impl Store {
                 Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
                 None => 0,
             };
-            Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?)
+            Ok((c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?, true))
         })
     }
 
@@ -3272,6 +3498,96 @@ impl Store {
     pub fn build_steps(&self, id: &str) -> Result<Vec<crate::build_steps::BuildStep>> {
         let j: Option<String> = self.db.query_row("SELECT build_steps FROM deployments WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
         Ok(j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+    }
+
+    /// A deployment's restore points, kept once (a retried deploy keeps the first: what was there
+    /// before anything of it ran).
+    pub fn put_restore_points(&self, deployment: &str, points: &[crate::model::RestorePoint]) -> Result<()> {
+        self.db.execute("INSERT INTO deploy_restore_points (deployment, points) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, to_json(&points)])?;
+        Ok(())
+    }
+
+    /// `None`: it recorded none (it never reached its pre-deploy step, or it's from before them).
+    pub fn restore_points(&self, deployment: &str) -> Result<Option<Vec<crate::model::RestorePoint>>> {
+        let raw: Option<String> = self.db.query_row("SELECT points FROM deploy_restore_points WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?;
+        Ok(raw.map(|r| serde_json::from_str(&r).unwrap_or_default()))
+    }
+
+    /// The restore points a rollback to a deployment made at `after` (unix ms) rewinds to: the
+    /// first deployment of the environment made after it that recorded them (the first whose
+    /// pre-deploy could have changed the data), and its points.
+    pub fn restore_points_after(&self, service: &str, env: &str, after: i64) -> Result<Option<(String, Vec<crate::model::RestorePoint>)>> {
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT d.id, p.points FROM deployments d JOIN deploy_restore_points p ON p.deployment = d.id WHERE d.service = ? AND d.env = ? AND d.created_at > ? ORDER BY d.created_at, d.id LIMIT 1",
+                params![service, env, after],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(d, p)| (d, serde_json::from_str(&p).unwrap_or_default())))
+    }
+
+    /// A rollback with its data begun, unless one of the environment's is still going (then
+    /// that one's id): checked and written together.
+    pub fn start_data_rollback(&self, d: &crate::model::DataRollback, acting: &str) -> Result<std::result::Result<(), String>> {
+        let body = to_json(d);
+        self.db.write(|c| {
+            if let Some(going) = c.query_row("SELECT id FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0", [&d.service, &d.environment], |r| r.get::<_, String>(0)).optional()? {
+                return Ok(Err(going));
+            }
+            c.execute("INSERT INTO data_rollbacks (id, service, env, acting, started_at, body) VALUES (?, ?, ?, ?, ?, ?)", params![d.id, d.service, d.environment, acting, d.started_at, body])?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// A rollback with its data, and who its calls are made as.
+    pub fn data_rollback(&self, id: &str) -> Result<Option<(crate::model::DataRollback, String)>> {
+        let row: Option<(String, String)> = self.db.query_row("SELECT body, acting FROM data_rollbacks WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        row.map(|(b, a)| Ok((serde_json::from_str(&b).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))?, a))).transpose()
+    }
+
+    /// The environment's newest rollback with its data.
+    pub fn latest_data_rollback(&self, service: &str, env: &str) -> Result<Option<crate::model::DataRollback>> {
+        let b: Option<String> = self.db.query_row("SELECT body FROM data_rollbacks WHERE service = ? AND env = ? ORDER BY started_at DESC, id DESC LIMIT 1", [service, env], |r| r.get(0)).optional()?;
+        b.map(|b| serde_json::from_str(&b).map_err(|e| Error::Internal(format!("a data rollback of {service}/{env}: {e}")))).transpose()
+    }
+
+    /// The service's rollbacks with their data that haven't finished, oldest first.
+    pub fn unfinished_data_rollbacks(&self, service: &str) -> Result<Vec<String>> {
+        Ok(self.db.query("SELECT id FROM data_rollbacks WHERE service = ? AND finished = 0 ORDER BY started_at", [service], |r| r.get(0))?)
+    }
+
+    /// `f` applied to the rollback in one write (it may run more than once): the record after.
+    pub fn update_data_rollback(&self, id: &str, mut f: impl FnMut(&mut crate::model::DataRollback)) -> Result<crate::model::DataRollback> {
+        self.db.write(|c| {
+            let b: String = c.query_row("SELECT body FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("no data rollback {id}")))?;
+            let mut d: crate::model::DataRollback = serde_json::from_str(&b).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))?;
+            f(&mut d);
+            c.execute("UPDATE data_rollbacks SET body = ?, finished = ? WHERE id = ?", params![to_json(&d), d.state.finished() as i64, id])?;
+            Ok(d)
+        })
+    }
+
+    /// What the rollback stops of its environment, kept the first time: what's kept, whichever
+    /// call kept it (a resumed one stops and puts back exactly what the first read).
+    pub(crate) fn keep_stopped(&self, id: &str, stopped: crate::data_follow::Stopped) -> Result<crate::data_follow::Stopped> {
+        self.db.write(|c| {
+            c.execute("UPDATE data_rollbacks SET stopped = ? WHERE id = ? AND stopped IS NULL", params![to_json(&stopped), id])?;
+            let kept: Option<String> = c.query_row("SELECT stopped FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+            kept.map(|k| serde_json::from_str(&k).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))).transpose()?.ok_or_else(|| Error::NotFound(format!("no data rollback {id}")))
+        })
+    }
+
+    /// What the rollback stopped of its environment, once it's kept.
+    pub(crate) fn data_rollback_stopped(&self, id: &str) -> Result<Option<crate::data_follow::Stopped>> {
+        let kept: Option<String> = self.db.query_row("SELECT stopped FROM data_rollbacks WHERE id = ?", [id], |r| r.get(0)).optional()?.flatten();
+        kept.map(|k| serde_json::from_str(&k).map_err(|e| Error::Internal(format!("data rollback {id}: {e}")))).transpose()
+    }
+
+    /// The environment's rollback with its data that hasn't finished, if one is going.
+    pub fn going_data_rollback(&self, service: &str, env: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT id FROM data_rollbacks WHERE service = ? AND env = ? AND finished = 0 LIMIT 1", [service, env], |r| r.get(0)).optional()?)
     }
 
     pub fn steps(&self, deployment: &str) -> Result<Vec<Step>> {
@@ -3364,12 +3680,17 @@ impl Store {
         Ok(self.db.query(&sql, args, deploy_row)?)
     }
 
-    /// The newest deployment a push made of `revision` in a service's environment: a leader's
-    /// for a follower's deploy of the same push (`run.release_after`).
-    pub fn push_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
+    /// The newest deployment of `revision` in a service's environment that puts it live: a
+    /// leader's for a follower's deploy of the same push (`run.release_after`), whatever made it
+    /// (a landing that matched a manual or API deploy of that revision makes none of its own).
+    pub fn leader_deployment(&self, service: &str, env: &str, revision: &str) -> Result<Option<Deployment>> {
         Ok(self
             .db
-            .query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND cause = 'push' ORDER BY created_at DESC, id DESC LIMIT 1"), [service, env, revision], deploy_row)
+            .query_row(
+                &format!("SELECT {DEPLOY_COLS} FROM deployments WHERE service = ? AND env = ? AND revision = ? AND id NOT IN (SELECT deployment FROM deploy_no_traffic) ORDER BY created_at DESC, id DESC LIMIT 1"),
+                [service, env, revision],
+                deploy_row,
+            )
             .optional()?)
     }
 
@@ -3855,14 +4176,14 @@ impl Store {
 
     pub fn variables(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
         let rows: Vec<(String, String)> =
-            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            self.db.query("SELECT name, sealed FROM variables WHERE service = ? AND env = ? AND moved = 0 ORDER BY name", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.into_iter().map(|(n, s)| Ok((n.clone(), self.sealer.open(&Self::aad(service, env, &n), &s)?))).collect()
     }
 
     /// `env`'s variables that are `roll://` references, and what each names, by name: read from
     /// beside the values, never opening one (roll secrets' reach).
     pub fn variable_references(&self, service: &str, env: &str) -> Result<BTreeMap<String, String>> {
-        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+        Ok(self.db.query("SELECT name, reference FROM variables WHERE service = ? AND env = ? AND moved = 0 AND reference IS NOT NULL AND reference <> ''", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
     }
 
     /// Marks the variables set before references were kept beside them: each is opened once, here.
@@ -3889,7 +4210,7 @@ impl Store {
 
     /// The names of `env`'s sealed variables: set and run with, never shown again.
     pub fn sealed_variables(&self, service: &str, env: &str) -> Result<BTreeSet<String>> {
-        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
+        Ok(self.db.query("SELECT name FROM variables WHERE service = ? AND env = ? AND moved = 0 AND write_only = 1", [service, env], |r| r.get(0))?.into_iter().collect())
     }
 
     /// Set, then unset, then seal (`seal`: names set here or kept). A sealed variable a new
@@ -3914,7 +4235,7 @@ impl Store {
             }
             for (n, s, r) in &sealed {
                 c.execute(
-                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference",
+                    "INSERT INTO variables (service, env, name, sealed, reference) VALUES (?, ?, ?, ?, ?) ON CONFLICT (service, env, name) DO UPDATE SET sealed = excluded.sealed, reference = excluded.reference, moved = 0",
                     [service, env, n, s, r],
                 )?;
             }
@@ -3923,6 +4244,69 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// Where `env`'s variables live ([`EnvStore`]); None: roll apps' own.
+    pub fn env_store(&self, service: &str, env: &str) -> Result<Option<EnvStore>> {
+        let row = self.db.query_row(
+            "SELECT state, names, request, seq, by, at FROM env_stores WHERE service = ? AND env = ?",
+            [service, env],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)),
+        );
+        Ok(row.optional()?.map(|(state, names, request, seq, by, at)| EnvStore { state: EnvStoreState::parse(&state), names: serde_json::from_str(&names).unwrap_or_default(), request, seq, by, at }))
+    }
+
+    /// `names` written into the service's folder (`seq`, roll secrets' change) or asked for
+    /// (`request`): written, they're marked moved (read by nothing, kept until a deploy resolves
+    /// from the folder); asked for, they stay as they are until the request is applied.
+    pub fn start_move(&self, service: &str, env: &str, names: &[String], seq: Option<i64>, request: Option<&str>, by: &str) -> Result<()> {
+        let now = self.now()?;
+        let state = if request.is_some() { EnvStoreState::Requested } else { EnvStoreState::Moved };
+        let json = serde_json::to_string(names).unwrap_or_default();
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO env_stores (service, env, state, names, request, seq, by, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET state = excluded.state, names = excluded.names, request = excluded.request, seq = excluded.seq, by = excluded.by, at = excluded.at",
+                params![service, env, state.as_str(), json, request, seq, by, now],
+            )?;
+            if state == EnvStoreState::Moved {
+                for n in names {
+                    c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, n])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A move's change request was applied: its names are moved now.
+    pub fn move_applied(&self, service: &str, env: &str) -> Result<()> {
+        self.db.write(|c| {
+            let names: Option<String> = c.query_row("SELECT names FROM env_stores WHERE service = ? AND env = ? AND state = 'requested'", [service, env], |r| r.get(0)).optional()?;
+            let Some(names) = names else { return Ok(()) };
+            c.execute("UPDATE env_stores SET state = 'moved' WHERE service = ? AND env = ?", [service, env])?;
+            for n in serde_json::from_str::<Vec<String>>(&names).unwrap_or_default() {
+                c.execute("UPDATE variables SET moved = 1 WHERE service = ? AND env = ? AND name = ?", [service, env, &n])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A deploy resolved from the folder: the moved rows (the old sealed copies) go, and the
+    /// environment's plain variables are written there from now on. True when this confirmed it.
+    pub fn confirm_move(&self, service: &str, env: &str) -> Result<bool> {
+        self.db.write(|c| {
+            let n = c.execute("UPDATE env_stores SET state = 'folder' WHERE service = ? AND env = ? AND state = 'moved'", [service, env])?;
+            if n > 0 {
+                c.execute("DELETE FROM variables WHERE service = ? AND env = ? AND moved = 1", [service, env])?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// A move's change request ended without being applied (closed, declined): roll apps' own
+    /// again, and deploys don't ask again (`POST …/variables/move` does).
+    pub fn decline_move(&self, service: &str, env: &str) -> Result<()> {
+        self.db.execute("UPDATE env_stores SET state = 'declined' WHERE service = ? AND env = ? AND state = 'requested'", [service, env])?;
+        Ok(())
     }
 
     /// Who chose each of an environment's references into another environment, by variable.
@@ -6180,6 +6564,114 @@ impl Store {
         Ok(())
     }
 
+    /// A followed copy's record, made before anything is made for it (`source`: its source's
+    /// URL and how it's dialed, sealed to this row).
+    pub fn add_copy_follow(&self, f: &CopyFollow, source: &str) -> Result<()> {
+        let sealed = self.sealer.seal(&format!("copy-follow:{}", f.id), source);
+        self.db.execute(
+            "INSERT INTO copy_follows (id, service, env, ref, name, publication, made_publication, source, state, slot, subscribed, started) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+            params![f.id, f.service, f.env, f.target_ref, f.name, f.publication, f.made_publication as i64, sealed, f.state.as_str(), self.now()?],
+        )?;
+        Ok(())
+    }
+
+    /// Every followed copy's record, oldest first.
+    pub fn copy_follows(&self) -> Result<Vec<CopyFollow>> {
+        let rows = self.db.query(&format!("SELECT {FOLLOW_COLS} FROM copy_follows ORDER BY started"), params![], follow_row)?;
+        rows.into_iter().collect()
+    }
+
+    pub fn copy_follow(&self, id: &str) -> Result<Option<CopyFollow>> {
+        self.db.query_row(&format!("SELECT {FOLLOW_COLS} FROM copy_follows WHERE id = ?"), [id], follow_row).optional()?.transpose()
+    }
+
+    /// A followed copy's source, opened.
+    pub fn copy_follow_source(&self, id: &str) -> Result<String> {
+        let sealed: String = self.db.query_row("SELECT source FROM copy_follows WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("copy {id}")))?;
+        self.sealer.open(&format!("copy-follow:{id}"), &sealed)
+    }
+
+    /// Its state moved to `to` if it's one of `from` now (one compare-and-swap): whether it moved.
+    pub fn move_copy_follow(&self, id: &str, from: &[FollowState], to: FollowState) -> Result<bool> {
+        let from: Vec<String> = from.iter().map(|s| format!("'{}'", s.as_str())).collect();
+        let n = self.db.execute(&format!("UPDATE copy_follows SET state = ? WHERE id = ? AND state IN ({})", from.join(", ")), params![to.as_str(), id])?;
+        Ok(n > 0)
+    }
+
+    /// What may be there now: the source's slot (and the publication the copy made), the
+    /// target's subscription.
+    pub fn mark_copy_follow(&self, id: &str, slot: Option<bool>, subscribed: Option<bool>) -> Result<()> {
+        if let Some(on) = slot {
+            self.db.execute("UPDATE copy_follows SET slot = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        if let Some(on) = subscribed {
+            self.db.execute("UPDATE copy_follows SET subscribed = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        Ok(())
+    }
+
+    // A cutover's steps, each a compare-and-swap on the cutover that holds the follow
+    // ([`CopyFollow::cutover`]; "" for one from before cutovers were named): one that lost it
+    // (another process took the follow over) changes nothing.
+
+    /// A cutover starts on a copy that follows its source.
+    pub fn copy_follow_cutover(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'cutting_over', cutover = ?, stopped = 0 WHERE id = ? AND state = 'following'", params![cutover, id])? > 0)
+    }
+
+    /// Whether `cutover` still holds the follow, cutting over.
+    pub fn copy_follow_holds(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT 1 FROM copy_follows WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// What the cutover is about to stop, or has stopped, so far ([`CopyFollow::stopped`]).
+    pub fn copy_follow_stopped(&self, id: &str, cutover: &str, stopped: u8) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET stopped = ? WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![stopped as i64, id, cutover])? > 0)
+    }
+
+    /// The cutover stopped before ending the follow, and what it stopped was put back: the copy
+    /// follows its source again.
+    pub fn copy_follow_back(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'following', cutover = NULL, stopped = 0 WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover ends the follow: from here the target is the database, and the environment's
+    /// redeploy onto it is what's left (the record stays for it).
+    pub fn copy_follow_cut_over(&self, id: &str, cutover: &str) -> Result<bool> {
+        Ok(self.db.execute("UPDATE copy_follows SET state = 'ending' WHERE id = ? AND state = 'cutting_over' AND COALESCE(cutover, '') = ?", params![id, cutover])? > 0)
+    }
+
+    /// The cutover's redeploy is done (or failed, said where it ran): the record is the end's
+    /// only, forgotten now if nothing is left to drop.
+    pub fn copy_follow_redeployed(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET cutover = NULL, stopped = 0 WHERE id = ?", [id])?;
+        self.db.execute("DELETE FROM copy_follows WHERE id = ? AND state = 'ending' AND slot = 0 AND subscribed = 0", [id])?;
+        Ok(())
+    }
+
+    /// It follows from now on.
+    pub fn copy_follow_following(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET state = 'following', following_since = ? WHERE id = ? AND state = 'copying'", params![self.now()?, id])?;
+        Ok(())
+    }
+
+    /// Its warning before an abandoned follow is ended went out.
+    pub fn copy_follow_warned(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET warned = 1 WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// What's left to do by hand, when ending it couldn't (none: nothing).
+    pub fn copy_follow_said(&self, id: &str, said: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET said = ? WHERE id = ?", params![said, id])?;
+        Ok(())
+    }
+
+    pub fn forget_copy_follow(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM copy_follows WHERE id = ?", [id])?;
+        Ok(())
+    }
+
     /// Whether the environment's schedules run (`scheduled`, default true).
     pub fn scheduled(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_unscheduled WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_none())
@@ -6209,6 +6701,20 @@ impl Store {
             false => self.db.execute("DELETE FROM env_data WHERE service = ? AND env = ?", [service, env])?,
         };
         Ok(())
+    }
+
+    /// Who else uses a linked resource's main branch (a roll Postgres project, a Redis database)
+    /// than `service`'s environment `env`: every other environment linking it that has no data of
+    /// its own (`data: "branch"`), of any service, previews aside (theirs is roll previews' branch).
+    /// `<service name>/<environment>`, sorted.
+    pub fn sharing(&self, kind: LinkKind, r#ref: &str, service: &str, env: &str) -> Result<Vec<String>> {
+        Ok(self.db.query(
+            "SELECT s.name || '/' || e.name FROM links l JOIN environments e ON e.service = l.service JOIN services s ON s.id = l.service \
+             WHERE l.kind = ? AND l.ref = ? AND e.ephemeral = 0 AND NOT (e.service = ? AND e.name = ?) \
+             AND NOT EXISTS (SELECT 1 FROM env_data d WHERE d.service = e.service AND d.env = e.name) ORDER BY 1",
+            params![kind.as_str(), r#ref, service, env],
+            |r| r.get(0),
+        )?)
     }
 
     /// The environment's branches of its linked databases.
@@ -6302,6 +6808,37 @@ impl Store {
     }
 
     /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    /// The key mails' one-click unsubscribe links are signed with ([`Sealer`]).
+    pub(crate) fn unsubscribe_key(&self) -> &[u8] {
+        self.sealer.unsubscribe_key()
+    }
+
+    /// What `person` asked of `project`'s email (`None`: everything its targets send them).
+    pub fn notify_pref(&self, project: &str, person: &str) -> Result<Option<MyNotifications>> {
+        let row: Option<(String, i64)> = self.db.query_row("SELECT pref, updated_at FROM notify_prefs WHERE project = ? AND person = ?", [project, person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(p, at)| serde_json::from_str::<MyNotifications>(&p).ok().map(|p| MyNotifications { updated_at: Some(at), ..p })))
+    }
+
+    /// Everyone's in `project` who asked for less: person → what they asked.
+    pub fn notify_prefs(&self, project: &str) -> Result<HashMap<String, MyNotifications>> {
+        let rows: Vec<(String, String)> = self.db.query("SELECT person, pref FROM notify_prefs WHERE project = ?", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(person, p)| serde_json::from_str(&p).ok().map(|p| (person, p))).collect())
+    }
+
+    /// `person`'s ask of `project`'s email; everything again (the row gone) when it asks for no less.
+    pub fn set_notify_pref(&self, project: &str, person: &str, pref: &MyNotifications) -> Result<()> {
+        if !pref.narrows() {
+            self.db.execute("DELETE FROM notify_prefs WHERE project = ? AND person = ?", [project, person])?;
+            return Ok(());
+        }
+        let json = serde_json::to_string(&MyNotifications { updated_at: None, ..pref.clone() }).expect("JSON");
+        self.db.execute(
+            "INSERT INTO notify_prefs (project, person, pref, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (project, person) DO UPDATE SET pref = excluded.pref, updated_at = excluded.updated_at",
+            params![project, person, json, code_sql::now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Takes up to `want` of `project`'s email recipients for `hour` (unix ms / 3,600,000), of
     /// `per_hour`: how many it may mail now. Hours before the last are forgotten.
     pub fn take_mail(&self, project: &str, hour: i64, want: usize, per_hour: usize) -> Result<usize> {
@@ -6884,6 +7421,23 @@ impl Store {
         self.db.read(|c| Ok(c.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get::<_, String>(0)).optional()?))
     }
 
+    /// The SSH listener's host key (an Ed25519 seed): made once, the one write that wins on any
+    /// node kept, so every node shows people the same key; sealed at rest.
+    pub fn ssh_host_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        const KEY: &str = "ssh_host_key";
+        if self.state(KEY)?.is_none() {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut seed[..]).map_err(|e| Error::Internal(format!("system randomness: {e}")))?;
+            let hex_seed = zeroize::Zeroizing::new(hex::encode(&seed[..]));
+            self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex_seed))?;
+        }
+        let sealed = self.state(KEY)?.ok_or_else(|| Error::Internal("the SSH host key wasn't kept".into()))?;
+        let hex_seed = zeroize::Zeroizing::new(self.sealer.open("ssh:host_key", &sealed)?);
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(hex_seed.as_bytes(), &mut seed[..]).map_err(|_| Error::Internal("the SSH host key doesn't read".into()))?;
+        Ok(seed)
+    }
+
     /// `key` removed: whether it was there (one caller gets true, on any node).
     pub fn take_state(&self, key: &str) -> Result<bool> {
         Ok(self.db.write(|c| c.execute("DELETE FROM state WHERE key = ?", [key]))? > 0)
@@ -7201,6 +7755,26 @@ mod tests {
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
     }
 
+    /// A landing matched by the deploy already in flight, then a newer landing, then both read
+    /// again (a crash before the follower saved its cursor): nothing is queued again, and the
+    /// newer revision stays the newest.
+    #[test]
+    fn a_landing_read_again_never_queues_an_older_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None };
+        let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
+        let queue = |key: &str, sha: &str| s.queue_deployment("svc_a", "production", at(sha), "", Some(key), true).map(|(d, made)| (d.id, made)).unwrap();
+        assert_eq!(queue("landing:5", "x"), (x.id.clone(), false));
+        let (y, made) = queue("landing:6", "y");
+        assert!(made);
+        assert_eq!(queue("landing:5", "x"), (x.id, false), "read again: answered, not queued over y");
+        assert_eq!(queue("landing:6", "y"), (y.clone(), false));
+        let newest: String = s.db.query_row("SELECT id FROM deployments WHERE status = 'queued'", params![], |r| r.get(0)).unwrap();
+        assert_eq!(newest, y);
+    }
+
     #[test]
     fn a_node_with_an_older_lease_cannot_switch_after_a_newer_one_has() {
         let dir = tempfile::tempdir().unwrap();
@@ -7213,5 +7787,49 @@ mod tests {
         assert!(s.switch_active(&sw(None, "dep_new", 2)).unwrap());
         assert!(!s.switch_active(&sw(Some("dep_new"), "dep_old", 1)).unwrap());
         assert!(s.switch_active(&sw(Some("dep_new"), "dep_next", 2)).unwrap());
+    }
+}
+
+/// Where an environment's variables live ([`Store::env_store`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvStore {
+    pub state: EnvStoreState,
+    /// The variables the move took (names only).
+    pub names: Vec<String>,
+    /// The change request it opened, while `requested`.
+    pub request: Option<String>,
+    /// roll secrets' change that wrote them.
+    pub seq: Option<i64>,
+    /// Who moved them (as the audit names them).
+    pub by: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvStoreState {
+    Requested,
+    Moved,
+    Folder,
+    /// Its change request ended unapplied: roll apps' own, and only an explicit move asks again.
+    Declined,
+}
+
+impl EnvStoreState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvStoreState::Requested => "requested",
+            EnvStoreState::Moved => "moved",
+            EnvStoreState::Folder => "folder",
+            EnvStoreState::Declined => "declined",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "requested" => EnvStoreState::Requested,
+            "moved" => EnvStoreState::Moved,
+            "declined" => EnvStoreState::Declined,
+            _ => EnvStoreState::Folder,
+        }
     }
 }

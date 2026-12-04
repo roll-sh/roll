@@ -71,16 +71,19 @@ not the whole list in the agent's context. The token is only in the prompt; revo
 
 ### Toolsets
 
-Every product's tools are about 650 (roll's own and roll code's: 648 tools, ~520 KB, ~85k tokens
-of what a model reads; `pnpm test:mcp-sweep` prints the count and size, `GET /v1/mcp/toolsets`
-each product's), before an agent does anything. Apps is the largest (144 tools, ~24k tokens), then
-secrets (102, ~14k), search (69, ~10k), code (50), previews (49) and tasks (47); measured on main
-2026-11-28 (9bf952e24). Building that list takes 6.5 ms at p50 and 15.5 ms at
-p99 in release (`tools_list_cost`, an ignored test: linear in the tools, 3.2 ms for 149), and a
-client keeps it for a minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
+With every product on, a connection that may use everything lists 681 tools (roll's own, roll
+code's and the agents': ~582 KB, ~94k tokens of what a model reads, as `GET /v1/mcp/toolsets` counts
+them; `pnpm test:mcp-sweep` prints the count and size), before an agent does anything. Apps is the
+largest (150 tools, ~26k tokens), then secrets (102, ~14k), search (82, ~13k), previews (52), code
+(50) and tasks (47); measured 2026-12-04 on main (c960734f3b), the operator's connection. Building
+that list takes 6.5 ms at p50 and 15.5 ms at p99 in release, in process (`tools_list_cost`, an
+ignored test that calls the router directly: linear in the tools, 3.2 ms for 149). End to end, over
+HTTP on 127.0.0.1 to a debug rolld, the whole list took 322 ms at p50 (2026-12-04, with the host's
+load at 110-165 from other work; a release build is several times faster). A client keeps it for a
+minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
 list only those products' tools, as GitHub's MCP server does; the access tools (approvals,
-`access_check`) are always listed. Redis alone is 13 tools and the access tools 14, ~3k
-tokens instead of ~85k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
+`access_check`) are always listed. Redis alone is 13 tools and the access tools 19, ~4.5k
+tokens instead of ~94k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
 toolsets: apps is `apps.observe` (logs, metrics, errors, traces, vitals, CSP reports, SLOs, usage, push,
 events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, jobs, cron runs,
 restarts: 49, ~8.3k), `apps.configure` (services, environments, variables, domains, volumes,
@@ -102,8 +105,8 @@ own built-in ones included ("Cannot have more than 128 tools per request"); Curs
 drop tools past about 40; Windsurf documented a limit of 100 (its docs now live under Devin's
 desktop app, whose MCP configuration states none; checked 2026-11-20). Claude Code defers a long
 list behind its own tool search. So with every product on, VS Code and Cursor need toolsets. Apps
-alone (144 tools) is past VS Code's 128, so there it's an area of apps; secrets (102) with the
-access tools (13) comes near it. Cursor counts its 40 across every server it has, and every area
+alone (150 tools) is past VS Code's 128, so there it's an area of apps; secrets (102) with the
+access tools (19) comes near it. Cursor counts its 40 across every server it has, and every area
 but `secrets.security` is past that with the access tools, so there search mode is the way in
 (`roll mcp install` writes it for both, unless `--all-tools`): the connect panel
 adds up a choice (`GET /v1/mcp/toolsets`: each product's tools, read-only tools and context cost,
@@ -114,9 +117,9 @@ that use them.
 
 ### Search mode
 
-With every product on, a node lists about 500 tools (~56k tokens), past VS Code's
+With every product on, a node lists 681 tools (~94k tokens; see [Toolsets](#toolsets)), past VS Code's
 and Cursor's limits. `/v1/mcp?tools=search` (or `X-MCP-Tools: search`) lists the access tools, `roll_find`
-(a resource by name or link, see [Finding a resource](#finding-a-resource)) and three tools instead, about 2k tokens whatever runs (the three are ~500, `roll_find` ~150). This is the pattern of Cloudflare's code mode and
+(a resource by name or link, see [Finding a resource](#finding-a-resource)) and three tools instead, about 4k tokens whatever runs (the access tools ~3.3k, the three ~500, `roll_find` ~150). Search mode builds only what it lists: 25 ms at p50 end to end for the operator's connection and 35 ms for a token listing ten tools it used lately (82 ms and 167 ms before it stopped building the whole list first, twice for such a token; a debug rolld on 127.0.0.1, 2026-12-04, measured interleaved under the same load). This is the pattern of Cloudflare's code mode and
 GitHub's dynamic toolsets, applied to a stateless server. Beside them it lists the tools this token
 ran in the last two weeks (the 12 it ran most, from the audit log; each only if it may still use
 it), so an agent's everyday calls take no search first, as Atlassian's Rovo server lists its
@@ -147,12 +150,20 @@ dropping wins. A name no tool has is a 400 (a typo would hide a tool otherwise);
 that isn't on the connection is an error result. Like toolsets, this is context size, never
 permission: the token's rules decide every call.
 
-Clients that can't take the whole list get search mode to start with: the connect panel turns it
-on when the picked client's limit is passed (VS Code, Cursor), and `roll mcp config vscode` or
-`cursor` writes `?tools=search` (`--all-tools` for the whole list; `--toolsets`, `--readonly` and
+Every client gets search mode to start with: the connect panel starts with it on for each client,
+and `roll mcp config`, `install` and `adopt` write `?tools=search` (`--all-tools` for the whole
+list, with a warning for a client whose limit it passes: VS Code, Cursor; `--toolsets`, `--readonly` and
 `--lockdown` set the rest of the mode; `--toolsets apps.observe,postgres` takes products and areas, and a product roll doesn't have is refused before a config is written). The server itself doesn't switch on `clientInfo`: the
 2026-07-28 revision makes it optional and asks servers not to change behaviour on it. A
 `claude mcp add` line quotes a URL with a mode, so its `&` doesn't end the command.
+
+Decided 2026-12-04: search mode is where every connect path starts, and the server's own default
+stays the whole list. Why: the whole list is about 680 tools and 93,000 tokens of an agent's context
+before it does anything, whatever the client's limit (the user, 2026-11-30: "we need search
+tools"), so what roll hands out (the connect panel, `roll mcp config`/`install`/`adopt`, Home's
+setup prompt) asks for `?tools=search`. A bare `/v1/mcp` keeps answering the whole list because
+connections made before this, the sweep and the conformance suite read it; switching the default
+under them would hide every tool they call by name.
 
 ### Read-only
 
@@ -263,8 +274,10 @@ A 2026-07-28 client can ask what happened instead of being asked (MCP Events, SE
 agent hears roll's alerts on `access.alert` (`GET /v1/access/alerts`, tied to `access_activity`; a
 person's own connections hear those about their own tokens): a failing tool (`tool_failing`), a decoy token used
 (`decoy_used`, once an hour per decoy), and a leaked token or another product's secret revoked
-(`token_revoked`, `secret_revoked`, with where it was found and never the secret), and the
-checkup's new findings (`checkup_finding`: one node an hour compares the operator's checkup with
+(`token_revoked`, `secret_revoked`, with where it was found and never the secret), a token doing
+something unusual for it (`unusual`: its first use in 30 days of a product, an action or an upstream
+tool, or a spike against its own month, once a day per grant and kind; docs/permissions.md,
+"Unusual behaviour"), and the checkup's new findings (`checkup_finding`: one node an hour compares the operator's checkup with
 what it saw last time, at most 20 a look; the first look only remembers). An agent's own feedback lands there too (`agent_feedback`, from `access_send_feedback`: what it was doing, what happened and what it expected, marked as a model's words so lockdown withholds them; 20 an hour per token), so the operator hears what got in an agent's way where it happened. Previews: `previews.event`
 (created, ready, failed, a visual change waiting, production's browser checks passed or failed on its head, a note or a reply on its pages, deleted; `GET /v1/previews/events`, tied to
 `previews_list`, its project's events only, as the gate filters the list). roll code: `code.landed`
@@ -562,7 +575,10 @@ grant lookup it already does on every request.
   - a tool whose route can `reveal`;
   - an upstream tool pinned `read`, or a resource read, on an upstream roll signs in to (the
     operator's credential, or each person's own sign-in): one anyone could call without a
-    credential is public.
+    credential is public;
+  - any upstream's answer the gateway found sensitive data in (a card number, an IBAN, 20 email
+    addresses or more, an SSN, a national id: [Sensitive data in the gateway](#sensitive-data-in-the-gateway)),
+    whoever may call the upstream.
 
   It errs toward marking: a repo's file may be public, and still marks.
 - A mark lasts an hour from the last read that set it (`flow::WINDOW_MS`). An agent works on one
@@ -637,7 +653,7 @@ Claude.ai: Settings → Connectors → Add custom connector → `https://api.rol
 Codex's `~/.codex/config.toml`; `--client` for some, `--dry-run` to see first), each with OAuth so no
 token is written. It merges: a file's other servers and settings stay, a server already named
 `roll` is left alone (and said so), and a file it can't read as JSON or TOML is left as it is.
-Clients with a tool limit get search mode unless `--all-tools`; `--toolsets`, `--readonly` and
+Every client gets search mode unless `--all-tools`; `--toolsets`, `--readonly` and
 `--lockdown` are as for `roll mcp config`.
 
 `roll mcp plugin --out roll-plugin` writes roll as an Agent Plugin (agent-plugins.org 1.0, the
@@ -724,10 +740,16 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204 |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin; a project admin, for its upstream | who is connected: `[{upstream, user, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at}]`, never a token |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin; a project admin, for its upstream | drop one person's connection → 204 |
+| `PUT /v1/mcp/upstreams/{id}/recording` | mcp admin, and only the operator or a project admin in their own session (403 for a token) | `{retention_days?}` (1 to 365, 30 when left out) → the upstream, with `recording: {retention_days, set_at, set_by}`: its calls are recorded from the next one ([Recording an upstream's calls](#recording-an-upstreams-calls)). 400 without `ROLL_SECRET_KEY` |
+| `DELETE /v1/mcp/upstreams/{id}/recording` | the same | record nothing more → 204; what was kept stays until it expires |
+| `GET /v1/mcp/upstreams/{id}/recordings` | mcp read; a project's member, for its upstream | `?limit=` (1 to 200, 50) `&before=` (unix ms) → `{upstream, name, recording, whose, records: [{id, upstream, at, expires_at, kind, name, method, caller: {grant, person, operator}, outcome, status, duration_ms, audit, bytes, cut_bytes}]}`, newest first, never their content. `whose` is `all` for whoever manages the upstream or may reveal on it, else `own`: the caller's own calls |
+| `GET /v1/mcp/upstreams/{id}/recordings/{rec}` | mcp reveal (a project's admin, for its upstream) | one record, `{…, outside: true, content: {arguments, answer}}`; audited (`mcp.recording.read`). 404 for one that isn't there or expired |
 
-`mcp_list_upstreams` is the one tool roll has for them (the list, with the caller's own
-connection to each `oauth` upstream and, for a token, the tools it reaches in each); registering, reviewing, curating, limiting and removing are a person's call,
-and so is signing in, so they have none (`no-tool.txt`).
+`mcp_list_upstreams` is roll's tool for them (the list, with the caller's own
+connection to each `oauth` upstream and, for a token, the tools it reaches in each), with
+`mcp_list_upstream_recordings` beside it (an upstream's recorded calls, never their content);
+registering, reviewing, curating, limiting, recording and removing are a person's call,
+and so are signing in and reading a record's content, so they have none (`no-tool.txt`).
 
 A token manages upstreams only with `admin` on `mcp`, and never sets a credential or registers
 an `oauth` upstream. A person who isn't an admin reaches the list, their own sign-in, and a call
@@ -765,7 +787,7 @@ members reach it as their roles there allow, and nobody else reaches it at all.
   | --- | --- |
   | viewer | `read`: lists them, reads one, calls its read-only tools |
   | developer | also `write`: calls its tools that write |
-  | admin, owner | also `delete` and `admin`: calls every tool, registers, reviews, curates, limits and removes them, and sees who is connected |
+  | admin, owner | also `delete`, `admin` and `reveal`: calls every tool, registers, reviews, curates, limits and removes them, sees who is connected, and reads its [recorded calls](#recording-an-upstreams-calls) |
 
   A role's rule names the whole upstream, so a token's rules still narrow it within
   [some tools](#what-a-rule-can-name) or [some values](#a-tools-resource), and a person's token
@@ -1019,7 +1041,7 @@ tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
   approve it.
 - **The pin can't move under a decision.** The gate hands the route the action and hash it decided
   by; the route reads the pin again and answers 409 `reviewed` if it's another: reviewed again,
-  or held at another action or given another resource argument since.
+  or held at another action, given another resource argument or other argument constraints since.
 - **A tool with a resource argument is called for one value.** The call is then about
   `mcpu_…/<tool>:<value>`, read by the gate from the body it parsed, and the route sends the
   upstream those same parsed arguments ([A tool's resource](#a-tools-resource)).
@@ -1063,6 +1085,9 @@ and Docker's gateway let an admin pick them:
   an upstream's pinned tools to tick under "MCP servers".
 - A tool the operator gave a resource argument is named once more, by value:
   `"index": "create_issue:acme/site"` ([A tool's resource](#a-tools-resource)).
+- A rule `"within": "<set>"` reaches only the calls whose arguments meet that constraint set of
+  the tool ([Argument constraints](#argument-constraints)); other calls are decided by the token's
+  other rules.
 
 ### A tool's resource
 
@@ -1142,12 +1167,117 @@ call roll refused.
   stays in roll's one evaluator ([docs/permissions.md](permissions.md), "An MCP upstream's
   tools", says why the value goes in `index`).
 
+### Argument constraints
+
+A rule that reaches `create_refund` reaches every amount. The operator can give a pinned tool
+named sets of constraints on its top-level arguments, and a rule or a guardrail then names a set,
+as AWS AgentCore Policy's Cedar conditions on `context.input` and Permit's MCP gateway hold a tool
+to its arguments' values:
+
+```sh
+curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/payments/tools/create_refund/curation \
+  -H "Authorization: Bearer $ROLL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"constraints": {"small": {"amount": {"max": 500}, "currency": {"one_of": ["usd", "eur"]}},
+                      "cap": {"amount": {"max": 10000}}}}'
+```
+
+```json
+[
+  { "product": "mcp", "resources": [{ "id": "mcpu_x", "index": "create_refund" }], "within": "small", "actions": { "write": "allow" } },
+  { "product": "mcp", "resources": [{ "id": "mcpu_x", "index": "create_refund" }], "actions": { "write": "ask" } }
+]
+```
+
+```json
+{ "never": [{ "product": "mcp", "resources": [{ "id": "mcpu_x", "index": "create_refund" }], "actions": ["write"], "outside": "cap", "reason": "larger refunds are done by hand" }] }
+```
+
+That token refunds up to 500 dollars or euros, asks a person about anything else, and nobody
+refunds more than 10,000 through roll, whatever their token says.
+
+- **A constraint is on one top-level argument:** `one_of` (1-64 strings or numbers, matched
+  exactly as sent), `min` and `max` (numbers; integers compare exactly, past 2^53 too), `glob` (a
+  string, matched with roll code's table, `code_review::glob::whole`: `*` within one
+  `/`-separated part, `**` any number of parts, `?` one character, never matched recursively; a
+  string over 4 KiB is within no glob, and neither is an empty one), or `absent: true` (not given
+  at all: a `null` is given). Several on one argument all hold (`{"min": 1, "max": 500}`), and
+  `absent` stands alone. A set holds when every constraint in it does. At most 8 sets a tool and
+  16 arguments a set; a set's name is 1-32 of `a-z`, `0-9`, `_` and `-`.
+- **They fit the pin.** Each argument a constraint reads is a top-level property of the tool's
+  pinned `inputSchema`, of a type the constraint reads when the schema gives one (`max` on a
+  `"string"` is a 400); an argument that must be `absent` may be any identifier. They're kept
+  beside the pin as `curation.constraints`, never in its definition, so the hash and [the
+  check](#pinned-definitions) don't move. A review that would pin the tool so they no longer fit
+  (the upstream renamed `amount`) is a 409 that pins nothing, as for a resource argument: the
+  operator changes or clears them first (`{"constraints": {}}` or `null`).
+- **A rule `within` a set** reaches a call only when its arguments meet that set. Where they
+  don't, the call is decided as if that rule didn't match: by the token's other rules (an `ask`
+  rule, "ask for anything else") or refused. Listing counts it (`tools/list`, search mode, the
+  upstreams' list: some calls meet it); nothing that isn't a call does (reading or managing the
+  upstream, its prompts and resources). A rule within a set the tool doesn't have reaches nothing,
+  and `within` is only on `mcp` rules.
+- **A guardrail `outside` a set** refuses every call whose arguments don't meet it, whoever's
+  token it is, and no approval gets past it (docs/permissions.md, "Guardrails"). An entry outside
+  a set the tool doesn't have refuses every call of it.
+- **Missing or the wrong type is outside.** An argument a constraint names that isn't given, or
+  isn't the type the constraint reads (`"500"` for a `max`, a `null`), fails it, unless the
+  constraint is `absent`: a rule within the set doesn't reach the call, and a guardrail outside it
+  refuses it. Sets stored so they don't read are none: rules within them reach nothing, guardrails
+  outside them refuse.
+- **It names the constraint, never the value.** A refusal's `unmet`, the audit row of an ask or a
+  refusal (`rule: {kind: "unmet", unmet, rule?}`) and `POST /v1/access/check` name each set a rule
+  would have decided by and its first failed constraint: `{tool, set, argument, constraint,
+  failed}`, `failed` one of `missing`, `wrong_type`, `given`, `outside` and `no_such_set`
+  (docs/permissions.md, "Which rule decided"). A guardrail's refusal names its set the same way
+  (`guardrail.unmet`). The value is the caller's and can be anything, so it's never repeated.
+- **What was checked is what's sent.** The gate checks the `arguments` it parsed once, as it reads
+  a resource argument's value, and hands the route that parse and the sets it checked against; the
+  route sends the upstream exactly that parse. Sets changed between the decision and the call make
+  it a 409 `reviewed`, as after a review. A body with `amount` twice is one value to both.
+- **Approved once.** An approval of a call of a tool with constraints is never remembered: the rule
+  remembering would add names the tool, which reaches every argument, past the sets the token's
+  rules keep to.
+- **The operator's, and audited.** Setting them is a curation (`admin` on the whole upstream, as a
+  review), from the dashboard's review panel, `roll mcp upstream curate --constraints JSON` or the
+  route. Each change is an audit row, `mcp.tool.constraints`, about the tool (`mcpu_…/<tool>`),
+  with the sets as they are now (the operator's own words; never a call's values).
+- **What it doesn't do.** roll checks what the call sends, not what the upstream makes of it: an
+  argument left out may default to anything there (constrain it as required by naming it), and a
+  `currency` of `"USD"` isn't `"usd"`. Read the tool's schema as you review it.
+
+Decided 2026-12-03, each the safest workable option:
+
+- **Constraints only ever narrow.** A rule within a set reaches less than the same rule without it
+  (and covers only rules within the same set, so tightening and a token's own children keep it),
+  and an entry outside a set refuses only what the entry without it would. Why: a set the operator
+  gets wrong fails toward asking or refusing, never toward allowing.
+- **Missing or of the wrong type is refused** (outside every set that names it), unless the
+  constraint is `absent`. Why: an amount the model left out, or sent as `"500"`, must never read
+  as "at most 500"; the upstream may default or coerce it to anything.
+- **Named sets on the tool, and a rule names one.** Why: the case that asks for this needs two
+  bounds at once (allow up to 500, never past 10,000), which one set per tool can't hold; and so
+  rules and guardrails stay rules, decided by `Rule::matches` in the one evaluator, while the sets
+  stay the operator's review.
+- **Not an expression language, and top-level arguments only.** No `or` or `not` beyond "every
+  constraint of a set holds" (two rules within two sets are an or), no nested paths
+  (`refund.amount`) and no array elements in this version. Why: a nested path's meaning depends on
+  schema details a review can't pin, and every operator added is attack surface in the evaluator.
+- **The gateway decides on the arguments it parsed and sends exactly those**, as a resource
+  argument's value. Why: what was checked is what goes out, never a second reading of the bytes.
+- **Part of the pinned review.** Why: changing them changes what every token reaches, so it's the
+  operator's action, audited, and checked again by every review.
+
+Its tests: `crates/roll-mcp/tests/gateway.rs::a_rule_reaches_a_tool_only_within_its_argument_constraints`
+(the gate and the gateway against a fake upstream), `roll-access/src/constraints.rs`'s (each
+constraint) and `roll-auth/src/scope.rs::a_rule_within_a_constraint_set_reaches_only_calls_that_meet_it`.
+
 ### Curating
 
 A pinned tool is offered as its upstream wrote it. The operator can change how one is offered
 without unpinning it, as Cloudflare's portals let an admin: list it under another name, describe
 it in their own words, hide it, decide its calls as a stricter action than its annotations
-gave it, or mark one of its arguments as its resource.
+gave it, mark one of its arguments as its resource, or give it [argument
+constraints](#argument-constraints).
 
 ```sh
 curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/tools/search/curation \
@@ -1155,7 +1285,7 @@ curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/tools/search/curation \
   -d '{"alias": "find_issues", "description": "Find issues by keyword. Read-only."}'
 ```
 
-The body is `{alias?, description?, hidden?, action?, resource_arg?}`: a field left out stays as it is, and
+The body is `{alias?, description?, hidden?, action?, resource_arg?, constraints?}`: a field left out stays as it is, and
 `null` clears it (`hidden: null` shows the tool). `{tool}` is always the upstream's own name for
 the tool. The answer is the tool's `name`, `listed_as`, `action` (what a call is decided as),
 `pinned_action` (what its annotations said), `hash` and `curation`.
@@ -1207,6 +1337,11 @@ the tool. The answer is the tool's `name`, `listed_as`, `action` (what a call is
   argument of the tool as pinned is a 400, `null` clears it, and a review that would pin the
   tool without it is a 409. Changed while a call is being decided, that call is a 409
   `reviewed`.
+- **Constraints hold a rule to some calls** ([Argument constraints](#argument-constraints)):
+  `{"constraints": {"small": {"amount": {"max": 500}}}}` replaces the tool's sets, so a rule
+  `"within": "small"` reaches only calls that meet `small`. They fit the pinned schema (a 400
+  otherwise), `{}` or `null` clears them, a review they no longer fit is a 409, and each change is
+  in the audit log. Changed while a call is being decided, that call is a 409 `reviewed`.
 - **A hidden tool stays pinned and is offered to nobody:** it isn't in `tools/list`, search mode
   or the list's `tools`, and a call answers 404 `hidden`. For a token the gate says so, deciding
   the call as the tool was pinned: only a token that reaches the tool learns it's hidden, and
@@ -1478,6 +1613,8 @@ nothing an upstream answers reads as roll's: it can't pose as an approval to ope
 Its own JSON-RPC error is its answer too (`is_error`). Text is cut at 48 KiB; blocks that are
 neither text nor an image (audio, embedded resources) aren't passed on, and the result says so.
 An upstream's `outputSchema` is pinned but not listed, since the shape a client gets is roll's.
+When the gateway found [sensitive data](#sensitive-data-in-the-gateway) in the answer, the
+envelope and roll's `structuredContent` say so, `sensitive: {kind: count}`.
 
 Under [lockdown](#lockdown), all of it is withheld: each block's text, each picture and the
 structured answer come back as `[withheld: an upstream MCP server's answer, text from outside
@@ -1613,6 +1750,7 @@ curl -X PATCH $ROLL_API_URL/v1/mcp/upstreams/tracker \
   | `p50_ms`, `p95_ms` | how long the calls it answered took (results and its own errors); `null` when it answered none |
   | `last_error_at`, `last_error` | when a call last failed, and why, cut to 300 characters: `{kind, text}` in roll's words (`unreachable`, `limited`), or `{kind: "tool_error", upstream_text, outside: true}` in the upstream's own, marked as its answers are |
   | `ema_refusals`, `last_ema_refusal` | how many times a person's enterprise sign-in got no token there since this node started (the provider or the authorization server refused, or couldn't be asked), and the last one `{at, text}` in roll's words: they got the Connect prompt ([Through a person's enterprise sign-in](#through-a-persons-enterprise-sign-in)) |
+  | `hook_denied`, `hook_failed`, `hook_redacted`, `last_hook_failure` | what its [hook](#hooks) decided since this node started: calls it refused, calls refused because it failed, answers it redacted, and its last failure `{at, text}` in roll's words |
 
   A call refused before the limits (a tool that isn't pinned, is hidden or held, a person who
   isn't connected) isn't counted: it says nothing about the upstream. Another node answers its
@@ -1622,6 +1760,284 @@ curl -X PATCH $ROLL_API_URL/v1/mcp/upstreams/tracker \
   and `McpUpstreamLimited`, by `upstream` (docs/cloud/README.md, "Metrics"). The dimension is the
   upstream's id and nothing else: never a tool's name, a call's arguments, or any part of its URL.
   The call's own access line is the route's pattern, like every route's.
+
+### Hooks
+
+Like Docker's MCP Gateway interceptors, AgentCore's Lambda interceptors and Cloudflare's portal
+DLP, whoever manages an upstream may set a **hook** on it: an HTTPS endpoint of theirs that roll
+asks about every call of the upstream's tools, prompts and resources, twice: before the call is
+sent, and after its answer comes back, before the model reads it
+(`crates/roll-mcp/src/gateway/hook.rs`).
+
+```sh
+curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/hook \
+  -H "Authorization: Bearer $ROLL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url": "https://hooks.example/roll"}'
+# {"upstream": "mcpu_…", "name": "tracker", "hook": {"origin": "https://hooks.example", "set_at": …, "set_by": "operator"}, "secret": "whsec_…"}
+curl -X DELETE $ROLL_API_URL/v1/mcp/upstreams/tracker/hook -H "Authorization: Bearer $ROLL_ADMIN_TOKEN"
+```
+
+What a hook is sent (`POST`, JSON, at most 1 MiB; a call larger than that is refused as the hook
+failing):
+
+```json
+{"type": "mcp.gateway.call", "phase": "before",
+ "upstream": {"id": "mcpu_…", "name": "tracker", "project": null},
+ "kind": "tool", "name": "search", "method": "tools/call",
+ "arguments": {"q": "issues by [redacted: a GitHub token]"},
+ "caller": {"grant": "grt_…", "person": "usr_…", "operator": false},
+ "answer": null, "own_sign_in": false}
+```
+
+After the call `phase` is `after` and `answer` is what the upstream answered (its `content`,
+`structuredContent` and `isError`; its JSON-RPC error as `{error: {code, message}}`). `kind` is
+`tool`, `prompt` or `resource`; for a prompt or a resource `arguments` is the request's params.
+It answers one of:
+
+- `{"decision": "allow"}`;
+- `{"decision": "deny", "reason": "…"}`: the call is refused (before: it's never sent; after: its
+  answer is withheld);
+- `{"decision": "redact", "replace": [{"text": "…"}, …]}`, after the call only: every occurrence of
+  each span in the answer's strings is replaced with roll's own `[redacted]` (at most 256 spans,
+  each 1 to 4,096 bytes). Keys are left alone, and so are the bytes a content block carries: an
+  `image` or `audio` block's `data`, a resource's `blob` (`roll_auth::sensitive::At`, the one rule
+  the hook, recordings and masking share). A field named `data` anywhere else (structured content)
+  is text: the hook is shown it and its spans are redacted.
+
+Decided 2026-12-03, each the safest choice:
+
+- **Off by default, set per upstream by whoever manages it**: the operator, or a project's admin
+  in their own session for the project's upstream, exactly who may set its credential ([In a
+  project](#in-a-project)). Never a token, even one with `admin` on it (403): a token choosing
+  where every call is sent would be a way out of roll. Both routes are `admin` on `mcp`, and have
+  no tool (a person's call, and the PUT answers a secret).
+- **roll makes the secret**, `whsec_` and 32 random bytes, answers it once and keeps it sealed to
+  the upstream (`ROLL_SECRET_KEY`); no answer, log or audit row holds it again. Setting the hook
+  again makes a new one. A server without `ROLL_SECRET_KEY` takes no hooks.
+- **Signed as roll's webhooks are**: Standard Webhooks' `webhook-id`, `webhook-timestamp` and
+  `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of `id.timestamp.body`), with MCP Events'
+  signer (`roll_access::event_subs::sign`). Verify it with any Standard Webhooks library and the
+  shown secret.
+- **HTTPS on a public address only**: `roll_net::PublicOnly` resolves its host, no redirects, no
+  proxy, and `roll_net::literal_private_host` refuses an address written out (`127.0.0.1`,
+  `[::1]`, `169.254.169.254`, `localhost.`). Checked when it's set (400) and again on every call.
+  A URL holding a user or password is refused: the signature is the credential. Only its origin is
+  ever shown (a path can hold a key). `ROLL_MCP_GATEWAY_ALLOW_PRIVATE` (local development only,
+  as for upstreams) lets it be plain `http` on loopback; the tests use it.
+- **2 s, and it fails closed.** No answer within 2 s, a status that isn't 2xx, an answer over 1
+  MiB, one that isn't a JSON object, a decision roll doesn't know, or `redact` before the call:
+  the call is refused, 502 `{code: "hook_failed", refused: "hook", phase}`, saying in roll's words
+  that the hook failed and why (`it answered HTTP 500`), never what it answered.
+- **It decides a live call, so it's asked in line**, not through the delivery queue roll code's
+  webhooks, review apps and MCP Events use (`review_deliveries`). That queue delivers what already
+  happened, later, with retries; a call can't wait for a retry, and a decision that arrives after
+  the call decides nothing.
+- **It sees no credential and no sensitive value.** Arguments and answers go through the
+  credential detector first ([Credentials kept out of what agents write](#credentials-kept-out-of-what-agents-write):
+  each one found becomes `[redacted: <kind>]`), arguments' secret-named fields are redacted as the
+  audit log redacts them, every sensitive value found is masked (`[card ••••1234]`: [Sensitive data
+  in the gateway](#sensitive-data-in-the-gateway)) whatever the upstream's own mask, and roll's or
+  the upstream's credential is never in what it's sent.
+- **A person's own sign-in is theirs.** A call made with a person's own credential at an `oauth`
+  upstream (their mail, their GitHub) is shown with `arguments` and `answer` as their sizes only
+  (`{"bytes": n}`) and `own_sign_in: true`. Its hook may allow or deny it; a `redact` for it is
+  the hook failing (it saw nothing to redact). Why: a hook belongs to whoever manages the
+  upstream (a project's admin), who otherwise would read every person's mail through it; a
+  decision by caller, tool and size still lets them stop a call.
+- **It can only narrow.** `allow`, `deny` or `redact`: it never adds text (a span becomes roll's
+  `[redacted]`, never the hook's words), never changes the arguments sent, never adds a tool, and
+  reaches nothing the gate didn't already allow. It runs after the gate, limits and pins.
+- **A deny is refused** 403 `{code: "hook_denied", refused: "hook", phase, reason}`, `reason`
+  `{upstream_text, outside: true}` or `null`. **The reason is untrusted text**: cut to 300
+  characters, its invisible characters written out, marked `outside`. Through `/v1/mcp` it's a
+  tool error whose text quotes the reason as a JSON string after roll's words; under
+  [lockdown](#lockdown) it's withheld.
+- **Audited apart from the call.** A refusal, a failure and a redaction each write an audit row
+  (source `gateway`, route `mcp.hook`, the caller's grant and person) with
+  `rule: {kind: "hook", phase, outcome: "denied"|"failed"|"redacted", replaced}`; a redaction's
+  `args` are `{hook: "redacted", replaced, strings}`: counts, never the content. An allow writes
+  none beyond the call's own row.
+- **Health counts it separately**: `hook_denied`, `hook_failed`, `hook_redacted` and
+  `last_hook_failure` in the upstream's `stats` ([Limits and health](#limits-and-health)), since
+  this node started. A call a hook refused before it was sent isn't in `calls`.
+
+In the dashboard, an upstream's review has a "hook" row: its origin, when and by whom it was set,
+what it decided lately, and a field to set or replace it (the secret shown once) or take it off.
+From the CLI: `roll mcp upstream hook <id|name> --url https://… | --off`.
+
+Its tests: `crates/roll-mcp/tests/gateway.rs`
+(`an_upstreams_hook_allows_refuses_or_redacts_its_calls_and_fails_closed`: allow, a deny before
+the call that never reaches the upstream, a redact after, a timeout and a 500 each refusing, the
+signature verified with the shown secret, a credential in the arguments arriving redacted, a token
+refused, a field named `data` in structured content shown and redacted as text;
+`a_hook_on_a_private_address_is_refused`; a person's own sign-in shown as sizes, its redact
+failing, its record metadata only, in `a_person_signs_in_to_an_upstream_and_its_tools_run_as_them`),
+against a fake hook on loopback.
+
+### Recording an upstream's calls
+
+Like Teleport's recorded MCP requests, whoever manages an upstream may have roll keep a record of
+each call of its tools, prompts and resources (`crates/roll-mcp/src/gateway/recording.rs`, the
+store `crates/roll-access/src/recordings.rs`):
+
+```sh
+curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/recording \
+  -H "Authorization: Bearer $ROLL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"retention_days": 30}'
+roll mcp upstream recordings tracker              # who called what, and how it went
+roll mcp upstream recordings tracker --show rec_… # one record, with what it sent and answered
+```
+
+A record is one call that got as far as being sent (a hook's refusal before it included): `kind`
+(`tool`, `prompt` or `resource`), its own `name` and `method` (`tools/call`, `prompts/get`,
+`completion/complete`, `resources/read`), `caller` (`grant`, a token's; `person`; or `operator`),
+`outcome` (`answered`, `tool_error`, or roll's refusal: `hook_denied`, `hook_failed`,
+`upstream_unreachable`, `upstream_busy`, …) and `status`, `duration_ms`, `audit` (the id of the
+call's row in the audit log, when one was written: a token's call, a person's, the operator's
+through `/v1/mcp`; the operator's own token calling the route directly writes none), its size and
+what was cut. Its content is `{arguments, answer}`: what was sent, and the route's own answer,
+envelope and all. A call made with a person's own sign-in keeps no content (below).
+
+Decided 2026-12-03, each the safest choice:
+
+- **Off by default, per upstream, turned on by whoever may set its hook**: the operator, or a
+  project's admin in their own session for the project's upstream ([Hooks](#hooks)). Never a
+  token, even one with `admin` on it (403): what every caller sends would be kept at a token's
+  word. Turning it on or off is audited (`mcp.recording.on`, `mcp.recording.off`, source
+  `gateway`). Turning it off keeps nothing more; what was kept stays until it expires, and
+  removing the upstream removes every record of it.
+- **A person's own sign-in is kept as metadata only.** A call made with a person's own credential
+  at an `oauth` upstream is recorded as its tool, caller, outcome, duration and audit row, with
+  content `{withheld: "…"}`: never its arguments or its answer. Why: reading a record is `reveal`
+  on the upstream, which a project's admins hold, and a person's mail or repositories read through
+  their own sign-in are theirs, not the project's. The call still has its audit row.
+- **The credential guard runs first.** What a record keeps went through the credential detector
+  a hook's request does ([Credentials kept out of what agents write](#credentials-kept-out-of-what-agents-write):
+  each one found is `[redacted: <kind>]`), arguments with a secret's name are redacted as the
+  audit log keeps them, and the bytes a content block carries (a picture's, a sound's, a
+  resource's blob) are kept as their size; a field named `data` elsewhere is text. roll's and the
+  upstream's own credential never are in a call's arguments or answer, so never in a record. With
+  [masking](#sensitive-data-in-the-gateway) on, the answer was masked before it's kept, and the
+  arguments are kept masked the same way.
+- **Sealed at rest** with `ROLL_SECRET_KEY` (the gateway's sealer, as an upstream's credential is),
+  bound to the upstream and the record's id: it opens as no other record's, nor as a credential.
+  Only what a list shows is in the clear. A server without the key records nothing (400).
+- **Upstream text stays outside text.** The answer is kept as roll answered it, so what the
+  upstream wrote is still `upstream_text` under `outside: true`, and the record itself is marked
+  `outside`. No tool reads a record's content (below), so a model never reads one through `/v1/mcp`;
+  if a tool ever does, lockdown withholds it as it withholds any of an upstream's text.
+- **Content is `reveal`, and every read audited; the list is `read`.** A record holds whatever an
+  upstream answered anyone, so reading one is `reveal` on the upstream (a project's admins and
+  owners have it on its upstreams; a viewer or developer doesn't), and each read writes a row
+  (`mcp.recording.read`, `action: "reveal"`, who read which record, never the content). Listing is
+  `read`, and a caller who neither manages the upstream nor may reveal on it lists only their own
+  calls (`whose: "own"`): who called what is other people's business. The list's tool is
+  `mcp_list_upstream_recordings`; reading content has none (a credential-like value, a person's
+  call: `no-tool.txt`).
+- **The audit chain is untouched.** Records aren't audit rows and never go into the chain or its
+  sinks: a record names its call's row by id. The row's id is chosen before the route runs and
+  handed to it (`roll_auth::AuditRow`), by the gate for a token's request or a person's, and by
+  `/v1/mcp` for the operator's call.
+- **Bounded.** A record keeps at most 256 KiB: the arguments up to 64 KiB and the answer the rest;
+  past that the rest is cut, leaving `{cut: {bytes, kept}, text}` whose text ends `… [cut: N more
+  bytes]`, and the record's `cut_bytes`. An upstream's records hold at most 1 GiB together (what's
+  sealed): a new one pushes the oldest out, in the same write.
+- **Retention per upstream**: 30 days unless set, 1 to 365. A record expires at its time plus the
+  upstream's retention, and a change of retention moves every record's expiry. An expired record
+  is never answered, and the store's hourly prune deletes it.
+- **It never decides a call.** A record is kept after the call was answered (it was already sent);
+  one that can't be kept is logged and the call answers all the same.
+
+In the dashboard, an upstream's admin panel has a "Recordings" tab: the toggle and how long records
+are kept, the list, and a record read with its content as escaped text. From the CLI: `roll mcp
+upstream recordings <id|name> [--show REC] [--on [--retention-days N] | --off]`.
+
+Its tests: `crates/roll-mcp/tests/gateway.rs`
+(`an_upstreams_calls_are_recorded_only_when_on_and_read_as_reveal`: nothing recorded while off,
+a token refused turning it on or off, a record's caller and audit row, the credential in the
+arguments redacted and the answer kept, a reading token listing its own calls and refused the
+content, a revealing one reading it, sealed, and audited;
+`recorded_calls_are_cut_to_size_and_swept_after_their_retention`), the CLI's
+`crates/roll-cli/tests/mcp_upstream.rs`, and the dashboard's `mcp-servers.test.tsx`.
+
+### Sensitive data in the gateway
+
+Like Lasso's Presidio masking and Cloudflare's portal DLP, the gateway looks for sensitive data in
+every call of an upstream's tools, prompts and resources, in what goes out and in what comes back
+(`roll_auth::sensitive`, beside the [credential detector](#credentials-kept-out-of-what-agents-write);
+`crates/roll-mcp/src/gateway/sensitive.rs`):
+
+| kind | found when |
+| --- | --- |
+| `card` | 13 to 19 digits, a space or a dash allowed between groups, a card issuer's prefix at its lengths (Visa, Mastercard, Amex, Discover, JCB, Diners, UnionPay, Maestro), Luhn-valid, and not one digit over and over |
+| `iban` | a country's IBAN length (ISO 13616's registry) and mod 97, written electronically or in groups of 4, upper case |
+| `email` | 20 distinct addresses or more in one answer or one call's arguments (a contact list, never a reply's signature: fewer isn't a finding) |
+| `ssn` | `AAA-GG-SSSS` with dashes or spaces, by the SSA's rules: no area 000, 666 or 9xx, no group 00, no serial 0000, and never the numbers that were only ever examples (078-05-1120, 219-09-9999, 123-45-6789). Nine digits without separators are too often something else |
+| `national_id` | a national id whose check digit holds: Spain's DNI and NIE, Italy's codice fiscale, Brazil's CPF (written with its dots and dash), Finland's henkilötunnus, Sweden's personnummer (with its separator) |
+
+Each value needs a boundary on both sides: never inside a longer number or word, nor a number with
+decimals. Each detector has its near misses tested (`crates/roll-auth/src/sensitive.rs`).
+
+- **On what comes back**: an answer holding any kind marks the token `private` for the
+  [flow guard](#flow-guard) (`<tool>, an answer holding sensitive data (card)`), whoever may call
+  the upstream, so an agent that also read outside text is asked before it sends data out. The
+  route's envelope says what was found, `sensitive: {kind: count}` (roll's field beside the
+  upstream's, so an upstream can't claim or hide a finding), and so does the tool's
+  `structuredContent` through `/v1/mcp`.
+- **On what goes out**, beside the credential guard: a call's arguments are scanned and what's
+  found is counted in the audit log. The call is sent all the same.
+- **In the audit log**: a row of its own beside the call's (source `gateway`, route
+  `mcp.sensitive`, decision `allow`), `args: {in: "answer"|"arguments", sensitive: {kind: count},
+  unscanned, masked, call}`, where `call` is the id of the call's own row and `unscanned` counts
+  the pictures and blobs that weren't scanned.
+- **Masking**, when an upstream's manager turns it on for some kinds (`mask: ["card", "iban"]` on
+  `PATCH /v1/mcp/upstreams/{id}`, `null` or `[]` for none): each value of those kinds in an answer
+  is written as roll's words, `[card ••••1234]` (the last four digits, what a receipt shows),
+  `[iban ••••]`, `[email ••••]`, `[ssn ••••]`, `[national id ••••]`, before the hook, the
+  recording or the model reads it; the record keeps the call's arguments masked the same way. The
+  finding still counts and still marks. Setting it is audited (`mcp.mask`, with the kinds).
+
+Decided 2026-12-03, each the safest choice:
+
+- **Detect and mark by default; masking is opt-in per upstream.** A false positive costs nothing
+  when it only marks (the flow guard asks a person once, if the token also read outside text and
+  then sends data out), and a lot when it masks (an order number that happens to be Luhn-valid
+  disappears from the answer the agent needed).
+- **Never refused on the way out.** Tools that send mail and take payments are meant to be sent
+  addresses and card numbers: the arguments are counted, and the flow guard decides egress as it
+  always has.
+- **A matched value is never logged, never sent to a hook, never in an audit row, and never
+  recorded unmasked when masking is on.** Kinds and counts only. A hook is sent every value found
+  masked, whatever the upstream's own mask (as it's sent no credential); a record keeps what the
+  caller was answered, so with masking off it keeps the answer as it was, sealed and read as
+  `reveal` as every record is.
+- **Marking feeds the existing flow guard as `private`.** There's no new decision path: the flow
+  guard's rules, policy (`flow_guard`) and approvals decide, as for any other private read.
+- **Text only.** The detectors read the parsed text of what was sent and answered (each string,
+  never an object's keys); the bytes a content block carries (an `image` or `audio` block's
+  `data`, a resource's `blob`) aren't scanned and are counted as `unscanned`. A field named `data`
+  anywhere else is text, scanned and masked like any other.
+- **No model judges.** Each kind is a format and its check digit: deterministic, so the same text
+  always finds the same, and nothing in an answer can talk a detector out of a finding (a model
+  reading the upstream's text could be prompt-injected by it).
+- **Like a hook, masking is set by whoever may set the upstream's hook**: the operator, or a
+  project's admin in their own session; never a token, even one with `admin` on it (403): a token
+  turning masking off would be a way to read what was masked.
+
+In the dashboard, an upstream's review has a "masking" row: a box for each kind and what it reads
+as once masked. From the CLI: `roll mcp upstream mask <id|name> --kinds card,iban | --off`. As
+code: `"mask": [...]` in `roll mcp export|plan|apply`'s file, and Terraform's
+`roll_mcp_upstream_mask`.
+
+Its tests: the detectors' positives and near misses in `crates/roll-auth/src/sensitive.rs`;
+`crates/roll-mcp/tests/gateway.rs`
+(`a_card_in_an_upstreams_answer_marks_the_token_private_and_is_audited_by_kind`: outside text
+alone lets a write through, a card in an answer then makes it ask, the audit rows count the card
+and an IBAN that went out, without either value;
+`masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_recording`: off, the
+answer untouched and the hook still reading roll's words; a token refused; on, the caller, the
+hook and the record reading `[card ••••1111]`; off again, untouched), and the dashboard's
+`mcp-servers.test.tsx`.
 
 ### Known servers
 
@@ -1689,6 +2105,13 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   p50 and p95 over the last 15 minutes on the node that answered, when it last failed and why,
   and the two limits to edit (empty is none). Saving sends only the limit that moved and asks
   nothing of the server.
+- **An admin masks sensitive data in an upstream's answers** where they review it
+  ([Sensitive data in the gateway](#sensitive-data-in-the-gateway)): a box for each kind, with what
+  a masked value reads as, saved together.
+- **An admin reads an upstream's recorded calls** on its "Recordings" tab
+  ([Recording an upstream's calls](#recording-an-upstreams-calls)): turn recording on with how many
+  days records are kept, or off, the records newest first (when, what, who, how it went, how long,
+  its size and what was cut), and one read with what it sent and answered, as escaped text.
 - **A definition is only ever text.** It's the upstream's own words and, once pinned, a model's
   instructions: never HTML, never a link, and characters a reader can't see (controls,
   zero-width and bidirectional marks, Unicode's tag block) are written out as their code points.
@@ -1697,7 +2120,7 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
 Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
 Connect and Disconnect; a project admin's server registered in their project, going on to its
 review; a known server filling the form, sent only on Add; an admin's review pinning the hashes it was shown, a tool curated by its
-own name and held at a stricter action, a limit saved beside its health, and a 409 read again; a tool's findings shown as escaped text and pinned only acknowledged.
+own name and held at a stricter action, a limit saved beside its health, and a 409 read again; a tool's findings shown as escaped text and pinned only acknowledged; the kinds an admin ticks masked, and none once unticked.
 
 ### From the CLI
 
@@ -1719,10 +2142,18 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`, `--action write\|delete` (decide its calls as a stricter action than it was pinned; a looser one is refused) or `--no-action`, `--resource-arg NAME` (the string argument a call is about, so a rule can name its values: [A tool's resource](#a-tools-resource)) or `--no-resource-arg`. `<tool>` is the upstream's own name; what isn't named stays as it is |
 | `roll mcp upstream ema <id\|name>` | whether people signed in to roll through an enterprise SSO connection get their token at an `oauth` upstream through it ([Through a person's enterprise sign-in](#through-a-persons-enterprise-sign-in)): `--ema-connection SSO_ID` turns it on, `--off` turns it off (every token it made goes); without a flag it prints what it is. `add … --auth oauth --ema-connection SSO_ID` registers and turns it on (it's the operator's) |
 | `roll mcp upstream limits <id\|name>` | its limits ([Limits and health](#limits-and-health)): `--per-minute N` (calls a minute across every caller), `--per-caller N` (for each caller), either as `0` for none, or `--none` for no limits. What isn't named stays as it is; without a flag it prints the limits it has |
+| `roll mcp upstream recordings <id\|name>` | its [recorded calls](#recording-an-upstreams-calls), newest first: `--show REC` prints one with what it sent and answered (escaped; a `reveal`, audited), `--on [--retention-days N]` records its calls from the next one, `--off` stops |
+| `roll mcp upstream mask <id\|name>` | the kinds of [sensitive data](#sensitive-data-in-the-gateway) masked in its answers: `--kinds card,iban,email,ssn,national_id` (replacing what it masked), `--off` for none; without a flag it prints what it masks |
+| `roll mcp upstream hook <id\|name>` | its [hook](#hooks): `--url https://…` sets it (or replaces it) and prints its signing secret once, `--off` takes it off; without a flag it prints where it is |
 | `roll mcp upstream remove <id\|name>` | remove it, its pins and every person's connection; its name is typed back to confirm, or `--yes` |
 | `roll mcp upstream connections <id\|name>` | who is connected to an `oauth` upstream |
 | `roll mcp upstream drop <id\|name> <user>` | drop one person's connection |
 | `roll mcp upstream connect <id\|name>` | where the person signs in: the dashboard's link |
+| `roll mcp adopt [--client C]… [--dry-run] [--yes] [--project P] [--move-credential SERVER]…` | the agents' other MCP servers here, registered as upstreams, and roll's server put in their place in each client's file ([Adopting other servers](#adopting-other-servers)) |
+| `roll mcp export [--upstream ID]…` | the gateway as a file ([As code](#as-code)): upstreams, pins by hash, curation, constraints, hooks, recording and masking, with no secret and no recorded call |
+| `roll mcp plan FILE` | what `apply` would change, what it would refuse, and the drift it can't fix |
+| `roll mcp apply FILE [--yes]` | make the gateway what the file says, one change at a time through these routes, stopping at the first refusal; `--yes` for the upstreams it marks `"removed": true` |
+| `roll mcp policy export --for claude-code\|copilot\|vscode [--out FILE]` | the managed settings that hold that client to roll's server alone, in its own format, on stdout or in a new file ([Holding clients to roll](#holding-clients-to-roll)) |
 
 - **A secret is read from stdin, never the command line.** A credential or a client secret typed
   as an argument stays in the shell's history and shows in the process list, so there is no flag
@@ -1752,17 +2183,216 @@ its id or its name, and every command takes `--json`.
 Its test is `crates/roll-cli/tests/mcp_upstream.rs`: the real binary against these routes behind
 the gate, with a fake upstream on loopback (a credential refused on the command line and taken
 from stdin, a review that pins what was read and refuses another hash, a definition's escape
-sequence written out, a pinned tool curated and held at a stricter action, its limits set and shown, and removing).
+sequence written out, a pinned tool curated and held at a stricter action, its limits set and shown, what it masks set and shown, and removing).
 
-### In Terraform
+### Adopting other servers
 
-`roll_mcp_upstream` (`sdk/terraform-provider-roll`, its README) registers an upstream as code: its
-name, URL, `auth`, its `project` (optional: a workspace project it's at home in), a credential
-that's write-only (never in the plan or the state) and its limits. Limits change in place;
-anything else registers it again, as the routes do: no route moves an upstream between projects,
-so a new `project` registers it again there. Reviewing and pinning
-its tools, each tool's curation, and stdio servers aren't in Terraform yet: they stay a person's reading, in
-the dashboard or with `roll mcp upstream review`.
+roll is one MCP server among the several an agent connects to, and the others get none of roll's
+tokens, approvals, lockdown or audit. `roll mcp adopt` (`crates/roll-cli/src/mcp_adopt.rs`) moves
+them behind roll's gateway, as Obot's and Snyk's background mode do: it reads the files
+`roll mcp install` writes (Claude Code's `~/.claude.json`, Cursor's `~/.cursor/mcp.json`, VS Code's
+`~/.copilot/mcp-config.json`, Codex's `~/.codex/config.toml`) and Claude Desktop's config, and
+lists every server in them but roll's as what it would register:
+
+- **A remote server** becomes an `oauth` upstream when its URL has OAuth metadata (RFC 9728's
+  `/.well-known/oauth-protected-resource`, at its path or its origin, or a 401 naming
+  `resource_metadata`, as MCP's authorization says) or it's a [known server](#known-servers);
+  otherwise a `shared` one, its one header (if any) as the shared credential.
+- **An `npx` or `uvx` package at an exact version** (`npx -y @scope/name@1.2.3`,
+  `uvx name==1.2.3`; Windows' `cmd /c` in front is fine) becomes a [stdio upstream](#stdio-servers)
+  on roll apps in `--project`, its one environment variable (if any) as its credential. It starts
+  with no hosts it may reach: list them (`PATCH … {stdio}`) once you know them.
+- **Anything else** is listed as not adoptable, with why: another command, a version range or
+  `@latest`, an old SSE server, more than one header or variable (an upstream holds one
+  credential), or a value the client fills in (`${VAR}`, `${input:…}`, Codex's
+  `bearer_token_env_var`).
+
+Without `--dry-run` it asks before registering each one (`--yes`: every adoptable one), through
+`POST /v1/mcp/upstreams` as `roll mcp upstream add` does, then asks before putting roll's server
+in their place in each client's file, merged as `install` merges it (Claude Code's through
+`claude mcp remove` and `add`; Claude Desktop's is left as it is, since it reaches a remote server
+as a connector). `--json` with a dry run prints the proposals.
+
+What was decided, and why (2026-12-03, the safest of each choice):
+
+1. **A dry run is the default without a terminal** (unless `--yes`). Why: a script or an agent
+   running it can't read what would change, so it only lists it.
+2. **A file changes only after its own confirmation or `--yes`, and a copy of it as it was is
+   kept beside it** (`<file>.roll-backup`, then `-2`, …, never over another; readable only by
+   its owner). The rewritten file keeps its permissions, and Codex's keeps every other line,
+   comments too. Why: these files are the user's, and the copy is how they go back.
+3. **A credential moves only when that one is confirmed.** It's shown only masked
+   (`ghp_…abcd`: a prefix the value names itself by, then its last four), `--yes` never moves it
+   (the server is skipped and says so), and it moves when the person answers yes to it or names
+   its server with `--move-credential`. It goes from the file into the request's body, sealed by
+   roll as the upstream's shared credential: never in argv, a log, or what's printed. The copy
+   kept beside the file still holds it, and the command says to delete the copy once checked.
+   Why: a credential in a file is someone's decision to share; moving it is a second one.
+4. **A stdio server that isn't a package at an exact version is never adopted.** Why: what runs
+   would change under the review (`@latest`), or roll can't tell what it is (a local script).
+5. **Adopted upstreams start unreviewed and unpinned**, like any other: none of their tools is
+   offered until `roll mcp upstream review`, which runs the [definition scan](#scanned-before-pinning).
+6. A server named the same in two clients' files, with the same URL or package and credential,
+   is registered once and replaced in both.
+
+### Holding clients to roll
+
+`roll mcp policy export --for <client>` writes the managed settings that allow roll's server
+(`<api>/v1/mcp`, and anything after it: `?tools=search`) alone, in each client's documented
+format. It writes stdout, or a new file with `--out` (never over one, and never a system path:
+`/etc`, `/Library`, `C:\Program Files`, …). An admin deploys it:
+
+| `--for` | what it writes | where an admin deploys it |
+| --- | --- | --- |
+| `claude-code` | `{"allowManagedMcpServersOnly": true, "allowedMcpServers": [{"serverUrl": "<api>/v1/mcp*"}], "managedMcpServers": {"roll": {"type": "http", "url": "<api>/v1/mcp"}}}` ([Claude Code's managed MCP](https://code.claude.com/docs/en/managed-mcp)); `managedMcpServers` only for an https roll, since it takes no other | `managed-settings.json` in `/Library/Application Support/ClaudeCode/` (macOS), `/etc/claude-code/` (Linux, WSL), `C:\Program Files\ClaudeCode\` (Windows), or its keys in server-managed settings ([Deploy managed settings](https://code.claude.com/docs/en/managed-settings)) |
+| `copilot` | `{"allowedMcpServers": [{"serverUrl": "<api>/v1/mcp*"}]}` ([Configuring an MCP server allowlist for your enterprise](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/administer-copilot/manage-mcp-usage/configure-enterprise-allowlist)) | `copilot/managed-settings.json` in the enterprise's `.github-private` repository ([Getting started with enterprise-managed settings](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/administer-copilot/manage-for-enterprise/use-managed-settings/get-started)), or by device management |
+| `vscode` | `{"ChatAllowedMcpServers": "[{\"serverUrl\":\"<api>/v1/mcp*\"}]", "ChatAllowManagedMcpServersOnly": true}`: the policies behind `chat.mcp.allowedServers` and `chat.mcp.allowManagedServersOnly` (VS Code 1.130 and 1.132), the array as a JSON string, as VS Code reads an array policy ([Centrally manage VS Code settings with policies](https://code.visualstudio.com/docs/enterprise/policies)) | `/etc/vscode/policy.json` on Linux; the same keys in a configuration profile on macOS, or under `Software\Policies\Microsoft\VSCode` on Windows |
+
+Each allowlist names one URL and no command or name, so in all three a stdio server matches
+nothing and is blocked, as is a remote one at any other URL. A `serverName` entry would be
+weaker (any server can be called `roll`), so there's none.
+
+What each can't hold, which the command also says (decided 2026-12-03: when a client's format
+can't express "only roll", write the closest safe policy and say what it misses):
+
+- **Claude Code** still loads its built-in and in-process servers (the IDE's, Claude in Chrome),
+  as its docs list. `managed-mcp.json`, its stricter exclusive control, isn't written: it's a file
+  of its own at a system path with no allowlist, and the managed settings above hold the same
+  line while merging with an admin's other settings. A plain-http roll (development) is allowed
+  but not provided: people add it with `roll mcp install`.
+- **Copilot** binds Copilot Business and Enterprise seats, in the clients GitHub's enforcement
+  reference lists; its connectors are blocked too, since they aren't roll's URL.
+- **VS Code** holds the servers it starts, not ones an agent host manages, and reads policies at
+  startup; older versions ignore the two policies.
+
+Policy export writes no system file (decided 2026-12-03): deploying one is the admin's, through
+their device management, and roll never needs to run as root.
+
+Its tests are `crates/roll-cli/tests/mcp_adopt.rs`, the real binary against the gateway's routes
+in process with a fake upstream: a dry run listing an `oauth`, a `shared`, a stdio package and two
+that aren't adoptable, changing nothing; a credential held back under `--yes` and sent once
+confirmed, the upstream registered once for two clients and both files rewritten beside their
+copies; and each policy export parsed as its client's format, naming roll's URL alone.
+
+### As code
+
+The gateway can be kept as code, as Cloudflare's MCP Server Portals are in Terraform: which
+upstreams there are, which of their tools, prompts and resources are pinned and by which hash, how
+each is curated, its argument constraints, its hook, its recording and what it masks. Two ways, both through the
+routes above with the caller's own token:
+
+- **`roll mcp export|plan|apply`** (`crates/roll-cli/src/mcp_code.rs`): one JSON file (or TOML,
+  when its name ends `.toml`).
+- **Terraform** (`sdk/terraform-provider-roll`, its README): `roll_mcp_upstream` (with `stdio`
+  for a [stdio server](#stdio-servers)), `roll_mcp_upstream_pins`, `roll_mcp_tool_curation`,
+  `roll_mcp_upstream_hook`, `roll_mcp_upstream_recording` and `roll_mcp_upstream_mask`, each
+  importable.
+
+```sh
+roll mcp export > gateway.json                  # every upstream you reach; --upstream ID for some
+roll mcp plan gateway.json                      # what apply would change, and what it would refuse
+TRACKER_KEY=… roll mcp apply gateway.json       # one change at a time, stopping at the first refusal
+```
+
+```json
+{"upstreams": [{
+  "name": "tracker", "url": "https://mcp.example.com/mcp",
+  "credential": {"header": "X-Api-Key", "scheme": ""}, "credential_from": "env:TRACKER_KEY",
+  "limits": {"calls_per_minute": 120, "per_caller_per_minute": 10},
+  "tools": {
+    "search": {"hash": "9f2c…", "alias": "find_issues", "description": "Find issues. Read-only."},
+    "refund": {"hash": "41ab…", "action": "delete", "constraints": {"small": {"amount": {"max": 500}}}},
+    "lookup": {"hash": "c07e…", "acknowledge": "5d1a…"}
+  },
+  "prompts": {"triage": {"hash": "77b0…"}},
+  "hook": {"url": "https://hooks.example/roll"},
+  "recording": {"retention_days": 30},
+  "mask": ["card", "iban"]
+}, {
+  "name": "files", "project": "prj_x", "credential_from": "stdin",
+  "stdio": {"package": "npm:@acme/files-mcp@1.2.0", "env": "FILES_TOKEN", "hosts": ["api.acme.dev"]}
+}, {
+  "name": "old", "removed": true
+}]}
+```
+
+An upstream is matched by name. A section it leaves out (`limits`, `tools`, `prompts`,
+`resources`, `hook`, `recording`, `mask`, `stdio`, `credential`) is left as roll has it; one that's
+there is made so (`"hook": null` takes a hook off, `"recording": null` stops recording, `"mask": []`
+masks nothing). Inside a tool, a
+curation field left out is none. `plan` prints each change, each refusal, the drift it can't fix
+(a pinned tool that changed at the upstream, one it lists that the file doesn't pin) and the
+upstreams that aren't in the file; `--json` prints the same. `apply` runs the plan's changes one at
+a time and stops at the first the route refuses, saying how many were made before it. Applying a
+file twice changes nothing the second time, and an export, planned or applied as it is, changes
+nothing. An upstream the file registers is planned again once it's registered, from what roll has
+then: a stdio server lists nothing until its first build is done, so its pins stop that run (apply
+the file again once `roll mcp upstream show` reads it).
+
+What was decided, and why (2026-12-03, the safest workable option each time):
+
+1. **A pin names a reviewed hash.** A pin in the file is the definition hash a person reviewed
+   (`roll mcp upstream show` prints it), sent to the review route, which pins it only while the
+   upstream still lists that definition (409 `moved` otherwise). `plan` checks it first: a tool
+   whose definition hashes otherwise now is a refusal ("the upstream changed: a person reviews it,
+   then puts the new hash in the file"), and so is a pinned tool that changed at the upstream
+   while the file still names the hash it was pinned with, since apply can't make the file true.
+   A tool with [findings](#scanned-before-pinning) is pinned only when the file carries the
+   `findings_digest` read (`"acknowledge"`), and one with hidden characters never. Why: as code
+   must not be a way to pin what nobody read. In Terraform a held tool (changed or gone) is
+   offered to nobody, so it's out of `roll_mcp_upstream_pins`' `tools` after a refresh and
+   `unpinned` has the hash it lists now: the plan pins it again, and applying the reviewed hash is
+   refused until the configuration names the new one.
+2. **Credentials stay out.** A credential's value, an `oauth` client's secret and a hook's secret
+   are never in the file, an export or Terraform's state. `apply` reads a credential only from
+   what the file names, `credential_from: "env:NAME"` or `"stdin"` (one value from stdin a run),
+   and only when it registers the upstream (no route changes one in place); a value in the file
+   is refused, nothing is sent, and the refusal doesn't repeat it. `credential.ref`, a `roll://`
+   reference, may be in the file: it names where the credential is. In Terraform it's
+   `credential_wo` (write-only). A hook's secret is roll's, answered once: `apply` prints it once
+   as `roll mcp upstream hook` does, and `roll_mcp_upstream_hook` writes it to `secret_file`
+   (0600) or drops it with a warning. Why: a file is shared, versioned and reviewed in the open.
+3. **Exports carry no secrets.** An export has no credential value and no recorded call, and no
+   URL either: roll answers an upstream's and a hook's origin alone (a path can hold a key), so
+   an export has `origin` and the hook's origin, and `credential_from` names a variable
+   (`env:ROLL_MCP_<NAME>_CREDENTIAL`) to fill in where it's registered again. Planned against the
+   deployment it came from, an origin is compared with the origin roll has; registering
+   somewhere new takes a `url`. Why: an export is meant to be committed.
+4. **Nothing is removed implicitly.** An upstream roll has that the file doesn't name is left as
+   it is (`plan` lists it). `apply` removes one only when the file marks it `"removed": true` and
+   `--yes` is given. Unpinning a tool is part of a review, as in the dashboard: a tool left out of
+   a file's `tools` stops being offered. Why: removing an upstream drops its pins, connections
+   and records.
+5. **Same powers as the routes.** No route was added. Every change is one of the routes above,
+   decided by the gate with the caller's token: a hook and recording only with the operator's (or a
+   project admin signed in), a credential the same, and a stdio server with `deploy` on roll
+   apps' production for a token. Why: as code changes nothing about who may do what.
+6. **A refusal stops everything it can see.** When the plan has a refusal, `apply` makes no change
+   at all; a route's refusal stops the run at that change. Why: half a file applied is a gateway
+   nobody described.
+7. **What registration fixes is never changed in place.** A different URL (origin), `auth`,
+   project, credential header or reference, or a stdio server's `env` is a refusal that says to
+   remove the upstream and add it again; Terraform registers it again (its pins go with the old
+   one), as before. Why: roll has no route for it, and a new upstream is reviewed from nothing.
+8. **A review replaces every pin**, so a kind the file leaves out (no `prompts`) keeps what's
+   offered now, and a held one of it stops `apply`: pinning would drop it.
+9. **Compared as roll answers it.** A hook's URL is compared by origin, so a new path at the same
+   origin is no change (set it with `roll mcp upstream hook`, or replace the Terraform resource);
+   constraints as JSON values; limits and stdio field by field.
+
+Not in the file: an `oauth` upstream's client is sent only when it's registered (`oauth`,
+`client_secret_from`), enterprise sign-in stays `roll mcp upstream ema`, and people's connections
+are theirs.
+
+Its tests: `crates/roll-cli/tests/mcp_code.rs` (the real binary against these routes in process
+with a fake upstream: a value in the file refused, a credential from an environment variable and
+from stdin only, pins by hash with a finding acknowledged, curation, constraints, a hook and
+recording applied, applied again with no change, an export with no secret that plans and applies
+to no change, drift refused, a removal that takes `--yes`) and
+`sdk/terraform-provider-roll/internal/provider/mcp_gateway_test.go` (`TestMcpGatewayAsCode`
+against the provider's fake rolld: a stdio server made and changed in place, pins, curation, a
+hook's secret in a file and never the state, recording, each imported, a drift plan, and a pin
+of a changed hash refused).
 
 ## Approvals
 
@@ -1835,9 +2465,11 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 | protected resource metadata: the resource and its authorization server | `GET /.well-known/oauth-protected-resource[/v1/mcp]` | RFC 9728 |
 | authorization server metadata | `GET /.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` | RFC 8414 |
 | dynamic client registration (public clients only), or a client ID metadata document | `POST /v1/access/oauth/register`; the client's own URL | RFC 7591; MCP 2025-11-25 |
+| a registered client reads and updates its registration | `GET`, `PUT /v1/access/oauth/register/{client_id}` (its `registration_access_token`) | RFC 7592 |
 | authorization: the dashboard's consent screen | `GET <dashboard>/oauth/authorize` | OAuth 2.1 §4.1 |
 | tokens: `authorization_code` (PKCE `S256` required) and `refresh_token` | `POST /v1/access/oauth/token` | OAuth 2.1, RFC 7636, RFC 8707 |
 | revocation | `POST /v1/access/oauth/revoke` | RFC 7009 |
+| DPoP: a token request with a proof gets tokens bound to its key (`token_type: DPoP`), and a bound token works only with a proof per request | `POST /v1/access/oauth/token`; every route, `/v1/mcp` too | RFC 9449; SEP-1932; docs/permissions.md, "DPoP: tokens bound to a key" |
 | a token's narrower child for a sub-agent: `urn:ietf:params:oauth:grant-type:token-exchange` (no MCP tool: its answer is a credential) | `POST /v1/access/oauth/token` | RFC 8693; docs/permissions.md, "Narrowing a token for a sub-agent" |
 
 - The issuer is the API's origin, and the resource is `<api>/v1/mcp`. The token endpoint checks
@@ -1858,6 +2490,15 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   credential guard, a read-only URL) can't be stepped around with its token. Refreshing keeps the
   audience; a token request naming another resource is `invalid_target`. A client that names none
   (`roll login`) gets API tokens.
+- DPoP (RFC 9449, SEP-1932), decided 2026-12-03 (the safest of each; reasons in
+  docs/permissions.md, "DPoP: tokens bound to a key"): binding is offered, not required (a client
+  without a proof gets bearer tokens as before; requiring it is a Next item); once bound, always
+  bound (never as Bearer, a refresh keeps it); the `jti` replay cache is per node, a replay to
+  another node inside the proof's minute an accepted risk since the token stays bound to the key;
+  only `ES256`, `EdDSA` and `RS256` verify a proof, never `none` or HS*; proofs are checked in the
+  gate before the evaluator, a failure always `401`. No `DPoP-Nonce`. Both metadata documents say
+  `dpop_signing_alg_values_supported`; the resource's says `dpop_bound_access_tokens_required:
+  false`. `roll login`'s tokens are always bound.
 - Codes are good for one minute, once. Access tokens (`rlo_`) last an hour. Refresh tokens (`rlf_`)
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
 - `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
@@ -1893,6 +2534,21 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   the one compared, and so is roll's own address). A document unreachable for a moment (a timeout,
   a 5xx) leaves roll's copy in use; one that's become invalid isn't. A loopback redirect matches on
   any port (RFC 8252), for registered clients too: a native app listens where it can.
+- A connection is held when its client changes (Permit's agent interrogation; docs/permissions.md,
+  "When a client changes"). roll compares what its person consented to with what the client says
+  now: a metadata document's public fields (`client_name`, `redirect_uris`, `jwks_uri` or `jwks`,
+  `token_endpoint_auth_method`, `software_id`, `software_version`, its logo and policy URIs), or a
+  registered client's name, redirects, `software_id` and `software_version` (sent at registration
+  and updated through RFC 7592). It compares when a document is read again (a consent, or a refresh
+  once roll's copy is an hour old) and when a registration is updated. Until the person decides,
+  the connection's access tokens get `401 client_changed`, and its refresh is answered `400
+  client_changed`, unspent. Both name the fields that changed and the approval. Approving takes
+  the client as it is now, and declining revokes the connection. The audit log names the fields,
+  never their values. Decided 2026-12-03 (safest): roll asks and never revokes on its own, since a
+  client update is usually legitimate. A new `software_version` asks once per version (the agent
+  was updated). A logo or policy URI alone still asks, since a client could swap its identity's
+  look. Only public metadata is shown, never a secret. The refresh token isn't revoked, so it
+  works again once approved.
 - roll's policy may list the clients that connect (`oauth_clients`; Atlassian's admins allowlist AI
   clients): a host (`claude.ai`, `*.example.com`), an exact `https://` URL, `localhost`, an app's
   scheme (`cursor:`) or `device`. A metadata-document client matches by its URL or host; a
@@ -2056,6 +2712,53 @@ project, is theirs to make).
       `ROLL_SECRET_KEY`.
     - **Limits:** a task lives an hour, a token runs at most 16 at once, and a working task its
       node stopped touching for a minute reads as `failed`. Results are cut past 4 MiB.
+- **Early pieces of 2027-03-30, experimental** (`roll_mcp::early`): what MCP's roadmap
+  (modelcontextprotocol.io/development/roadmap, updated 2026-11-16) puts in the next release
+  (2027-03-30, soft freeze about 2027-01-15), built before its drafts settle. A client sees none of
+  it unless a 2026-07-28 request declares it under `clientCapabilities.experimental`; discovery
+  then lists the same keys under `capabilities.experimental`. Handshake clients never see it.
+  - **ETags** (`roll/etag`; the roadmap's "Caching", which extends SEP-2549's `ttlMs` and
+    `cacheScope` with ETags): answers to `tools/list`, `prompts/list` and `resources/read` carry a
+    tag, as an HTTP `ETag` header (on a JSON answer, with `Cache-Control: private`) and as
+    `_meta["roll/etag"]`. A request that sends it back, as `If-None-Match` or
+    `_meta["roll/ifNoneMatch"]` (they must agree when both are sent, or it's 400 `HeaderMismatch`),
+    gets `resultType: "not_modified"` and the tag, with no list, while the answer is the same. `*`
+    matches nothing. The tag is a hash of the caller (its grant, or the operator) and the whole
+    answer. So it changes with anything the answer depends on (the grant's rules, the policy, an
+    upstream's pins, curation and tools, the connection's toolsets and modes), and two callers never
+    share one.
+  - **`tools/resolve`** (`roll/tools-resolve`; the progressive-disclosure working group's proposal,
+    github.com/modelcontextprotocol/progressive-disclosure-wg issue 18): `{names: [...]}` (at most
+    64) in, `{tools: [...]}` out. Each tool is defined as a 2026-07-28 `tools/list` without search
+    mode shows it to this caller: output schemas, `x-mcp-header` marks, and the table view for a
+    host that renders it. Results come in the order asked, each once. A name the caller's list
+    wouldn't show, or one that doesn't exist, resolves to nothing, and the two look the same. This
+    sits beside search mode: `roll_search_tools` finds names, and `tools/resolve` gives their
+    schemas without a `tools/list` of everything.
+  - **Decided 2026-12-04 (safest), with why:**
+    - **Experimental and off by default.** The drafts can still change: no SEP exists yet for ETags
+      or for `tools/resolve`. Both are on only for a 2026-07-28 request that declares them, since
+      that revision carries capabilities on every request; a handshake session would need one more
+      flag in its id for a draft. The capability and `_meta` keys are roll's (`roll/…`), since
+      `io.modelcontextprotocol/` is the spec's to name.
+    - **Header and `_meta` both.** No draft says which the roadmap's ETags will use (the only
+      earlier proposal, SEP-1612's pure-HTTP transport, put them in headers). A `_meta` copy also
+      reaches clients behind proxies that drop headers.
+    - **"Not modified" is a JSON-RPC result, never HTTP 304.** A 304 answer has no body to carry
+      the request's id, and every 2026-07-28 request is a POST.
+    - **Private ETags.** A tag is per grant and never shared across callers (`cacheScope:
+      "private"`). It's a hash of the answer, not a version counter: rules, the policy, pins and
+      an upstream's own list change independently, and a counter would need to know every
+      source. The cost is that roll still builds the answer to compare. A read whose answer moves
+      on every request (`roll://access/me` holds the token's last use) gets a new tag every time,
+      which is correct but saves nothing.
+    - **Same visibility rules.** `tools/resolve` is `tools/list`'s filter (`Ctx::tools`, then roll's
+      `roll_find` if the connection keeps it). A tool `tools/list` wouldn't show this caller never
+      resolves, and it isn't told apart from a name that doesn't exist.
+  - **Checked:** `an_etag_holds_until_what_the_caller_sees_changes`,
+    `tools_resolve_shows_only_what_the_caller_may_use` and
+    `without_the_experimental_capabilities_nothing_changes` (roll-mcp's `tests/mcp.rs`). The
+    official conformance suite never declares them, so its runs are unchanged.
 - **Stateless:** every node of a cluster answers every request, and nothing is lost on a restart.
   `initialize` answers an `Mcp-Session-Id` that holds no state: its prefix says whether the client
   declared URL elicitation (`roll-url-1.` or `roll-1.`), so later calls know how to ask for
@@ -2256,7 +2959,11 @@ previews are listed once those products are on.
 | `access_whoami` | The connection's identity: the operator, or the token or OAuth connection and the rules it has. | `GET /v1/access` |
 | `access_wait_approval` | Wait (up to 55 s) for a person to decide an approval this connection asked for; then call the original tool again with approval. | `GET /v1/access/approvals/{approval_id}` |
 | `access_check` | Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it; an allow or ask names the rule that decides it. | `POST /v1/access/check` |
+| `access_simulate` | What a proposed change would do to the last days' requests (a token's rules, the policy's `never`, `agents_ask`, `flow_guard` or `unusual`, an upstream tool's pin): each request whose decision would differ, `may` where it turns on what the log didn't keep. Changes nothing; admin only. | `POST /v1/access/simulate` |
 | `access_request_access` | Ask a person for one more rule for a while (15m, 1h, 8h or 1d), saying why; wait with `access_wait_approval`. Once it's approved, that call's answer says the tools changed: `notifications/tools/list_changed` first on its stream (for a client that accepts one; `tools.listChanged` is declared) and in its text. | `POST /v1/access/requests` |
+| `access_request` | Ask for a time-boxed elevation for your person (a role on one of their projects, or one environment, for 15m to 1d, saying why; docs/members-v1-1.md): someone else approves it. It's named as asked through this connection, and never reaches it (D19): their session and `roll login` use it. | `POST /v1/access/elevations` |
+| `access_elevations` | Your person's elevations, newest first, with their state, until when, who approved and why. | `GET /v1/access/elevations` |
+| `access_end` | End one of your person's elevations now, or withdraw one still waiting (ending only narrows). | `DELETE /v1/access/elevations/{id}` |
 | `access_list_approvals` | Approvals, newest first: pending ones wait for the operator. | `GET /v1/access/approvals` |
 | `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind. An allowed or asked request's row names the rule that decided it. | `GET /v1/access/audit` |
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
@@ -2266,7 +2973,9 @@ previews are listed once those products are on.
 | `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret). | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
+| `access_suspend_token` | Suspend a token now, everything kept: refused with 401 `suspended` until a person resumes it ([permissions](permissions.md#suspending-a-grant)). Admin on access over a token it covers, or one its person owns or sponsors. | `POST /v1/access/tokens/{id}/suspend` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
+| `mcp_list_upstream_recordings` | One upstream's [recorded calls](#recording-an-upstreams-calls), newest first: when, who called, the tool, prompt or resource, how it went, how long it took, its audit row, its size and what was cut; every caller's to whoever manages it or may reveal on it, else your own. Never what was sent or answered. | `GET /v1/mcp/upstreams/{id}/recordings` |
 | `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol, when its tools were last reviewed, its `limits` (the calls a minute its operator lets through), and the tools pinned for it that this connection's rules reach (name and action). | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
@@ -2328,7 +3037,7 @@ previews are listed once those products are on.
 | `redis_list_replicas` | A database's read replicas and their lag. | `GET /v1/redis/databases/{database}/replicas` |
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |
-| `storage_create_bucket` | A new bucket. | `POST /v1/storage/buckets` |
+| `storage_create_bucket` | A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock). | `POST /v1/storage/buckets` |
 | `storage_delete_bucket` | Delete an empty bucket (force deletes every object too, irreversibly). | `DELETE /v1/storage/buckets/{bucket}` |
 | `storage_list_objects` | Objects in a bucket, by prefix; with delimiter "/" it lists one level like a folder. | `GET /v1/storage/buckets/{bucket}/objects` |
 | `storage_head_object` | An object's size, type, ETag and metadata. | `GET /v1/storage/buckets/{bucket}/object` |
@@ -2351,7 +3060,7 @@ previews are listed once those products are on.
 | `storage_revoke_role_sessions` | Deny every session issued for a role until now. | `POST /v1/storage/roles/{name}/revoke` |
 | `storage_list_replication_targets` | Buckets outside roll that replication copies to (never the secret). | `GET /v1/storage/replication-targets` |
 | `storage_get_replication_target` | One replication target (never its secret). | `GET /v1/storage/replication-targets/{name}` |
-| `storage_update_bucket` | Change a bucket's versioning, lifecycle rules, CORS, trash days, tags or whether it's public: what's left out stays. | `PATCH /v1/storage/buckets/{bucket}` |
+| `storage_update_bucket` | Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's size and type limits: what's left out stays. | `PATCH /v1/storage/buckets/{bucket}` |
 | `storage_delete_objects` | Delete these keys, or every object under a prefix (to the trash). | `POST /v1/storage/buckets/{bucket}/delete` |
 | `streams_list` | Kafka-compatible streams. | `GET /v1/streams` |
 | `streams_overview` | What roll streams offers here: bootstrap address, SASL, pricing. | `GET /v1/kafka` |
@@ -2486,7 +3195,7 @@ previews are listed once those products are on.
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |
 | `search_reset_branch` | A cluster's indices back, in place, to a moment inside its history window (`at`: an undo copy kept) or to a copy of it (`from`) (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
-| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin), history window, keeping an undo copy. | `PATCH /v1/search/clusters/{id}` |
+| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin), history window, keeping an undo copy, spend cap. | `PATCH /v1/search/clusters/{id}` |
 | `search_delete_cluster` | Delete a cluster (its branches keep working); kept for the restore window. | `DELETE /v1/search/clusters/{id}` |
 | `search_restore_cluster` | A deleted cluster back as it was, within its restore window (write). | `POST /v1/search/clusters/{id}/restore` |
 | `search_cluster_metrics` | A cluster's request rate, latency percentiles and answers by kind (`range` 1h, 24h, 14d). | `GET /v1/search/clusters/{id}/metrics` |
@@ -2501,8 +3210,10 @@ previews are listed once those products are on.
 | `search_suggestions` | An index's query suggestions from its search analytics: settings, last build, heaviest suggestions. | `GET /v1/search/clusters/{cluster}/indices/{index}/suggestions` |
 | `search_rebuild_suggestions` | Rebuild an index's suggestions index from its analytics now (write). | `POST /v1/search/clusters/{cluster}/indices/{index}/suggestions/rebuild` |
 | `search_usage` | A cluster's metering and cost against Elastic Cloud and Amazon OpenSearch. | `GET /v1/search/clusters/{cluster}/usage` |
+| `search_usage_all` | Usage and cost summed over every search cluster you reach, with each cluster's own, its month so far and its spend cap. | `GET /v1/search/usage` |
 | `search_get_index` | An index's mappings, settings and aliases. | `GET /v1/search/clusters/{cluster}/indices/{index}` |
 | `search_create_index` | Create an index with mappings and settings. | `PUT /v1/search/clusters/{cluster}/indices/{index}` |
+| `search_create_app_index` | Create an index for app search (the `app` preset: no mapping to write) and its search application `<index>-search` (idempotent). | `POST /v1/search/clusters/{cluster}/indices/{index}/preset` |
 | `search_delete_index` | Delete an index and its documents. | `DELETE /v1/search/clusters/{cluster}/indices/{index}` |
 | `search_put_mapping` | Add fields to an index's mapping, or change what can change: a field's `copy_to`, runtime fields, `dynamic`, dynamic templates, date and numeric detection, `_meta`. | `PUT /v1/search/clusters/{cluster}/indices/{index}/mapping` |
 | `search_get_mapping` | An index's field mappings. | `GET /v1/search/clusters/{cluster}/indices/{index}/mapping` |
@@ -2687,6 +3398,7 @@ previews are listed once those products are on.
 | `apps_events` | What happened to services, in order after a cursor. | `GET /v1/apps/events` |
 | `apps_list_variables` | An environment's variables, values masked. | `GET /v1/apps/services/{service}/environments/{env}/variables` |
 | `apps_set_variables` | Set or unset an environment's variables, or copy some from another (`copy_from` with `copy`; reveal on that environment too). `seal` hides values for good, `files` keeps some as files in the instances, `runtime_only` keeps some out of builds. Production is a "deploy" action. | `PATCH /v1/apps/services/{service}/environments/{env}/variables` |
+| `apps_move_variables` | Move an environment's plain variables into the service's own roll secrets folder, `/services/<service id>`, as the caller (a change request where approval is needed). Refused, nothing changes. Production is a "deploy" action. | `POST /v1/apps/services/{service}/environments/{env}/variables/move` |
 | `apps_diff_environments` | How an environment differs from another: variables missing, extra or different (names only; `differ` needs reveal on both) and settings with the body that matches each. | `GET /v1/apps/services/{service}/environments/{env}/diff` |
 | `apps_fetch` | One of an environment's pages as roll reads it, past its gate (to check what was just deployed): status, a few headers, the body as text. | `GET /v1/apps/services/{service}/environments/{env}/fetch` |
 | `apps_advice` | What an environment's last week says about its settings, each with the settings body that acts on it. | `GET /v1/apps/services/{service}/environments/{env}/advice` |
@@ -2781,6 +3493,7 @@ previews are listed once those products are on.
 | `apps_pin_deploy` | Keep a deployment from pruning, so rolling back to it stays instant. | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |
 | `apps_unpin_deploy` | Let a pinned deployment be pruned again. | `DELETE /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |
 | `apps_rollback_previous` | Put back the deploy that was live before this one. | `POST /v1/apps/services/{service}/environments/{env}/rollback` |
+| `apps_data_rollback` | The environment's newest rollback with its data: its state, each database and what keeps what it held. | `GET /v1/apps/services/{service}/environments/{env}/data-rollback` |
 | `apps_logs` | Recent logs of a service's environment, or with `http` its requests (filter by `status`, `min_ms`). | `GET /v1/apps/services/{service}/environments/{env}/logs` |
 | `apps_list_domains` | An environment's domains. | `GET /v1/apps/services/{service}/environments/{env}/domains` |
 | `apps_add_domain` | Point a domain at an environment. | `POST /v1/apps/services/{service}/environments/{env}/domains` |
@@ -2808,6 +3521,7 @@ previews are listed once those products are on.
 | `previews_routes` | Each route's p50/p95 in a preview against main's preview, the slower ones first (masked). | `GET /v1/previews/{id}/routes` |
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
+| `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |
 | `previews_requests` | A preview's latest 200 requests through roll (service, method, path, status, time), to find the one that failed. | `GET /v1/previews/{id}/requests` |
@@ -2875,6 +3589,14 @@ Troubleshooter and PAM, OpenFGA, Teleport, Entra PIM, Snyk's toxic-flow analysis
 open-source MCP gateways); decided 2026-12-02 and 03 where a choice was open (each item says so, with its reason; tenants on the hosted fleet never holding a project's superuser has landed: docs/permissions.md, "Postgres SQL"; so has the catalogue of known upstreams: [Known servers](#known-servers)). Which rule allowed or asked a request is done (its audit
 row and `/check` name it: docs/permissions.md, "Which rule decided").
 
+From a 2026-12-04 comparison (gap review 3: AgentCore Gateway and Identity, Cloudflare's MCP
+Server Portals, Docker's MCP Gateway, Teleport's MCP access, Entra PIM, Permit, Lasso, GitHub's and
+Stripe's servers; every flow of the past two days read against its tests; the gate measured):
+scoped tokens add 0.5 to 0.9 ms at p50 over the operator's, and search mode built every tool before
+picking. Five security bugs in the newest pieces (fixed by #1799: held requests after a suspend, hooks' `data`, agents' rollbacks, DPoP's replay cache per family, a person's own sign-in recorded as metadata), drift between tools and routes, and
+access and MCP flows missing from the coverage map (both fixed by #1813: tools checked against every product's written contract, every access and MCP test in docs/code/test-coverage.md, search mode building only what it returns). Decided 2026-12-04 where a choice was
+open (each item says so, with its reason).
+
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
 open (`~/.local/share/roll-mcp/review-open.py`, which also flags a PR deleting far more than it
 adds across many files: search's #1374 on 2026-11-29). The gate decides what a token may do from
@@ -2882,63 +3604,55 @@ those rows and a product's own tests can't see a gap in them (roll apps' #1296 r
 production on `admin` alone, fixed before it merged). Decided 2026-11-28: `/v1/code/mcp` takes
 bearer tokens only, a session cookie ignored (docs/code/mcp.md, "Connect"); people reach roll
 code's tools through `/v1/mcp?toolsets=code`, where their session decides through roll's gate.
+Naming (2026-12-04 review): a token is a grant's secret, a connection is an OAuth client's grant;
+each page uses those words when it's next touched. Storage's routes are one nested service on
+rolld's side, decided by its prefix row; the S3 requests inside are S3's own (IAM), not the
+catalogue's.
 
-1. **Argument constraints on tools** (AWS Bedrock AgentCore Policy's Cedar `context.input`,
-   Permit's MCP gateway). In progress. Typed constraints on a tool's top-level arguments (one of
-   these values, a number at most N, a glob from `glob.rs`'s table, must be absent), set by the
-   operator when curating a pinned tool and decided by roll-access's one evaluator, so a rule or a
-   guardrail's `never` can say "`create_refund` only when `amount` is at most 500". Not an
-   expression language. Decided 2026-12-03 (safest): constraints only ever narrow; an argument that's
-   missing or of the wrong type where a constraint names it is refused; the gateway checks the
-   parsed arguments it sends, as [A tool's resource](#a-tools-resource) does.
-2. **A fresh second factor for risky approvals** (Teleport's per-session MFA for agents). Approving
-   an `ask` for `delete`, `deploy`, `reveal` or `admin` in a protected environment needs a passkey or
-   TOTP proof bound to that approval (the WebAuthn challenge carries its id and the request's hash),
-   so a stolen session or chat account can't approve it. Decided 2026-12-03 (safest): on for those;
-   a chat button for one links to the dashboard instead of deciding.
-3. **Operator hooks on gateway calls** (Docker's MCP Gateway interceptors, AgentCore's Lambda
-   interceptors, Cloudflare's portal DLP). A per-upstream webhook sees a call before it's sent and
-   its answer before the model does, and may only allow, refuse or redact, never widen or rewrite.
-   Decided 2026-12-03 (safest): off; when on, signed as roll's webhooks are, `roll_net::PublicOnly`,
-   2 s and fails closed, credentials redacted before it sees anything, its body bounded; audited
-   with `rule: hook`.
-4. **Adopt an agent's other MCP servers, and hold its clients to roll** (Obot, Snyk's background
-   mode; Claude Code's `managed-mcp.json`, Copilot's `allowedMcpServers`). This is the gap one level
-   up named in the 2026-11-29 comparison above: `roll mcp adopt` lists the servers in the files `roll mcp install` already reads
-   and registers each as an upstream (remote ones as `oauth`, stdio ones on roll apps), and
-   `roll mcp policy export --for claude-code|copilot|vscode` writes the managed settings that allow
-   roll's gateway alone. Decided 2026-12-03 (safest): `--dry-run` first; a credential found in a
-   file moves to roll only when confirmed, never silently.
-5. **DPoP sender-constrained tokens** (RFC 9449; SEP-1932, a draft not aimed at 2027-03-30, but
-   the roadmap of 2026-11-16 makes DPoP and workload identity federation, SEP-1933, a priority, and
-   clients are adding it). A token is bound when its client presents a proof; requiring DPoP is a
-   later policy choice.
-6. **Ask again when an agent changes** (Permit's agent interrogation). An OAuth connection whose
-   client metadata document, software id or version changes is held for an `ask`, never revoked.
-7. **Recording a gateway's calls, opt-in** (Teleport). Answers kept sealed with a retention, read
-   only with `reveal` on `mcp`; off per upstream, the credential guard redacting first.
-8. **Landed 2026-12-03:** the MCP gateway's `oauth` upstreams through a person's enterprise sign-in
+1. **The approved upstreams as a private MCP Registry** (in progress, `feat/mcp-private-registry`; the registry's v0 API, GitHub Copilot's
+   "Registry only" policy, Docker's catalogue, Cloudflare's portals): `GET
+   /v1/mcp/registry/v0/servers` lists the gateway upstreams the caller may reach as registry
+   entries that point at roll's gateway URL, so an organisation's clients (Copilot, VS Code) can be
+   set to allow only those. Decided 2026-12-04 (safest): read-only, only the upstreams the
+   caller's grant reaches, no credential and no upstream URL (the entry's remote is roll's
+   gateway). It's a deployment's own list for its members; listing roll itself in the public
+   registry stays the user's decision (item 13).
+2. **Machine clients a shared issuer now refuses, found before CI breaks** (after roll secrets'
+   #1823: CircleCI and Bitbucket Pipelines are shared issuers in roll-oidc, as GitHub, GitLab and
+   Azure Pipelines are). A trusted machine client registered against one with a subject that names
+   no one project or repository is refused at its next login; `security_checkup` names it first, on
+   roll-oidc's own rule (`open_to_others` and its issuer normalization), never a copy. Decided
+   2026-12-04 (safest): refuse at login and report, never grandfather a broad subject.
+3. **Requiring DPoP, a deployment policy** (RFC 9449; the binding offered to every client
+   landed 2026-12-03, docs/permissions.md, "DPoP: tokens bound to a key"). An admin's policy
+   (`dpop_required`) refuses a token request without a proof, and the protected resource metadata
+   then says `dpop_bound_access_tokens_required: true`. Waits on MCP clients sending proofs: until
+   most do, it would cut them off.
+4. **Landed 2026-12-03:** the MCP gateway's `oauth` upstreams through a person's enterprise sign-in
    (Enterprise-Managed Authorization, the extension that was Cross App Access, #1696;
-   [docs](#a-persons-own-sign-in)): its live check with Okta's Cross App Access needs an Okta
+   [docs](#through-a-persons-enterprise-sign-in)): its live check with Okta's Cross App Access needs an Okta
    account, which is the user's, so it's listed for them; stdio servers on roll apps (#1670); the
    gateway's phase 2 leftovers decided (a person's tokens stay in roll-access; no upstreams per
    group, since a group's role on a project reaches its upstreams). From a 2026-12-03 comparison
    (AgentCore, Cloudflare's portals, Docker's gateway, Teleport, Permit, Snyk, Okta and Entra for
-   agents, the MCP roadmap): items 1 to 8.
-9. **Egress for Postgres computes.** Decided 2026-12-02 (safest; with #1635): none. A compute
+   agents, the MCP roadmap): item 3 (requiring DPoP), and six that landed from it: DPoP-bound tokens (docs/permissions.md, "DPoP: tokens bound to a key"), operator hooks ([Hooks](#hooks)), the adoption of an agent's other servers ([Adopting other servers](#adopting-other-servers)), definition scans before
+   pinning (#1716, [Scanned before pinning](#scanned-before-pinning)), argument constraints on
+   tools ([Argument constraints](#argument-constraints)) and a connection held for its person when
+   its client changes (Permit's agent interrogation; docs/permissions.md, "When a client changes").
+5. **Egress for Postgres computes.** Decided 2026-12-02 (safest; with #1635): none. A compute
    reaches only its own project, so `postgres_fdw`, `dblink` and subscriptions to servers outside
    roll don't connect. Why: a way out is how a shell in a compute reaches the host and private
    networks. If tenants ask, the way out is an egress relay that refuses private addresses (as
    `roll_net::PublicOnly` does for URLs), per project and off by default.
-10. **Watched:** trust annotations (`sensitiveHint`, `privateHint`, `maliciousActivityHint`, close to lockdown's marks): SEP-1913 left the core track in 2026-08 for experimental extensions, so watch those. Also the 2027-03-30 release's roadmap items: HTTP over stdio, ETags on tool results, a new `tools/call` result shape (it would touch roll's `structuredContent`), and progressive discovery (close to search mode).
+6. **Watched:** the roadmap's primitive annotations (content `audience` and `priority` may be deprecated: lockdown's outside marks don't use them; keep it that way), tool lists scoped by capability after SEP-2575 (stateless MCP), Server Cards (SEP-2127; roll's `/.well-known/ai-catalog.json`, whose shape may still change); trust annotations (`sensitiveHint`, `privateHint`, `maliciousActivityHint`, close to lockdown's marks): SEP-1913 left the core track in 2026-08 for experimental extensions, so watch those. Also the 2027-03-30 release's roadmap items: HTTP over stdio, ETags on tool results, a new `tools/call` result shape (it would touch roll's `structuredContent`), and progressive discovery (close to search mode).
 
-11. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History
+7. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History
    and logs are all capped (a `LIMIT`, the latest N, or a retention window), so nothing grows
    without bound there; the lists of things people make are whole (buckets, queues, topics,
    indices, services, projects, a folder's secrets). Suggested to a thread when one of them gets
    long in use; the cut note now names what each tool narrows with. roll secrets' requests list
    pages since #927 (mapped in #933), the first list route with a cursor.
-12. **Coming from the sibling threads, mapped as they land:** roll previews' restore points (#897):
+8. **Coming from the sibling threads, mapped as they land:** roll previews' restore points (#897):
    mapped in #901. roll apps' `apps_fetch` (#890) is read by `debug_failing_service` and
    `ship_from_chat`. roll previews' share `label` and guest `notes` (#911, on main): mapped onto
    `previews_share` in #911 itself, on this thread's suggestion; guests' notes are outside text,
@@ -2946,8 +3660,8 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    and withheld in lockdown (#917, #940, #944). `previews_try`'s steps name #955's `choose`. roll
    secrets' leak rotation rules (#909): `respond_to_leaked_secret` says when a report rotates by
    itself. roll secrets' requests cursor (#927): mapped in #933.
-13. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Postgres projects: `postgres_quote` (`POST /v1/projects/quote`, this PR, Supabase's `get_cost`). Next: search clusters, as its thread adds a quote route.
-14. **MCP Events: more feeds.** All three delivery modes are on main (poll #692, webhook #703,
+9. **More quotes before creating something billable** (Supabase's form, PlanetScale's `confirm`): apps' is `apps_quote` (roll apps #835 on this thread's suggestion; `ship_a_service` and `ship_from_chat` ask it first, #840). Postgres projects: `postgres_quote` (`POST /v1/projects/quote`, this PR, Supabase's `get_cost`). Next: search clusters, as its thread adds a quote route.
+10. **MCP Events: more feeds.** All three delivery modes are on main (poll #692, webhook #703,
    push #710) with `apps.event`, `access.approval` (#708), `previews.event` (#719), `code.landed`
    (#739), `secrets.event` (#751) and `workspace.event` (#817: member, group-role and invite changes
    from roll-workspace's per-project log, #813), and fair shares on one clock (#760). Next as products add a
@@ -2959,19 +3673,19 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    (`GET /v1/tasks/events?after=&limit=`, read forward after a cursor with no event skipped, on
    each backend: SQLite, the log store, DynamoDB), and the `tasks.event` feed reads it (events.rs;
    "Events" above).
-15. **`search` and `fetch` (ChatGPT's deep research).** Changes, work items (#745) and files by
+11. **`search` and `fetch` (ChatGPT's deep research).** Changes, work items (#745) and files by
    content across repos (#755: each repo on its owner's index, `skipped` said; a killed owner's
    repos come back skipped in time, #758). Next: preview notes once previews has a
    text search.
-16. **The files extension** (`io.modelcontextprotocol/files`, experimental, 2026-11-10): uploads to
+12. **The files extension** (`io.modelcontextprotocol/files`, experimental, 2026-11-10): uploads to
    a presigned URL and downloads that never pass through the model's context; a prototype once a
    client implements it (watched: Claude says uploads are "rolling out soon").
-17. **Decision for the user: list roll's server in the MCP Registry.** GitHub Copilot's "Registry
+13. **Decision for the user: list roll's server in the MCP Registry.** GitHub Copilot's "Registry
    only" policy blocks servers missing from the configured registry. Listing needs the `sh.roll`
    namespace proved by DNS or HTTP on roll.sh (`mcp-publisher login dns --domain roll.sh`) and
    publishes publicly under roll's name, so it waits for the user; `server.json` would point at
    `https://api.roll.sh/v1/mcp` (the server card, `/v1/mcp/server-card`, already says the same).
-18. **Decision for the user: a sandboxed "code mode"** (Cloudflare's Code Mode, Anthropic's code
+14. **Decision for the user: a sandboxed "code mode"** (Cloudflare's Code Mode, Anthropic's code
    execution with MCP). A model writes a short script against typed tool functions; roll runs it
    and each call still goes through the gate and the audit log as if made one by one. It cuts
    tokens and round trips for clients with many tools (search mode, `?tools=search`, already
@@ -2980,7 +3694,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    model-written code on fleet nodes, which roll apps' rule keeps customer code off. Options: (a)
    build it in rolld behind a flag; (b) run scripts in a preview-style container, slower to start;
    (c) not now, search mode is enough. Not started until the user picks.
-19. **As siblings land** (`sibling-check.py`, 2026-11-27 11:30, over every open PR): roll search's judgment lists (#1189, #1194, #1207) map their own tools; lists built from clicks hold visitors' queries, so their tools mark `query` outside (asked of roll search, as `search_analytics` does). members'
+15. **As siblings land** (`sibling-check.py`, 2026-11-27 11:30, over every open PR): roll search's judgment lists (#1189, #1194, #1207) map their own tools; lists built from clicks hold visitors' queries, so their tools mark `query` outside (asked of roll search, as `search_analytics` does). members'
    groups (#681) mapped in #781; secrets' delta reads (#754) stay tool-less (a runtime client's
    read); roll search's `rolld/tests/auth.rs::mcp_search_with_a_project_token` to review when it opens;
    secrets' event feed landed (#751). #485's migration landed with both
@@ -2988,13 +3702,13 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    beyond #501's; #627, #629, #596 and #504 add none. Not a tool: making a search browser key
    (#358's create answers the key; `limits.max_body_bytes` has no schema to join), nor rotating a
    derivable one's signing secret (its answer is the secret).
-20. **Suggested to other threads** (from the 2026-11-21 comparison of 11 MCP servers; refreshed
+16. **Suggested to other threads** (from the 2026-11-21 comparison of 11 MCP servers; refreshed
    2026-11-25): Postgres logs, live metrics and migrations as records (Supabase, Neon,
    PlanetScale); a read-only ES|QL route (search: its engine runs ES|QL, but only the admin
    console reaches it, so a read token can't); log grouping and field values (apps). Done:
    fetching an app environment's page through its gate (`apps_fetch`; previews' is
    `previews_fetch`).
-21. **Later:** an alert's own mail and chat where a person chose (people already get roll's mails for their tokens' decoys and revocations, so the feed is the new part); the every-row SQL guard: computes run stock Postgres images, which have no
+17. **Later:** an alert's own mail and chat where a person chose (people already get roll's mails for their tokens' decoys and revocations, so the feed is the new part); the every-row SQL guard: computes run stock Postgres images, which have no
    safe-update setting (no pg-safeupdate), and an event trigger neither fires for `TRUNCATE` nor
    sees a `WHERE`, so it needs Postgres's own parser in pg-control (`pg_query`: libpg_query, built
    with libclang) and would still catch only mistakes, since a `DO` block or a function runs the
@@ -3017,7 +3731,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    (#354) for any client but roll's own CLI (`developer`, #1637: unprotected environments only, on
    `roll-cli`'s consent and device pages alone; docs/permissions.md, "Presets"); a connection-level `?project=` (only a token's rules bound a project; a default that
    some tools can't honour would look like a boundary).
-22. **Landed 2026-11-26 to 28:** `search_reset_branch`, roll search's branch reset (#1324); an outsider's pre-#639 reviewer learning left out of reviews and marked, with `list_review_learnings` (#1305); TLS test clients flush after writing, and the promised-webhooks test names what arrived (#1317); `delete_agent_automation` on roll code's MCP (#1304); `rolld --test auth` 35-37 s → 18-23 s, the edge probed over shared connections eight at a time (#1295); catalogue lookups without per-row allocation and each tool's route looked up once (`PREPARED` 5 s → 0.3 s in a debug build), fixed waits on the audit writer, and roll code's repo tools saying a repository is public unless asked (#1285); roll code's `/v1/code/mcp` speaks 2026-07-28 itself, its rules shared with roll-mcp in `roll_auth::mcp`, 131 conformance checks passing (#1263); the access/MCP tests one per flow, 166 to 95 with every security invariant kept (#1266); every tool-less credential route is one the gate protects, which found `PUT /v1/previews/{id}/env` answering every value to a grant that may only write (#1267); a `previews.event` stream hears events as they're recorded (#1275); lends naming their key hand and remember that key (#1246, with a review's fixes in #1251); `previews_replay` (#1233); the official MCP conformance suite as `pnpm test:mcp-conformance` and the 2026-07-28 gaps it found (#1231); structured authorization denials (SEP-2643) on every refusal by the gate and on tasks held while a person decides (#1218, #1221); `previews_note_to_work` (#1217); a forward's signed decision says when it passed on an approval (#1210); a body the gate decides from is the JSON object (imports: array) the route reads, closing write decided for admin or delete SQL and CQL sent as an array, and a replacing `.env` import needs delete and write (#1208); a secret lent at an environment's root approved once, its key on the card, and previews' webhook list and revoke tools (#1201); fixes from a review of #1182 and #1186 (a rule stored with `//` reaches nothing, `/api/` is `/api`, the check endpoint and import sources take folders as the gate does) and resolve, diff and `.env` import decided by their body's folder, with one folder parser for roll secrets and the gate (#1195); a missing document names itself and its index, `review_preview` reads `main_on_change` (#1191); a rule's index never holds an exclusion, which reached what it
+18. **Landed 2026-11-26 to 28:** `search_reset_branch`, roll search's branch reset (#1324); an outsider's pre-#639 reviewer learning left out of reviews and marked, with `list_review_learnings` (#1305); TLS test clients flush after writing, and the promised-webhooks test names what arrived (#1317); `delete_agent_automation` on roll code's MCP (#1304); `rolld --test auth` 35-37 s → 18-23 s, the edge probed over shared connections eight at a time (#1295); catalogue lookups without per-row allocation and each tool's route looked up once (`PREPARED` 5 s → 0.3 s in a debug build), fixed waits on the audit writer, and roll code's repo tools saying a repository is public unless asked (#1285); roll code's `/v1/code/mcp` speaks 2026-07-28 itself, its rules shared with roll-mcp in `roll_auth::mcp`, 131 conformance checks passing (#1263); the access/MCP tests one per flow, 166 to 95 with every security invariant kept (#1266); every tool-less credential route is one the gate protects, which found `PUT /v1/previews/{id}/env` answering every value to a grant that may only write (#1267); a `previews.event` stream hears events as they're recorded (#1275); lends naming their key hand and remember that key (#1246, with a review's fixes in #1251); `previews_replay` (#1233); the official MCP conformance suite as `pnpm test:mcp-conformance` and the 2026-07-28 gaps it found (#1231); structured authorization denials (SEP-2643) on every refusal by the gate and on tasks held while a person decides (#1218, #1221); `previews_note_to_work` (#1217); a forward's signed decision says when it passed on an approval (#1210); a body the gate decides from is the JSON object (imports: array) the route reads, closing write decided for admin or delete SQL and CQL sent as an array, and a replacing `.env` import needs delete and write (#1208); a secret lent at an environment's root approved once, its key on the card, and previews' webhook list and revoke tools (#1201); fixes from a review of #1182 and #1186 (a rule stored with `//` reaches nothing, `/api/` is `/api`, the check endpoint and import sources take folders as the gate does) and resolve, diff and `.env` import decided by their body's folder, with one folder parser for roll secrets and the gate (#1195); a missing document names itself and its index, `review_preview` reads `main_on_change` (#1191); a rule's index never holds an exclusion, which reached what it
    excluded at the gate and in search's scoped principal (#1182, from the re-check of search #1111);
    the root folder spelled `//` is the root, so the 8-hour caps hold and a secrets folder has one
    spelling, refused at the gate where secrets would refuse it (#1186, from roll secrets' 43rd
@@ -3025,8 +3739,8 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    lend and the route's own action, recorded when it asks, the policy's gates checked, the card
    showing it (#1170, #1176); a denied consent names roll's issuer, express setup answers Claude
    when refused and starts from SSO's domains, Claude's app names its providers (#1164).
-23. **Landed 2026-11-23 and 24:** a whole environment's secrets remembered for 8 hours at most (#1161); fixes from a review of Claude's express setup: an existing app takes the consent's rules, one write, the allow-list at consent (#1158); `previews_rehearse` (#1152); `search_update_by_query` and `search_wait_task`, the semantic workflow re-embedding in place (#1150); Claude's express admin setup, the admin naming the domains (#1146); `roll_find` loading upfront and Claude Code's limits checked (#1137); Claude's auto-connect, enterprise-managed sign-in with assertions Claude signs (#1129); a lent folder readable when its action passes, deeper folders refused (#1123); fixes from a review of #1113: a lend decides a tie, folders as roll secrets names them, the inference endpoint a bind (#1118); a secret written or read as the caller lent at the gate (#1113); workflows name the tools a connection lacks (#1107); fixes from a review of #1086–#1092: a safe rewrite in `set_up_semantic_search` and offered without admin, the endpoint tool's `task_type`, services and reveal, mapping replacements, more search keys (#1102); `search_put_mapping`, `search_delete_by_query` and `search_analyze` take their whole bodies (#1092); `search_query` takes the whole `_search` body (hybrid, `knn`, highlighting, `profile`; held to roll search's parser) and `set_up_semantic_search` (#1089); `search_create_inference_endpoint`, an inference endpoint keyed by a roll secret (#1086); fixes from a review of #1048–#1074: metadata mode covers roll code's search and fetch and event feeds, more data tools, usage labels, listen cost, outsiders' words in comment and review events, the chart's question (#1083); a metadata-only connection (#1074); a listen stream hears when the event types change (#1070); charts in the table view, a point asked about in the chat, and what the view shows told to the model (#1063); search mode lists the tools a token used lately (#1061); lockdown's instructions name what's withheld (#1053); an automation run for an issue anyone opened is an outsider's words (#1048); fixes from a review of #1009–#1038: a fork's changesets recorded where they enter, nested signatures, compare's base, the queue's batch, statuses (#1042); `fetch` uses the fork-revision rule; the guide names `scan` (#1038); every roll code tool says whether it answers an outsider's words; a fork's queue entries and checks withheld (#1035); lockdown withholds roll code reads at a fork's revision (#1030); every previews tool says whether it answers a fork's words; a fork's requests and activity marked (#1026); lockdown withholds a fork preview's caught mail and data branch rows (#1018); lockdown withholds a fork's pictures (`x-roll-outside`), and `previews_note_crop` (#1013); `apps_check_screenshot`, a browser check's failure as an image; a person's session forwarded to another node is decided again by the owner (#1009); fixes from a review of #808's access changes: an index-limited token reaches its cluster, `check` holds a person's token within their session, an `append` key needs `write` (#1003); fixes from a review of #940–#987: `approval` judged on all a call can be, a panicked call isn't an unknown tool, an empty optional choice is left out (#996); `previews_try` names the `choose` step, and search in the sweep's member pass (#987); roll search on members (#808) in the docs and `within_session`'s comment (#984); a public certificate key shared across protection is a person's call: `confirm` left out of two secrets tools (#982); every choice read from its product, and roll-access refuses an unknown approvals state (#978); a test keeps 15 choices' sets their products' own (#973); `secrets_list_saas` names Salesforce, and a test keeps it naming every vendor (#972); an unknown tool is a tool error the model reads, on roll's server and roll code's (SEP-2145, #970); the `approval` argument only on tools whose call can wait for a person, the policy's `agents_ask` included (#968); open-world marks on `apps_plan` and the domain checks, and a test that keeps a tool taking an outside address marked or explained (#965); `secrets_list_saas` names SonarQube and Jenkins (#961); roll search #888 (site verification per cluster, crawl tests) mapped by its thread; `apps_wait_cron_run`, a cron run started now followed to its end; every route that answers 202 has a wait but a secrets environment delete that becomes a change request (#958); the sweep reads back every dashboard link it's answered (#951); the sweep checks choice forms live (15 tools), and a call's cost measured: 3.3 ms over its route and `tools/list` 141 ms for 517 tools in a debug build, 6.5 ms at p50 in release as "Toolsets" records, so nothing is cached (#946); lockdown withholds a fork page's console errors and header values (#944); fixes from a review of #907–#933: lockdown withholds a guest's path and name, `unknown` severity, empty optional choices, choice forms after ids (#940); `secrets_list_requests` pages (`limit`, `before`; roll secrets #927) and its `state` is a choice (#933); a deploy's and a change's answers link to their pages (#931); an answer about one resource links to its dashboard page (`resource_link`, #928); 24 more fixed sets as choices, and a test that keeps values out of prose (#920); a refused member hears the weakest role that may and who changes roles (#914); lockdown withholds guests' notes and the leak prompt says when a report rotates (#917); a missing required choice asked for in a form, as a missing id is (#912); tool arguments with a fixed set as JSON Schema `enum`, checked before the call; three proses were short of their route's set (#910); refusals that say why: search's error objects, token rules' resources, axum's body rejections; a cut answer naming its tool's filters; the sweep's `--report` (#907, from the 2026-11-24 gap review); `workspace.event` (#817); MCP Apps views that refresh themselves (#820); `roll_find`, any resource by name, part of its id or a pasted dashboard link (#821), its page table (#845) and search mode (#849); `ship_from_chat` (#826); review fixes for #814–#826 (#832: lookups held by `agents_ask`, the inspector on `roll_find`, approvals only from the gate); lists answered as tables (#838: 20+ rows about 40% smaller); the ship prompts quote first (#840); `secrets_list_saas`'s eleven vendors (#843); the field test reading named body types, 46 fields mapped or explained (#854), and object arguments naming every key (#862); `previews_fetch` on roll previews #852 (#859); review fixes for #838–#868 (#871); `roll_find` links matches (#864) and reads Postgres and streams links, which now carry their selection (#878); `previews_tables` (#883); a browser step's typed text redacted from the audit (#887); `previews_try` and `previews_try_screenshot`, an agent driving a preview's page (#892); `respond_to_leaked_secret` checks for a rotation roll already started (#891).
-24. **Landed 2026-11-22 morning:** operator policy for agent connections: `agents_ask` and
+19. **Landed 2026-11-23 and 24:** a whole environment's secrets remembered for 8 hours at most (#1161); fixes from a review of Claude's express setup: an existing app takes the consent's rules, one write, the allow-list at consent (#1158); `previews_rehearse` (#1152); `search_update_by_query` and `search_wait_task`, the semantic workflow re-embedding in place (#1150); Claude's express admin setup, the admin naming the domains (#1146); `roll_find` loading upfront and Claude Code's limits checked (#1137); Claude's auto-connect, enterprise-managed sign-in with assertions Claude signs (#1129); a lent folder readable when its action passes, deeper folders refused (#1123); fixes from a review of #1113: a lend decides a tie, folders as roll secrets names them, the inference endpoint a bind (#1118); a secret written or read as the caller lent at the gate (#1113); workflows name the tools a connection lacks (#1107); fixes from a review of #1086–#1092: a safe rewrite in `set_up_semantic_search` and offered without admin, the endpoint tool's `task_type`, services and reveal, mapping replacements, more search keys (#1102); `search_put_mapping`, `search_delete_by_query` and `search_analyze` take their whole bodies (#1092); `search_query` takes the whole `_search` body (hybrid, `knn`, highlighting, `profile`; held to roll search's parser) and `set_up_semantic_search` (#1089); `search_create_inference_endpoint`, an inference endpoint keyed by a roll secret (#1086); fixes from a review of #1048–#1074: metadata mode covers roll code's search and fetch and event feeds, more data tools, usage labels, listen cost, outsiders' words in comment and review events, the chart's question (#1083); a metadata-only connection (#1074); a listen stream hears when the event types change (#1070); charts in the table view, a point asked about in the chat, and what the view shows told to the model (#1063); search mode lists the tools a token used lately (#1061); lockdown's instructions name what's withheld (#1053); an automation run for an issue anyone opened is an outsider's words (#1048); fixes from a review of #1009–#1038: a fork's changesets recorded where they enter, nested signatures, compare's base, the queue's batch, statuses (#1042); `fetch` uses the fork-revision rule; the guide names `scan` (#1038); every roll code tool says whether it answers an outsider's words; a fork's queue entries and checks withheld (#1035); lockdown withholds roll code reads at a fork's revision (#1030); every previews tool says whether it answers a fork's words; a fork's requests and activity marked (#1026); lockdown withholds a fork preview's caught mail and data branch rows (#1018); lockdown withholds a fork's pictures (`x-roll-outside`), and `previews_note_crop` (#1013); `apps_check_screenshot`, a browser check's failure as an image; a person's session forwarded to another node is decided again by the owner (#1009); fixes from a review of #808's access changes: an index-limited token reaches its cluster, `check` holds a person's token within their session, an `append` key needs `write` (#1003); fixes from a review of #940–#987: `approval` judged on all a call can be, a panicked call isn't an unknown tool, an empty optional choice is left out (#996); `previews_try` names the `choose` step, and search in the sweep's member pass (#987); roll search on members (#808) in the docs and `within_session`'s comment (#984); a public certificate key shared across protection is a person's call: `confirm` left out of two secrets tools (#982); every choice read from its product, and roll-access refuses an unknown approvals state (#978); a test keeps 15 choices' sets their products' own (#973); `secrets_list_saas` names Salesforce, and a test keeps it naming every vendor (#972); an unknown tool is a tool error the model reads, on roll's server and roll code's (SEP-2145, #970); the `approval` argument only on tools whose call can wait for a person, the policy's `agents_ask` included (#968); open-world marks on `apps_plan` and the domain checks, and a test that keeps a tool taking an outside address marked or explained (#965); `secrets_list_saas` names SonarQube and Jenkins (#961); roll search #888 (site verification per cluster, crawl tests) mapped by its thread; `apps_wait_cron_run`, a cron run started now followed to its end; every route that answers 202 has a wait but a secrets environment delete that becomes a change request (#958); the sweep reads back every dashboard link it's answered (#951); the sweep checks choice forms live (15 tools), and a call's cost measured: 3.3 ms over its route and `tools/list` 141 ms for 517 tools in a debug build, 6.5 ms at p50 in release as "Toolsets" records, so nothing is cached (#946); lockdown withholds a fork page's console errors and header values (#944); fixes from a review of #907–#933: lockdown withholds a guest's path and name, `unknown` severity, empty optional choices, choice forms after ids (#940); `secrets_list_requests` pages (`limit`, `before`; roll secrets #927) and its `state` is a choice (#933); a deploy's and a change's answers link to their pages (#931); an answer about one resource links to its dashboard page (`resource_link`, #928); 24 more fixed sets as choices, and a test that keeps values out of prose (#920); a refused member hears the weakest role that may and who changes roles (#914); lockdown withholds guests' notes and the leak prompt says when a report rotates (#917); a missing required choice asked for in a form, as a missing id is (#912); tool arguments with a fixed set as JSON Schema `enum`, checked before the call; three proses were short of their route's set (#910); refusals that say why: search's error objects, token rules' resources, axum's body rejections; a cut answer naming its tool's filters; the sweep's `--report` (#907, from the 2026-11-24 gap review); `workspace.event` (#817); MCP Apps views that refresh themselves (#820); `roll_find`, any resource by name, part of its id or a pasted dashboard link (#821), its page table (#845) and search mode (#849); `ship_from_chat` (#826); review fixes for #814–#826 (#832: lookups held by `agents_ask`, the inspector on `roll_find`, approvals only from the gate); lists answered as tables (#838: 20+ rows about 40% smaller); the ship prompts quote first (#840); `secrets_list_saas`'s eleven vendors (#843); the field test reading named body types, 46 fields mapped or explained (#854), and object arguments naming every key (#862); `previews_fetch` on roll previews #852 (#859); review fixes for #838–#868 (#871); `roll_find` links matches (#864) and reads Postgres and streams links, which now carry their selection (#878); `previews_tables` (#883); a browser step's typed text redacted from the audit (#887); `previews_try` and `previews_try_screenshot`, an agent driving a preview's page (#892); `respond_to_leaked_secret` checks for a rotation roll already started (#891).
+20. **Landed 2026-11-22 morning:** operator policy for agent connections: `agents_ask` and
    `mcp_lockdown` / `mcp_read_only` (#678), and `oauth_clients`, the OAuth clients that may connect,
    checked at consent, at every token and on every request, nothing revoked (#680). SQL sessions name who sent them (`application_name`: `roll tok_…`, so `postgres_activity` tells
    an agent's queries apart; #683), and apps' sandbox tools marked open-world (#684). Output schemas for 2026-07-28 clients, learned from the sweep's real answers (#687). MCP Events in poll mode, starting with apps' event log (#692). VS Code's config to its 1.146 files (#694). Client ID metadata documents checked against draft -03, loopback redirects on any port (#696). MCP Events' webhook mode: verified callbacks, Standard Webhooks signing, deliveries read through the gate as the subscriber's grant (`roll_auth::ActAs`), two security reviews (#703); `access.approval`, a connection's approvals as they're decided (#708). Push mode (`events/stream`, #710) and the receiver document in place of the challenge (#712). How long a request waits for a person is the policy's (`approval_wait_minutes`, an approval rule's `wait_minutes`; up to a day, #716). Search's 14 relevance tools (#677) and `secrets_reach`'s new lists in `respond_to_leaked_secret` (#714), both in #717. Agents only as grants when the policy says (`mcp_require_grant`: the admin token gets OAuth's challenge at `/v1/mcp`, #718). `previews.event`, previews' events as an MCP Events feed (#719). Single tools picked or dropped on a connection (`tools=a,b`, `exclude_tools=`, GitHub's headers; #723). `roll mcp install`, roll's server added to the agents found here, OAuth only (#724). The operator's inspector for tool calls and results (`ROLL_MCP_INSPECTOR_URL`; a revealed credential never sent; #725). 2026-07-28's `x-mcp-header` (project, environment and service mirrored and checked) and `application_type` at registration (#728). `code.landed`, roll code's land log as a feed, with feed path arguments; `access.approval`'s webhook deliveries, which never ran (the product filter left access out), fixed with it (#739). `search` and `fetch` for ChatGPT's deep research: the caller's own changes and work items, with roll URLs and lockdown (#745), and files by content across repos (#755; a killed owner's repos skipped in time, #758); MCP Events' fair shares across a person's connections, verifications counted across nodes and claims on the database's clock (#760); agent activity for operators: tool calls per tool, connection and day (#765), with p50/p95 and admins mailed when a tool's server errors jump (#769), posted where approvals go and kept as the operator's feed `access.alert` (#773), which also carries decoys used and leaked tokens and secrets revoked (#777); members' groups as tools: list, give and take a group's project role (#781); the checkup's new findings on `access.alert` (#784); the latest alerts on the access page (#786); alerts carry whose they are, so a person hears those about their own tokens (#789); fixes from a review of #755-#789 (index builds, failure-jump scans, a person's alerts panel; #797); compact JSON in tool answers (#804); errors that suggest a fix (#805); `roll mcp plugin`, roll as an Agent Plugin 1.0 (#809); `access_send_feedback`, an agent's feedback on the alert feed (#814); `workspace.event`, a project's member, group-role and invite changes as a feed (#817); MCP Apps views that refresh themselves (#820); `roll_find`, any resource by name, part of its id or a pasted dashboard link (#821); `ship_from_chat`, an app from the chat with no git (#826); `secrets.event`, and fixes from a review of #745/#748 (a scoped grant's page, a snippet panic, document routing; #751). roll's own work for a grant (MCP Events webhook deliveries) carried signed across a forward to the owner (`x-roll-code-acting`, #748). **Landed 2026-11-21:** step-up authorization for OAuth clients (#673: a refusal of a connection's own
@@ -3092,14 +3806,14 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    `secrets_credential_check` and placeholders (#572, #573), `apps_wait_deploy` and deploy
    approvals (#577). What has no tool goes in `no-tool.txt` with why; a product's new route fails
    roll-mcp's tests until it has a tool or a line.
-25. **Landed 2026-11-20, evening (main 32352f2fc, ci green):** secrets' toolset in areas (#538);
+21. **Landed 2026-11-20, evening (main 32352f2fc, ci green):** secrets' toolset in areas (#538);
    the coming routes of #501 and #520 declared (#540); a second outside review's fixes:
    `secrets_ensure_environment` never deletes keys, `previews_set_rules` leaves GitHub's visual
    checks alone, `secrets_apply_changes` described truly and destructive, code resources refuse
    dot-only names (#542); a test that an area lists only its tools, `debug_failing_service` reads
    grouped errors and asks why a deploy failed (#543); `roll mcp config --toolsets` takes areas and
    refuses an unknown product (#548).
-26. **Landed 2026-11-20, fourth turn (main 1f29e2feb, ci green):** roll code files as resources
+22. **Landed 2026-11-20, fourth turn (main 1f29e2feb, ci green):** roll code files as resources
    (#516); apps' explain and config rotate as tools (#521); every catalogued route a tool's or in
    `no-tool.txt` with why, a test failing on neither (#519); its `no tool yet` lines worked down:
    overviews, replicas, a vhost's suspend and wake, storage and tasks' reads and revokes (#527),
@@ -3109,12 +3823,12 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    push status (#531), secrets' change requests without bypass (#534), value requests on #277's
    `rlq_` token and pulled audit keys in `security_checkup` (#536); the destructive hint derived
    for every `DELETE` (#510); secrets' read tools (#506).
-27. **Landed 2026-11-20, third turn (main 52220afbe, ci green):** apps' runtime config, deploy
+23. **Landed 2026-11-20, third turn (main 52220afbe, ci green):** apps' runtime config, deploy
    freeze (admin by the body), drains' new sources and format, and error triage as tools (#495,
    37180c509, after apps' #474 and #480); apps' toolset in areas, `apps.observe`, `.deploy`,
    `.configure` and `.project`, each with the lookups every area needs, placed by route with a
    test for any route it doesn't place (#497); the connect panel offering them (#500).
-28. **Landed 2026-11-20, second turn (main 3b1aa5823, ci green):** roll code's `list_repos` and a
+24. **Landed 2026-11-20, second turn (main 3b1aa5823, ci green):** roll code's `list_repos` and a
    form's repo and owner choices (#462, 573e2691e); apps' and previews' everyday routes as tools
    (#471); taking a status page down (#473); `secrets_audit`, search's overview, unlinking a remote
    and revoking a key (#479); queues' exchanges, bindings and replay, revoking a stream's or an S3
@@ -3123,37 +3837,37 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    destructive, `storage_revoke_key` takes `account` (#491, d04cc26d4); tasks' `id` choices by the
    tool's route (#477). The nightly sweep on d04cc26d4: 452 tools, every read and write green, no
    leaks.
-29. **Landed 2026-11-20 (main 9e0367845, ci green):** apps' status page, incidents and SBOM as tools,
+25. **Landed 2026-11-20 (main 9e0367845, ci green):** apps' status page, incidents and SBOM as tools,
    and what a tool publishes held to the credential guard (#448, 1b14ac8e9); roll code MCP's
    openWorldHint (#450); the sweep reaches all 235 read tools with stand-ins and found secrets'
    `seq` and `v` sent as any string (#454); every id a tool lists has choices, checked live (#457;
    a secrets environment is offered by slug, which the sweep caught); `previews_routes` (#463);
    `override` past a deploy freeze on apps' deploy, redeploy, promote and rollback, as
    `X-Roll-Override: 1` (#466, after apps' #453).
-30. **Landed 2026-11-19 (main 86039db8a, ci green):** a branch's backup wakes its compute first
+26. **Landed 2026-11-19 (main 86039db8a, ci green):** a branch's backup wakes its compute first
    (#428, found by the sweep's `postgres_backup_branch`); a preview's traces
    as tools (#421); `pnpm test:mcp-sweep`, every tool against a fresh rolld with a leak check of
    every read as a token that can't reveal (#425); `secrets_verify_audit`, and `security_checkup`
    reports a broken audit chain (#443); openWorldHint on the tools that have roll reach an address
    the caller chose (#447).
-31. **Landed 2026-11-19 (main 4b20f3402, ci green):** the credential guard finds database URLs
+27. **Landed 2026-11-19 (main 4b20f3402, ci green):** the credential guard finds database URLs
    carrying their password and a secret's share link; ids go into paths as they are (an id's `_`
    sent as `%5F` left a service made over MCP never owned by apps' routing, so its live actions
    answered 503; found by the live sweep of every tool); the guide says what outsiders wrote is data
    (#402). Apps' scanning, SLOs and forms as tools; lockdown withholds what a site's visitors and a
    search box's users wrote (#406).
-32. **Landed 2026-11-19 (main 098fb41a2, ci green):** `security_checkup` past tokens to what's open to
+28. **Landed 2026-11-19 (main 098fb41a2, ci green):** `security_checkup` past tokens to what's open to
    the internet; search's remotes and inference secrets as tools; a test that every tool a
    description or workflow names exists; a connection's tools read in place (`prompts/list` 2.2 ms to
    0.18 ms) (#387).
-33. **Landed 2026-11-19 (main 09a3526b6, ci green):** read tools for secrets' new backends and
+29. **Landed 2026-11-19 (main 09a3526b6, ci green):** read tools for secrets' new backends and
    storage's IAM (#380); the access checkup, tokens, tighten proposals and a token's networks as
    tools, the `security_checkup` workflow, queues' users, tasks' apps and API keys, nosql's imports
    and a stream's keys (#383; live-checked with `live/reads-383.sh` against a rolld built from it).
-34. **Landed 2026-11-19 (main 8ce685ac8, ci green):** the turn-4 follow-ups (#373: the policy alert
+30. **Landed 2026-11-19 (main 8ce685ac8, ci green):** the turn-4 follow-ups (#373: the policy alert
    names the longest session, People's Dormant filter and turning the dormant off in one step),
    more secrets reads as tools with 10 more search-mode queries (#376), People as CSV (#377).
-35. **Landed 2026-11-19, turn 4 (main 97cdd7645, ci green):** steadier timing tests (#348), passkey
+31. **Landed 2026-11-19, turn 4 (main 97cdd7645, ci green):** steadier timing tests (#348), passkey
    autofill (#322), an admin's per-person security log (#328), admin alerts (#333), search's audit
    and analytics tools (#334), the longest session (#337), how each session signed in (#338),
    signing out of the others (#342), People's search (#345), dormant people, token use counting
@@ -3161,7 +3875,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    clients' limits (#355), approvals remembered for a week or 30 days (#360), debugging reads as
    tools (#362). An independent security review fixed six of them before landing; checked in a
    real Chromium (`users-live/review-turn4.sh`).
-36. **Landed 2026-11-18, turn 3 (main e84194b6f, ci green):** a person's own data export (#283),
+32. **Landed 2026-11-18, turn 3 (main e84194b6f, ci green):** a person's own data export (#283),
    hardware keys only (#286), one provider for people and agents (#287), an SSO connection's
    session length (#289) and back-channel logout (#292), allowed networks (#294), a second factor
    for everyone (#298) and who has one (#299), an idle timeout (#302), phishing-resistant sign-in
@@ -3171,10 +3885,10 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    Kubernetes clusters (#310), and the audit log naming people by handle (#313). Gated as one tree,
    then landed one per round (`turn3-land.sh`: the queue drops stacked PRs that share anchors once
    a squash breaks their ancestry).
-37. **Landed 2026-11-18 (main 1a60b43be):** passkeys (#256), sudo mode (#257, #260), new-sign-in mail
+33. **Landed 2026-11-18 (main 1a60b43be):** passkeys (#256), sudo mode (#257, #260), new-sign-in mail
    (#258), second-factor resets (#263), refused codes in the security log (#254); for roll secrets,
    `revoke_many` and the public detectors (#267) and decoy tokens (#270).
-38. **People's accounts, enterprise-grade:** on main: SSO (#225), SCIM provisioning (#231) with
+34. **People's accounts, enterprise-grade:** on main: SSO (#225), SCIM provisioning (#231) with
    checksummed `rlp_` tokens revoked on a leak (#250), accounts in roll's audit log (#236), a
    person's own security log (#239), one place for identity providers (#252: an enterprise
    provider with `sso` vouches for its SSO connection's proven domains), and one provider for
@@ -3184,7 +3898,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    - Provider groups to roles over SCIM: **blocked.** roll has no org or team membership for people
      yet (docs/accounts.md phase 2, "Orgs"), and its one role, admin, is never SCIM's to grant.
      Groups map to org membership once orgs exist.
-39. **Gate flakes under load, for their owners:** code-sql's `writes_are_serializable_and_retried`
+35. **Gate flakes under load, for their owners:** code-sql's `writes_are_serializable_and_retried`
    and `killed_connections_never_lose_or_repeat_acknowledged_writes` (16 threads on one row exhaust
    the 40 conflict re-runs), and code-control's Linear e2e (30 s for the elicitation). Measured
    2026-11-20 on Postgres 18 at load 40-48: the first took 633-727 runs for its 400 increments
@@ -3198,18 +3912,18 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    and `every_node_routes_a_key_to_the_same_owner`) failed in three `pnpm test:code` runs on
    2026-11-24 at load 85-105 and passed alone each time (6 of 6, three runs each, at load 92-105):
    they lose only beside the other suites.
-40. **Enterprise sign-in (#210), what's left:** a live check with a real provider's ID-JAG (Okta's
+36. **Enterprise sign-in (#210), what's left:** a live check with a real provider's ID-JAG (Okta's
    Cross App Access sandbox needs an account: the review pack's decision 5). The draft names the
    tenant `tenant`; a provider whose assertions say it another way (Entra's own tokens use `tid`)
    gets a mapping once its ID-JAGs are checked, never a guess.
-41. **Outsiders' text reaching roll's own agents:** checked 2026-11-19. An issue or comment from
+37. **Outsiders' text reaching roll's own agents:** checked 2026-11-19. An issue or comment from
    someone GitHub says can't push starts no automation unless its trigger says `anyone`
    (`chatops/github.rs`, as GitHub's lockdown does), forks' code waits for `approve-run`, and only
    an install's members drive roll from Slack or Discord. Left, the agents area's call: when a
    trigger says `anyone`, run its agent with a read-only grant (or ask before every write), since
    the outsider's text is then the agent's task. roll's agents don't connect to `/v1/mcp` (their
    MCP server is the orchestrator's), so `?lockdown` isn't where this belongs.
-42. **More MCP Apps views:** a rollback button on a deploy (calling `apps_rollback` through the
+38. **More MCP Apps views:** a rollback button on a deploy (calling `apps_rollback` through the
    host, so through the gate, as deploy), once a host that renders views is confirmed (the review
    pack's decision 4). A preview's screenshot against its baseline needs no view: hosts render
    `previews_screenshot`'s image (`diff=base`) themselves, and accepting a visual change stays a
@@ -3217,7 +3931,7 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    (`examples/basic-host` v2.0.4: `users-live/host-shot.mjs`, with its one-line patch declaring
    the extension) and the stand-in; Claude.ai or ChatGPT need a public HTTPS rolld and the user's
    account.
-43. **More tools that wait:** `apps_wait_deploy`, `apps_wait_job`, `tasks_wait_run`,
+39. **More tools that wait:** `apps_wait_deploy`, `apps_wait_job`, `tasks_wait_run`,
    `previews_wait` (until a preview is ready, failed, sleeping, going or waiting on a person's
    `approve-run`) and, since 2026-11-24, `apps_wait_cron_run` (a cron run started now). Rechecked
    2026-11-24 over every route that answers 202: each has a wait, but for secrets' environment
@@ -3228,395 +3942,15 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    can use `until` once their routes answer a state to wait on (search's reindex is an
    Elasticsearch task today, with no roll route to watch). Recheck with `mcpc` (`~/.local/share/roll-mcp/live/mcpc-tasks.sh`), and with the
    TypeScript SDK's `client/ext/tasks` once it ships.
-44. **Dry-merge the sibling heads after each of their pushes** that touches the gate, the catalogue or
+40. **Dry-merge the sibling heads after each of their pushes** that touches the gate, the catalogue or
    rolld, and send each thread its conflicts and their resolutions (`sibling-auth.sh`: every
    route classified, per method, with #25; agreed conflicts resolved by `known-conflicts.py`), and
    compare each product's routes with its tools (an everyday route with no tool is a gap: apps'
    were found this way). #24 and #25 are on main, so `feature/mcp-on-landing` is retired:
    secrets' #64 lands on main directly.
-45. **The operator's steps:** only if a load balancer that terminates HTTP sits in front of rolld (not
+41. **The operator's steps:** only if a load balancer that terminates HTTP sits in front of rolld (not
    roll's own edge, which needs nothing), set `ROLL_TRUSTED_PROXIES` to its addresses; and register `rlt_`, `rlo_`, `rlf_`, `rlc_`, `rlk_`, `rlp_`, `rlb_`, `rpb_` and `rlq_` (`[a-z2-7]{40}` with a
    checksum) with GitHub's secret scanning partner program, so leaks on GitHub reach
    `/v1/access/leaks/github`.
-46. **Postgres e2e:** five history/replica e2e tests fail on this server because computes can't
+42. **Postgres e2e:** five history/replica e2e tests fail on this server because computes can't
    reach the daemon on the Docker bridge; run `pnpm test:pg` where they can (CI) before merging.
-47. **Step-up authorization (SEP-835): moved up to item 2 (2026-11-22), clients do it now.** The
-   design as first written: a refused call could answer `403`
-   `WWW-Authenticate: Bearer error="insufficient_scope", scope=…` so the client reopens roll's
-   consent screen for the refused rule (as the refusal's widen link proposes it now). Not yet: today
-   it would take the refusal's explanation and `access_request_access` away from the main clients,
-   which don't step up (Claude Code's anthropics/claude-code#44652 was closed as stale on
-   2026-06-25, not fixed; Codex's openai/codex#20518 is open, rechecked 2026-11-21; ChatGPT reads `_meta["mcp/www_authenticate"]` on an in-band error). roll's
-   unit is a rule chosen at consent, not a scope, so the challenge's scope would name the rule
-   (`roll:add:<product>:<action>…`) for the consent screen to propose, never grant by itself.
-   Recheck those issues each pass.
-
-Considered and left out: `bypass` on `secrets_rollback` and `secrets_apply_request` (an admin
-landing past a protected environment's approvals: a person's, never an agent's); bringing a transit
-key's material (`key` on `secrets_create_transit_key` and `secrets_rotate_transit_key`: a
-credential in a tool's arguments, where roll makes one instead). Both are lines in
-`crates/roll-mcp/src/no-field.txt`: `tools_take_their_routes_body_fields` reads each product's HTTP
-contract (apps, workspace, previews, queues, secrets) and fails on a body field or query parameter
-the route's tool doesn't take and no line explains, as `no-tool.txt` does for routes. A body the
-contract names by type (`EnvironmentPut`, `NewService`, `Settings`, `SetSecret`) is read from its
-`type X = …` (comments out, `;` or `,` between fields; `Omit<X, "a">`, `Patch<X>`, `A & B` and
-every alternative of `A | B` written out, `apps_plan`'s three kinds of source and
-`secrets_ensure_environment`'s `Omit<NewEnvironment, "slug"> & {replace?}` among them), and a body
-named by a type the contract doesn't define fails the test rather than check nothing, and a route two tools share
-(`secrets_set` and `secrets_link`) counts a field once either takes it. An object argument's
-description names every key the contract writes out for it (a named type such as `Run`, ~50 keys,
-is described by where it's shown instead) (a firewall rule's `attacks`, added by apps #860,
-was the one it found), so a key a product adds inside an object isn't one agents never hear of. Until 2026-11-24 named
-bodies weren't read at all, so 46 fields had gone unchecked; that pass added apps environments'
-`checks`, `pause_schedule`, `approvals`, `split`, `mirror`, `snippets`, `badge` and
-`log_retention_days`, a new service's `build` and `sealed`, secrets' `comment`, `tags`, `type`,
-`message` and `expires_at` (`secrets_set` no longer needs a value to change them), an ephemeral
-environment's `secrets`, `expires_at` and `trusted`, `if_seq` on proposals, and previews' `traces`
-and `data_at`. Left out with a line each: credentials set or answered (an environment's visitor
-`access`, `heartbeats`' URL tokens, a registry's or Git login), other products' fields (roll
-previews' `preview_host`, `feedback` and `closed_by`; an ephemeral environment's `branches`), canvas
-positions, and the preview settings that stay a person's (who opens previews, their secrets base,
-variables, egress, masking, the landing gates, real mail, GitHub and the jobs). Left out by
-it: `follow` (a live stream; a tool answers once), files and exports for people (`format`), a
-cache validator (`digest`), and a protected environment's delete confirmation (`confirm`). A docs search tool (Supabase's `search_docs`): roll's docs are design docs (plans, `## Next` lists, test maps), and serving them would hand agents roadmap notes as how roll works; `roll://guide` covers using roll over MCP, until user-facing docs exist; a smaller default toolset (see Toolsets: it would drop tools from connections that use them; search mode is opt-in); a connection narrowed to one project (Supabase's `project_ref`): their
-tokens are account-wide; a roll token's rules already name projects, and the builder's presets
-start from one.
-
-Done lately: #231 (SCIM provisioning; review: an admin's disable stays, deactivation always finishes, UPN userNames) and #236 (accounts in the audit log; review: events survive dropped connections, what changed, who linked) opened; #225 opened (enterprise SSO for people; an agent's review before its first build found three highs, all fixed: links held to verified domains, no silent re-link, domains proven by DNS); #226 opened (MCP tools for apps' stack and previews' requests); the restore of an apps service is a deploy row of its own (agreed with apps for #230); #114 on main as 93fc949b5; #208, #209, #210 opened; MCP clients' OAuth tokens held to the MCP server (RFC 8707: the API refuses them directly, so lockdown, the credential guard and a read-only URL can't be stepped around; `roll login` keeps API tokens; #210); enterprise sign-in checked against the ID-JAG draft -06 (one audience, a multi-tenant issuer pinned to a tenant, the token held to the assertion's resource, the grant profile in metadata; #210); enterprise apps rotate, change rules, and a leaked app secret is revoked (#210); #179 on main as fc1d44f61 (roll-net refuses 198.18.0.0/15, 192.88.99.0/24, Teredo and IPv4-compatible IPv6, found by previews' egress review); #108 (skills, waits, missing ids asked for, install links) on main as 886fcdd54; products are told which approval let a request run (`roll_auth::Approved {id, by, until}`), so roll secrets' audit can say who approved a reveal instead of building access requests of its own (asked for by the secrets thread; #114); #104 (server card) on main as 22d58038d; the last everyday tasks routes as tools (`tasks_delete_queue`, `tasks_cancel_messages`; batch publishing is `tasks_publish` repeated; #114); everyday routes rechecked after apps #115, search #103 and #127, and previews #107 (what has no tool is a credential, a shell, files or a spend cap: admin by design); "Asked for" names the project and shows the rule on its own line (#114); a refusal links to where a person can allow it (the token page proposes the rule: allow, ask each time, not now; #114); a `set-up-ci` skill (#108); the panel's Rotate moves a client to GitHub Actions, a key or a new secret (#114); #101 (machine clients) on main as fb01574c8; `roll token client rotate --github/--gitlab/--issuer` (#114); one-click installs for Cursor and VS Code on the connect panel, never with a token (#108); everyday routes rechecked after apps #99 and search #100 (what has no tool is interactive, a credential or admin); the checkup nudges machine clients on a secret toward a key or CI's identity, and counts their sign-ins as use (#114); any CI's identity from the CLI (`--issuer --subject --claim --jwks`; #114); every machine client's sign-ins capped, counted once the credential checks out; the list says when each last signed in and what a trusting client trusts; the audit page reads client rows in full (#114); a missing id asked for, checked live with the official TypeScript SDK v2 (#108); a missing id asked for through form elicitation (2026-07-28 clients; #108); secrets' #87 roll-auth lines reviewed and approved (a key-limited rule now passes `filters_itself` rows; health and leaks still show such a token nothing); machine clients in the audit log (`create_client`, `rotate_client`, `revoke_client`, and a `sign_in` row for each token with its credential, CI subject and address; #114); a machine client's token narrowed by `scope=read-only` (#114); deploys and jobs in the MCP Apps view (#108); the machine-client security review's fixes (a device flow can't name a machine client, sign-ins issue at the checked credential generation; #101, #114); #98 (MCP Apps) on main; trusted clients from GitLab CI (`--gitlab group/project`) and in the GitHub Action (`client-id`, reviewed with the secrets thread; #114); `apps_wait_job` (#108); trusted machine clients (CI's own OIDC token, RFC 7523's `jwt-bearer` grant, for any product's rules; roll secrets' verifier moved to `crates/roll-oidc`, reviewed by the secrets thread; `roll token client create --github owner/repo`); #93 (MCP tasks) on main; `apps_wait_deploy` (#108); everyday routes rechecked after secrets #85 and apps' latest: what has no tool is an operator's or admin by design (`visual/accept`, previews' coming `approve`); skills over MCP (SEP-2640: the workflows and the guide as Agent Skills, exact digests; #108); rotating a machine client (`/rotate`, `roll token client rotate`: a new key or secret, the same id; the old one kept a while or stopped with its tokens); an MCP Apps approval card (`access_wait_approval`: what waits, and roll's page to open through the host, never decided from the view) and links opened through the host; the MCP Apps table checked in ext-apps' reference host (its handshake fixed: `protocolVersion`; times shown as UTC, always-empty columns dropped); the server card (SEP-2127: `/v1/mcp/server-card` and `/.well-known/ai-catalog.json`, checked against the extension's schema; #104); a person's own machine clients (acting as them within their reach, waiting for an admin past the policy, theirs alone to see and revoke); a "Machine clients" panel on MCP & access (a pasted PEM or JWK, or a secret shown once with the `curl` that trades it); `roll token client create|list|revoke` (an openssl PEM public key, Ed25519 or P-256, or a JWK; without one, a secret shown once); machine clients (OAuth client credentials: a secret or a key's JWT traded for an hour's token bounded by the client's rules; replays refused; a leaked `rlc_` secret revokes its client); MCP Apps (`ui://roll/table`: tools that answer rows show them as a table in hosts that render apps); the other products' operator checks reviewed: apps' references were the only one a grant got past (fixed in #80); tasks, storage's console, streams and secrets check the grant first or only skip their own keys; tools that wait (`tasks_wait_run`, `access_wait_approval`) wait on as tasks until it's over; MCP tasks checked live with apify's `mcpc` 0.8 (task, approval, result); MCP tasks (2026-07-28's extension: a long call, or one waiting for approval, is a task its owner polls from any node; sealed results, an hour's TTL, 16 per token); `roll_find_tools` ranks by how much of a name the query covers, and a test holds 30 everyday queries to their tool (titles now say what a tool acts on: "Roll back a deployment", "Upload an object to a bucket"); search mode for clients that can't take the list (the connect panel and `roll mcp config` turn it on for VS Code and Cursor; `claude mcp add` lines quote a URL with a mode); credentials read tokens could see are hidden (a project's preview variables, tasks' forwarded headers, agents' share links); `tests/admin_only.rs` (every "needs the admin token" refusal is admin in the catalogue); apps' notifications and log drains and secrets' key workflows as tools; write and deploy tokens no longer pass roll code's admin-only checks (connecting a GitHub repository, landing with `bypass`), shorten a stream's retention (now `delete`), mint agents machine tokens (`admin`) or share threads (`reveal`); a rule can grant one transit key (`{"id": "prj_x", "index": "payments"}`: the per-key rows name it); loosening a NoSQL database's masking policy or read-only flag is `admin` (it was `write`, so a token that could read and write could drop the masking and read raw values); postgres, Redis, storage, queues, streams and tasks tools for their everyday routes; lockdown (`?lockdown=1`: work items from GitHub issues, reviews and review comments whose author can't push, and changes from forks, are `outside`, and their text is withheld from the model); search mode (`?tools=search`: `roll_find_tools`, `roll_run_read` and `roll_run` instead of ~240 tools; a run is the tool it names to every check, the audit log included; the connect panel offers it past a client's limit); a token's "last day" counts only its own requests (its change history and roll's
-revocations were counted as asks: "1 asked" on a token that never made a request; seen in the review
-pack) (#25); ended OAuth connections and their kept clients are forgotten after the audit log's days
-(each `roll login` made one of each, kept forever) (#25); `roll login` checked live against a rolld
-set up as a deployment is (`ROLL_CODE_PUBLIC_URL`, over the tailnet; `users-live/login.sh`): over
-SSH it shows a code and link, the device page sees it with its network, allowing it signs the CLI in
-(0600), `whoami` names the login, the same server's `127.0.0.1` alias is refused naming the address
-to use, and logout revokes the grant (#25); the access page's token list has a filter (name, id,
-hint, client, person or product; GitHub and Stripe search theirs), and a token pasted into it finds
-its own row by its hint without leaving the browser (#25); a scoped token's row shows what its
-secret looks like (`rlt_…a1b2`, Stripe's last four), in the dashboard, `roll token list` and the
-API, so a token found in a config can be matched to its row (#25); the seventeenth review (#25's
-device flow, `roll login`, the change audit and the mails; nothing high), all fixed: past the
-wrong-code limit every code answers 429, a right one too (a hit still answered 200, so guessing went
-on); `roll login` checks the server's issuer is the address it was pointed at and its endpoints are
-on that origin, and never follows a redirect (a crafted `ROLL_API_URL` could have a real token kept
-and sent elsewhere); the device mail names the network the device asked from (it named the
-approver's, a phished victim's own) and the page warns when the networks differ; only redirect-less
-clients use the device grant; a stray callback doesn't end a login and a silent connection doesn't
-stall it; the token file is a fresh random file, never through a symlink; a client's own revoke is
-audited and a person doesn't see an admin's address; an allowed device never collected has its grant
-revoked (#25); a person is mailed at once when a token, MCP client or device is added to their
-account (GitHub's "a new personal access token was added": what it may do, from which network, where
-to revoke it; a phished device code reaches its victim) (#25); changes to tokens and access are
-audited (GitHub's `personal_access_token.create`, Stripe's key history): who made, changed, rotated,
-revoked or approved a token, connected a client or set the policy, from one layer on `/v1/access`,
-and the audit page shows who made each change (it showed the token changed) (#25); `roll token
-whoami` names the credential that runs and where it came from, and each one set that loses to it
-(`gh auth status`; exits 1 with none) (#25); `/oauth/device` checked in a browser against a live
-rolld, wide and at phone width (`users-live/device-shot.mjs`: the code entry, a wrong code, a
-request with its network and age, allowing it and the poll taking tokens, refusing one and the poll
-hearing `access_denied`; the wrong-code page said "start connecting again from your MCP client", now
-its own words) (#25); `roll login` signs in with a code where there's no browser (RFC 8628's device
-flow, `gh auth login`'s: `/oauth/device` on any device, the consent screen's form, the asking
-network shown against device-code phishing, ten wrong codes a minute; over SSH by default) (#25);
-`apps_set_environment` takes `held` (apps #26's rollback hold) (#24); `apps_export_project` (apps
-#26: a project as a roll.toml, variables by name only; pairs with `apps_import`) (#24); `roll login`
-and `roll logout` (#25): the CLI signs in through the browser (`gh auth login`'s flow: RFC 7591
-registration, a loopback redirect, PKCE, `state` and `iss` checked, `--no-browser` to paste the
-answer back), keeps the login 0600 per API URL, uses it only when no credential is set, refreshes it
-under a lock, and logout revokes it; revoking a refresh token now revokes its connection (RFC 7009
-2.1: a client's sign-out left the grant listed as live with no secrets) (#25); the integration with
-secrets' landing branch built as `feature/mcp-on-landing` (#25 + 43cb35162) and every sibling head
-route-checked with #25; approving or denying a person's token is audited and keeps who decided
-(`decided_by`; GitHub's `personal_access_token.request_approved`), and the token row says "approved
-… by …" (#25); a waiting token answers 403 `pending_approval`, not 401 (a 401 sent an OAuth MCP
-client back through sign-in and consent for a connection that was only waiting) (#25); a person is
-told before making a token or connecting a client that it will wait for an admin (GitHub's "this
-token will require approval"; `approve_people` in `GET /v1/access`) (#25); the sixteenth review's
-#25 findings fixed: a person's OAuth connection past the policy waits too (it didn't), a waiting
-token's rules are frozen until an admin decides (an approval took whatever it had become), widening
-and waiting again are one transaction, admins' mail is cleaned names and once an hour per token, and
-tokens made before the policy show as `unapproved` in an admin's checkup; the approval of people's
-tokens checked live with accounts and mail (`users-live/approval.sh`: waits, 401 `pending_approval`,
-the admin mailed, approved from the CLI, the person mailed, then 200); a person's pending token
-leads an admin's checkup ("Needs attention": approve or deny), and stays out of the person's own
-(#25); admins are mailed when a person's token waits for them (who asked, what it may do, the link
-to decide; `Sessions::admins`, accounts' list) (#25); `roll token list --pending` and `roll token
-approve|deny <id>` (#25); people's tokens past the policy wait for an admin (#25; GitHub's
-organization approval: `approve_people`, 401 `pending_approval`, approve or deny on the access page,
-the person mailed, widening waits again); the ninth review's findings (people's mail in roll's words
-only: names as words, an approval's mail without its resource, a leak's without where, one approval
-mail per token per ten minutes and 20 a person an hour; workload tokens capped per owner and a
-person's listed before the limit; a refresh token's retry within its grace audited; apps settings
-that change what production runs, its source, build, start and pre-deploy commands, schedule, kind,
-port, volume and `run.public`, are deploy; `create_grant` refuses extensions that name no caller;
-the expiry digest leaves out tokens made for a day or less); MCP 2026-07-28 checked end to end with
-the official TypeScript SDK v2 (`@modelcontextprotocol/client` 2.4.0, `live/sdk2/`): pinned to
-2026-07-28, on `auto` (it probes `server/discover` and picks the modern era) and legacy, each
-listing tools, calling one, reading a resource and listing prompts; and an approval as a Multi
-Round-Trip Request, the SDK's own elicitation handler fulfilling it and retrying the call by itself
-(#24); apps reading a roll code repo for the caller (a plan, an import, a service built from it)
-needs read on that repo (any apps grant reached it; roll apps' finding) (#24); rolld builds in its
-image again (roll-mcp included the dashboard's icon from apps/, which the image leaves out) and the
-cluster e2e builds only its own checkout's code (a shared cargo cache id handed one branch's crates
-to another; roll previews' finding) (#24); MCP 2026-07-28, the stateless core, beside the handshake
-revisions (a dual-era server): `server/discover`, requests served on their own `_meta` with no
-`initialize` or session, `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` checked against the body
-(`-32020`), unsupported versions answered with the list (`-32022`), unknown methods 404,
-`resultType` and `serverInfo` on every result, lists cacheable a minute for the caller only, and
-approvals as Multi Round-Trip Requests (`input_required` with the approval page; the retry runs once
-approved); a modern-only client failed against roll before (#24); Redis's `@dangerous` commands are
-admin (`MONITOR` and `SYNC` stream everyone's commands and data, `CLIENT` ends other connections,
-`SLOWLOG` shows others' arguments: they were write) and `SWAPDB` is delete; `run.rollback_on_crash`
-is deploy (it puts an older deployment live by itself; apps' review) (#24); an apps service's run
-settings fail closed: only size, scale, health checks, timers, alerts, rollout and restarts are
-write, every other run key is deploy, a new one too until it's listed (a list of deploy keys let
-`run.tcp`, a port on the internet, through as write, as it had `run.schedules`) (#24); setting a
-service's `run.schedules` (apps-next: commands run as jobs of the live deployment on a timer) is
-deploy, as a production job is (it was write: a token that couldn't run one production job could
-schedule one every minute), and `apps_update_service` says how to set it; `secrets_get_values` (one
-reveal for an environment, not one per key), `secrets_list_leases` and `secrets_end_lease`, and the
-secrets tools' descriptions brought up to date (secrets' seventeenth review) (#24); `secrets_set`,
-`secrets_delete` and `secrets_propose` take `if_version` (Vault's check-and-set: an agent can't
-silently overwrite a person's edit; 409 `stale`; secrets #62); this round's gate additions cost
-nothing measurable (`gate_latency`, release, pinned, eight alternating runs each at load ~44: CPU
-2.88 s against 2.96 s, within ±0.25 s run to run; 32-at-once token throughput median ~60k against
-~55k, ranges 35–89k and 23–86k overlapping; one resource p50 84–97 µs against 114–133 µs);
-`apps_set_environment` takes `paused` and `apps_create_service` a repo's `branch` (apps-next); every
-answer to an expiring token says when (`Roll-Token-Expiration`, GitHub's
-`GitHub-Authentication-Token-Expiration`), and the CLI warns a week ahead; `apps_import` (a
-roll.toml or compose file checked before `roll up --all`; apps-next); the approval UI checked in a
-browser against `users-live` (the policy's checkboxes, a waiting token's badge with an admin's
-Approve and Deny, "Needs attention" leading with it, the person's view without them), which moved
-rotation's choice into a step Rotate opens (it was a select on every row); the `tune_slow_query`
-prompt (Neon's query tuning: the plan, an index tried on a branch, both plans compared, main only
-when you say so); the sixteenth review (this round's token surface): a rotated secret in its grace
-calls products but manages no tokens (it couldn't rotate, change or make one that outlives the
-grace), and a token whose checksum is wrong is refused before any lookup; `debug_failing_service`
-starts from what roll already flags (an environment's `attention`, `apps_activity` with `all`);
-`apps_activity` takes `all` (the whole timeline: deploys, failures, crash loops, alerts; apps-next);
-`secrets_reach` and `secrets_folder_policies` (secrets #61, #53); rotating a token can keep the old
-secret working a while (`keep_old_for_s`, at most a week: Stripe's roll key), from the dashboard's
-Rotate and `roll token rotate --keep-old 1h`, so deployments switch without an outage;
-`postgres_typescript_types` (Supabase's generated types, written by one read-only query: enums as
-unions, arrays, nullable) and the `compare_branch_schemas` prompt (Neon's schema compare: both
-branches described, the difference listed, advisors on the branch); open registration's limit is a
-sliding minute per network (a fixed minute let twice the limit through at its edge, and its test
-failed when a run crossed one); a token used before its start says so (401 `not_yet_valid`, "this
-token works from <time>", with `not_before`; the token list and page show the start); a token can
-start later (`not_before`, Cloudflare's TTL start): refused until then as an unknown token, the
-dashboard's "Starts" and `roll token create --starts 2h` (the expiry counts from the start),
-changeable and clearable; a person's own token's page tested to show only their reach; `roll token
-list --product/--resource` and `--workloads`; a workload token makes no tokens; workload tokens
-(`Access::mint_workload`: minutes, within an identity's scope, owned by its maker, out of the list
-and caps) for secrets' identity logins; a person's own tokens' news is mailed to them (an approval
-waiting on them, used from a new network, revoked as leaked, about to expire; only their own, never
-a secret); `previews_resolve_note` (a preview page's note, write by the prefix; previews-next), and
-`apps_logs` takes `before`, `instance`, `deployment` and `stream` (apps-next); Postgres analysis as
-Neon's and Supabase's MCP servers have it: `postgres_explain`, `postgres_slow_queries`,
-`postgres_advisors`, `postgres_list_extensions` (read-only SQL through the query route, checked on
-Postgres 18); names people choose can't hide text: a token's name with invisible characters is
-refused, OAuth clients' names (registered or from a metadata document) drop them, and `initialize`'s
-instructions escape them; `apps_set_environment` takes response header rules (`headers`, apps-next);
-a cron run's logs are read again, as apps-next decided (its lines were always in the read-level
-environment log); `apps_restart_instance` (apps-next, reviewed under the environment prefix: deploy
-in production); invisible characters (tag characters, zero-width and bidi controls, variation
-selectors) escaped in results' text, so instructions hidden in other people's text stay visible to
-the model; plain-read answers checked for credentials (key listings: streams' are usernames,
-storage's skip the secret, tasks' are hashes and prefixes); the fifteenth review: a list's
-credentials redacted item by item (a token with reveal on one Postgres database and read on all saw
-every database's password in `GET /v1/projects`; the same for every list with credential fields), a
-preview's `share_url` redacted without reveal (its access token: the QR code's reveal row protected
-nothing), and a cron run's logs reveal on this branch too; `previews_list_notes` and
-`previews_resolve_note` (a preview page's note, write by the prefix; previews-next), and `apps_logs`
-takes `before`, `instance`, `deployment` and `stream` (apps-next); apps-next's cron runs as tools
-(`apps_get_cron_run`, `apps_cron_run_logs`, `apps_cancel_cron_run`); a preview's caught mail as
-reveal, with `previews_list_mail` and `previews_read_mail` (previews-next); the connect panel says
-what a choice of toolsets costs (tools and context tokens, from `GET /v1/mcp/toolsets`) and warns
-past a client's limit (VS Code refuses more than 128 tools a request; with every product on roll
-lists about 259); the token page counts what a model reads (name, description, schema);
-`previews_connect` and its reveal row, and a preview's QR code as reveal (previews-next); the core
-products' everyday routes as tools (streams: a topic, a group's lag, branching; tasks: retrying
-messages and dead letters, cancelling and rerunning runs, functions, queues; NoSQL: reset, restore,
-a branch's diff; storage: branching a bucket, the trash and restoring from it); against Neon's MCP
-server and main's routes: `postgres_reset_branch` (reset from parent), `postgres_get_endpoint`,
-`postgres_update_endpoint`, `redis_restore`, `apps_delete_environment`; each product's routes
-compared with its tools (`tool-gaps.py`): `search_update_cluster`, `search_delete_cluster`,
-`secrets_list_rotators`, `secrets_list_syncs` and `secrets_diff` added; previews' bypass, search's
-keys, password and console, and secrets' bulk values, reviews and settings stay a person's; apps'
-missing everyday tools (`apps_create_service` takes links and run settings, an environment's state,
-linking and unlinking resources, checking a domain, volume backups and restoring one; all on main);
-a tool any token may call (`apps_plan`) is listed only where its product runs (it showed with apps
-off); previews' tools listed (they never were: roll previews runs with roll code and has no product
-switch, so MCP's product list left it out; rolld's auth test now fails on any product it serves with
-no tools listed); the token builder offers only the products this rolld runs (and any a token's
-rules name already), not all sixteen; checked live on #25's build (both official SDKs end to end,
-progress during an approval, URL elicitation; `serverInfo.icons` answered), which found roll code's
-fronted tools still carrying the approval argument for the operator (37 of 78): they drop it too
-now; the fourteenth review (key-scoped rules, before any row uses them): secrets' key names are
-literal (a key named `_all` is only that key; a list or a `*` in a request names none) and an
-approval remembers only a request that named one key; a pending answer says the call finds its
-approval without the argument too; the approval argument only where a person can be asked (a model
-reads every tool's schema: 92 → 73 KB for the operator and for tokens that only allow, every product
-on; `tools/list` 140 → 120 KB, 190 tools); the builder lists a secrets project's encryption keys to
-tick (one picker with search's indices; secrets' projects come from the workspace); encryption keys
-as MCP tools (`secrets_transit_encrypt`, `_decrypt`, `_sign`, `_verify`, `_public_key`; secrets #47:
-their rows narrow to one key); roll's mark as the server's icon (`serverInfo.icons`); a rule can
-narrow a secrets project to some of its encryption keys (`{id, index}`, as search's indices: signing
-with one key needn't be write on the project; secrets' transit rows add `.index("name")`);
-`secrets_list_rotations` and `secrets_ca_certificates` (secrets #48, #44); `tools/list` 11% smaller
-with every product on (183 tools, 150 → 134 KB: the approval argument's description shortened, the
-title not repeated in annotations); apps' plan, activity, deploys, links, cron runs and limits as
-MCP tools (apps-next #26; the shell, tunnel, hooks and webhook notifications stay out); secrets'
-history and workflow as MCP tools (changes, versions, compare, rotate, promote, change requests and
-proposing one: how an agent changes a protected environment); `previews_revoke_share` and
-`previews_settings` (previews-next #28); `apps_pending` and `apps_deploy_commits` (what the next
-deploy changes, what a deploy brought; apps-next #26), and `debug_failing_service` uses them; `roll
-token tools <id>` (what an agent sees, from the CLI); roll code's stream and device-login caps take
-the client the trusted proxy saw (the right-most `X-Forwarded-For` entry that isn't the proxy, over
-every line, only an address), not the left-most a client wrote; apps-next's head passes the
-per-method check with #25; the thirteenth review (X-Forwarded-For only from listed proxies, every
-line, a bad entry stopping the walk, IPv4-mapped addresses matched; nothing listed, the header
-counts for nothing; MCP tool calls carry the gate's address; unconsented client ids good for 90 days
-and kept ids small enough for Postgres); `ROLL_TRUSTED_PROXIES` (X-Forwarded-For only from the
-edge's addresses, the client the right-most entry that isn't one: a direct request can't name its
-own address for IP allowlists or registration's limit); sealed apps variables explained to agents
-(apps-next #26); the prefix check per method (rolld logs each route's methods; 194 `METHOD route`
-lines reviewed, 7 newly found and looked at: a route with its own row for one method can't gain
-another a prefix decides unseen); sensitive secrets explained to agents (`secrets_reveal` and
-`roll://guide`: a 403 and `withheld` are expected; secrets #46); open registration stores nothing (a
-client's id is the client, signed; kept once a person consents, else good for a day), so a flood has
-nothing to fill; the twelfth review's contained findings (CSV cells all quoted with formulas defused
-after in-cell separators too; a completion never waits on or uses an open approval; registration's
-rate map swept once a minute and bounded; the token-page list read from the caller's address and off
-the async threads; stored grants honour the idle policy; client names as consent shows them, no
-invisible characters); a person's own token's page tested to show only their reach (#25);
-`secrets_list_ssh_cas` (secrets #45); open client registration bounded (20 a minute a network; a
-flood never pushes out a client a person is connecting); `secrets_list_cas` (secrets #44); the
-prefix check skips public routes (no grant classifies what anyone may call);
-`secrets_list_cloud_accounts` (secrets #43); the audit log as CSV (the audit page, `roll mcp audit
---format csv`; formula-safe cells); what an agent sees, on the token page (`GET
-/v1/access/tokens/{id}/tools`: the tools and prompts a token is offered and what the list costs an
-agent's context); completions named as such in the audit log (`completion/complete:<tool>`); a
-connection's tool names worked out once per request; every open sibling's head passes the route
-check with #25 (apps-next's rollback to the last deploy, previews-next's share revoke, search's
-index refresh and settings reviewed: 178 in all); `secrets_list_aws_users` (secrets #40);
-`apps_set_environment` takes who gets in (maintenance, allowed addresses, a rate limit, firewall
-rules; apps-next #26); routes a prefix row decides are reviewed (`prefix-reviewed.txt`, 138 looked
-at; rolld's auth test fails on a new one until it has its own row or is listed); previews-next's
-routes (#28): a preview's env is reveal, accepting a visual change is admin with no tool,
-screenshots come back as MCP image content (`previews_screenshot`), `previews_list_shares`,
-`previews_env`; the eleventh review (MCP's new surface): read-only excludes reveals that make
-something (a presigned PUT, a share link), either switch turns it on and a misspelled key is a 400;
-completions offer only ids and never ask a person; prompts' arguments are quoted ids; template
-errors say what they were; `secrets_list_outside_databases` (secrets #39); a project's page as a
-resource template (`roll://projects/{project}`, read through the gate, its id completed); progress
-while a call waits (`notifications/progress` every 10 s for a call with a `progressToken`, checked
-with the TypeScript SDK; both SDKs' end-to-end runs pass); `secrets_list_aws_roles` (secrets #38);
-read-only connections (`?readonly=1`: only read-only tools listed and run, a checkbox in the connect
-panel); `try_migration_on_branch` (a schema change on a Postgres branch first, main only when it
-worked and you say so); prompts' arguments complete from what the connection may list
-(`completion/complete`, through the gate); MCP prompts (roll's workflows as slash commands: what
-this connection may do, checking a diff for secrets, fixing secrets health, debugging a failing
-service; offered only with their tools); the integration branch on Postgres 18 (roll-access,
-roll-mcp, roll-workspace, roll-secrets) and live (a person's own token over MCP reads their own
-secrets project, the operator's answers 404, disabled it stops; `users-live/secrets.sh`); the tenth
-review (access with secrets): a person's stored grant dead for products' background work once they
-can't sign in (`Sessions::person_now`), hops carrying only their own product's routes,
-`Access::revoke_workload`; apps' rollbacks as tools say they put back a deploy's variables
-(`keep_variables`), and `apps_rollback_previous` (apps-next #26); every open sibling's routes
-classified, built with #25 (apps-next #26, previews-next #28 and search #29 pass rolld's route
-test); a preview's share link is reveal (`previews_share`); search's index mapping, settings,
-refresh and analyze as MCP tools; `Access::create_grant` (a product makes its own tokens for its
-caller through the token route's own function) and tokens listed by what they were made for
-(`?product=&resource=`), for secrets retiring `rlst_`; taking an apps web service off the internet
-or putting it on (`run.public`) is deploy; a token's rate is the fleet's (each node enforces its
-share, the rate over the live nodes), not N times it; a worker's scaling stream needs read on it; a
-spent OAuth refresh token used again revokes the connection (OAuth 2.1; 30 seconds of grace for a
-retry); only token and access secrets sign a request in.
-
-Done before (oldest last): the consent screen says what a client's identity is worth (a metadata
-document's address vouches for it; a registered name doesn't); the access page's checkup and
-toolsets have a component test; `roll token checkup` prints each fix's command; `tools/list` ~13×
-faster (149 tools, release: 43 → 3.2 ms p50, 90 → 6.3 ms p99; each tool's actions and definition are
-worked out once instead of matching every catalogue row three times per tool per call;
-`tools_list_cost`, an ignored test, measures it); secrets' diff is reveal; the access checkup (which
-tokens need attention and why: admin over everything, never expiring, unused, narrower than their
-rules, roaming; each fix one click away); the eighth review's findings (audit batches written in one
-statement and row by row when one fails, NULs dropped, a smaller queue that drains inside sinks'
-settling time, flushed at shutdown; names in chat notices plain text and Slack text escaped; IPv4 on
-dual-stack listeners its own network; one alert per new network across nodes; client names without
-bidi characters and shown as what the client says; approving together only what's shown and never
-production; the resource filter exact; networks pruned); apps' `rlk_` deploy hook secrets found and
-revoked like tokens; a token's waiting reads and writes approved together from the header (never
-what's risky or has a body to review); a token used from a new network is told where approvals go
-(/24s and /48s, until it roams at five), and its page lists its networks; secrets' health, findings,
-find and scan as MCP tools (an agent checks its diff before committing it); which client made a
-request (an MCP client's name and version from initialize, carried in the session id, else the
-User-Agent), in the audit log and the token page; all of an apps shell session is admin and waking
-an environment is write; the audit log pruned 5,000 rows at a time; a token's requests ~12× the
-throughput on a node (9k → 110k a second with 32 callers, release): audit rows go through one writer
-that batches what's queued into a transaction, every row kept (checked on SQLite and Postgres 18);
-the gate about twice as fast (release, in process, the same instrumentation before and after: a
-token's request on one resource 355 → 163 µs p50, 727 → 433 µs p99; the catalogue is indexed by
-shape once instead of every row's shape being built per request, and last use is claimed in memory
-before any write; what's left is mostly the token lookup, ~67 µs, never cached; `gate_latency`, an
-ignored test in roll-access, measures it); who touched this (the audit log by resource, with what's
-under it, and by action; one click from any row; `roll mcp audit --resource --action`); toolsets
-(`?toolsets=` lists only some products' tools: Redis alone ~2.4k tokens instead of ~16k; the connect
-panel picks them; OAuth checked with the SDK on such a URL); the seventh review's findings (nothing
-filters itself until secrets reads the caller's Grant, and secrets' cross-project routes need a rule
-for all of secrets meanwhile; approvals on such routes and on several links are approved once; take
-back checks the token and counts only live rules; links name resolved ids; second checks are audit
-rows of their own; tighten applies over the rules it was shown from); apps' volume backups; a link
-needs reveal on what it links (apps' links hand a database's credentials to a service; the approval
-is about the database); secrets' health and leak scan reach environment-limited tokens, filtered by
-secrets; `roll token tighten` and `roll token take-back`; rules for a while name their approval and
-can be taken back from the token's page (the unused approval with them); "Tighten to what it used"
-(a token's rules narrowed to the actions and resources its allowed requests used, never wider,
-applied from its page); a search cluster's indices ticked by name in the builder, and approvals
-showing the environment and folder they're about; the sixth review's findings (a copy's approval
-names the source folder, strict selectors, denials answered again, pushes bound to their parsed ref
-updates, failed source lookups deny, parameters the gate reads can't repeat, unique session ids,
-URL-elicitation clients answered at once); `apps_update_service`; secrets' leak scan; approvals as
-URL elicitation (a client declaring `elicitation.url` gets `-32042` with the approval page;
-`Mcp-Session-Id` carries only that) and the same request finding its approval again (no header
-needed, one approval per request), checked live with the official TypeScript SDK; `apps_logs` reads
-request logs (`http`, `status`, `min_ms`); a Postgres branch's app role; search indices as resources
-(`{id, index}` selectors covered name by name and pattern by pattern; the cluster's own routes stay
-the cluster's; remembered approvals keep their indices); secrets' promote, imports (per source),
-backup, restore and rotators classed as secrets classes them; the fifth review's findings (what
-agents read is quoted, a person's token's reach is stated, approvals filtered by token in the query,
-the token page honest about dead tokens and failed refreshes); MCP resources (`roll://access/me`:
-what this connection may do in words, read through the gate; `roll://guide`); apps' log drains in
-the catalogue (adding one is reveal); a page per token (`/dashboard/access/tokens/<id>`: its rules
-and its rules for a while in words, its approvals and recent requests, edit, rotate and revoke;
-names in the list link to it); the fourth review's findings (a copy's approval names the source
-environment, the apps shell is admin everywhere, use recorded only from allowed addresses, `check`
-decides as the gate, the popover shows details and sends bodies to review); `Resolvers::by_fn` /
-`environment_fn` (a product's lookups as one-line closures), and every sibling head dry-merged with
-this branch (conflicts and their resolutions sent to each thread); approvals decided from the top
-bar's waiting badge (approve or deny in a popover) and a request's arguments shown readably (a
-push's ref updates, SQL, CQL or a Redis command as code); MCP tools for the sibling branches' routes
-at their heads (search: clusters, indices, documents, bulk; apps: create a service, promote,
-environments, sleep and wake, usage, cancel; previews: keep, activity), and search's bulk decided by
-its lines; the builder picks resources by name (each product's "Which": all, the project, or ticked
-resources) and says in words what the token can do and what happens to the rest; the evaluator's
-suites run in `pnpm test:code` (on Postgres with `--docker`) and CI; "ask for anything else"
-(`ask_otherwise`: what a token's rules don't allow asks a person, and remembered approvals grow it);
-hop hardening for users' own tokens (the carried route is judged too, on their branch); copying
-another environment's variables needs reveal there; the third security review's findings (remembered
-approvals keep their environment and path, every MCP tool call counts against a rate limit, GitHub
-key fetching single-flight with fallback, the leak scanner skips unreadable files under a budget and
-hides private repos, per-person and live-only token caps, admin tokens owned by the admin); tokens
-about to expire are named in the list and posted to the approvals channel daily; `apps_deploy` takes
-an `idempotency_key` (sent as `Idempotency-Key`); an idle limit in the token policy
-(`max_idle_days`: unused tokens stop); remembered approvals (docs/permissions.md: approve for an
-hour, a day or always, one action on one resource, a while never made permanent through a child
-token); leaked tokens revoke themselves (docs/permissions.md, "Leaked tokens": checksummed secrets,
-roll code's landings scanned from the land log, GitHub's secret scanning partner endpoint); audit
-sinks (docs/permissions.md, "Audit sinks": the log streamed to a SIEM in signed batches, the same
-contract as roll secrets' sinks, checked live against a receiver that verifies signatures);
-per-token rate limits (docs/permissions.md, "Rate limits": GCRA per grant per node, `429` with
-`Retry-After` and `RateLimit-*`, an MCP message counted once, never above the maker's); the official
-TypeScript (`@modelcontextprotocol/sdk` 1.32.2, OAuth included) and Python (`mcp` 2.3.0) SDKs drive
-a live rolld end to end; the only thing they tripped on, registration answering `"client_uri":
-null`, is fixed.

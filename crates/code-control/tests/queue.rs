@@ -545,6 +545,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            open_notes: None,
             visual_change: None,
             page_speed: None,
             page_health: None,
@@ -577,6 +578,17 @@ async fn blockers_keep_changes_out_of_the_queue() {
     a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
     let c = a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
     assert_eq!(c["blockers"], json!([]));
+    // Pushed again: an acceptance of an earlier head doesn't free this one until it's compared.
+    let mut pushed = preview("accepted", Some("someone-else"));
+    let e = pushed.environment.as_mut().unwrap();
+    e.head = c["head"].as_str().map(Into::into);
+    e.visual_review.as_mut().unwrap().head = Some("cs_earlier".into());
+    a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
+    assert_eq!(kinds(&a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await), ["visual"], "accepted at an earlier head");
+    pushed.environment.as_mut().unwrap().visual_review.as_mut().unwrap().head = c["head"].as_str().map(Into::into);
+    a.code.report_environment(&id(&c), Some(&pushed)).unwrap();
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await["blockers"], json!([]), "accepted at its head");
+    a.code.report_environment(&id(&c), Some(&preview("accepted", Some("someone-else")))).unwrap();
     // Required regressions against main's preview wait the same way: its author's acceptance
     // doesn't count, someone else's does.
     let regressed = |by: Option<&str>| {
@@ -837,6 +849,23 @@ async fn a_credential_that_still_works_ranks_first_and_says_live() {
     // The key id went with the secret next to it, and no value is in what the change shows.
     assert!(checking.0.lock().unwrap().contains(&(aws.clone(), Some(secret.clone()))));
     assert!(![&aws, &secret, &dead, &live].iter().any(|v| notices.to_string().contains(v.as_str())));
+
+    // Where roll.toml blocks them, one its provider refused doesn't block (still a notice): the
+    // change lands. Until the check answers, it blocks.
+    let b = queue_app("[secrets]\nunstored_credentials = \"block\"\n", Arc::new(QueueRunner::default())).await;
+    b.code.set_secret_env(Arc::new(CheckingSecrets::default()));
+    let c = change(&b, "old", json!({ "old.py": { "content": format!("old = \"{dead}\"\n") } })).await;
+    let mut v = Value::Null;
+    for _ in 0..100 {
+        v = b.ok("GET", &format!("/v1/code/changes/{}", id(&c)), None).await;
+        if v["notices"].as_array().is_some_and(|n| n.iter().any(|b| b["validity"]["result"] == "invalid")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!v["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "secret_unstored"), "{v}");
+    let (s, v) = b.req("POST", &format!("/v1/code/changes/{}/enqueue", id(&c)), None, None).await;
+    assert!(s.is_success(), "{s} {v}");
 }
 
 /// roll secrets that can't answer: every lookup fails.
@@ -993,6 +1022,7 @@ async fn storing_a_notices_credential_needs_write_in_the_folder_and_a_trusted_pr
         keys: None,
         hours: None,
         quota: None,
+        within: None,
         actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_reader".into(), name: "reader".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };

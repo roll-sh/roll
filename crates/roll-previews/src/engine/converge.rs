@@ -13,6 +13,10 @@ pub(super) struct KeptBuild {
 /// How long one resource's columns are read for mask suggestions before it's named in `unread`.
 pub const SUGGEST_READ_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a parent's statistics are read for a subset's estimate (each `where` is planned for
+/// a few seconds at most) before the estimate gives up.
+pub const ESTIMATE_READ_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How strong a Postgres lock mode is (`pg_locks.mode`): `ShareLock` (5) and up make writes wait,
 /// `AccessExclusiveLock` (8) reads too.
 fn lock_rank(mode: &str) -> u8 {
@@ -173,6 +177,41 @@ impl Engine {
         Ok(serde_json::json!({ "suggestions": suggestions, "unread": unread }))
     }
 
+    /// What a subset of the project's Postgres resource `resource` (`postgres:<ref>`, one on its
+    /// canvas that the project stands for) would keep (`POST …/subset-estimate`): under `rules`
+    /// (a draft, checked as the settings check it), else the rules saved for it, following the
+    /// relations saved for it. From the parent's statistics alone ([`crate::subset`]), read for
+    /// [`ESTIMATE_READ_FOR`] at most; a parent that sleeps isn't woken for it (409), and a
+    /// relation the subset would refuse is refused as it would be (400).
+    pub async fn subset_estimate(&self, project_id: &str, resource: &str, rules: Option<crate::settings::SubsetRule>) -> crate::Result<crate::subset::Estimate> {
+        let project = self.workspace_project(project_id)?;
+        let Some(parent) = resource.strip_prefix("postgres:") else {
+            return Err(crate::Error::BadRequest(format!("resource: {resource:?} isn't \"postgres:<ref>\" (only a Postgres branch can be a subset)")));
+        };
+        let on_canvas = project.resources.iter().any(|r| Kind::of_workspace(r.kind) == Some(Kind::Postgres) && r.r#ref == parent && self.workspace.trusts(&project, r.kind, &r.r#ref));
+        if !on_canvas {
+            return Err(crate::Error::NotFound(format!("{resource} isn't a database of {project_id}'s")));
+        }
+        let settings = self.store.settings(project_id)?;
+        let rules = match rules {
+            Some(r) => {
+                r.check().map_err(|e| crate::Error::BadRequest(format!("rules: {e}")))?;
+                r
+            }
+            None => settings.subset.get(resource).cloned().unwrap_or_default(),
+        };
+        let b = self.brancher(Kind::Postgres).map_err(|e| crate::Error::Conflict(e.to_string()))?;
+        let stats = match tokio::time::timeout(ESTIMATE_READ_FOR, b.subset_stats(parent, &rules, settings.relations_of(resource))).await {
+            Err(_) => return Err(crate::Error::Conflict(format!("{resource}'s statistics weren't read within {} s", ESTIMATE_READ_FOR.as_secs()))),
+            Ok(Err(e)) if e.is::<crate::ports::Asleep>() => return Err(crate::Error::Conflict(format!("{resource} is asleep: open it to estimate a subset (reading its statistics would wake it)"))),
+            Ok(Err(e)) if e.is::<crate::ports::Refused>() => return Err(crate::Error::BadRequest(format!("{resource}: {e}"))),
+            Ok(Err(e)) => return Err(crate::Error::Internal(format!("reading {resource}'s statistics: {e:#}"))),
+            Ok(Ok(None)) => return Err(crate::Error::BadRequest(format!("{resource} can't be a subset"))),
+            Ok(Ok(Some(s))) => s,
+        };
+        crate::subset::estimate(&stats, &rules).map_err(crate::Error::BadRequest)
+    }
+
     /// A head nobody approved yet: nothing of it runs (its services sleep) until a writer does.
     async fn await_approval(&self, r: &Row) -> anyhow::Result<()> {
         for svc in self.store.services(&r.id)? {
@@ -226,7 +265,7 @@ impl Engine {
                     // Its structure, then the rows its rules choose (masked below, as a full copy is).
                     None if res.mode == Mode::Subset => {
                         let rules = s.subset.get(&key).cloned().unwrap_or_default();
-                        b.subset(&res.parent, name, &rules).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
+                        b.subset(&res.parent, name, &rules, s.relations_of(&key)).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
                     }
                     None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
                 };
@@ -599,10 +638,12 @@ impl Engine {
             _ => None,
         };
         // CI's issuers (`bypass_issuers`), for a backend whose own gate serves the service (roll
-        // apps): each subject resolved for this preview, never a fork's (as the runtime's gate).
+        // apps): each resolved for this preview as the runtime's gate resolves it (its subject, and
+        // under GitHub's default the repo's and owner's ids as exact claims, which a rename never
+        // hands on), never a fork's. A rule that opens nothing here isn't sent.
         let bypass_issuers: Vec<crate::settings::BypassIssuer> = if (access_token.is_some() || signed_in) && r.trusted && !s.bypass_issuers.is_empty() {
             let github = if s.bypass_issuers.iter().any(|b| b.subject.is_none()) { self.github_repo(&r.repo).await } else { None };
-            s.bypass_issuers.iter().filter_map(|b| Some(crate::settings::BypassIssuer { subject: Some(b.subject_for(github.as_deref())?), ..b.clone() })).collect()
+            s.bypass_issuers.iter().filter_map(|b| b.resolved(github.as_ref())).collect()
         } else {
             Vec::new()
         };
@@ -1646,7 +1687,7 @@ impl Engine {
                 if let Some(rules) = s.masking.get(&key).filter(|c| !c.is_empty()) {
                     let (cols, _) = self.effective_masks(&b, res.kind, &res.parent, (&fresh.r#ref, fresh.kept.as_deref()), rules).await?;
                     if !cols.is_empty() {
-                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                        b.mask(&res.parent, &fresh.r#ref, fresh.kept.as_deref(), &cols, s.relations_of(&key), &self.store.mask_salt(&r.project_id)?).await?;
                     }
                 }
                 // Its variables in place of the preview's branch's: the same names, wherever their
@@ -1807,7 +1848,7 @@ impl Engine {
         if !b.branches_from_base() || res.mode != Mode::Branch || self.cfg.mask_base_for.is_zero() {
             return Ok(None);
         }
-        let digest = super::mask_base_digest(&r.project_id, rules);
+        let digest = super::mask_base_digest(&r.project_id, rules, s.relations_of(key));
         let fresh_since = self.store.now_ms()? - self.cfg.mask_base_for.as_millis() as i64;
         // Another converge making it: waited for (as long as masking a copy would take), then
         // this branch masks its own.
@@ -1836,7 +1877,7 @@ impl Engine {
                 let made = async {
                     let made = b.make_base(&res.parent, &base).await?;
                     let (cols, by_default) = self.effective_masks(b, res.kind, &res.parent, (&made.r#ref, made.kept.as_deref()), rules).await?;
-                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, &self.store.mask_salt(&r.project_id)?).await?;
+                    b.mask(&res.parent, &made.r#ref, made.kept.as_deref(), &cols, s.relations_of(key), &self.store.mask_salt(&r.project_id)?).await?;
                     anyhow::Ok((made, cols.len(), by_default))
                 }
                 .await;
@@ -1888,7 +1929,7 @@ impl Engine {
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;
             if !cols.is_empty() {
                 let salt = self.store.mask_salt(&self.store.row(id)?.project_id)?;
-                b.mask(parent, branch, kept.as_deref(), &cols, &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
+                b.mask(parent, branch, kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
                 self.store.log(id, &format!("masked {} column(s) of {key}", cols.len()))?;
             }
             self.said_masked_by_default(id, key, by_default)?;
@@ -2194,7 +2235,18 @@ impl Engine {
             }
             // The open notes, newest first (a few), for the pull request's comment.
             if p.change.is_some() {
-                let mut notes = self.open_notes(&p.id).await.unwrap_or_default();
+                let mut notes = match self.open_notes(&p.id).await {
+                    Ok(n) => n,
+                    // Never "no open notes" to a rule that gates on them: the next report says.
+                    Err(e) if s.notes != crate::settings::NotesRule::Off => {
+                        tracing::warn!(preview = %p.id, error = %e, "previews: reading its open notes");
+                        return;
+                    }
+                    Err(_) => Vec::new(),
+                };
+                // A fork's preview's notes are outside text whoever left them, as a guest's are.
+                let outside = notes.iter().filter(|n| n.outside || !p.trusted).count();
+                p.open_notes = Some((notes.len() as u32, outside as u32));
                 notes.reverse();
                 notes.truncate(10);
                 p.note_links = notes.into_iter().map(|n| {

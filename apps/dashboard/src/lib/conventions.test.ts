@@ -136,11 +136,8 @@ const ENTRY_ALLOWED = new Set([
   "@/lib/public-pages",
   "@/lib/roll-api",
   "@/lib/search",
-  // Public pages' lookups: server functions, a stub on the client.
   "@/lib/code-api",
   "@/lib/code-meta",
-  "@/lib/code-server",
-  "@/lib/secrets-server",
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
   "@/components/repo/public-header",
@@ -148,18 +145,20 @@ const ENTRY_ALLOWED = new Set([
 ]);
 const OUTSIDE_COMPONENT = new Set(["loader", "beforeLoad", "head", "pendingComponent", "validateSearch", "context", "loaderDeps"]);
 
+const routes = fileURLToPath(new URL("../routes", import.meta.url));
+function* routeTs(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const q = join(dir, e.name);
+    if (e.isDirectory()) yield* routeTs(q);
+    else if (/\.tsx?$/.test(e.name) && !e.name.includes(".test.")) yield q;
+  }
+}
+const routeFiles = [...routeTs(routes)].map((p) => ({ rel: relative(routes, p), src: readFileSync(p, "utf8") }));
+
 it("a route's loader, head and skeleton import nothing a single page needs", () => {
-  const routes = fileURLToPath(new URL("../routes", import.meta.url));
   const found: string[] = [];
-  for (const p of (function* all(dir: string): Generator<string> {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const q = join(dir, e.name);
-      if (e.isDirectory()) yield* all(q);
-      else if (/\.tsx?$/.test(e.name) && !e.name.includes(".test.")) yield q;
-    }
-  })(routes)) {
-    const rel = relative(routes, p);
-    const s = ts.createSourceFile(rel, readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  for (const { rel, src } of routeFiles) {
+    const s = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const from = new Map<string, string>();
     for (const st of s.statements) {
       if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
@@ -183,4 +182,67 @@ it("a route's loader, head and skeleton import nothing a single page needs", () 
     [...new Set(found)],
     "Only a route's component is code-split: import a page's client with `prefetchVia(() => import(…), …)` or `await import()`, and give a skeleton a small module (apps/dashboard/AGENTS.md).",
   ).toEqual([]);
+});
+
+it("server functions live in src/lib, and loaders import them on demand", () => {
+  const found = routeFiles.filter((f) => /\bcreateServerFn\b/.test(f.src)).map((f) => f.rel);
+  expect(
+    found,
+    "A server function in a route module puts the server-function runtime in every page's first load: define it in `src/lib/*-server.ts` and call it from the loader through `await import()` (apps/dashboard/AGENTS.md).",
+  ).toEqual([]);
+});
+
+/**
+ * The app shell is on every page, and so is everything it imports without `import()`. The motion
+ * library is as big again as React's DOM half: it comes with the agents surface and the first
+ * dialog that opens (components/agents/popup-frame.tsx, ui/dialog.tsx's crossfade), never in a
+ * page's first load. Static imports only; `import type` and `import()` don't count.
+ */
+/** Modules the shell and Home use only a part of, that part kept in a file of its own. */
+const SHELL_PARTS_ONLY = [
+  ...["access-api", "accounts-api", "apps-api", "storage-api", "nosql-api", "redis-api", "mcp-gateway-api"].map((c) => `lib/${c}.ts`),
+  "components/workspace/elevation.tsx", // the sidebar's part: elevation-notes.tsx
+];
+
+// Every page loads the app shell's static imports first, and Home is the page most visits start
+// on; a bundle keeps a module whole, so what they import is all of it. These stay out: the motion
+// library, and the product clients whose few calls the shell makes are in a file of their own
+// (`SHELL_PARTS_ONLY`: access, accounts, apps, storage, NoSQL, Redis, the MCP gateway, a project's elevation
+// panel).
+it("nothing every page or Home loads imports the motion library or a whole product client", () => {
+  const src = fileURLToPath(new URL("..", import.meta.url));
+  const resolve = (from: string, spec: string): string | null => {
+    const base = spec.startsWith("@/") ? join(src, spec.slice(2)) : spec.startsWith(".") ? join(dirname(from), spec) : null;
+    if (!base) return null;
+    for (const p of [base, `${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx")]) {
+      try {
+        if (readFileSync(p, "utf8") !== undefined) return p;
+      } catch {
+        // not this one
+      }
+    }
+    return null;
+  };
+  const from = new Map<string, string>(); // file -> the file that imported it
+  const queue = [join(src, "components/app-shell.tsx"), join(src, "routes/dashboard/index.tsx")];
+  for (const root of queue) from.set(root, "");
+  const found: string[] = [];
+  while (queue.length) {
+    const file = queue.shift()!;
+    const text = readFileSync(file, "utf8");
+    for (const [, spec] of text.matchAll(/^import(?!\s+type\b)[^;]*?from\s+"([^"]+)";/gm)) {
+      const next = resolve(file, spec);
+      if (spec === "motion/react" || spec === "motion" || spec === "framer-motion" || (next && SHELL_PARTS_ONLY.some((m) => next === join(src, m)))) {
+        const chain = [];
+        for (let f = file; f; f = from.get(f)!) chain.unshift(relative(src, f));
+        found.push(`${chain.join(" → ")} → ${spec}`);
+        continue;
+      }
+      if (next && !from.has(next)) {
+        from.set(next, file);
+        queue.push(next);
+      }
+    }
+  }
+  expect(found, "Load it with the code that needs it (`onDemand`, `lazy`, `import()`), or import the shell's part (`access-approvals.ts`, `apps-services.ts`, `storage-buckets.ts`…), not where the shell can reach it statically.").toEqual([]);
 });

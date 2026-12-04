@@ -45,6 +45,23 @@ pub enum Token {
     Approve { id: String },
     /// Refuse a person's pending token: it's revoked, and they're mailed.
     Deny { id: String },
+    /// Stop a token now, keeping everything: refused (401 suspended) until it's resumed. An
+    /// admin's, or its owner's or sponsor's.
+    Suspend {
+        id: String,
+        /// Why, for whoever resumes it.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Let a suspended token work again (an admin; its owner or sponsor for a person's suspension,
+    /// its sponsor after a missed review).
+    Resume { id: String },
+    /// Name the person who answers for a token no person owns (an admin's): `usr_…`, someone who
+    /// can sign in. Resumes one suspended because its sponsor was offboarded.
+    Sponsor { id: String, sponsor: String },
+    /// Confirm, as its sponsor, that a token still needs what it has (an access review): the
+    /// clock starts again, and one suspended for a missed review works again.
+    Confirm { id: String },
     /// A new secret for a token, with the same rules; the old one stops working at once.
     Rotate {
         id: String,
@@ -171,7 +188,8 @@ pub enum Token {
     },
     /// roll's rules for every token: `--max-days 90`, `--require-expiry`, `--no-limit`,
     /// `--max-idle-days 60` (`0` for no idle limit), `--approval-rule secrets:reveal@production=2`
-    /// (what needs several approvers); nothing to show them.
+    /// (what needs several approvers), `--unusual ask` (a token's unusual request asks a person);
+    /// nothing to show them.
     Policy {
         #[arg(long)]
         max_days: Option<u32>,
@@ -189,6 +207,11 @@ pub enum Token {
         /// Remove every approval rule (one person decides each request again).
         #[arg(long, conflicts_with = "approval_rules")]
         no_approval_rules: bool,
+        /// A token's unusual request (its first use in 30 days of a product, an action or an
+        /// upstream tool, or a spike against its own month): `alert` (the default) or `ask`, which
+        /// also asks a person first.
+        #[arg(long, value_parser = ["alert", "ask"])]
+        unusual: Option<String>,
     },
 }
 
@@ -704,9 +727,19 @@ pub struct Edit {
 
 #[derive(Subcommand)]
 pub enum SinkCmd {
-    /// Stream new audit rows to an https URL (signed batches; the secret is shown once).
+    /// Stream new audit rows to an https URL (signed batches; the secret is shown once), or with
+    /// --otlp to an OpenTelemetry collector's OTLP/HTTP logs endpoint.
     Add {
-        url: String,
+        #[arg(required_unless_present = "otlp", conflicts_with = "otlp")]
+        url: Option<String>,
+        /// An OTLP/HTTP logs endpoint (`https://collector.example/v1/logs`): a log record a row.
+        #[arg(long, value_name = "URL")]
+        otlp: Option<String>,
+        /// A header the collector needs (its key), sealed in roll and never shown again: `NAME`
+        /// reads the value from stdin (one line per header, kept out of the shell's history),
+        /// `NAME=VALUE` takes it as given.
+        #[arg(long = "header", value_name = "NAME[=VALUE]", requires = "otlp")]
+        headers: Vec<String>,
         /// Send every row the log still has, not just new ones.
         #[arg(long)]
         from_start: bool,
@@ -715,6 +748,27 @@ pub enum SinkCmd {
     Retry { id: String },
     /// Stop streaming to a sink.
     Rm { id: String },
+}
+
+/// `--header` values: `NAME=VALUE` as given, a bare `NAME`'s value the next line of stdin.
+fn collector_headers(given: &[String]) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let mut stdin = None::<std::io::Lines<std::io::StdinLock<'static>>>;
+    for h in given {
+        let (name, value) = match h.split_once('=') {
+            Some((n, v)) => (n.trim().to_string(), v.to_string()),
+            None => {
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    eprint!("{h}'s value, then Enter: ");
+                }
+                let lines = stdin.get_or_insert_with(|| std::io::BufRead::lines(std::io::stdin().lock()));
+                let line = lines.next().transpose()?.ok_or_else(|| anyhow::anyhow!("no value for header {h} on stdin"))?;
+                (h.trim().to_string(), line)
+            }
+        };
+        out.insert(name, json!(value.trim()));
+    }
+    Ok(out)
 }
 
 #[derive(Subcommand)]
@@ -736,11 +790,10 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// A search tool and two run tools instead of every tool (the default for clients with a
-        /// tool limit: VS Code, Cursor).
+        /// A search tool and two run tools instead of every tool (the default for every client).
         #[arg(long, conflicts_with = "all_tools")]
         search: bool,
-        /// Every tool, even for a client with a tool limit.
+        /// Every tool instead of search mode (a client with a tool limit is warned).
         #[arg(long)]
         all_tools: bool,
     },
@@ -780,9 +833,37 @@ pub enum Mcp {
         /// What people who can't push to a repo wrote never reaches the agent.
         #[arg(long)]
         lockdown: bool,
-        /// Every tool, even for a client with a tool limit (which get search mode otherwise).
+        /// Every tool instead of search mode, the default for every client.
         #[arg(long)]
         all_tools: bool,
+    },
+    /// Adopt the agents' other MCP servers here (Claude Code, Cursor, VS Code, Codex, Claude
+    /// Desktop) as roll's gateway upstreams, then put roll's server in their place. Lists what it
+    /// would register first; a credential found in a file moves only when you confirm it.
+    Adopt {
+        /// Only these clients (default: every one with a file here).
+        #[arg(long = "client", value_enum)]
+        clients: Vec<Client>,
+        /// Say what would be registered without registering or changing anything (the default
+        /// without a terminal, unless --yes).
+        #[arg(long)]
+        dry_run: bool,
+        /// Register every adoptable server and rewrite the files, without asking (a credential
+        /// still moves only with --move-credential).
+        #[arg(long)]
+        yes: bool,
+        /// Register them in this workspace project (prj_…); a stdio package runs on roll apps there.
+        #[arg(long)]
+        project: Option<String>,
+        /// Move this server's credential (its name in the file; repeat it) to roll, sealed, as its
+        /// upstream's. Read from the file, never the command line.
+        #[arg(long = "move-credential", value_name = "SERVER")]
+        move_credentials: Vec<String>,
+    },
+    /// Managed settings that hold an MCP client to roll's server alone.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
     },
     /// Requests waiting for your approval (--all: decided ones too).
     Approvals {
@@ -824,6 +905,29 @@ pub enum Mcp {
         #[command(subcommand)]
         cmd: crate::mcp_upstream::Upstream,
     },
+    /// The MCP gateway as a file (docs/mcp.md, "As code"): its upstreams, pins, curation, argument
+    /// constraints, hooks and recording, as JSON on stdout. It holds no secret (no credential, no
+    /// URL's path, no hook's secret) and no recorded call.
+    Export {
+        /// Only this upstream (its id or name; repeat it).
+        #[arg(long = "upstream", value_name = "ID")]
+        upstreams: Vec<String>,
+    },
+    /// What `roll mcp apply FILE` would change, and what it would refuse (a pin whose hash isn't
+    /// what the upstream lists now, findings the file doesn't acknowledge).
+    Plan {
+        /// The gateway file (JSON, or TOML when it ends .toml).
+        file: std::path::PathBuf,
+    },
+    /// Make roll's gateway what the file says, through the same routes, one change at a time,
+    /// stopping at the first refusal. Applying it twice changes nothing. A credential is read only
+    /// from the environment variable or stdin the file names, when an upstream is registered.
+    Apply {
+        file: std::path::PathBuf,
+        /// Remove the upstreams the file marks `"removed": true` (nothing else removes one).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Where the audit log streams to (a SIEM): list them, or add, retry or remove one.
     Sinks {
         #[command(subcommand)]
@@ -862,6 +966,19 @@ pub enum Mcp {
         action: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PolicyCmd {
+    /// Write the managed settings that allow roll's server alone, in the client's documented
+    /// format, to stdout (or a new file): an admin deploys them (docs/mcp.md says where).
+    Export {
+        #[arg(long = "for", value_enum)]
+        client: crate::mcp_adopt::PolicyClient,
+        /// A new file to write instead of stdout (never a system path).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
 }
 
@@ -1234,6 +1351,9 @@ fn describe_rule(r: &Value) -> String {
     if let Some(k) = r["keys"].as_array() {
         env.push_str(&format!(", keys {}", k.iter().map(s).collect::<Vec<_>>().join(", ")));
     }
+    if let Some(set) = r["within"].as_str() {
+        env.push_str(&format!(", only within constraint set {set}"));
+    }
     let product = if r["product"] == "*" { "every product".to_string() } else { s(&r["product"]) };
     format!("{product}: {} on {resources}{env}", actions.join(", "))
 }
@@ -1250,6 +1370,8 @@ fn print_grant(g: &Value) {
         "revoked"
     } else if g["pending"] == true {
         "waits for an admin"
+    } else if g["suspended"].is_object() {
+        "suspended"
     } else {
         "active"
     };
@@ -1257,6 +1379,16 @@ fn print_grant(g: &Value) {
     println!("{}{hint}  {}  ({}, {state})", s(&g["id"]), s(&g["name"]), s(&g["kind"]));
     if let Some(c) = g["client"].as_object() {
         println!("  client: {}", s(&c["name"]).as_str());
+    }
+    if let Some(sp) = g["suspended"].as_object() {
+        let note = sp.get("note").and_then(|n| n.as_str()).map(|n| format!(": {n}")).unwrap_or_default();
+        println!("  suspended {} by {} ({}){note}", crate::access::date(sp.get("at").and_then(|a| a.as_i64()).unwrap_or(0)), sp.get("by").map(s).unwrap_or_default(), sp.get("why").map(s).unwrap_or_default());
+    }
+    // A grant no person owns names who answers for it (docs/permissions.md, "Sponsors").
+    match g["sponsor"].as_str() {
+        Some(sp) => println!("  sponsor: {sp}"),
+        None if g["user"].is_null() && g["kind"] != "workload" && g["decoy"] != true => println!("  no sponsor"),
+        None => {}
     }
     for r in g["rules"].as_array().into_iter().flatten() {
         println!("  {}", describe_rule(r));
@@ -1292,6 +1424,16 @@ pub fn date(ms: i64) -> String {
 }
 
 /// An admin's decision on a person's pending token.
+/// A suspend, resume, sponsor or confirm's answer: the grant, or a line saying what happened.
+fn lifecycle(json_out: bool, g: &Value, what: &str) -> anyhow::Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(g)?);
+    } else {
+        println!("{} ({}): {what}", s(&g["id"]), s(&g["name"]));
+    }
+    Ok(())
+}
+
 async fn decide(api: &Api, json_out: bool, id: &str, approve: bool) -> anyhow::Result<()> {
     let verb = if approve { "approve" } else { "deny" };
     let g = api.post(&format!("/v1/access/tokens/{id}/{verb}"), json!({})).await?;
@@ -1367,6 +1509,22 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             eprintln!("Copy it now: it isn't shown again. Use it as ROLL_TOKEN, or as Authorization: Bearer for the API and MCP.");
         }
         Token::Approve { id } => decide(api, json_out, &id, true).await?,
+        Token::Suspend { id, note } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/suspend"), json!({ "note": note })).await?;
+            lifecycle(json_out, &g, "suspended: it's refused until it's resumed (roll token resume)")?;
+        }
+        Token::Resume { id } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/resume"), json!({})).await?;
+            lifecycle(json_out, &g, "resumed: it works again")?;
+        }
+        Token::Sponsor { id, sponsor } => {
+            let g = api.call(reqwest::Method::PUT, &format!("/v1/access/tokens/{id}/sponsor"), Some(json!({ "sponsor": sponsor }))).await?;
+            lifecycle(json_out, &g, &format!("sponsored by {}", s(&g["sponsor"])))?;
+        }
+        Token::Confirm { id } => {
+            let g = api.post(&format!("/v1/access/tokens/{id}/confirm"), json!({})).await?;
+            lifecycle(json_out, &g, "confirmed: its review's clock starts again")?;
+        }
         Token::Deny { id } => decide(api, json_out, &id, false).await?,
         Token::List { product, resource, workloads, pending } => {
             let mut query: Vec<String> = Vec::new();
@@ -1625,7 +1783,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 println!("note: {u} is set too, and isn't used: {source} wins.");
             }
         }
-        Token::Policy { max_days, require_expiry, no_limit, max_idle_days, approval_rules, no_approval_rules } => {
+        Token::Policy { max_days, require_expiry, no_limit, max_idle_days, approval_rules, no_approval_rules, unusual } => {
             let mut p = api.get("/v1/access/policy").await?;
             if let Some(d) = max_idle_days {
                 p["max_idle_days"] = if d == 0 { Value::Null } else { json!(d) };
@@ -1639,7 +1797,10 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 all.extend(approval_rules);
                 p["approval_rules"] = json!(all);
             }
-            if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || rules_changed {
+            if let Some(u) = &unusual {
+                p["unusual"] = json!(u);
+            }
+            if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || rules_changed || unusual.is_some() {
                 if let Some(d) = max_days {
                     p["max_days"] = json!(d);
                 }
@@ -1658,6 +1819,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 let must = if p["require_expiry"].as_bool() == Some(true) { ", and must expire" } else { "" };
                 let idle = p["max_idle_days"].as_u64().map(|d| format!("; unused for {d} days, they stop")).unwrap_or_default();
                 println!("tokens live {days}{must}{idle}");
+                let asks = if p["unusual"] == "ask" { "alerts and asks a person" } else { "alerts" };
+                println!("a token's unusual request {asks}");
                 for r in p["approval_rules"].as_array().into_iter().flatten() {
                     let names = |k: &str, none: &str| r[k].as_array().map_or_else(|| none.to_string(), |l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
                     println!(
@@ -1690,7 +1853,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
 }
 
 /// The MCP server's URL for an API base.
-fn server(api: &str) -> String {
+pub(crate) fn server(api: &str) -> String {
     format!("{}/v1/mcp", api.trim_end_matches('/'))
 }
 
@@ -1783,18 +1946,49 @@ pub fn config(client: Client, url: &str, token: Option<&str>) -> String {
 fn print_approval(a: &Value) {
     let tool = a["tool"].as_str().map(|t| format!(" via {t}")).unwrap_or_default();
     println!("{}  {}  {}{tool}  ({}, {})", s(&a["id"]), s(&a["state"]), s(&a["summary"]), s(&a["grant_name"]), when(&a["created_at"]));
+    if let Some(why) = asked_because(&a["asked_because"]) {
+        println!("  asked because {why}");
+    }
     if !a["args"].is_null() {
         println!("  {}", a["args"]);
     }
 }
 
+/// An approval's `asked_because` in words (docs/permissions.md, "Why it asked"), naming the
+/// token's rule by its number (from 1, as the dashboard does) when one of its rules asked.
+fn asked_because(b: &Value) -> Option<String> {
+    // roll's mail's words (`roll_access::decided::AskKind::words`): roll-access isn't the CLI's.
+    let words = match b["kind"].as_str()? {
+        "rule" => "one of the token's rules asks a person for this",
+        "ask_otherwise" => "the token's rules don't allow it, and the token asks a person for anything else",
+        "agents_ask" => "roll's policy asks a person first when an agent does this",
+        "over_quota" => "the token used its daily quota for this",
+        "flow_guard" => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+        "unusual" => "this is unusual for the token, and roll's policy asks a person first then",
+        "access_request" => "the token asks for one more rule for a while",
+        "client_changed" => "the connection's client changed since it was consented to",
+        "elevation" => "a person asks for a role for a while",
+        _ => return None,
+    };
+    // The rule that asked, past any wrapping (a quota spent, constraints missed).
+    let mut rule = &b["rule"];
+    while matches!(rule["kind"].as_str(), Some("over_quota" | "unmet")) && !rule["rule"].is_null() {
+        rule = &rule["rule"];
+    }
+    Some(match (rule["kind"].as_str(), rule["index"].as_u64()) {
+        (Some("rule"), Some(i)) => format!("{words} (its rule {})", i + 1),
+        _ => words.to_string(),
+    })
+}
+
 pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
     match cmd {
         Mcp::Config { client, with_token, toolsets, readonly, lockdown, search, all_tools } => {
-            let limit = tool_limit(client);
-            let search = search || (limit.is_some() && !all_tools);
-            if let (Some((why, _)), true, false) = (limit, search, json_out) {
-                eprintln!("search mode: {why}, and roll lists every product's tools (--all-tools for the whole list)");
+            // Search mode for every client: the whole list costs an agent tens of thousands of
+            // tokens of its context before it does anything (docs/mcp.md, "Toolsets").
+            let search = search || !all_tools;
+            if let (Some((why, _)), false, false) = (tool_limit(client), search, json_out) {
+                eprintln!("every tool: {why}, and roll lists more than that (leave out --all-tools for search mode)");
             }
             check_toolsets(&toolsets)?;
             println!("{}", config(client, &with_mode(&server(&api.base), &toolsets, readonly, search, lockdown), with_token.as_deref()));
@@ -1830,7 +2024,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("no MCP client found here (Claude Code, Cursor, VS Code, Codex): roll mcp config <client> prints a config to add by hand");
             }
             for client in clients {
-                let search = tool_limit(client).is_some() && !all_tools;
+                let search = !all_tools;
                 let url = with_mode(&server(&api.base), &toolsets, readonly, search, lockdown);
                 match crate::mcp_install::install(&here, client, &url, dry_run) {
                     Ok(o) => println!("{}{o}", if dry_run { "would be " } else { "" }),
@@ -1838,6 +2032,12 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 }
             }
         }
+        Mcp::Adopt { clients, dry_run, yes, project, move_credentials } => {
+            let url = |_: Client| with_mode(&server(&api.base), &[], false, true, false);
+            let a = crate::mcp_adopt::Adopt { clients, dry_run, yes, project, move_credentials };
+            return crate::mcp_adopt::adopt(api, json_out, a, url).await;
+        }
+        Mcp::Policy { cmd: PolicyCmd::Export { client, out } } => return crate::mcp_adopt::export(client, &server(&api.base), out),
         Mcp::Approvals { all } => {
             let path = if all { "/v1/access/approvals" } else { "/v1/access/approvals?state=pending" };
             let list = api.get(path).await?;
@@ -1863,9 +2063,16 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("denied: {}", s(&a["summary"])) }
         }
         Mcp::Upstream { cmd } => return crate::mcp_upstream::upstream(api, json_out, cmd).await,
+        Mcp::Export { upstreams } => return crate::mcp_code::export(api, &upstreams).await,
+        Mcp::Plan { file } => return crate::mcp_code::plan(api, json_out, &file).await,
+        Mcp::Apply { file, yes } => return crate::mcp_code::apply(api, json_out, &file, yes).await,
         Mcp::Sinks { what } => {
             let out = match what {
-                Some(SinkCmd::Add { url, from_start }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
+                Some(SinkCmd::Add { otlp: Some(otlp), headers, from_start, .. }) => {
+                    let headers = collector_headers(&headers)?;
+                    api.post("/v1/access/audit/sinks", json!({ "kind": "otlp", "url": otlp, "headers": headers, "from_start": from_start })).await?
+                }
+                Some(SinkCmd::Add { url, from_start, .. }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
                 Some(SinkCmd::Retry { id }) => api.post(&format!("/v1/access/audit/sinks/{id}/retry"), json!({})).await?,
                 Some(SinkCmd::Rm { id }) => api.call(reqwest::Method::DELETE, &format!("/v1/access/audit/sinks/{id}"), None).await?,
                 None => api.get("/v1/access/audit/sinks").await?,
@@ -1875,13 +2082,16 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             } else if let Some(secret) = out["secret"].as_str() {
                 println!("streaming the audit log to {} as {}", s(&out["sink"]["url"]), s(&out["sink"]["id"]));
                 println!("signing secret (shown once): {secret}");
+            } else if out["sink"]["kind"] == "otlp" {
+                println!("streaming the audit log over OTLP to {} as {}", s(&out["sink"]["url"]), s(&out["sink"]["id"]));
             } else if let Some(list) = out.as_array() {
                 if list.is_empty() {
                     println!("the audit log isn't streamed anywhere (roll mcp sinks add https://…)");
                 }
                 for k in list {
                     let err = k["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
-                    println!("{}  {:<6} {}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
+                    let kind = if k["kind"] == "otlp" { "otlp " } else { "" };
+                    println!("{}  {:<6} {kind}{}  sent {}{err}", s(&k["id"]), s(&k["status"]), s(&k["url"]), when(&k["delivered_at"]));
                 }
             } else {
                 println!("done");

@@ -11,6 +11,13 @@
 //! its own equality operators (`conpfeqop`, named with their schema), so a key of an extension's
 //! type (`citext`) matches as the key does. Nothing is made on the parent but that role.
 //!
+//! The reading role's statements run for at most [`LIMITS`]`.statement` each, and choosing and
+//! copying the rows for at most [`LIMITS`]`.deadline` in all: its snapshot holds back the parent's
+//! vacuum while it's open, and the parent is the project's main branch. Past the deadline the
+//! subset fails, saying so, and its role's sessions are ended through [`Su`] before the role is
+//! dropped (whatever ended the subset), so nothing of it runs on. A session whose rolld is gone
+//! notices within [`CONNECTION_CHECK`] (`client_connection_check_interval`) and ends itself.
+//!
 //! Each table's own rows are its rule's (`all`, a share sampled with `TABLESAMPLE BERNOULLI`, a
 //! `WHERE`), and a table without one gets the default share (none, for one in `children`).
 //! Then, until nothing new comes in: every row a kept row references is kept (up its foreign
@@ -19,7 +26,11 @@
 //! their own sake too. Rows are known by `(tableoid, ctid)`, which
 //! is stable within the snapshot, so a table needs no primary key. Only the rows found new since
 //! a foreign key was last followed are followed again. Rows are read as they stream in, and a
-//! subset that would keep more than [`MAX_ROWS`] fails, naming the table that took it past.
+//! subset that would keep more than [`LIMITS`]`.rows` fails, naming the table that took it past.
+//!
+//! [`stats`] reads what a subset's estimate needs (`roll_previews::subset`) from the parent's
+//! catalog alone: no row is read, and a rule's `where` is only planned (`EXPLAIN`), as a reading
+//! role made as a subset's is, each for [`ESTIMATE_STATEMENT`] at most.
 //!
 //! The rows go to the branch with binary `COPY`, table by table straight from the parent's
 //! session to the branch's, through rolld: nothing else of the parent is read or copied. The
@@ -58,13 +69,14 @@
 use anyhow::Context;
 use futures::{SinkExt, StreamExt};
 use pg_control::roles::{NO_TRIGGERS, catalog_only};
-use roll_previews::settings::{SubsetRule, TableRule};
+use roll_previews::settings::{Relation, SubsetRule, TableRule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_postgres::Client;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::ToSql;
 
 use super::{Api, Su};
+use super::data::last_rows;
 
 /// What a subset copied.
 #[derive(Debug, Default)]
@@ -78,10 +90,6 @@ pub struct Copied {
 
 /// Where a row is in its table (a leaf: a plain table or a partition): `ctid`'s block and offset.
 type Tid = (u32, u16);
-
-/// The most rows a subset keeps: each is known in rolld's memory until it's copied (a few tens
-/// of bytes), so a rule that keeps a huge parent's tables whole fails instead.
-const MAX_ROWS: usize = 10_000_000;
 
 /// A relation the subset reads or writes: a plain table, or a partitioned one and its partitions.
 #[derive(Debug, Clone)]
@@ -119,16 +127,17 @@ struct Leaf {
     whole: bool,
 }
 
-/// The rows chosen so far, by leaf, and how many.
+/// The rows chosen so far, by leaf, and how many (at most `max`).
 #[derive(Default)]
 struct Chosen {
     leaves: BTreeMap<u32, Leaf>,
     rows: usize,
+    max: usize,
 }
 
 impl Chosen {
     /// Keep row `t` of `leaf` (`subject`: for its own sake): whether it's new, or new as a
-    /// subject. Past [`MAX_ROWS`] it's an error naming the table.
+    /// subject. Past [`Limits::rows`] it's an error naming the table.
     fn keep(&mut self, leaf: u32, t: Tid, subject: bool) -> anyhow::Result<bool> {
         let Some(l) = self.leaves.get_mut(&leaf) else { return Ok(false) };
         let new = l.seen.insert(t);
@@ -136,8 +145,9 @@ impl Chosen {
             l.kept.push(t);
             self.rows += 1;
             anyhow::ensure!(
-                self.rows <= MAX_ROWS,
-                "a subset keeps at most {MAX_ROWS} rows, and {} took it past that: give it (or the tables that reference it) a smaller share, or branch this database instead",
+                self.rows <= self.max,
+                "a subset keeps at most {} rows, and {} took it past that: give it (or the tables that reference it) a smaller share, or branch this database instead",
+                self.max,
                 l.sql
             );
         }
@@ -169,6 +179,52 @@ impl ForeignKey {
 
 /// How many row ids one query carries.
 const BATCH: usize = 20_000;
+
+/// How long a subset may keep the parent busy.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// Each statement of the reading role (`statement_timeout`): a rule's `WHERE`, and each batch
+    /// a foreign key is followed with (a key without an index scans its whole table per batch).
+    pub statement: std::time::Duration,
+    /// Choosing and copying the rows, in all: the reading role's snapshot is open all along.
+    pub deadline: std::time::Duration,
+    /// The most rows a subset keeps: each is known in rolld's memory until it's copied (a few
+    /// tens of bytes), so a rule that keeps a huge parent's tables whole fails instead.
+    pub rows: usize,
+}
+
+/// A subset's limits on the parent.
+const LIMITS: Limits = Limits { statement: std::time::Duration::from_secs(60), deadline: std::time::Duration::from_secs(15 * 60), rows: 10_000_000 };
+
+/// How long an estimate's `EXPLAIN` of one `where` may take on the parent.
+const ESTIMATE_STATEMENT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often a subset's session on Postgres checks that rolld is still there while a statement
+/// runs (`client_connection_check_interval`, Postgres 14 and later: pg-control runs 16 to 18).
+const CONNECTION_CHECK: &str = "10s";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Other limits for the subsets a test runs in this scope.
+    pub(super) static TEST_LIMITS: Limits;
+}
+
+fn limits() -> Limits {
+    #[cfg(test)]
+    if let Ok(l) = TEST_LIMITS.try_with(|l| *l) {
+        return l;
+    }
+    LIMITS
+}
+
+/// `d` as a person reads it: `15 min`, `60 s`, `200 ms`.
+fn human(d: std::time::Duration) -> String {
+    match (d.subsec_millis(), d.as_secs()) {
+        (0, s) if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        (0, s) => format!("{s} s"),
+        _ => format!("{} ms", d.as_millis()),
+    }
+}
 
 /// The user's tables: every plain or partitioned table outside the system's schemas (temporary
 /// ones aside), with its top table, and the partitions that hold rows.
@@ -275,29 +331,34 @@ impl Login {
     /// Makes it on a compute, as the superuser, after dropping the stale ones there
     /// ([`drop_roles`]): a login for an hour at most, past row security, a member of `rights`,
     /// that may set `params` and, from Postgres 17, `event_triggers`, which [`catalog_only`] sets
-    /// at connect.
-    fn make(&self, rights: &str, params: &[&str], pg_version: u32) -> String {
+    /// at connect. Its sessions end themselves once rolld is gone ([`CONNECTION_CHECK`]), and
+    /// each statement stops after `statement` (none for `None`).
+    fn make(&self, rights: &str, params: &[&str], pg_version: u32, statement: Option<std::time::Duration>) -> String {
         let Login { role, password } = self;
         let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let verifier = pg_control::roles::scram_verifier(password);
         let params = params.iter().copied().chain((pg_version >= 17).then_some("event_triggers"));
         let grants: String = params.map(|p| format!("GRANT SET ON PARAMETER {p} TO {role}; ")).collect();
+        let statement = statement.map(|d| format!("ALTER ROLE {role} SET statement_timeout = '{}ms'; ", d.as_millis().max(1))).unwrap_or_default();
         format!(
             "{}CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS CONNECTION LIMIT 1 PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE {rights}; \
-             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; {grants}",
+             ALTER ROLE {role} SET idle_in_transaction_session_timeout = '5min'; ALTER ROLE {role} SET client_connection_check_interval = '{CONNECTION_CHECK}'; {statement}{grants}",
             drop_roles(role)
         )
     }
 }
 
 /// On a compute, as the superuser: drops `this` and every subset's role whose hour is over, each
-/// on its own, with what anyone granted it first (`DROP OWNED BY`; the database's owner can grant
-/// one a table). One that still can't go is left for the next subset, and said in a warning.
+/// on its own, after ending its sessions (waiting up to 5 s for each: a statement rolld gave up
+/// on runs no further) and with what anyone granted it first (`DROP OWNED BY`; the database's
+/// owner can grant one a table). One that still can't go is left for the next subset, and said
+/// in a warning.
 fn drop_roles(this: &str) -> String {
     format!(
         r"{NO_TRIGGERS}DO $roll$ DECLARE r record; BEGIN
   FOR r IN SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = '{this}' OR (rolname LIKE 'roll\_subset\_%' AND rolvaliduntil < pg_catalog.now()) LOOP
     BEGIN
+      PERFORM pg_catalog.pg_terminate_backend(a.pid, 5000) FROM pg_catalog.pg_stat_activity a WHERE a.usename = r.rolname;
       EXECUTE pg_catalog.format('DROP OWNED BY %I', r.rolname);
       EXECUTE pg_catalog.format('DROP ROLE %I', r.rolname);
     EXCEPTION WHEN OTHERS THEN
@@ -324,29 +385,303 @@ impl Branch<'_> {
 /// Copy the rows `rules` choose from the parent branch (`from`: its endpoint id and connection
 /// string) into its structure-only branch (`to`: the same), on Postgres `pg_version`. The
 /// connection strings' own login, if any, isn't used: each side gets a role of its own.
-pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule) -> anyhow::Result<Copied> {
+pub async fn copy(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), to: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<Copied> {
     let ((from_ep, from_uri), (to_ep, to_uri)) = (from, to);
     let (reader, writer) = (Login::new(), Login::new());
-    su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version)).await.context("making the subset's reading role on the parent")?;
+    su.run(api, from_ep, &reader.make("pg_read_all_data", &[], pg_version, Some(limits().statement))).await.context("making the subset's reading role on the parent")?;
     let branch = Branch { api, su, ep: to_ep };
     let out = async {
-        su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version)).await.context("making the subset's writing role on the branch")?;
+        su.run(api, to_ep, &writer.make("pg_read_all_data, pg_write_all_data", &["session_replication_role"], pg_version, None)).await.context("making the subset's writing role on the branch")?;
         let r = connect(&as_role(from_uri, &reader)?, pg_version).await.context("reading the parent")?;
         let w = connect(&as_role(to_uri, &writer)?, pg_version).await.context("writing the branch")?;
-        copy_between(&r, &w, &branch, rules).await
+        copy_between(&r, &w, &branch, rules, relations).await
     }
     .await;
-    // Their sessions are over (the clients are dropped): the roles go, best effort (one left
-    // behind can't log in after its hour, and the next subset drops it).
+    // The clients are dropped; the roles' sessions are ended (one past the deadline may still be
+    // running a statement) and the roles go, best effort (one left behind can't log in after its
+    // hour, and the next subset drops it).
     let _ = su.run(api, to_ep, &drop_roles(&writer.role)).await;
     let _ = su.run(api, from_ep, &drop_roles(&reader.role)).await;
     out
 }
 
+/// The parent's tables (plain and partitioned, a table's partitions' rows summed into it) and
+/// foreign keys between them, with their statistics, as one JSON document: a table's rows are
+/// `reltuples`, or the activity statistics' live rows where it was never analyzed; a key says
+/// whether an index leads with its columns, and its first column's `n_distinct` and `null_frac`.
+/// Catalog only: no row is read.
+const STATS_SQL: &str = r"
+WITH rels AS (
+  SELECT c.oid, n.nspname || '.' || c.relname AS name, pg_catalog.format('%I.%I', n.nspname, c.relname) AS sql, c.relkind = 'p' AS partitioned,
+         CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid) ELSE c.oid END AS unit, c.relkind = 'r' AS leaf,
+         EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e') AS extension,
+         c.reltuples::pg_catalog.float8 AS reltuples, pg_catalog.pg_stat_get_live_tuples(c.oid)::pg_catalog.float8 AS live
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'),
+units AS (
+  SELECT u.oid, u.name, u.sql, u.partitioned, u.extension,
+         COALESCE((SELECT pg_catalog.sum(CASE WHEN l.reltuples >= 0 THEN l.reltuples ELSE l.live END) FROM rels l WHERE l.unit = u.oid AND l.leaf), 0) AS rows,
+         NOT EXISTS (SELECT 1 FROM rels l WHERE l.unit = u.oid AND l.leaf AND l.reltuples < 0) AS analyzed
+    FROM rels u WHERE u.unit = u.oid)
+SELECT pg_catalog.json_build_object(
+  'tables', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object('oid', oid::pg_catalog.int8, 'name', name, 'sql', sql, 'partitioned', partitioned, 'extension', extension, 'rows', rows, 'analyzed', analyzed)) FROM units), '[]'),
+  'keys', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
+      'child', (SELECT u.name FROM rels r JOIN units u ON u.oid = r.unit WHERE r.oid = k.conrelid),
+      'parent', (SELECT u.name FROM rels r JOIN units u ON u.oid = r.unit WHERE r.oid = k.confrelid),
+      'columns', ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS u (n, i) JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.n ORDER BY u.i),
+      'indexed', EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = k.conrelid AND i.indpred IS NULL AND i.indnkeyatts >= pg_catalog.cardinality(k.conkey)
+                          AND (SELECT pg_catalog.array_agg(x ORDER BY x) FROM pg_catalog.unnest((i.indkey::pg_catalog.int2[])[0:pg_catalog.cardinality(k.conkey) - 1]) AS x)
+                            = (SELECT pg_catalog.array_agg(x ORDER BY x) FROM pg_catalog.unnest(k.conkey) AS x)),
+      'stats', (SELECT pg_catalog.json_build_object('n_distinct', s.n_distinct, 'null_frac', s.null_frac) FROM pg_catalog.pg_stats s
+                  JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                  JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+                 WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname ORDER BY s.inherited DESC LIMIT 1)))
+    FROM pg_catalog.pg_constraint k WHERE k.contype = 'f' AND k.conparentid = 0 AND k.conrelid IN (SELECT oid FROM rels) AND k.confrelid IN (SELECT oid FROM rels)), '[]'))::text";
+
+#[derive(serde::Deserialize)]
+struct Catalog {
+    tables: Vec<CatalogTable>,
+    keys: Vec<CatalogKey>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogTable {
+    oid: i64,
+    name: String,
+    sql: String,
+    partitioned: bool,
+    extension: bool,
+    rows: f64,
+    analyzed: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogKey {
+    child: Option<String>,
+    parent: Option<String>,
+    columns: Vec<String>,
+    indexed: bool,
+    stats: Option<CatalogStats>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogStats {
+    n_distinct: Option<f64>,
+    null_frac: Option<f64>,
+}
+
+/// What [`stats`] reads of each relation the database doesn't declare, as [`STATS_SQL`] reads a
+/// foreign key: given `[{from, to, columns}]` (`$1`: the referencing table's and the referenced
+/// one's oids, and the referencing columns), one JSON object each, in its order: each side's
+/// table's top table (`from_unit`, `to_unit`: the table it's a partition of, or its own),
+/// whether an index leads with the referencing columns, and their first one's `n_distinct` and
+/// `null_frac`. Catalog only: no row is read.
+const RELATION_KEYS_SQL: &str = r"
+WITH i AS (
+  SELECT e.ord, (e.x ->> 'from')::pg_catalog.oid AS f, (e.x ->> 'to')::pg_catalog.oid AS t,
+         ARRAY(SELECT a.attnum FROM pg_catalog.json_array_elements_text(e.x -> 'columns') WITH ORDINALITY AS c (name, n)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = (e.x ->> 'from')::pg_catalog.oid AND a.attname = c.name ORDER BY c.n) AS key
+    FROM pg_catalog.json_array_elements($1::text::pg_catalog.json) WITH ORDINALITY AS e (x, ord))
+SELECT pg_catalog.json_build_object(
+  'from_unit', (SELECT CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid) ELSE c.oid END FROM pg_catalog.pg_class c WHERE c.oid = i.f)::pg_catalog.int8,
+  'to_unit', (SELECT CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid) ELSE c.oid END FROM pg_catalog.pg_class c WHERE c.oid = i.t)::pg_catalog.int8,
+  'indexed', EXISTS (SELECT 1 FROM pg_catalog.pg_index x WHERE x.indrelid = i.f AND x.indpred IS NULL AND x.indnkeyatts >= pg_catalog.cardinality(i.key)
+                      AND (SELECT pg_catalog.array_agg(y ORDER BY y) FROM pg_catalog.unnest((x.indkey::pg_catalog.int2[])[0:pg_catalog.cardinality(i.key) - 1]) AS y)
+                        = (SELECT pg_catalog.array_agg(y ORDER BY y) FROM pg_catalog.unnest(i.key) AS y)),
+  'stats', (SELECT pg_catalog.json_build_object('n_distinct', s.n_distinct, 'null_frac', s.null_frac) FROM pg_catalog.pg_stats s
+              JOIN pg_catalog.pg_class c ON c.oid = i.f JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = i.f AND a.attnum = i.key[1]
+             WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname ORDER BY s.inherited DESC LIMIT 1))::text
+  FROM i ORDER BY i.ord";
+
+/// One row of [`RELATION_KEYS_SQL`].
+#[derive(serde::Deserialize)]
+struct RelationKey {
+    from_unit: Option<i64>,
+    to_unit: Option<i64>,
+    indexed: bool,
+    stats: Option<CatalogStats>,
+}
+
+/// Relation `c`'s tables as the parent has them, `unit_of` saying each table's top table (the
+/// table it's a partition of, or its own; none where it isn't a table of the parent's): both
+/// sides must be the parent's tables, and neither a partition. The subset and its estimate fail
+/// alike.
+fn relation_tables(c: &super::relations::Checked, unit_of: impl Fn(u32) -> Option<u32>) -> anyhow::Result<()> {
+    for (oid, side) in [(c.from_oid, &c.from), (c.to_oid, &c.to)] {
+        match unit_of(oid) {
+            None => anyhow::bail!("relation {}: {} isn't one of the parent's tables", c.relation, side.name()),
+            Some(unit) if unit != oid => anyhow::bail!("relation {}: {} is a partition: name the table it's a partition of", c.relation, side.name()),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The relations the database doesn't declare, as [`stats`] adds them to the parent's foreign
+/// keys: checked as a subset checks them ([`super::relations`], its errors
+/// [`roll_previews::ports::Refused`]), then read as [`STATS_SQL`] reads a key
+/// ([`RELATION_KEYS_SQL`]), both as roll's own SQL as the superuser with only the catalog's names.
+async fn relation_keys(api: &Api, su: &Su, ep: &str, tables: &[CatalogTable], relations: &[Relation]) -> anyhow::Result<Vec<CatalogKey>> {
+    let refused = |e: anyhow::Error| anyhow::Error::new(roll_previews::ports::Refused(format!("{e:#}")));
+    let v = su.run(api, ep, &super::relations::sql_inline(&super::relations::input(relations).map_err(refused)?)).await.context("reading the relations on the parent")?;
+    let rows: Vec<String> = last_rows(&v).iter().map(|r| r[0].as_str().unwrap_or_default().to_string()).collect();
+    let checked = super::relations::checked(relations, &rows).map_err(refused)?;
+    let input = serde_json::Value::Array(checked.iter().map(|c| serde_json::json!({ "from": c.from_oid, "to": c.to_oid, "columns": c.from.columns })).collect()).to_string();
+    let v = su.run(api, ep, &format!("{NO_TRIGGERS}{}", super::relations::inline(RELATION_KEYS_SQL, &input))).await.context("reading the relations' statistics")?;
+    let found: Vec<RelationKey> = last_rows(&v).iter().map(|r| serde_json::from_str(r[0].as_str().unwrap_or_default())).collect::<Result<_, _>>().context("reading the relations' statistics")?;
+    anyhow::ensure!(found.len() == checked.len(), "the relations' statistics don't pair up with the relations");
+    let units: HashSet<u32> = tables.iter().map(|t| t.oid as u32).collect();
+    let mut keys = Vec::with_capacity(checked.len());
+    for (c, k) in checked.iter().zip(found) {
+        let unit_of = |oid: u32| {
+            let unit = if oid == c.from_oid { k.from_unit } else { k.to_unit };
+            unit.map(|u| u as u32).filter(|u| units.contains(u))
+        };
+        relation_tables(c, unit_of).map_err(refused)?;
+        keys.push(CatalogKey { child: Some(c.from.name()), parent: Some(c.to.name()), columns: c.from.columns.clone(), indexed: k.indexed, stats: k.stats });
+    }
+    Ok(keys)
+}
+
+/// What a subset's estimate reads of the parent (`from`: its endpoint id and connection string)
+/// under `rules` and `relations`, on Postgres `pg_version` (`roll_previews::subset`): the
+/// catalog's statistics ([`STATS_SQL`], roll's own SQL as the superuser, [`NO_TRIGGERS`]), each
+/// relation a key among the foreign keys ([`relation_keys`]), and the planner's estimate
+/// of each `where` (`EXPLAIN`, never run), as a reading role made for it as a subset's is (only
+/// `pg_read_all_data`, so a function a `where` calls while it's planned has that role's rights,
+/// for [`ESTIMATE_STATEMENT`] at most, and dropped after). A `where` that can't be planned says
+/// its SQLSTATE, never Postgres's message.
+pub async fn stats(api: &Api, su: &Su, pg_version: u32, from: (&str, &str), rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<roll_previews::subset::Stats> {
+    use roll_previews::subset::{Key, Limits as EstimateLimits, Stats, Table};
+    let (ep, uri) = from;
+    let v = su.run(api, ep, &format!("{NO_TRIGGERS}{STATS_SQL}")).await.context("reading the parent's statistics")?;
+    let text = last_rows(&v).first().and_then(|r| r[0].as_str().map(str::to_string)).ok_or_else(|| anyhow::anyhow!("the parent's statistics came back empty"))?;
+    let mut catalog: Catalog = serde_json::from_str(&text).context("reading the parent's statistics")?;
+    if !relations.is_empty() {
+        let keys = relation_keys(api, su, ep, &catalog.tables, relations).await?;
+        catalog.keys.extend(keys);
+    }
+    let wheres: Vec<(String, String)> = rules
+        .tables
+        .keys()
+        .filter_map(|name| {
+            let TableRule::Where(cond) = rules.table(name) else { return None };
+            let t = catalog.tables.iter().find(|t| t.name == *name)?;
+            let from = if t.partitioned { t.sql.clone() } else { format!("ONLY {}", t.sql) };
+            Some((name.clone(), format!("EXPLAIN (FORMAT JSON) SELECT FROM {from} WHERE ({cond})")))
+        })
+        .collect();
+    let mut planned: HashMap<String, Result<f64, String>> = HashMap::new();
+    if !wheres.is_empty() {
+        let reader = Login::new();
+        su.run(api, ep, &reader.make("pg_read_all_data", &[], pg_version, Some(ESTIMATE_STATEMENT))).await.context("making the estimate's reading role on the parent")?;
+        let out = async {
+            let r = connect(&as_role(uri, &reader)?, pg_version).await.context("reading the parent")?;
+            // One statement each (a `where` holds no `;`), read-only, with only the catalog's names.
+            r.batch_execute("SET search_path = pg_catalog, pg_temp; SET default_transaction_read_only = on").await.map_err(pg)?;
+            for (name, sql) in &wheres {
+                let rows = match r.simple_query(sql).await {
+                    Ok(messages) => messages.iter().find_map(|m| match m {
+                        tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(plan_rows),
+                        _ => None,
+                    }).ok_or_else(|| "the planner gave no estimate".to_string()),
+                    Err(e) => Err(match e.code() {
+                        Some(c) if *c == tokio_postgres::error::SqlState::QUERY_CANCELED => format!("SQLSTATE {}: not planned within {}", c.code(), human(ESTIMATE_STATEMENT)),
+                        Some(c) => format!("SQLSTATE {}", c.code()),
+                        None => "the parent didn't answer".into(),
+                    }),
+                };
+                planned.insert(name.clone(), rows);
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        let _ = su.run(api, ep, &drop_roles(&reader.role)).await;
+        out?;
+    }
+    let rows: HashMap<&str, f64> = catalog.tables.iter().map(|t| (t.name.as_str(), t.rows)).collect();
+    let keys = catalog
+        .keys
+        .into_iter()
+        .filter_map(|k| {
+            let (child, parent) = (k.child?, k.parent?);
+            let stats = k.stats.unwrap_or(CatalogStats { n_distinct: None, null_frac: None });
+            // `n_distinct` below zero is a share of the rows.
+            let distinct = stats.n_distinct.filter(|_| k.columns.len() == 1).and_then(|n| match n {
+                n if n > 0.0 => Some(n),
+                n if n < 0.0 => Some(-n * rows.get(child.as_str()).copied().unwrap_or(0.0)),
+                _ => None,
+            });
+            Some(Key { child, parent, columns: k.columns, indexed: k.indexed, distinct, null_frac: stats.null_frac.unwrap_or(0.0) })
+        })
+        .collect();
+    let tables = catalog
+        .tables
+        .into_iter()
+        .map(|t| Table { r#where: planned.remove(&t.name), name: t.name, rows: t.rows, analyzed: t.analyzed, extension: t.extension })
+        .collect();
+    let l = limits();
+    Ok(Stats { tables, keys, limits: Some(EstimateLimits { max_rows: l.rows as u64, deadline_s: l.deadline.as_secs(), statement_s: l.statement.as_secs(), batch: BATCH as u64 }) })
+}
+
+/// The top plan's row estimate of an `EXPLAIN (FORMAT JSON)`.
+fn plan_rows(json: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(json).ok()?[0]["Plan"]["Plan Rows"].as_f64()
+}
+
 /// [`copy`] between a session on the parent that can only read (`reader`) and one on the branch
 /// that can only write rows (`writer`), with `branch` for what only the superuser may do there.
-async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rules: &SubsetRule) -> anyhow::Result<Copied> {
+/// Choosing and copying the rows take [`Limits::deadline`] at most, and the triggers go back
+/// whatever happened.
+async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<Copied> {
     let started = std::time::Instant::now();
+    let limits = limits();
+    let deadline = tokio::time::Instant::now() + limits.deadline;
+    let past = || {
+        anyhow::anyhow!(
+            "a subset may hold its snapshot of the parent for at most {} (it holds back the parent's vacuum), and this one ran past that: give its tables smaller shares or cheaper rules, index the foreign keys it follows, or branch this database instead",
+            human(limits.deadline)
+        )
+    };
+    let (mut chosen, sequences) = tokio::time::timeout_at(deadline, choose(reader, rules, relations)).await.map_err(|_| past())??;
+
+    let chose = std::time::Instant::now();
+    let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
+    let written: Vec<String> = chosen.leaves.values().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()).map(|l| l.sql.clone()).collect();
+    if let Some(r) = writer.query_opt(OWNER_CODE_SQL, &[&written]).await.map_err(pg)? {
+        let (what, f, owner): (String, String, String) = (r.get(0), r.get(1), r.get(2));
+        anyhow::bail!(
+            "writing a subset's rows would run the database's own code: {what} calls {f}, which {owner} owns, and no superuser does. Make the function a superuser's, or branch this database instead"
+        );
+    }
+    // Off for the copy and back as they were, whatever happened (the writer's transaction ended
+    // first, so its locks don't hold the superuser's statement up).
+    let live: Vec<(String, String, String)> = writer.query(LIVE_TRIGGERS_SQL, &[&written]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let alter = |how: &dyn Fn(&str) -> &'static str| live.iter().map(|(table, trigger, was)| format!("ALTER TABLE ONLY {table} {} TRIGGER {trigger}; ", how(was))).collect::<String>();
+    if !live.is_empty() {
+        branch.run(&alter(&|_| "DISABLE")).await.context("switching off the branch's triggers that fire even as a replica's")?;
+    }
+    let out = match tokio::time::timeout_at(deadline, write(reader, writer, &mut chosen, sequences, &mut copied)).await {
+        Ok(out) => out,
+        Err(_) => Err(past()),
+    };
+    if out.is_err() {
+        let _ = writer.batch_execute("ROLLBACK").await;
+    }
+    let back = match live.is_empty() {
+        true => Ok(()),
+        false => branch.run(&alter(&|was| if was == "A" { "ENABLE ALWAYS" } else { "ENABLE REPLICA" })).await.context("putting the branch's triggers back"),
+    };
+    out?;
+    back?;
+    copied.copied_ms = chose.elapsed().as_millis();
+    Ok(copied)
+}
+
+/// The rows `rules` choose on the parent, following its foreign keys and `relations`, in the
+/// reader's one snapshot (left open for [`write`]), and the parent's sequences' values as of it.
+async fn choose(reader: &Client, rules: &SubsetRule, relations: &[Relation]) -> anyhow::Result<(Chosen, Vec<(String, i64)>)> {
     reader.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await.map_err(pg)?;
     let large: i64 = reader.query_one("SELECT count(*) FROM pg_catalog.pg_largeobject_metadata", &[]).await.map_err(pg)?.get(0);
     anyhow::ensure!(large == 0, "the parent holds {large} large object(s), and nothing says which rows point at one: a subset can't keep them whole, so branch this database instead");
@@ -358,7 +693,7 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
         let oid = r.get::<_, i64>(0) as u32;
         rels.insert(oid, Rel { name: r.get(1), sql: r.get(2), partitioned: r.get(3), unit: r.get::<_, i64>(4) as u32, extension: r.get(5) });
     }
-    let mut chosen = Chosen::default();
+    let mut chosen = Chosen { max: limits().rows, ..Default::default() };
     for r in reader.query(LEAVES_SQL, &[]).await.map_err(pg)? {
         chosen.leaves.insert(r.get::<_, i64>(0) as u32, Leaf { sql: r.get(1), columns: r.get(2), ..Default::default() });
     }
@@ -427,11 +762,21 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
             fks.push(fk);
         }
     }
+    // The relations the database doesn't declare, followed as its foreign keys are, once the
+    // catalog says their tables and columns are there and comparable.
+    if !relations.is_empty() {
+        let input = super::relations::input(relations)?;
+        let rows: Vec<String> = reader.query(super::relations::SQL, &[&input]).await.map_err(pg)?.iter().map(|r| r.get(0)).collect();
+        for c in super::relations::checked(relations, &rows)? {
+            relation_tables(&c, |oid| rels.get(&oid).map(|r| r.unit))?;
+            fks.push(ForeignKey { child: c.from_oid, parent: c.to_oid, child_cols: c.from_sql, parent_cols: c.to_sql, ops: c.ops });
+        }
+    }
     let comes_with = |fk: &ForeignKey| children.get(&rels[&fk.child].unit).is_some_and(|p| p.contains(&rels[&fk.parent].unit));
     for (child, parents) in &rules.children {
         for p in parents {
             let (c, p_oid) = (by_name[child.as_str()].0, by_name[p.as_str()].0);
-            anyhow::ensure!(fks.iter().any(|fk| rels[&fk.child].unit == c && rels[&fk.parent].unit == p_oid), "the subset's rules have {child} come with {p}, but no foreign key of {child}'s references {p}");
+            anyhow::ensure!(fks.iter().any(|fk| rels[&fk.child].unit == c && rels[&fk.parent].unit == p_oid), "the subset's rules have {child} come with {p}, but no foreign key or relation of {child}'s references {p}");
         }
     }
     // A partitioned table's rows are its top table's partitions' (a key declared on a partition
@@ -485,40 +830,15 @@ async fn copy_between(reader: &Client, writer: &Client, branch: &Branch<'_>, rul
 
     // The sequences' values, as of the same snapshot.
     let sequences: Vec<(String, i64)> = reader.query(SEQUENCES_SQL, &[]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1))).collect();
-
-    let chose = std::time::Instant::now();
-    let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
-    let written: Vec<String> = chosen.leaves.values().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()).map(|l| l.sql.clone()).collect();
-    if let Some(r) = writer.query_opt(OWNER_CODE_SQL, &[&written]).await.map_err(pg)? {
-        let (what, f, owner): (String, String, String) = (r.get(0), r.get(1), r.get(2));
-        anyhow::bail!(
-            "writing a subset's rows would run the database's own code: {what} calls {f}, which {owner} owns, and no superuser does. Make the function a superuser's, or branch this database instead"
-        );
-    }
-    // Off for the copy and back as they were, whatever happened (the writer's transaction ended
-    // first, so its locks don't hold the superuser's statement up).
-    let live: Vec<(String, String, String)> = writer.query(LIVE_TRIGGERS_SQL, &[&written]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
-    let alter = |how: &dyn Fn(&str) -> &'static str| live.iter().map(|(table, trigger, was)| format!("ALTER TABLE ONLY {table} {} TRIGGER {trigger}; ", how(was))).collect::<String>();
-    if !live.is_empty() {
-        branch.run(&alter(&|_| "DISABLE")).await.context("switching off the branch's triggers that fire even as a replica's")?;
-    }
-    let out = write(reader, writer, &mut chosen, sequences, &mut copied).await;
-    if out.is_err() {
-        let _ = writer.batch_execute("ROLLBACK").await;
-    }
-    let back = match live.is_empty() {
-        true => Ok(()),
-        false => branch.run(&alter(&|was| if was == "A" { "ENABLE ALWAYS" } else { "ENABLE REPLICA" })).await.context("putting the branch's triggers back"),
-    };
-    out?;
-    back?;
-    copied.copied_ms = chose.elapsed().as_millis();
-    Ok(copied)
+    Ok((chosen, sequences))
 }
 
 /// The chosen rows into the branch, in one transaction as a replica, then its sequences past
 /// the parent's values and the copied rows'.
 async fn write(reader: &Client, writer: &Client, chosen: &mut Chosen, sequences: Vec<(String, i64)>, copied: &mut Copied) -> anyhow::Result<()> {
+    // Roll's own `COPY`s of the chosen rows run none of the project's code, and a table kept
+    // whole can take longer than one statement may: only the deadline bounds them.
+    reader.batch_execute("SET LOCAL statement_timeout = 0").await.map_err(pg)?;
     writer.batch_execute("BEGIN; SET LOCAL session_replication_role = replica").await.map_err(pg)?;
     for l in chosen.leaves.values_mut().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()) {
         let cols = l.columns.join(", ");
@@ -569,11 +889,11 @@ async fn write(reader: &Client, writer: &Client, chosen: &mut Chosen, sequences:
 async fn keep_found(reader: &Client, sql: &str, ids: Option<&[Tid]>, chosen: &mut Chosen, subject: bool) -> anyhow::Result<bool> {
     let list: Option<Vec<String>> = ids.map(|ids| ids.iter().map(|(b, o)| format!("({b},{o})")).collect());
     let params: Vec<&(dyn ToSql + Sync)> = list.iter().map(|l| l as &(dyn ToSql + Sync)).collect();
-    let rows = reader.query_raw(sql, params).await.map_err(|e| rows_error(&e))?;
+    let rows = reader.query_raw(sql, params).await.map_err(|e| read_error(&e))?;
     futures::pin_mut!(rows);
     let mut moved = false;
     while let Some(r) = rows.next().await {
-        let r = r.map_err(|e| rows_error(&e))?;
+        let r = r.map_err(|e| read_error(&e))?;
         moved |= chosen.keep(r.get::<_, i64>(0) as u32, tid(r.get(1))?, subject)?;
     }
     Ok(moved)
@@ -634,6 +954,19 @@ fn rows_error(e: &tokio_postgres::Error) -> anyhow::Error {
     match e.code() {
         Some(code) => anyhow::anyhow!("SQLSTATE {}", code.code()),
         None => anyhow::anyhow!("{e}"),
+    }
+}
+
+/// [`rows_error`] for the reading role's statements, where a statement canceled
+/// (`query_canceled`) most likely ran past [`Limits::statement`].
+fn read_error(e: &tokio_postgres::Error) -> anyhow::Error {
+    match e.code() {
+        Some(c) if *c == tokio_postgres::error::SqlState::QUERY_CANCELED => anyhow::anyhow!(
+            "SQLSTATE {}: canceled, as a statement reading the parent runs for at most {}: give the rule a cheaper condition, index the foreign key it follows, or branch this database instead",
+            c.code(),
+            human(limits().statement)
+        ),
+        _ => rows_error(e),
     }
 }
 
