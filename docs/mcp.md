@@ -150,12 +150,20 @@ dropping wins. A name no tool has is a 400 (a typo would hide a tool otherwise);
 that isn't on the connection is an error result. Like toolsets, this is context size, never
 permission: the token's rules decide every call.
 
-Clients that can't take the whole list get search mode to start with: the connect panel turns it
-on when the picked client's limit is passed (VS Code, Cursor), and `roll mcp config vscode` or
-`cursor` writes `?tools=search` (`--all-tools` for the whole list; `--toolsets`, `--readonly` and
+Every client gets search mode to start with: the connect panel starts with it on for each client,
+and `roll mcp config`, `install` and `adopt` write `?tools=search` (`--all-tools` for the whole
+list, with a warning for a client whose limit it passes: VS Code, Cursor; `--toolsets`, `--readonly` and
 `--lockdown` set the rest of the mode; `--toolsets apps.observe,postgres` takes products and areas, and a product roll doesn't have is refused before a config is written). The server itself doesn't switch on `clientInfo`: the
 2026-07-28 revision makes it optional and asks servers not to change behaviour on it. A
 `claude mcp add` line quotes a URL with a mode, so its `&` doesn't end the command.
+
+Decided 2026-12-04: search mode is where every connect path starts, and the server's own default
+stays the whole list. Why: the whole list is about 680 tools and 93,000 tokens of an agent's context
+before it does anything, whatever the client's limit (the user, 2026-11-30: "we need search
+tools"), so what roll hands out (the connect panel, `roll mcp config`/`install`/`adopt`, Home's
+setup prompt) asks for `?tools=search`. A bare `/v1/mcp` keeps answering the whole list because
+connections made before this, the sweep and the conformance suite read it; switching the default
+under them would hide every tool they call by name.
 
 ### Read-only
 
@@ -645,7 +653,7 @@ Claude.ai: Settings → Connectors → Add custom connector → `https://api.rol
 Codex's `~/.codex/config.toml`; `--client` for some, `--dry-run` to see first), each with OAuth so no
 token is written. It merges: a file's other servers and settings stay, a server already named
 `roll` is left alone (and said so), and a file it can't read as JSON or TOML is left as it is.
-Clients with a tool limit get search mode unless `--all-tools`; `--toolsets`, `--readonly` and
+Every client gets search mode unless `--all-tools`; `--toolsets`, `--readonly` and
 `--lockdown` are as for `roll mcp config`.
 
 `roll mcp plugin --out roll-plugin` writes roll as an Agent Plugin (agent-plugins.org 1.0, the
