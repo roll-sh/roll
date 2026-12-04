@@ -2155,6 +2155,59 @@ each panel reads its service's own Metrics routes, so it shows nothing its reade
 there, over the view's range. Only the project's own services go on it.
 `api.rs::a_status_page_shows_the_projects_checks`.
 
+## Traffic between services
+
+The project canvas draws the calls between a project's services (Railway's network flows, GA
+2026-02) on the lines between their cards: a linked pair's line carries them, a pair with no link
+gets a dashed one. A line is as wide as its last five minutes were busy, carries a dot while
+calls flow (none under reduced motion), and turns the danger colour when some were refused or
+broken off. Its middle shows the rate; hovered or focused, the connections, bytes each way and
+resets. `GET /v1/apps/projects/{project}/traffic?since=` (the `apps_traffic` MCP tool) answers the
+same as edges `{from, to, environment, conns, bytes_in, bytes_out, resets}`: `from` the caller,
+`bytes_in` what it sent, `bytes_out` what it got back.
+
+Private calls go container to container, so rolld never sees them, and reading a namespace's
+netfilter state takes `CAP_NET_ADMIN` there. So each web instance's network sandbox gets a counter,
+`<instance>-flows` (`runtime/flows.rs`): a container in the sandbox's network namespace with
+`NET_ADMIN` and no other capability (as root, which `nft` needs; read-only root, 32 MiB, a tenth
+of a CPU, no logs), from the WireGuard image roll already pins for private networks (its nftables
+1.1). It loads one table and then every 10 s writes its counters as `nft -j` JSON into a directory
+of rolld's (`<home>/apps/flows/<instance>/`, `0733` under a `0700` one), renamed into place:
+- The table counts per peer address, in sets the kernel keeps (at most 4,096 addresses a set; a
+  new peer past that isn't counted and its packets pass): TCP SYNs in (connections), bytes in to
+  the instance's own ports, bytes out from them, and resets either way (a refusal, or a
+  connection broken off). The rules accept everything; nothing leaves the kernel per packet, and
+  there's no connection tracking, so nothing is kept per connection.
+- Only the instance's ports count: what it calls itself goes out from other ports and is counted
+  at the service it calls, so a call is counted once, where it lands. Bytes are the IP packets'.
+  Loopback (a sidecar), the host's own connections (rolld's proxy and probes, from the gateway)
+  and anything not a service count for nothing.
+- Every 15 s the owner of each service reads its instances' files, takes what grew since the last
+  read (a counter that went down started again: counted from zero; one adopted after a restart
+  starts from its first read), and names each address's service from Docker's own map of the
+  project network (`GET /containers/json` on it: instances, sandboxes, workers, cron runs and
+  jobs, never relays, proxies or peers). The minutes are written with the other metrics and kept
+  as they are (minutes 7 days, then hours, `traffic_metrics`).
+- A project's network is its own, so a peer of another project's can't be on it. That's checked
+  anyway: an address the map gives another project's service (or another environment's) is never
+  counted and is said in rolld's log, and the route answers only edges whose both ends are the
+  project's.
+- Its cost per instance, measured on ai-server (2026-12-04, a counter beside a busybox `httpd`
+  under a client calling it in a loop): one more container beside the sandbox (made with it,
+  started off its path, so a deploy or a cold start waits for nothing more; removed with it),
+  1.4 MB of memory between writes and 7.6 MB at its peak while `nft` runs, and 59 ms of CPU in
+  70 s (some 8 ms a write, 0.08% of a core). In the kernel, a set update on each packet to or
+  from the instance's ports: 2,000 calls (`wget`, a process each) took 5.1–6.3 s with it and
+  5.1–5.9 s without, about 7% more in both orders (at most 0.2 ms a call), under other tenants'
+  load of 45–64, so partly that load's noise.
+- Where it isn't counted the route says `counted: false` and the canvas draws no traffic rather
+  than numbers that miss calls: on the fleet (Fargate's tasks have no namespace roll can join;
+  VPC flow logs would count by ENI, not by service, and lag minutes), on Docker without network
+  sandboxes (`ROLL_APPS_NETNS=0`, gVisor), and with `ROLL_APPS_FLOWS=0`. Any instance can be a
+  caller (a worker, a cron run, a job); only calls to an instance with a sandbox (a web or TCP
+  service's) are counted.
+`api.rs::calls_between_a_projects_services_are_edges_of_its_traffic`.
+
 ## Request logs
 
 Every request through the proxy is a line in the environment's access log (`http:<service>/<env>`,

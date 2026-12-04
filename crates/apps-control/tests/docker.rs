@@ -2531,8 +2531,8 @@ async fn calls_between_two_services_are_counted_on_their_edge() {
             id
         }
     };
-    let api = make("api", json!({"port": 8080, "min_instances": 1, "start": "mkdir -p /s && echo hello > /s/index.html && exec httpd -f -p 8080 -h /s", "memory_mb": 128, "cpu": 0.25})).await;
-    let web = make("web", json!({"type": "worker", "start": "while :; do wget -q -O /dev/null http://api:8080/ || true; sleep 1; done", "memory_mb": 128, "cpu": 0.25})).await;
+    let api = make("api", json!({"port": 8080, "min_instances": 1, "start": "mkdir -p /s && echo hello > /s/index.html && exec httpd -f -p 8080 -h /s", "memory_mb": 256, "cpu": 0.25})).await;
+    let web = make("web", json!({"type": "worker", "start": "while :; do wget -q -O /dev/null http://api:8080/ || true; sleep 1; done", "memory_mb": 256, "cpu": 0.25})).await;
     let counters = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={api}"), "--filter", "label=sh.roll.apps.role=flows"]).await.unwrap();
     assert!(!counters.is_empty(), "the web instance's sandbox has its counter");
     let traffic = format!("/v1/apps/projects/{}/traffic", w.project);
