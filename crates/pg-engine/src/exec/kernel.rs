@@ -718,10 +718,18 @@ impl StoredCmps {
                     pass &= (c.test)(if c.col_first { o } else { o.reverse() });
                 }
                 Some(None) => pass = false,
-                None => return self.passes_any(data, outer),
+                None => return self.passes_other(data, outer),
             }
         }
         Some(pass)
+    }
+
+    /// `passes_any` out of line, for `passes_ints`' rows of another value (its frame stays
+    /// small: the general body inlined into it took a 568-byte frame every row set up).
+    #[cold]
+    #[inline(never)]
+    fn passes_other(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
+        self.passes_any(data, outer)
     }
 
     /// `passes_with` of any comparisons it makes.

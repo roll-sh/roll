@@ -5230,16 +5230,7 @@ impl ScanNode {
     /// a few of its columns): over the stored values first (`StoredCmps`), else over `row`.
     fn filter_kernel(&mut self, bytes: &[u8], row: Option<&Row>, ctx: &ExecCtx) -> Option<bool> {
         let stored = self.ios_cols.is_none() && !crate::storage::toast::has_external(bytes);
-        let filter = self.rest.as_deref().or(self.plan.filter.as_ref());
-        let (k, cmps) = self
-            .kfilter
-            .get_or_insert_with(|| {
-                filter.and_then(|f| super::kernel::compile_bound(f, ctx)).map(|k| {
-                    let c = super::kernel::StoredCmps::of(&k);
-                    (k, c)
-                })
-            })
-            .as_ref()?;
+        let (k, cmps) = self.kfilter_made(ctx).as_ref()?;
         if stored
             && let Some(c) = cmps
             && let Some(pass) = row_data_fast(bytes).and_then(|d| c.passes(d))
@@ -5247,6 +5238,17 @@ impl ScanNode {
             return Some(pass);
         }
         k.passes(row?)
+    }
+
+    /// The scan's filter as its kernel (`kfilter`), made at its first row.
+    fn kfilter_made(&mut self, ctx: &ExecCtx) -> &Option<(super::kernel::K, Option<super::kernel::StoredCmps>)> {
+        let filter = self.rest.as_deref().or(self.plan.filter.as_ref());
+        self.kfilter.get_or_insert_with(|| {
+            filter.and_then(|f| super::kernel::compile_bound(f, ctx)).map(|k| {
+                let c = super::kernel::StoredCmps::of(&k);
+                (k, c)
+            })
+        })
     }
 
     /// `full_row` made of just the columns `cols` (`proj`): only those decoded, the ones
@@ -6482,6 +6484,9 @@ impl Node for ScanNode {
         let mut left: Vec<u32> = Vec::new();
         // (The rows read, counted for the statistics a batch at a time.)
         let mut read = 0u32;
+        if filtered {
+            self.kfilter_made(ctx);
+        }
         loop {
             if let Err(e) = ctx.check() {
                 self.count_rows(ctx, read);
@@ -6503,22 +6508,27 @@ impl Node for ScanNode {
                     return r.map(|_| Some(()));
                 }
             }
-            // (The row borrowed from the batch while `f` reads it, as `next` makes its rows.)
-            let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
-            let (key, bytes) = match &one {
+            // (The row borrowed from the batch, or from `one`, while `f` reads it, as `next`
+            // makes its rows; the filter decided on its stored values, `filter_kernel`'s
+            // first way. Only a row that way can't decide is taken out for `emit`.)
+            let ios = self.ios_cols.is_none();
+            let (key, bytes) = match &self.one {
                 Some((k, v)) => (&k[..], &v[..]),
-                None => rb.peek().expect("a row handed out"),
+                None => self.rb.peek().expect("a row handed out"),
             };
             let pass = match crate::storage::toast::has_external(bytes) {
                 true => None,
-                false if filtered => self.filter_kernel(bytes, None, ctx),
+                false if filtered => match self.kfilter.as_ref().and_then(|k| k.as_ref()) {
+                    Some((_, Some(c))) if ios => row_data_fast(bytes).and_then(|d| c.passes(d)),
+                    _ => None,
+                },
                 false => Some(true),
             };
             // (A row left out, for `rest`: as stored only when it came in the store's batch,
             // of a scan that leaves out-of-line values where they are, `seek`.)
-            let stored = one.is_none() && self.toast.is_some();
-            let mut leave = |rest: &mut Option<&mut dyn super::Rest>| match rest {
-                Some(_) if stored => left.push(rb.pos() as u32),
+            let stored = self.one.is_none() && self.toast.is_some();
+            let leave = |rest: &mut Option<&mut dyn super::Rest>, left: &mut Vec<u32>, at: usize| match rest {
+                Some(_) if stored => left.push(at as u32),
                 Some(r) => {
                     r.none();
                     *rest = None;
@@ -6530,23 +6540,50 @@ impl Node for ScanNode {
                     read += 1;
                     if !pass {
                         ctx.filtered(self.key);
-                        leave(&mut rest);
+                        leave(&mut rest, &mut left, self.rb.pos());
                         Ok(())
                     } else {
                         self.emitted += 1;
                         f(key, super::Stored::Bytes(bytes))
                     }
                 }
-                None => match self.emit(key, bytes, ctx) {
-                    Ok(Some(row)) => f(key, super::Stored::Row(row)),
-                    Ok(None) => {
-                        leave(&mut rest);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                },
+                None => {
+                    // (The kernel's other way, or `emit`, over the row taken out of the batch.)
+                    let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
+                    let (key, bytes) = match &one {
+                        Some((k, v)) => (&k[..], &v[..]),
+                        None => rb.peek().expect("a row handed out"),
+                    };
+                    let pass = match filtered && !crate::storage::toast::has_external(bytes) {
+                        true => self.filter_kernel(bytes, None, ctx),
+                        false => None,
+                    };
+                    let r = match pass {
+                        Some(pass) => {
+                            read += 1;
+                            if !pass {
+                                ctx.filtered(self.key);
+                                leave(&mut rest, &mut left, rb.pos());
+                                Ok(())
+                            } else {
+                                self.emitted += 1;
+                                f(key, super::Stored::Bytes(bytes))
+                            }
+                        }
+                        None => match self.emit(key, bytes, ctx) {
+                            Ok(Some(row)) => f(key, super::Stored::Row(row)),
+                            Ok(None) => {
+                                leave(&mut rest, &mut left, rb.pos());
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
+                    };
+                    self.rb = rb;
+                    r
+                }
             };
-            self.rb = rb;
+            self.one = None;
             if let Err(e) = r {
                 self.count_rows(ctx, read);
                 return Err(e);
