@@ -14,6 +14,7 @@ These guides are for people building on roll search. The operator's and internal
 | You are building | Guide | What it covers |
 | --- | --- | --- |
 | A search box for a docs site or blog | [site-search.md](site-search.md) | indexing pages from a sitemap, search as you type, typos, highlights, synonyms, suggestions |
+| App search with no mapping (Algolia's, Typesense's or Meilisearch's first ten minutes) | [app-search.md](app-search.md) | `--preset app`: push JSON, search with typos, prefixes, facets and highlights in one call, a browser key |
 | A product catalogue | [ecommerce.md](ecommerce.md) | product mappings, facets, sorting, popularity, pinning and hiding products, click analytics |
 | Log search | [logs.md](logs.md) | data streams, retention, ingest pipelines, ES\|QL, snapshots |
 | Retrieval for an LLM app | [rag.md](rag.md) | `semantic_text`, semantic and hybrid search, inference endpoints, a retrieve-then-generate script |

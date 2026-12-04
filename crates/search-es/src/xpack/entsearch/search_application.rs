@@ -71,10 +71,22 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
         }
     }
     if let Some(d) = t.get("dictionary") {
+        // The dictionary is checked once it is read: the parser is at its closing brace.
+        use crate::json::locate::Seg;
+        let end = ctx.raw_json().and_then(|src| crate::json::locate::value_end(src, &[Seg::Key("template"), Seg::Key("dictionary")])).unwrap_or(loc);
+        let dict_error = |cause: EsError| {
+            EsError::x_content_parse(end.0, end.1, "[search_application] failed to parse field [template]").caused_by(EsError::x_content_parse(end.0, end.1, "[search_template] failed to parse field [dictionary]").caused_by(cause))
+        };
         let mut errors = Vec::new();
         meta_schema_errors(d, "$", &mut errors);
         if !errors.is_empty() {
-            return Err(wrap(EsError::x_content_parse(loc.0, loc.1, "[search_template] failed to parse field [dictionary]").caused_by(validation_exception(&errors))));
+            return Err(dict_error(validation_exception(&errors)));
+        }
+        // Every `pattern` compiles when the application is saved, so a search never meets one
+        // it can't run (an unsupported one fails closed here, not open there).
+        if let Some((pat, why)) = bad_pattern(d) {
+            let reason = format!("{why}\n{pat}");
+            return Err(dict_error(EsError::java(400, "json_schema_exception", format!("java.util.regex.PatternSyntaxException: {reason}")).caused_by(EsError::java(400, "pattern_syntax_exception", reason))));
         }
     }
     if !t.contains_key("script") {
@@ -83,13 +95,14 @@ fn validate_template(ctx: &Ctx, t: Option<&Value>) -> EsResult<()> {
     Ok(())
 }
 
-/// Elasticsearch's `ValidationException` (`validation_exception`, numbered errors).
+/// Elasticsearch's `ValidationException` (`validation_exception`, numbered errors): an
+/// `IllegalArgumentException`, so a root cause stops above it.
 fn validation_exception(errors: &[String]) -> EsError {
     let mut reason = String::from("Validation Failed: ");
     for (i, e) in errors.iter().enumerate() {
         reason.push_str(&format!("{}: {e};", i + 1));
     }
-    EsError::new(400, "validation_exception", reason)
+    EsError::java(400, "validation_exception", reason)
 }
 
 /// What the JSON Schema draft 7 meta-schema reports for a dictionary: `type` must name JSON
@@ -116,6 +129,134 @@ fn meta_schema_errors(schema: &Value, path: &str, errors: &mut Vec<String>) {
     if let Some(items) = m.get("items") {
         meta_schema_errors(items, &format!("{path}.items"), errors);
     }
+    // Draft 7's `nonNegativeInteger` and `number` keywords.
+    for k in ["maxItems", "maxLength", "maxProperties", "minItems", "minLength", "minProperties"] {
+        match m.get(k) {
+            Some(v @ Value::Num(n)) if json_type(v) == "integer" => {
+                if n.as_f64() < 0.0 {
+                    errors.push(format!("{path}.{k}: must have a minimum value of 0"));
+                }
+            }
+            Some(v) => errors.push(format!("{path}.{k}: {} found, integer expected", json_type(v))),
+            None => {}
+        }
+    }
+    for k in ["exclusiveMaximum", "exclusiveMinimum", "maximum", "minimum", "multipleOf"] {
+        match m.get(k) {
+            Some(Value::Num(n)) => {
+                if k == "multipleOf" && n.as_f64() <= 0.0 {
+                    errors.push(format!("{path}.{k}: must have a exclusive minimum value of 0"));
+                }
+            }
+            Some(v) => errors.push(format!("{path}.{k}: {} found, number expected", json_type(v))),
+            None => {}
+        }
+    }
+    if let Some(v) = m.get("pattern").filter(|v| !matches!(v, Value::Str(_))) {
+        errors.push(format!("{path}.pattern: {} found, string expected", json_type(v)));
+    }
+}
+
+/// The first `pattern` of a dictionary that doesn't compile, and why. roll compiles them with
+/// Rust's `regex` (linear time): Java's lookaround, backreferences and possessive quantifiers
+/// are refused rather than skipped.
+fn bad_pattern(schema: &Value) -> Option<(String, String)> {
+    let Value::Obj(m) = schema else { return None };
+    if let Some(Value::Str(p)) = m.get("pattern")
+        && let Err(e) = pattern(p)
+    {
+        let why = e.lines().last().unwrap_or("invalid").trim().to_string();
+        return Some((p.clone(), format!("roll can't run this pattern ({why}; lookaround, backreferences and possessive quantifiers aren't supported)")));
+    }
+    let props = m.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values());
+    props.chain(m.get("items")).find_map(bad_pattern)
+}
+
+/// A dictionary pattern compiled, with Java's ASCII `\d`, `\w` and `\s` (cached: a search
+/// checks every value against it).
+fn pattern(p: &str) -> Result<regex::Regex, String> {
+    static CACHE: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Result<regex::Regex, String>>>> = std::sync::LazyLock::new(Default::default);
+    if let Some(r) = CACHE.lock().get(p) {
+        return r.clone();
+    }
+    let r = if possessive(p) {
+        Err("possessive quantifiers aren't supported".to_string())
+    } else {
+        regex::Regex::new(&java_classes(p)).map_err(|e| e.to_string())
+    };
+    let mut c = CACHE.lock();
+    if c.len() >= 512 {
+        c.clear();
+    }
+    c.insert(p.to_string(), r.clone());
+    r
+}
+
+/// Whether `p` has a possessive quantifier (`a++`, `a*+`, `a?+`, `a{2}+`): Rust's `regex` reads
+/// `a++` as `(a+)+`, which matches differently.
+fn possessive(p: &str) -> bool {
+    let (mut in_class, mut prev_quantifier, mut chars) = (false, false, p.chars());
+    while let Some(c) = chars.next() {
+        let quantifier = match c {
+            '\\' => {
+                chars.next();
+                false
+            }
+            '[' if !in_class => {
+                in_class = true;
+                false
+            }
+            ']' if in_class => {
+                in_class = false;
+                false
+            }
+            '+' if !in_class && prev_quantifier => return true,
+            '+' | '*' | '?' | '}' if !in_class => true,
+            _ => false,
+        };
+        prev_quantifier = quantifier;
+    }
+    false
+}
+
+/// `\d`, `\w` and `\s` (and their negations) as Java reads them: ASCII only.
+fn java_classes(p: &str) -> String {
+    let (mut out, mut in_class, mut chars) = (String::with_capacity(p.len()), false, p.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(e @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
+                    let set = match e.to_ascii_lowercase() {
+                        'd' => "0-9",
+                        'w' => "0-9A-Za-z_",
+                        _ => " \\t\\n\\x0B\\f\\r",
+                    };
+                    match (in_class, e.is_ascii_uppercase()) {
+                        (true, false) => out.push_str(set),
+                        // A negated class inside a class: Rust's nested class.
+                        (true, true) => out.push_str(&format!("[^{set}]")),
+                        (false, false) => out.push_str(&format!("[{set}]")),
+                        (false, true) => out.push_str(&format!("[^{set}]")),
+                    }
+                }
+                Some(e) => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                None => out.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub async fn put(ctx: &Ctx<'_>) -> EsResult<Reply> {
@@ -265,10 +406,16 @@ fn json_type(v: &Value) -> &'static str {
     }
 }
 
-/// A JSON schema check of the subset dictionaries use, with networknt's messages, in its
-/// order (validators sorted by keyword: `additionalProperties`, `enum`, `items`, `properties`,
-/// `required`, `type`).
+/// A JSON schema check of the keywords dictionaries use, with networknt's messages (as
+/// Elasticsearch 9.5.5 answers them). With several failures, Elasticsearch's order comes from
+/// hashed sets; this one checks a value's keywords in a fixed order that agrees with it on the
+/// cases compared: `additionalProperties`, `const`, `enum`, the exclusive bounds, `uniqueItems`,
+/// `items`, `maxItems`, `minItems`, the string checks, the property counts, `multipleOf`,
+/// `maximum`, `minimum`, `properties`, `required`, `type`. `format` isn't checked.
 fn validate(schema: &Value, v: &Value, path: &str, errors: &mut Vec<String>) {
+    let num = |k: &str| schema.get(k).and_then(Value::as_f64);
+    // A bound as the schema wrote it (`10`, `2.5`); `multipleOf` prints as a Java double.
+    let shown = |k: &str| schema.get(k).map(Value::to_es_string).unwrap_or_default();
     let props = schema.get("properties").and_then(Value::as_object);
     if let (Value::Obj(m), Some(Value::Bool(false))) = (v, schema.get("additionalProperties")) {
         for k in m.keys() {
@@ -277,16 +424,98 @@ fn validate(schema: &Value, v: &Value, path: &str, errors: &mut Vec<String>) {
             }
         }
     }
+    if let Some(c) = schema.get("const")
+        && c != v
+    {
+        errors.push(format!("{path}: must be a constant value {}", c.to_es_string()));
+    }
     if let Some(Value::Arr(options)) = schema.get("enum")
         && !options.contains(v)
     {
         let list: Vec<String> = options.iter().map(Value::to_es_string).collect();
         errors.push(format!("{path}: does not have a value in the enumeration [{}]", list.join(", ")));
     }
-    if let (Value::Arr(items), Some(item_schema @ Value::Obj(_))) = (v, schema.get("items")) {
-        for (i, it) in items.iter().enumerate() {
-            validate(item_schema, it, &format!("{path}[{i}]"), errors);
+    let x = match v {
+        Value::Num(n) => Some(n.as_f64()),
+        _ => None,
+    };
+    if let (Some(x), Some(b)) = (x, num("exclusiveMaximum"))
+        && x >= b
+    {
+        errors.push(format!("{path}: must have a exclusive maximum value of {}", shown("exclusiveMaximum")));
+    }
+    if let (Some(x), Some(b)) = (x, num("exclusiveMinimum"))
+        && x <= b
+    {
+        errors.push(format!("{path}: must have a exclusive minimum value of {}", shown("exclusiveMinimum")));
+    }
+    if let Value::Arr(items) = v {
+        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) && items.iter().enumerate().any(|(i, a)| items[..i].contains(a)) {
+            errors.push(format!("{path}: the items in the array must be unique"));
         }
+        if let Some(item_schema @ Value::Obj(_)) = schema.get("items") {
+            for (i, it) in items.iter().enumerate() {
+                validate(item_schema, it, &format!("{path}[{i}]"), errors);
+            }
+        }
+        if let Some(n) = num("maxItems")
+            && items.len() as f64 > n
+        {
+            errors.push(format!("{path}: there must be a maximum of {} items in the array", shown("maxItems")));
+        }
+        if let Some(n) = num("minItems")
+            && (items.len() as f64) < n
+        {
+            errors.push(format!("{path}: there must be a minimum of {} items in the array", shown("minItems")));
+        }
+    }
+    if let Value::Str(text) = v {
+        let chars = text.chars().count() as f64;
+        if let Some(n) = num("maxLength")
+            && chars > n
+        {
+            errors.push(format!("{path}: may only be {} characters long", shown("maxLength")));
+        }
+        if let Some(n) = num("minLength")
+            && chars < n
+        {
+            errors.push(format!("{path}: must be at least {} characters long", shown("minLength")));
+        }
+        // networknt finds the pattern anywhere in the string (`Matcher.find`). A pattern that
+        // doesn't compile (saved before patterns were checked) matches nothing.
+        if let Some(pat) = schema.get("pattern").and_then(Value::as_str)
+            && !pattern(pat).is_ok_and(|re| re.is_match(text))
+        {
+            errors.push(format!("{path}: does not match the regex pattern {pat}"));
+        }
+    }
+    if let Value::Obj(m) = v {
+        if let Some(n) = num("maxProperties")
+            && m.len() as f64 > n
+        {
+            errors.push(format!("{path}: may only have a maximum of {} properties", shown("maxProperties")));
+        }
+        if let Some(n) = num("minProperties")
+            && (m.len() as f64) < n
+        {
+            errors.push(format!("{path}: should have a minimum of {} properties", shown("minProperties")));
+        }
+    }
+    if let (Some(x), Some(d)) = (x, num("multipleOf"))
+        && d > 0.0
+        && ((x / d) - (x / d).round()).abs() > 1e-9
+    {
+        errors.push(format!("{path}: must be multiple of {}", crate::json::write::java_double(d)));
+    }
+    if let (Some(x), Some(b)) = (x, num("maximum"))
+        && x > b
+    {
+        errors.push(format!("{path}: must have a maximum value of {}", shown("maximum")));
+    }
+    if let (Some(x), Some(b)) = (x, num("minimum"))
+        && x < b
+    {
+        errors.push(format!("{path}: must have a minimum value of {}", shown("minimum")));
     }
     if let (Value::Obj(m), Some(p)) = (v, props) {
         for (k, sub) in p {
@@ -344,10 +573,16 @@ pub(crate) fn render(ctx: &Ctx, app: &Value, req: &Map, validate_merged: bool) -
     tb.insert("params".into(), Value::Obj(params));
     // `SearchTemplateHelper.stripTrailingComma`: list sections may leave a comma before `]`.
     let text = strip_trailing_commas(&crate::search::misc::render_template_text(ctx, &tb, None)?);
-    match crate::json::parse(text.as_bytes()) {
+    // A key rendered twice keeps its last value (the body is read as a map); a parse error never
+    // shows the rendered body, which can hold the owner's own filters (Jackson 2.16's default).
+    match crate::json::parse::parse_with(text.as_bytes(), true) {
         Ok(Some(v)) => Ok(v),
         Ok(None) => Ok(Value::Obj(Map::new())),
-        Err(e) => Err(EsError::x_content_parse_bare(e.to_string())),
+        Err(e) => {
+            let msg = format!("{}\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: {}, column: {}]", e.message, e.line, e.column);
+            let kind = if e.eof { "json_e_o_f_exception" } else { "json_parse_exception" };
+            Err(EsError::x_content_parse(e.line, e.column, msg.clone()).caused_by(EsError::new(400, kind, msg)))
+        }
     }
 }
 
@@ -791,6 +1026,19 @@ mod tests {
         e.clear();
         validate(&schema, &obj! {}, "$", &mut e);
         assert_eq!(e, ["$.f: is missing but it is required"]);
+    }
+
+    #[test]
+    fn patterns_fail_closed_and_read_classes_as_java() {
+        let schema = |p: &str| obj! { "properties" => obj! { "p" => obj! { "type" => "string", "pattern" => p } } };
+        for unsupported in ["^(?!admin).*$", "^(a)\\1$", "^a++$", "["] {
+            assert!(bad_pattern(&schema(unsupported)).is_some(), "{unsupported}");
+        }
+        assert!(bad_pattern(&schema("^[^*?]+$")).is_none());
+        let digits = pattern("^\\d+$").unwrap();
+        assert!(digits.is_match("123") && !digits.is_match("\u{663}"));
+        let word = pattern("^[\\w-]+$").unwrap();
+        assert!(word.is_match("a_b-1") && !word.is_match("é"));
     }
 
     #[test]

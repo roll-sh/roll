@@ -100,11 +100,23 @@ pub struct RepoRow {
     pub import: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The previews rules each project with the repo on its canvas requires (`required`, in
+    /// [`PREVIEW_RULES`]), by project id, as roll previews last told roll code: they hold every
+    /// change of the repo from its first head, preview or not ([`RepoRow::required_preview_rules`]).
+    /// Each project tells only its own, and takes them back when its rules, its previews or the
+    /// project go.
+    pub preview_rules: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl RepoRow {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
+    }
+
+    /// The previews rules that hold the repo's changes: every project's, in [`PREVIEW_RULES`]'
+    /// order.
+    pub fn required_preview_rules(&self) -> Vec<&'static str> {
+        PREVIEW_RULES.into_iter().filter(|r| self.preview_rules.values().any(|rules| rules.iter().any(|x| x == r))).collect()
     }
 }
 
@@ -490,7 +502,7 @@ pub const PREVIEW_RULES: [&str; 5] = ["visual", "notes", "release", "browser", "
 
 impl PreviewEnvironment {
     /// The project's previews rules this environment carries as `required` ([`PREVIEW_RULES`]).
-    pub fn required_rules(&self) -> Vec<String> {
+    pub fn required_rules(&self) -> Vec<&'static str> {
         let on = |rule: &str| match rule {
             "visual" => self.visual_review.as_ref().is_some_and(|v| v.required),
             "notes" => self.open_notes.as_ref().is_some_and(|n| n.required),
@@ -498,36 +510,24 @@ impl PreviewEnvironment {
             "browser" => self.browser_checks_rule.as_deref() == Some("required"),
             _ => self.regressions.as_deref() == Some("required"),
         };
-        PREVIEW_RULES.iter().filter(|r| on(r)).map(|r| r.to_string()).collect()
+        PREVIEW_RULES.into_iter().filter(|r| on(r)).collect()
     }
 }
 
-/// What holds a change that has no preview environment under its project's previews rules
-/// (docs/previews.md, "When a change has no preview"): the rules that are `required`, as roll
-/// previews last told roll code, and what its last environment said when it went. The project's
-/// rules, never the change's: `[skip preview]`, the `no-preview` label, a TTL or a delete take the
-/// preview away, not the rule. Kept off the API (its blockers say it).
+/// What its last preview environment said of a change that has none now (docs/previews.md, "When
+/// a change has no preview"), for the project's `required` previews rules to read
+/// ([`RepoRow::required_preview_rules`]): `[skip preview]`, the `no-preview` label, a TTL or a
+/// delete take the preview away, not the rule. Kept off the API (its blockers say it).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreviewHold {
-    /// [`PREVIEW_RULES`] that hold it.
-    #[serde(default)]
-    pub rules: Vec<String>,
     /// Its last environment as the rules read it (links and untrusted text left out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<PreviewEnvironment>,
 }
 
 impl PreviewHold {
-    /// The hold once the change's preview `gone` went: what it said (and the rules it held to,
-    /// with those already told), or nothing when no rule is `required`.
-    pub fn after(old: Option<PreviewHold>, gone: &PreviewEnvironment) -> Option<PreviewHold> {
-        let mut rules = old.map(|h| h.rules).unwrap_or_default();
-        for r in gone.required_rules() {
-            if !rules.contains(&r) {
-                rules.push(r);
-            }
-        }
-        rules.sort_by_key(|r| PREVIEW_RULES.iter().position(|k| k == r));
+    /// The hold once the change's preview `gone` went: what it said.
+    pub fn after(gone: &PreviewEnvironment) -> PreviewHold {
         let last = PreviewEnvironment {
             services: Vec::new(),
             resources: Vec::new(),
@@ -542,7 +542,7 @@ impl PreviewHold {
             schema_overlaps: Vec::new(),
             ..gone.clone()
         };
-        (!rules.is_empty()).then_some(PreviewHold { rules, last: Some(last) })
+        PreviewHold { last: Some(last) }
     }
 }
 

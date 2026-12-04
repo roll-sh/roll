@@ -72,6 +72,10 @@ struct Inner {
     inference_left: std::sync::atomic::AtomicI64,
     /// The searches collapse's `inner_hits` may still expand under the policy.
     sub_searches_left: std::sync::atomic::AtomicI64,
+    /// The highlighting work the request may still do under the policy.
+    highlight_left: std::sync::atomic::AtomicI64,
+    /// Why the search's highlights were dropped (past the policy's highlighting limits).
+    highlights_skipped: parking_lot::Mutex<Option<String>>,
     /// The lookups ([`ReadSecurity::authorize`]) the request's reader passed, by action and
     /// name: one check each per request (a `lookup` runtime field asks for every hit).
     authorized: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
@@ -261,6 +265,7 @@ impl ReadSecurity {
         let fetch_left = left(|b| b.max_result_window);
         let inference_left = left(|b| b.max_inference);
         let sub_searches_left = left(|_| super::browser::MAX_SUB_SEARCHES);
+        let highlight_left = left(|b| b.max_highlight_work);
         Some(ReadSecurity(Arc::new(Inner {
             principal: p.clone(),
             eff,
@@ -273,6 +278,8 @@ impl ReadSecurity {
             fetch_left,
             inference_left,
             sub_searches_left,
+            highlight_left,
+            highlights_skipped: Default::default(),
             authorized: Default::default(),
         })))
     }
@@ -327,6 +334,44 @@ impl ReadSecurity {
             )));
         }
         Ok(())
+    }
+
+    /// Takes `n` units of highlighting work from a browser key's `max_highlight_work`, shared by
+    /// every hit and field of the request ([`super::browser`], "Highlighting"): past it, 400.
+    pub fn spend_highlight(&self, n: i64) -> EsResult<()> {
+        let Some(b) = &self.0.browser else { return Ok(()) };
+        if self.0.highlight_left.fetch_sub(n, std::sync::atomic::Ordering::Relaxed) < n {
+            return Err(crate::error::EsError::illegal_argument(format!(
+                "this much highlighting isn't available to a browser key: the request's highlights would take more than [{}] units of work (each highlighted field of each hit costs the query's clauses on it, and its bytes x its prefix and fuzzy terms; the key's max_highlight_work). Highlight fewer fields, or ask for fewer hits",
+                b.max_highlight_work
+            )));
+        }
+        Ok(())
+    }
+
+    /// Starts one search of the request (an `_msearch` item) with the policy's whole highlighting
+    /// budget and its highlights not dropped: nothing carries over from the search before.
+    pub fn begin_search(&self) {
+        if let Some(b) = &self.0.browser {
+            self.0.highlight_left.store(b.max_highlight_work, std::sync::atomic::Ordering::Relaxed);
+        }
+        *self.0.highlights_skipped.lock() = None;
+    }
+
+    /// Drops the search's highlights (a browser key's past its highlighting limits): its hits
+    /// answer without them, and the answer says why ([`Self::take_highlights_skipped`]).
+    pub fn skip_highlights(&self, why: &str) {
+        self.0.highlights_skipped.lock().get_or_insert_with(|| why.to_string());
+    }
+
+    /// Whether the search's highlights were dropped.
+    pub fn highlights_skipped(&self) -> bool {
+        self.0.highlights_skipped.lock().is_some()
+    }
+
+    /// Why the search's highlights were dropped, once they were, clearing it for the next.
+    pub fn take_highlights_skipped(&self) -> Option<String> {
+        self.0.highlights_skipped.lock().take()
     }
 
     /// Takes `n` distinct texts from what the request may embed (a browser key's

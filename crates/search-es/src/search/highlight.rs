@@ -11,24 +11,150 @@ use search_index::highlight::{BoundaryScanner, Encoder, Fragmenter, HighlightOpt
 use search_index::QueryRef;
 use std::sync::Arc;
 
-/// The weights [`matching_part`] builds for the leaf queries of a shard's highlighted
-/// queries, shared by the hits of a page: a leaf's weight (its term statistics) doesn't depend
-/// on the hit. Entries hold their query, so a query's address identifies it while cached.
+/// What a shard's highlighting builds once for the hits of a page: the weights [`matching_part`]
+/// builds for leaf queries (a leaf's weight, its term statistics, doesn't depend on the hit), each
+/// `highlight_query` converted, and each query cut down to the clauses of the fields one highlight
+/// reads ([`field_part`]). Entries hold their query, so a query's address identifies it while
+/// cached.
 #[derive(Default)]
-pub struct MatchWeights(parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, LeafWeight)>>);
+pub struct MatchWeights {
+    weights: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, LeafWeight)>>,
+    converted: parking_lot::Mutex<Vec<(Value, QueryRef)>>,
+    parts: parking_lot::Mutex<Parts>,
+    whole: parking_lot::Mutex<std::collections::HashMap<usize, (QueryRef, TermCost)>>,
+}
 
 type LeafWeight = Arc<dyn search_index::Weight>;
+
+/// A query cut down to some fields' clauses, and its terms.
+type Part = (QueryRef, TermCost);
+
+/// [`Part`]s by (whole query, fields), each holding its whole query.
+type Parts = std::collections::HashMap<(usize, Vec<u32>), (QueryRef, Option<Part>)>;
 
 impl MatchWeights {
     fn get(&self, searcher: &search_index::Searcher, q: &QueryRef) -> search_index::Result<LeafWeight> {
         let key = Arc::as_ptr(q).cast::<()>() as usize;
-        if let Some((_, w)) = self.0.lock().get(&key) {
+        if let Some((_, w)) = self.weights.lock().get(&key) {
             return Ok(w.clone());
         }
         let w: LeafWeight = Arc::from(searcher.create_weight(q, search_index::ScoreMode::CompleteNoScores)?);
-        self.0.lock().insert(key, (q.clone(), w.clone()));
+        self.weights.lock().insert(key, (q.clone(), w.clone()));
         Ok(w)
     }
+
+    /// `hq` (a `highlight_query`) as a query, converted once per page; a browser key's is held
+    /// to [`check_clauses`].
+    fn converted(&self, qctx: &QueryCtx, hq: &Value) -> EsResult<QueryRef> {
+        if let Some((_, q)) = self.converted.lock().iter().find(|(v, _)| v == hq) {
+            return Ok(q.clone());
+        }
+        let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
+        let q = qctx.to_query(&parsed).map_err(|e| if e.kind == "too_many_nested_clauses" && qctx.browser().is_some() { limit() } else { e })?;
+        check_clauses(qctx, &q).map_err(|_| limit())?;
+        self.converted.lock().push((hq.clone(), q.clone()));
+        Ok(q)
+    }
+
+    /// `q`'s terms, counted once per page.
+    fn whole(&self, q: &QueryRef) -> TermCost {
+        let key = Arc::as_ptr(q).cast::<()>() as usize;
+        if let Some((_, c)) = self.whole.lock().get(&key) {
+            return c.clone();
+        }
+        let c = TermCost::of(q);
+        self.whole.lock().insert(key, (q.clone(), c.clone()));
+        c
+    }
+
+    /// `q` cut down to the clauses on `fields` ([`field_part`]) and their terms, once per page:
+    /// `None` when no clause is on them.
+    fn part(&self, q: &QueryRef, fields: Vec<u32>) -> Option<Part> {
+        let key = (Arc::as_ptr(q).cast::<()>() as usize, fields);
+        if let Some((_, p)) = self.parts.lock().get(&key) {
+            return p.clone();
+        }
+        let p = field_part(q, &key.1).map(|p| {
+            let c = TermCost::of(&p);
+            (p, c)
+        });
+        self.parts.lock().insert(key, (q.clone(), p.clone()));
+        p
+    }
+}
+
+/// The most clauses (leaf queries) a browser key's query or highlight query may hold:
+/// Elasticsearch's `indices.query.bool.max_clause_count` at its smallest heap.
+pub const BROWSER_MAX_CLAUSES: i64 = 1024;
+
+/// Refuses a browser key's query of more than [`BROWSER_MAX_CLAUSES`] leaves (a `multi_match`
+/// over every field of a wide index expands to one per field and word).
+pub(crate) fn check_clauses(qctx: &QueryCtx, q: &QueryRef) -> EsResult<()> {
+    if qctx.browser().is_none() {
+        return Ok(());
+    }
+    over_clause_cap(leaf_count(q))
+}
+
+/// A query's leaves.
+pub(crate) fn leaf_count(q: &QueryRef) -> i64 {
+    TermCost::of(q).leaves
+}
+
+/// Refuses `n` leaves past [`BROWSER_MAX_CLAUSES`].
+pub(crate) fn over_clause_cap(n: i64) -> EsResult<()> {
+    if n > BROWSER_MAX_CLAUSES {
+        return Err(EsError::new(400, "too_many_nested_clauses", format!("Query contains too many nested clauses; maxClauseCount is set to {BROWSER_MAX_CLAUSES} for a browser key (at least {n} here): name fewer fields, or send fewer words")));
+    }
+    Ok(())
+}
+
+/// `q` with only the clauses that can mark `fields`: a boolean's optional clauses and a
+/// `dis_max`'s disjuncts on other fields go (a boolean with a `minimum_should_match` is kept
+/// whole), while its required clauses stay, whole when they're on other fields, since whether
+/// they match decides whether the rest marks anything (`None`: nothing in `q` is on these
+/// fields). With `require_field_match`, a highlighter only marks a field's own terms, so what
+/// goes marks nothing there.
+fn field_part(q: &QueryRef, fields: &[u32]) -> Option<QueryRef> {
+    use search_index::query::{BooleanQuery, BoostQuery, ConstantScoreQuery, DisMaxQuery, FunctionScoreQuery, Occur};
+    let any = q.as_any();
+    if let Some(b) = any.downcast_ref::<BooleanQuery>() {
+        if b.minimum_should_match > 0 {
+            return touches(q, fields).then(|| q.clone());
+        }
+        let (mut kept, mut ours) = (BooleanQuery::new(), false);
+        for c in b.clauses.iter().filter(|c| c.occur != Occur::MustNot) {
+            match field_part(&c.query, fields) {
+                Some(p) => {
+                    ours = true;
+                    kept = kept.add(c.occur, p);
+                }
+                None if c.occur != Occur::Should => kept = kept.add(c.occur, c.query.clone()),
+                None => {}
+            }
+        }
+        return ours.then(|| Arc::new(kept) as QueryRef);
+    }
+    if let Some(d) = any.downcast_ref::<DisMaxQuery>() {
+        let kept: Vec<QueryRef> = d.disjuncts.iter().filter_map(|q| field_part(q, fields)).collect();
+        return (!kept.is_empty()).then(|| Arc::new(DisMaxQuery::new(kept, d.tie_breaker)) as QueryRef);
+    }
+    if let Some(c) = any.downcast_ref::<ConstantScoreQuery>() {
+        return field_part(&c.query, fields).map(|p| Arc::new(ConstantScoreQuery::new(p)) as QueryRef);
+    }
+    if let Some(b) = any.downcast_ref::<BoostQuery>() {
+        return field_part(&b.query, fields).map(|p| Arc::new(BoostQuery { query: p, boost: b.boost }) as QueryRef);
+    }
+    if let Some(f) = any.downcast_ref::<FunctionScoreQuery>() {
+        return field_part(&f.query, fields);
+    }
+    touches(q, fields).then(|| q.clone())
+}
+
+/// Whether `q` has a term or a multi-term query on one of `fields`.
+fn touches(q: &QueryRef, fields: &[u32]) -> bool {
+    let c = TermCost::of(q);
+    fields.iter().any(|f| c.by_field.contains_key(f))
 }
 
 /// One field's highlight request.
@@ -286,6 +412,77 @@ pub fn highlight_hit(
     stored: Option<&[(u32, search_codec::stored::OwnedStoredValue)]>,
     weights: Option<&MatchWeights>,
 ) -> EsResult<Map> {
+    // A browser key's highlights are kept within its limits: past them the request's hits
+    // answer without highlights, and the answer says so (`highlight_skipped`), never a 400.
+    let sec = match &qctx.security {
+        super::query::Reader::Restricted(s) if qctx.browser().is_some() => Some(s),
+        _ => None,
+    };
+    if sec.is_some_and(|s| s.highlights_skipped()) {
+        return Ok(Map::new());
+    }
+    match hit_highlights(qctx, spec, query, source, doc_id, searcher, doc, stored, weights) {
+        Err(e) if e.kind == HIGHLIGHT_LIMIT => {
+            if let Some(s) = sec {
+                s.skip_highlights(HIGHLIGHTS_SKIPPED);
+            }
+            Ok(Map::new())
+        }
+        r => r,
+    }
+}
+
+/// An internal error: a browser key's highlighting past its limits (never answered).
+const HIGHLIGHT_LIMIT: &str = "roll_highlight_limit";
+
+/// What a search answers in `highlight_skipped` when it dropped its highlights.
+pub const HIGHLIGHTS_SKIPPED: &str = "highlighting skipped: too many fields or too much text; name up to 10 fields in highlight";
+
+fn limit() -> EsError {
+    EsError::new(400, HIGHLIGHT_LIMIT, HIGHLIGHTS_SKIPPED)
+}
+
+/// Adds `highlight_skipped` to a search's answer (one `_msearch` item's), and takes out the
+/// highlights its first hits and their inner hits got, when its highlights were dropped
+/// ([`highlight_hit`]): a page is highlighted whole or not at all.
+pub fn note_skipped(ctx: &crate::rest::Ctx, v: &mut Value) {
+    let Some(sec) = crate::xpack::security::dls::ReadSecurity::of(ctx) else { return };
+    let Some(why) = sec.take_highlights_skipped() else { return };
+    let Value::Obj(m) = v else { return };
+    if let Some(hits) = m.get_mut("hits") {
+        strip_highlights(hits);
+    }
+    m.insert("highlight_skipped".into(), Value::from(why));
+}
+
+/// Takes `highlight` out of a `hits` section's hits and, recursively, their inner hits'.
+fn strip_highlights(hits: &mut Value) {
+    let Some(Value::Arr(hs)) = hits.as_object_mut().and_then(|h| h.get_mut("hits")) else { return };
+    for h in hs {
+        let Value::Obj(h) = h else { continue };
+        h.shift_remove("highlight");
+        if let Some(Value::Obj(inner)) = h.get_mut("inner_hits") {
+            for named in inner.values_mut() {
+                if let Some(nested) = named.as_object_mut().and_then(|n| n.get_mut("hits")) {
+                    strip_highlights(nested);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_highlights(
+    qctx: &QueryCtx,
+    spec: &Spec,
+    query: &QueryRef,
+    source: Option<&Value>,
+    doc_id: &str,
+    searcher: &search_index::Searcher,
+    doc: Option<u32>,
+    stored: Option<&[(u32, search_codec::stored::OwnedStoredValue)]>,
+    weights: Option<&MatchWeights>,
+) -> EsResult<Map> {
     let mut out = Map::new();
     let empty = Map::new();
     let mut loaded = None;
@@ -293,6 +490,18 @@ pub fn highlight_hit(
         Some(Value::Obj(src)) => src,
         _ if doc.is_some() => &empty,
         _ => return Ok(out),
+    };
+    let local_weights;
+    let weights = match weights {
+        Some(w) => w,
+        None => {
+            local_weights = MatchWeights::default();
+            &local_weights
+        }
+    };
+    let sec = match &qctx.security {
+        super::query::Reader::Restricted(s) if qctx.browser().is_some() => Some(s),
+        _ => None,
     };
     for fs in &spec.fields {
         let names: Vec<String> = if fs.pattern.contains('*') {
@@ -336,6 +545,15 @@ pub fn highlight_hit(
                 continue;
             }
             let Some(f) = qctx.field(&name) else { continue };
+            // A pattern highlights only text, keyword and match_only_text fields (`HighlightPhase`,
+            // by type name: not a `search_as_you_type` field or its subfields); a field named
+            // outright is highlighted whatever its type.
+            if fs.pattern.contains('*')
+                && let Some(crate::mapping::MapperRef::Field(sf)) = qctx.idx.mapping.lookup(&name)
+                && !matches!(sf.ty, "text" | "keyword" | "match_only_text")
+            {
+                continue;
+            }
             if !highlightable(&f) || (fs.pattern.contains('*') && f.name.rsplit('.').next().is_some_and(|l| l.starts_with('_'))) {
                 continue;
             }
@@ -355,24 +573,35 @@ pub fn highlight_hit(
                 o.matched_fields = mfs.iter().map(|x| x.number).collect();
                 o.matched_analyzers = mfs.iter().map(|x| x.analyzer.clone()).collect();
             }
-            let q: QueryRef = match get(&fs.opts, &spec.global, "highlight_query") {
-                Some(hq) => {
-                    let (parsed, _) = crate::query::parse_query(hq, None, &[])?;
-                    qctx.to_query(&parsed)?
-                }
+            let full: QueryRef = match get(&fs.opts, &spec.global, "highlight_query") {
+                Some(hq) => weights.converted(qctx, hq)?,
                 None => query.clone(),
             };
+            // With `require_field_match` only the field's own clauses can mark it: the rest is
+            // cut away once per page, not walked for every field of every hit.
+            let (q, cost) = if o.require_field_match {
+                let fields: Vec<u32> = std::iter::once(f.number).chain(o.matched_fields.iter().copied()).collect();
+                match weights.part(&full, fields) {
+                    Some(p) => p,
+                    // Nothing can mark it: only `no_match_size` still shows its start.
+                    None if o.no_match_size > 0 => (Arc::new(search_index::query::MatchNoneQuery::default()) as QueryRef, TermCost::default()),
+                    None => continue,
+                }
+            } else {
+                let c = weights.whole(&full);
+                (full, c)
+            };
+            if let Some(sec) = sec {
+                // A fuzzy query highlighted on every field a pattern names grows with the square
+                // of the field count (Elasticsearch 9.5.5: 32 s at 40 string fields).
+                if cost.fuzzy > 0 && (fs.pattern.contains('*') || fs.pattern.contains('?')) {
+                    return Err(limit());
+                }
+                sec.spend_highlight(crate::xpack::security::browser::WALK_WEIGHT.saturating_mul(cost.leaves)).map_err(|_| limit())?;
+            }
             let q = match doc.and_then(|d| searcher.segment_of(d)) {
                 Some((seg, local)) if o.weight_matches && o.kind == search_index::highlight::HighlighterType::Unified => {
                     // A `highlight_query` that misses the hit highlights nothing in it.
-                    let local_weights;
-                    let weights = match weights {
-                        Some(w) => w,
-                        None => {
-                            local_weights = MatchWeights::default();
-                            &local_weights
-                        }
-                    };
                     matching_part(searcher, weights, &q, seg, local)
                         .map_err(crate::engine::convert::index_error)?
                         .unwrap_or_else(|| Arc::new(search_index::query::MatchNoneQuery::default()))
@@ -425,6 +654,13 @@ pub fn highlight_hit(
             if values.is_empty() {
                 continue;
             }
+            if let Some(sec) = sec {
+                // The highlighter analyzes the values once, whatever the fragments, checking
+                // each token against the exact terms (one lookup) and each multi-term query.
+                let bytes: i64 = values.iter().map(|v| v.len() as i64).sum();
+                let per_byte = 1 + crate::xpack::security::browser::MULTI_TERM_WEIGHT.saturating_mul(cost.multi);
+                sec.spend_highlight(bytes.saturating_mul(per_byte)).map_err(|_| limit())?;
+            }
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             let analyzer = f.analyzer.clone().or_else(|| qctx.table.analysis.analyzer("keyword"));
             let frags = search_index::highlight::highlight_in(searcher, &q, &refs, analyzer.as_ref(), f.number, &o).map_err(crate::engine::convert::index_error)?;
@@ -435,6 +671,49 @@ pub fn highlight_hit(
     }
     // `HighlightPhase` collects the fields in a `HashMap`.
     Ok(crate::json::java_hash_map(out, 16))
+}
+
+/// A query's leaves (one per term, multi-term query or term set) by field, its multi-term
+/// queries (prefixes, fuzzy words, wildcards and ranges) and how many of those are fuzzy.
+#[derive(Clone, Debug, Default)]
+struct TermCost {
+    by_field: std::collections::HashMap<u32, i64>,
+    leaves: i64,
+    multi: i64,
+    fuzzy: i64,
+}
+
+impl TermCost {
+    fn of(q: &QueryRef) -> TermCost {
+        let mut c = TermCost::default();
+        q.visit(&mut c);
+        c
+    }
+
+    fn leaf(&mut self, field: u32) {
+        *self.by_field.entry(field).or_default() += 1;
+        self.leaves += 1;
+    }
+}
+
+impl search_index::search::QueryVisitor for TermCost {
+    fn term(&mut self, field: u32, _term: &[u8]) {
+        self.leaf(field);
+    }
+    fn term_set(&mut self, field: u32, _terms: &[Vec<u8>]) {
+        self.leaf(field);
+    }
+    fn multi_term(&mut self, field: u32, _matcher: search_index::search::TermMatcher) {
+        self.leaf(field);
+        self.multi += 1;
+    }
+    fn multi_term_query(&mut self, q: &search_index::query::MultiTermQuery) {
+        if matches!(q.matcher, search_index::query::TermsMatcher::Fuzzy { .. }) {
+            self.fuzzy += 1;
+        }
+        self.leaf(q.field);
+        self.multi += 1;
+    }
 }
 
 /// Highlights runtime keyword field `rt` in global doc `doc`: its values come from its script

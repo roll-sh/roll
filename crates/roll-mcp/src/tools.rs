@@ -791,6 +791,8 @@ const DAYS: P = q("days", Ty::Int, "Days of history (default 30)");
 const SECRET_PROJECT: P = req("project", "Workspace project id (prj_…)");
 const ENV: P = req("env", "Environment name (development, staging, production, …)");
 const SERVICE: P = req("service", "App service id");
+const CORS: P = b("cors", Ty::Any, "Which web pages may call its endpoint from a browser: {allow_origin (scheme://host[:port], /regex/ or *), allow_methods?, allow_headers?, max_age?}; null turns CORS off");
+const BROWSER_PER_MINUTE: P = b("browser_per_minute", Ty::Any, "Requests a minute all its browser keys may make together; null: the node's default");
 
 static TOOLS: &[Tool] = &[
     // ── access ──
@@ -1027,7 +1029,7 @@ static TOOLS: &[Tool] = &[
     // ── storage ──
     t("storage_list_buckets", "List buckets", "S3-compatible buckets.", "storage", "GET", "/v1/storage/buckets", &[]),
     t("storage_get_bucket", "Get a bucket", "A bucket's settings.", "storage", "GET", "/v1/storage/buckets/{bucket}", &[BUCKET]),
-    t("storage_create_bucket", "Create a bucket", "A new bucket.", "storage", "POST", "/v1/storage/buckets", &[breq("name", Ty::Str, "Bucket name"), b("versioning", Ty::Bool, "Keep object versions"), IN_PROJECT]),
+    t("storage_create_bucket", "Create a bucket", "A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock).", "storage", "POST", "/v1/storage/buckets", &[breq("name", Ty::Str, "Bucket name"), b("public", Ty::Bool, "Anyone may read its objects"), b("recover_days", Ty::Int, "Days deleted objects stay in the trash"), b("object_lock", Ty::Bool, "Object Lock (and the versioning it needs) from the start; it can't be turned off"), IN_PROJECT]),
     t("storage_delete_bucket", "Delete a bucket", "Delete an empty bucket (force deletes every object too, irreversibly).", "storage", "DELETE", "/v1/storage/buckets/{bucket}", &[BUCKET, q("force", Ty::Bool, "Delete every object and the trash too")]),
     t(
         "storage_list_objects",
@@ -1055,7 +1057,7 @@ static TOOLS: &[Tool] = &[
     t("storage_list_trash", "Deleted objects", "Objects in a bucket's trash, with when each was deleted (they can be restored until it's emptied).", "storage", "GET", "/v1/storage/buckets/{bucket}/trash", &[BUCKET, q("prefix", Ty::Str, "Key prefix"), q("limit", Ty::Int, "At most (default 200)"), q("cursor", Ty::Str, "From a previous page")]),
     t("storage_restore_object", "Restore a deleted object", "Bring an object back from the trash (key and deleted_at from storage_list_trash).", "storage", "POST", "/v1/storage/buckets/{bucket}/trash/restore", &[BUCKET, breq("key", Ty::Str, "Object key"), breq("deleted_at", Ty::Int, "When it was deleted, as listed")]).undoable(),
     t("storage_usage", "Storage usage", "A bucket's usage.", "storage", "GET", "/v1/storage/buckets/{bucket}/usage", &[BUCKET, DAYS]),
-    t("storage_usage_all", "Storage usage, every bucket", "Storage and requests across every bucket.", "storage", "GET", "/v1/storage/usage", &[DAYS]),
+    t("storage_usage_all", "Storage usage, every bucket", "Storage and requests across every bucket.", "storage", "GET", "/v1/storage/usage", &[DAYS, q("accounts", Ty::Bool, "Every account's totals too")]),
     t("storage_list_accounts", "List storage accounts", "Storage's accounts (AWS-style, 12-digit ids): name, alias, and which is the default (creating one is the operator's).", "storage", "GET", "/v1/storage/accounts", &[]),
     t("storage_overview", "roll storage here", "What roll storage offers here: the S3 endpoint and region, and the account's ids.", "storage", "GET", "/v1/storage", &[]),
     t("storage_get_account", "Get a storage account", "One storage account: its name, email, ids (12-digit and canonical) and whether it's the default.", "storage", "GET", "/v1/storage/accounts/{id}", &[req("id", "Account id (12 digits)")]),
@@ -1069,7 +1071,7 @@ static TOOLS: &[Tool] = &[
     t(
         "storage_update_bucket",
         "Change a bucket",
-        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags or whether it's public: what's left out stays.",
+        "Change a bucket's versioning, lifecycle rules, CORS, trash days, tags, whether it's public, its bucket policy and public access block, event notifications, replication rules, website, or the developer API's size and type limits: what's left out stays.",
         "storage",
         "PATCH",
         "/v1/storage/buckets/{bucket}",
@@ -1081,6 +1083,13 @@ static TOOLS: &[Tool] = &[
             b("lifecycle", Ty::Arr, "Lifecycle rules (replace the bucket's)"),
             b("cors", Ty::Arr, "CORS rules (replace the bucket's)"),
             b("tags", Ty::Obj, "Tags (replace the bucket's)"),
+            b("notifications", Ty::Obj, "Event notifications: {configurations? (replace the bucket's; [] removes), event_bridge?, skip_destination_validation?, rotate_webhook_secret?}"),
+            b("replication", Ty::Any, "Replication rules, {rules: [...]} replacing the bucket's (each names a destination and its target); null removes them"),
+            b("website", Ty::Any, "Static website: {index_document, error_document?}; null removes it"),
+            b("policy", Ty::Any, "The bucket policy (an IAM policy document with Principal, as JSON or a string); null removes it"),
+            b("public_access_block", Ty::Any, "The bucket's own public access block; null removes it"),
+            b("file_size_limit", Ty::Any, "The developer API's largest object: bytes, or a size such as \"20MB\"; null removes it"),
+            b("allowed_mime_types", Ty::Any, "The developer API's allowed content types (image/* wildcards); null removes them"),
         ],
     )
     .destructive(),
@@ -1127,10 +1136,10 @@ static TOOLS: &[Tool] = &[
     t("nosql_list_databases", "List NoSQL databases", "ScyllaDB/Cassandra-compatible databases.", "nosql", "GET", "/v1/nosql/databases", &[]),
     t("nosql_overview", "roll NoSQL here", "What roll NoSQL offers here: the dialects (ScyllaDB, Cassandra) and their versions, and the CQL and other endpoints.", "nosql", "GET", "/v1/nosql", &[]),
     t("nosql_get_database", "Get a NoSQL database", "A database's settings and endpoints (credentials need reveal).", "nosql", "GET", "/v1/nosql/databases/{database}", &[NOSQL]),
-    t("nosql_create_database", "Create a NoSQL database", "A new database.", "nosql", "POST", "/v1/nosql/databases", &[breq("name", Ty::Str, "Database name"), b("dialect", Ty::Choice(&["scylla", "cassandra"]), "Which database it behaves as"), IN_PROJECT]),
+    t("nosql_create_database", "Create a NoSQL database", "A new database.", "nosql", "POST", "/v1/nosql/databases", &[breq("name", Ty::Str, "Database name"), b("dialect", Ty::Choice(&["scylla", "cassandra"]), "Which database it behaves as"), b("datacenter", Ty::Str, "The datacenter name clients see"), b("rack", Ty::Str, "The rack name clients see"), b("cluster_name", Ty::Str, "The cluster name clients see"), b("settings", Ty::Obj, "Database settings"), b("durability", Ty::Str, "How writes are kept"), b("idle_timeout", Ty::Int, "Seconds idle before it sleeps"), b("history_retention", Ty::Int, "Seconds of history for restores"), b("read_only", Ty::Bool, "Refuse writes"), b("expires_at", Ty::Int, "Unix seconds it's deleted at"), b("masking", Ty::Obj, "Masking policy: {\"ks.table.column\": \"mask_inner(1, 1)\"}"), IN_PROJECT]),
     t("nosql_delete_database", "Delete a NoSQL database", "Delete a database and its data. Irreversible.", "nosql", "DELETE", "/v1/nosql/databases/{database}", &[NOSQL]),
-    t("nosql_create_branch", "Branch a NoSQL database", "A branch database, now or at a point in time.", "nosql", "POST", "/v1/nosql/databases/{database}/branches", &[NOSQL, breq("name", Ty::Str, "Branch name"), b("at", Ty::Str, "Point in time"), b("schema_only", Ty::Bool, "Schema without data")]),
-    t("nosql_cql", "Run CQL", "Run a CQL statement. SELECT reads; DROP and TRUNCATE delete; the rest write.", "nosql", "POST", "/v1/nosql/databases/{database}/cql", &[NOSQL, breq("query", Ty::Str, "CQL"), b("keyspace", Ty::Str, "Keyspace"), b("page_state", Ty::Str, "From the last page")]),
+    t("nosql_create_branch", "Branch a NoSQL database", "A branch database, now or at a point in time.", "nosql", "POST", "/v1/nosql/databases/{database}/branches", &[NOSQL, breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds (default now)"), b("schema_only", Ty::Bool, "Schema without data"), b("expires_at", Ty::Int, "Unix seconds it's deleted at"), b("read_only", Ty::Bool, "Refuse writes (a safe branch to debug on)")]),
+    t("nosql_cql", "Run CQL", "Run a CQL statement. SELECT reads; DROP and TRUNCATE delete; the rest write.", "nosql", "POST", "/v1/nosql/databases/{database}/cql", &[NOSQL, breq("query", Ty::Str, "CQL"), b("keyspace", Ty::Str, "Keyspace"), b("page_state", Ty::Str, "From the last page"), b("page_size", Ty::Int, "Rows a page"), b("trace", Ty::Bool, "Trace the statement (the answer's trace)")]),
     t("nosql_schema", "NoSQL schema", "Keyspaces, tables and their columns.", "nosql", "GET", "/v1/nosql/databases/{database}/schema", &[NOSQL]),
     t("nosql_usage", "NoSQL usage", "A database's usage report.", "nosql", "GET", "/v1/nosql/databases/{database}/usage", &[NOSQL, DAYS]),
     t("nosql_reset", "Reset a NoSQL branch", "Put a branch back to its parent's state (now, or at a time), in place: the same endpoint and credentials.", "nosql", "POST", "/v1/nosql/databases/{database}/reset", &[NOSQL, b("at", Ty::Int, "Unix seconds")]),
@@ -1146,6 +1155,7 @@ static TOOLS: &[Tool] = &[
         &[
             NOSQL,
             b("name", Ty::Str, "Name"),
+            b("settings", Ty::Obj, "Database settings, merged (null removes a key)"),
             b("idle_timeout", Ty::Int, "Seconds idle before it sleeps"),
             b("durability", Ty::Str, "How writes are kept"),
             b("history_retention", Ty::Int, "Seconds of history for restores"),
@@ -1285,7 +1295,7 @@ static TOOLS: &[Tool] = &[
         "search",
         "POST",
         "/v1/search/clusters",
-        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), b("history_s", Ty::Int, "How far back it can be reset or branched, seconds (up to the node's history_max_s; default the node's)"), b("backups", Ty::Bool, "false: without the daily snapshot policy new clusters get"), IN_PROJECT],
+        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), b("history_s", Ty::Int, "How far back it can be reset or branched, seconds (up to the node's history_max_s; default the node's)"), b("backups", Ty::Bool, "false: without the daily snapshot policy new clusters get"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (up to 64, strings or {cidr, description}; a branch keeps its parent's unless you may change it)"), b("spend_cap_usd", Ty::Num, "The most a UTC month may cost, in USD, before its endpoint answers 429 (off unless set)"), CORS, BROWSER_PER_MINUTE, IN_PROJECT],
     ),
     t("search_list_branches", "List a cluster's branches", "A search cluster's copy-on-write branches: names, when each was taken, and their state.", "search", "GET", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name")]),
     t("search_list_remotes", "List a cluster's remotes", "The clusters this one searches across (cross-cluster search, alias:index): each remote's alias, cluster, the cross-cluster key's id and whether it still connects (never the key). Linking one is the cluster admin's.", "search", "GET", "/v1/search/clusters/{cluster}/remotes", &[req("cluster", "Cluster id or name")]),
@@ -1304,7 +1314,7 @@ static TOOLS: &[Tool] = &[
     t("search_list_inference_secrets", "Inference endpoints keyed by a roll secret", "A cluster's inference endpoints whose API key comes from a roll secret, with the project and key each follows (a rotated value reaches the endpoint within seconds; never the value), and the projects whose secrets it could use.", "search", "GET", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name")]),
     t("search_branch_cluster", "Branch a search cluster", "A copy-on-write branch of a cluster, now or at a time within its history.", "search", "POST", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name"), breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
     t("search_reset_branch", "Reset a search cluster in place", "Put a search cluster's indices, data streams and their aliases back, in place, to a moment inside its history window (at, Unix seconds: undoes a bad _delete_by_query or migration) or to a copy of it (from: the undo copy a reset to a moment kept, or a branch of it made without at, with search_branch_cluster). Its id, name, URL, password, users, API keys, roles and settings stay as they are now, so a key made since keeps working; whatever was written after the moment or the copy is gone from it. A reset with at keeps what the cluster held as an undo copy (the answer's undo: {id, name, expires_at}; reset from it to undo; it is deleted at expires_at unless updated with expires_at null). Open scrolls and points in time are dropped. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the cluster was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The cluster's id or name"), b("at", Ty::Int, "Unix seconds inside its history window (history_window_s back)"), b("from", Ty::Str, "Or the copy to put back: its id or name")]).destructive(),
-    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb, history_s (its point-in-time window) at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("history_s", Ty::Any, "How far back it can be reset or branched: seconds (up to the node's history_max_s), or null for the node's default"), b("expires_at", Ty::Any, "Only null: keep a reset's undo copy instead of deleting it when it expires"), b("spend_cap_usd", Ty::Num, "The most a UTC month may cost, in USD, before its endpoint answers 429 (off unless set)")]),
+    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb, history_s (its point-in-time window) at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("history_s", Ty::Any, "How far back it can be reset or branched: seconds (up to the node's history_max_s), or null for the node's default"), b("expires_at", Ty::Any, "Only null: keep a reset's undo copy instead of deleting it when it expires"), b("spend_cap_usd", Ty::Any, "The most a UTC month may cost, in USD, before its endpoint answers 429; null: no cap"), CORS, BROWSER_PER_MINUTE]),
     t("search_delete_cluster", "Delete a search cluster", "Delete a cluster and its indices (its branches keep working). It's kept for the deployment's restore window (7 days by default) and search_restore_cluster brings it back until then.", "search", "DELETE", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name")]),
     t("search_restore_cluster", "Restore a deleted search cluster", "Bring a deleted cluster back as it was (data, snapshots, settings, password, API keys) within its restore window, by its id (search_list_clusters with deleted=true). Its name, or name if that's taken.", "search", "POST", "/v1/search/clusters/{cluster}/restore", &[req("cluster", "The deleted cluster's id"), b("name", Ty::Str, "Another name, if its own is taken")]).undoable(),
     t("search_cluster_metrics", "Search cluster metrics", "A cluster's request rate, latency (p50, p95, p99), and 2xx/4xx/5xx/429 answers by kind of request, over range 1h (default), 24h or 14d.", "search", "GET", "/v1/search/clusters/{cluster}/metrics", &[req("cluster", "Cluster id or name"), q("range", Ty::Choice(&["1h", "24h", "14d"]), "How far back")]),
@@ -1331,6 +1341,7 @@ static TOOLS: &[Tool] = &[
         "/v1/search/clusters/{cluster}/indices/{index}",
         &[req("cluster", "Cluster"), req("index", "Index"), b("mappings", Ty::Obj, "Mappings"), b("settings", Ty::Obj, "Settings"), b("aliases", Ty::Obj, "Aliases")],
     ),
+    t("search_create_app_index", "Create an app search index", "Create an index that makes any JSON pushed to it searchable, with no mapping written (the app preset): strings get a keyword subfield for facets and sorting and a prefix subfield (search as you type), every number is a double, and numbers, booleans and dates get a keyword subfield. Also puts the search application <index>-search, which takes {params: {q, filters (one Query DSL query), facets (field names, up to 20), highlight (field names, up to 10), sort, from, size}} and answers hits with highlights and facet counts, typo-tolerant (fuzziness AUTO:4,8) with the last word a prefix. Running it again answers the same and finishes a half-made preset. A page calls that application's _search on the cluster's endpoint with a browser key made for it (in the dashboard or roll search browser-keys; making one answers a credential).", "search", "POST", "/v1/search/clusters/{cluster}/indices/{index}/preset", &[req("cluster", "Cluster"), req("index", "Index (new, or one this preset made)"), breq("preset", Ty::Str, "The preset: app (the only one)")]),
     t("search_delete_index", "Delete an index", "Delete an index and its documents.", "search", "DELETE", "/v1/search/clusters/{cluster}/indices/{index}", &[req("cluster", "Cluster"), req("index", "Index")]),
     t("search_put_mapping", "Update a mapping", "Add fields to an index's mapping, or change what can change (Elasticsearch's PUT /<index>/_mapping): new fields, a field's copy_to and other updatable parameters, runtime fields, dynamic templates. A field can't be taken out again. A field's copy_to and the mapping's _meta are replaced, not added to: read them first (search_get_mapping) and keep what's there.", "search", "PUT", "/v1/search/clusters/{cluster}/indices/{index}/mapping", &[
         req("cluster", "Cluster"),
@@ -2149,6 +2160,12 @@ pub fn all() -> &'static [Tool] {
     TOOLS
 }
 
+/// The tool named `name`.
+pub fn by_name(name: &str) -> Option<&'static Tool> {
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static Tool>> = std::sync::LazyLock::new(|| TOOLS.iter().map(|t| (t.name, t)).collect());
+    BY_NAME.get(name).copied()
+}
+
 /// What each tool's route is, worked out once: matching a path against every catalogue row, for
 /// every tool, on every `tools/list`, cost ~43 ms a call with every product on.
 struct Prepared {
@@ -2575,17 +2592,161 @@ mod tests {
         out
     }
 
+    /// One route a contract writes down: its method, its path (a query's names included) and the
+    /// text that says what its body takes.
+    struct ContractRoute {
+        method: String,
+        path: String,
+        body: String,
+        /// Whether the body may be a bare list of field names (`a`, `b` (…), `c` and `d`).
+        lists: bool,
+    }
+
+    /// The routes a contract lists, in any of the three ways roll's docs write them:
+    /// `` | `METHOD path` | body | `` table rows (apps, workspace, previews, queues, secrets),
+    /// `` | METHOD[, METHOD] | `path` | body | `` rows (search), and lines in a fenced block,
+    /// `METHOD /v1/path body → answer`, whose body may run on over indented lines (nosql, storage).
+    /// A body stops at its answer (`→`); comments (`/* … */`) are dropped.
+    fn contract_routes(doc: &str, prefix: &str) -> Vec<ContractRoute> {
+        const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+        // A table cell: up to the next `|` that isn't escaped.
+        let cell = |rest: &str| {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.extend(chars.next()),
+                    '|' => break,
+                    c => out.push(c),
+                }
+            }
+            out
+        };
+        let uncomment = |s: &str| {
+            let mut out = String::new();
+            let mut rest = s;
+            while let Some(i) = rest.find("/*") {
+                out.push_str(&rest[..i]);
+                rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+            }
+            out.push_str(rest);
+            without_answers(&out)
+        };
+        let full = |path: &str| if path.starts_with("/v1") { path.to_string() } else { format!("{prefix}{path}") };
+        let lines: Vec<&str> = doc.lines().collect();
+        let mut out = Vec::new();
+        let mut fenced = false;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                let mut w = line.splitn(2, char::is_whitespace);
+                let (Some(method), Some(rest)) = (w.next(), w.next()) else { continue };
+                let rest = rest.trim_start();
+                if !METHODS.contains(&method) || !(rest.starts_with("/v1/") || rest == "/v1" || rest.starts_with("/v1 ")) {
+                    continue;
+                }
+                let (path, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let mut body = body.to_string();
+                for more in lines[i + 1..].iter().take_while(|l| l.starts_with(char::is_whitespace) && !l.trim().is_empty() && !l.trim_start().starts_with("```")) {
+                    if body.contains('→') {
+                        break;
+                    }
+                    body.push(' ');
+                    body.push_str(more.trim());
+                }
+                out.push(ContractRoute { method: method.to_string(), path: path.to_string(), body: uncomment(&body), lists: true });
+            } else if let Some(rest) = line.strip_prefix("| `") {
+                let Some((route, rest)) = rest.split_once('`') else { continue };
+                let Some((method, path)) = route.split_once(' ') else { continue };
+                if !METHODS.contains(&method) || !path.starts_with('/') {
+                    continue;
+                }
+                let body = cell(rest.trim_start().trim_start_matches('|'));
+                out.push(ContractRoute { method: method.to_string(), path: full(path), body, lists: false });
+            } else if let Some(rest) = line.strip_prefix("| ") {
+                let Some((methods, rest)) = rest.split_once(" | `") else { continue };
+                let Some((path, rest)) = rest.split_once('`') else { continue };
+                let methods: Vec<&str> = methods.split(',').map(str::trim).collect();
+                if !methods.iter().all(|m| METHODS.contains(m)) || !path.starts_with('/') {
+                    continue;
+                }
+                // The last cell runs to the row's end (`\|` inside it is text).
+                let body = rest.trim_start().trim_start_matches('|').trim().trim_end_matches('|').replace("\\|", "|");
+                for m in methods {
+                    out.push(ContractRoute { method: m.to_string(), path: full(path), body: uncomment(&body), lists: true });
+                }
+            }
+        }
+        out
+    }
+
+    /// A route's text without what it answers: each `→ …`, `Answers …` or `answered as …` up to the
+    /// next `;` or sentence end outside brackets, so an answer's shape isn't read as the body's.
+    fn without_answers(text: &str) -> String {
+        let (mut out, mut depth, mut skipping) = (String::new(), 0usize, false);
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            let c = rest.chars().next().unwrap_or(' ');
+            if !skipping && depth == 0 && ["→", "Answers ", "answers ", "answered as "].iter().any(|w| rest.starts_with(w)) {
+                skipping = true;
+            }
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => skipping = false,
+                '.' if depth == 0 && (rest.len() == 1 || rest[1..].starts_with(' ')) => skipping = false,
+                _ => {}
+            }
+            if !skipping {
+                out.push(c);
+            }
+            i += c.len_utf8();
+        }
+        out
+    }
+
+    /// The field names a body written as a list of names gives (`` `a`, `b` (what it does), `c` and
+    /// `d`; prose after `` or `a, b, c`): each item one name, prose in parentheses skipped, up to the
+    /// first `;`. Nothing when an item isn't a name (it's prose), or for one bare word.
+    fn name_list(body: &str) -> Vec<String> {
+        let mut flat = String::new();
+        let mut depth = 0usize;
+        for c in body.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => break,
+                c if depth == 0 => flat.push(c),
+                _ => {}
+            }
+        }
+        let items: Vec<&str> = flat.split(',').flat_map(|s| s.split(" and ")).map(str::trim).filter(|s| !s.is_empty()).collect();
+        let name = |s: &str| !s.is_empty() && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        let ticked = items.iter().all(|s| s.len() > 2 && s.starts_with('`') && s.ends_with('`') && name(&s[1..s.len() - 1]));
+        let bare = items.len() > 1 && items.iter().all(|s| name(s));
+        if ticked || bare { items.iter().map(|s| s.trim_matches('`').to_string()).collect() } else { Vec::new() }
+    }
+
     /// A tool takes every body field and query parameter its route's contract lists, or
     /// no-field.txt says why not: one a product adds later (S3 log drains, a promotion's
     /// `expect`, a log filter) can't go unmentioned.
     #[test]
     fn tools_take_their_routes_body_fields() {
+        // Every product with a written route contract. Redis, Postgres, streams, tasks and queues
+        // have none (docs/queues/http-api.md is the broker's own `/v1/vhosts` API, which no tool
+        // calls, not roll's `/v1/queues`), so nothing here reads theirs.
         const CONTRACTS: &[(&str, &str)] = &[
             (include_str!("../../../docs/apps/http-api.md"), ""),
             (include_str!("../../../docs/workspace.md"), ""),
             (include_str!("../../../docs/previews.md"), ""),
-            (include_str!("../../../docs/queues/http-api.md"), ""),
             (include_str!("../../../docs/secrets.md"), "/v1/secrets/projects/{project}"),
+            (include_str!("../../../docs/search/README.md"), ""),
+            (include_str!("../../../docs/nosql/contracts.md"), ""),
+            (include_str!("../../../docs/storage/architecture.md"), ""),
         ];
         let norm = |p: &str| p.split('?').next().unwrap_or("").split('/').map(|s| if s.starts_with('{') { "{}" } else { s }).collect::<Vec<_>>().join("/").trim_end_matches('/').to_string();
         let listed: Vec<(String, String, String)> = include_str!("no-field.txt")
@@ -2597,34 +2758,20 @@ mod tests {
             })
             .collect();
         let (mut missing, mut taken, mut vague, mut unresolved) = (Vec::new(), std::collections::HashSet::new(), Vec::new(), Vec::new());
-        for (doc, prefix) in CONTRACTS {
-            for line in doc.lines() {
-                let Some(rest) = line.strip_prefix("| `") else { continue };
-                let Some((route, rest)) = rest.split_once('`') else { continue };
-                let Some((method, path)) = route.split_once(' ') else { continue };
-                if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") || !path.starts_with('/') {
-                    continue;
-                }
-                let path = if path.starts_with("/v1") { path.to_string() } else { format!("{prefix}{path}") };
+        for (n, (doc, prefix)) in CONTRACTS.iter().enumerate() {
+            let mut matched = 0;
+            for route in contract_routes(doc, prefix) {
+                let (method, path, body) = (route.method.as_str(), route.path, route.body);
                 let queries: Vec<String> = path.split_once('?').map(|(_, q)| q.split('&').filter_map(|kv| kv.split('=').next()).filter(|k| !k.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-                // The body column: up to the next `|` that isn't escaped.
-                let rest = rest.trim_start().trim_start_matches('|');
-                let mut body = String::new();
-                let mut chars = rest.chars();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => body.extend(chars.next()),
-                        '|' => break,
-                        c => body.push(c),
-                    }
-                }
                 // A route several tools share (secrets_set's values, secrets_link's references): a
                 // field counts once any of them takes it.
                 let tools: Vec<&Tool> = all().iter().filter(|t| t.method == method && norm(t.path) == norm(&path) && !t.params.iter().any(|p| p.at == At::RawJson)).collect();
                 if tools.is_empty() {
                     continue;
                 }
-                let named = match named_body(doc, &body) {
+                matched += 1;
+                // Bodies named by a TypeScript type are the table contracts'; search's `` `GET` `` isn't one.
+                let named = match if route.lists { Ok(None) } else { named_body(doc, &body) } {
                     Ok(n) => n,
                     Err(name) => {
                         unresolved.push(format!("{method} {path}: `{name}`"));
@@ -2632,6 +2779,8 @@ mod tests {
                     }
                 };
                 let shapes = if matches!(method, "POST" | "PUT" | "PATCH") { body_shapes(&named.unwrap_or_else(|| body.clone())) } else { Vec::new() };
+                // A settings route written as a list of names (`flavor`, `idle_timeout_s` (0: …), …).
+                let shapes = if shapes.is_empty() && route.lists && matches!(method, "POST" | "PUT" | "PATCH") { name_list(&body).into_iter().map(|n| (n, String::new())).collect() } else { shapes };
                 // An object a tool takes names each of its keys in the argument's description, so a
                 // key the product adds inside it (a firewall rule's `attacks`) isn't unknown to agents.
                 // Objects written out in the field's own type, every alternative of a union; a named
@@ -2656,6 +2805,8 @@ mod tests {
                     }
                 }
             }
+            // A contract whose routes stopped parsing (a new table layout) checks nothing.
+            assert!(matched > 3, "contract #{n} in CONTRACTS matched only {matched} tools' routes: does contract_routes still read its layout?");
         }
         assert!(missing.is_empty(), "body fields and query parameters a route's contract lists that its tool doesn't take: add each to the tool in tools.rs, or `METHOD route field  why` to crates/roll-mcp/src/no-field.txt:\n{}", missing.join("\n"));
         assert!(unresolved.is_empty(), "bodies named by a type their contract doesn't define (`type X = …`), so nothing in them was checked:\n{}", unresolved.join("\n"));
@@ -2670,6 +2821,13 @@ mod tests {
         assert_eq!(body_fields(&named_body(doc, "`C`").unwrap().unwrap()), ["y", "w", "v"]);
         assert_eq!(body_fields(&expand(doc, "Patch<B>", 0)), ["z"]);
         assert_eq!(named_body(doc, "`Missing`"), Err("Missing".to_string()));
+        assert_eq!(name_list("`a`, `b_c` (0: off; x), `d` and `e` (f); prose, `g`"), ["a", "b_c", "d", "e"]);
+        assert_eq!(name_list("settings, idle_timeout, read_only"), ["settings", "idle_timeout", "read_only"]);
+        assert!(name_list("rotate; the new password").is_empty() && name_list("sleep now (`{}`)").is_empty());
+        assert_eq!(body_fields(&without_answers("`{a, b?}` → `{c}` (d; e); `{f}`. Answers `{g}`, then `{h}`. `{i}` answered as `{j}` (k)")), ["a", "b", "f", "i"]);
+        let doc = "| GET, PUT | `/v1/x/{id}?days=` | `PUT {a?, b}` → `{c}` |\n```\nPATCH  /v1/y  { d?, /* e: no */\n        f? }  → Y\n  g: no\n```";
+        let got: Vec<(String, String, Vec<String>)> = contract_routes(doc, "").into_iter().map(|r| (r.method, r.path, body_fields(&r.body))).collect();
+        assert_eq!(got, [("GET".into(), "/v1/x/{id}?days=".into(), vec!["a".to_string(), "b".into()]), ("PUT".into(), "/v1/x/{id}?days=".into(), vec!["a".into(), "b".into()]), ("PATCH".into(), "/v1/y".into(), vec!["d".into(), "f".into()])]);
     }
 
     #[test]

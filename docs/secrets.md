@@ -6347,6 +6347,15 @@ certificate):
   again after 5 minutes. Deleting a sync leaves what it pushed at the target (a certificate sync
   can remove its certificate: "Getting certificates where TLS terminates"). Deleting its
   environment or project deletes the sync.
+- **Deleting its folder stops it.** Its next push would find the folder empty and remove every name
+  it pushed at the target (roll apps deletes a service's folder with the service, say). So deleting
+  a folder pauses the syncs of that folder and those under it, in the same write, with a
+  `paused_why` that says so. What they pushed stays at the target. Resuming one (`PATCH
+  …/syncs/{id}`) pushes the folder as it is then, removing at the target what's gone; deleting the
+  sync leaves the target as it is.
+- **URLs in a target** (a deploy hook's, a chat's webhook: often credentials themselves) are kept
+  sealed with the project's data key, bound to the sync, and the stored target names them by host
+  only. A sync made before that has them sealed the next time it's read or pushed.
 - **A product's own kinds** (`SyncTarget::internal`: `search-inference`) are made by that
   product's route (`Secrets::create_product_sync`), never `POST …/syncs` (400), and aren't offered
   in `GET …/syncs`'s `kinds`; they're listed, run and deleted like any sync. The product checks its
@@ -6983,11 +6992,11 @@ request's answer acts as), else the principal (a consumer, a sync); never a toke
 a person. A person's session and their own tokens are one approver, so one admin can't meet
 `approvals: 2` alone, approve their own request with their own token, or approve twice (a second
 review replaces the first); two admin accounts are two approvers, and one can review the other's
-request. A token made without a person (the deployment's own token made it, or a token that one
-made) is its own approver: on a server without sign-in those tokens are how people are told
-apart, so counting them as one would make every approval a bypass there. Whoever holds
-`ROLL_ADMIN_TOKEN` could mint several to meet `approvals: N`, but they can apply with bypass
-anyway. The same goes for agents: a request a person's MCP connection or
+request. **A review needs a person's signed-in session** (or the operator's own token): any
+other token, a person's own, `roll login`'s, an agent's MCP connection or a workload's, gets 403
+`needs_session` from roll-access's gate with the dashboard page to review it in (`url`; `roll
+secrets requests approve` prints it), so no agent approves what it holds a token for. The same
+goes for agents' requests: a request a person's MCP connection or
 token proposes is theirs, so **another person approves it**; the one who connected the agent can't
 (an admin can apply it with bypass, audited). There's no self-approval setting. Requests and
 reviews from before this keep no `person`: a review is read as who its `by` is now (a person's
@@ -8229,7 +8238,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and each login of a workload identity on its own; at most 512 per workload identity, so a fleet on one identity still holds its polls; and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
