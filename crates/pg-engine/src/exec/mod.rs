@@ -9,6 +9,7 @@ pub mod groupsets;
 pub mod hashjoin;
 pub mod hashspill;
 pub mod merge;
+mod mergesim;
 pub mod kernel;
 pub mod lookup;
 pub mod nearest;
