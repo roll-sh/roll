@@ -382,7 +382,7 @@ async fn quote(State(apps): S, b: Bytes) -> R {
 /// a Compose file turned into them, checked as `roll up --all` checks them. The dashboard's import
 /// plans against the project with it and makes what's missing through the usual routes.
 async fn import(State(apps): S, b: Bytes) -> R {
-    use apps_build::project::{VarSpec, compose_to_toml, entry_kind, entry_run, parse_project};
+    use apps_build::project::{VarSpec, compose_to_toml, entry_kind, entry_run, entry_source, parse_project};
     let v = body(&b)?;
     let text = |k: &str| v.get(k).and_then(Value::as_str);
     if [text("roll_toml"), text("compose"), text("render"), text("fly"), text("railway"), text("heroku"), text("procfile")].into_iter().flatten().any(|t| t.len() > 1 << 20) {
@@ -460,7 +460,8 @@ async fn import(State(apps): S, b: Bytes) -> R {
             let source = match entry_kind(a) {
                 "repo" => json!({ "kind": "repo", "repo": a.repo, "root": a.root }),
                 "git" => json!({ "kind": "git", "url": a.git, "root": a.root }),
-                "image" => json!({ "kind": "image", "image": a.image }),
+                // A template's is its image; the service is made with `template` too.
+                "image" => entry_source(a),
                 // A folder of the repository the file came from: built from it, at that folder
                 // (an upload would need `roll up`, and a link has no checkout to run it in).
                 _ if repo.is_some() => json!({ "kind": "repo", "repo": repo, "root": a.root.as_deref().filter(|r| *r != ".") }),
@@ -489,7 +490,7 @@ async fn import(State(apps): S, b: Bytes) -> R {
                 .map(|(e, env)| (e.clone(), json!({ "branch": env.branch, "run": env.run.as_ref().map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_else(|| json!({})), "variables": env.variables })))
                 .collect();
             let build = a.build.as_ref().map(|t| serde_json::to_value(t).unwrap_or_default()).unwrap_or_else(|| json!({}));
-            (n.clone(), json!({ "environments": environments, "source": source, "branch": branch, "run": entry_run(a), "build": build, "links": links, "variables": fixed, "generate": generate, "ask": ask }))
+            (n.clone(), json!({ "environments": environments, "source": source, "template": a.template, "branch": branch, "run": entry_run(a), "build": build, "links": links, "variables": fixed, "generate": generate, "ask": ask }))
         })
         .collect();
     ok(json!({ "roll_toml": toml_text, "notes": notes, "apps": apps, "databases": f.databases }))
