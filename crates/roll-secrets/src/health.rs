@@ -6,7 +6,7 @@ use crate::access::{Action, Caller, Scope};
 use crate::envs::{self, Kind};
 use crate::insights::EXPIRING_DAYS;
 use crate::{Result, Secrets, from_json};
-use code_sql::params;
+use code_sql::{OptionalExtension, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -48,6 +48,11 @@ pub enum Issue {
     /// the shared-issuer rule knew a spelling of its issuer): it doesn't log in until an admin
     /// makes it again. `key` is its id, `environment` and `path` empty, `detail` the rule's reason.
     IdentityRefused,
+    /// The project's scheduled backup failed its last run (`last_error`: its maker may no longer
+    /// back it up, its bucket left the project, the backup is over what a restore takes…), so the
+    /// newest backup in its bucket is older than it should be. `key` is the bucket, `environment`
+    /// and `path` empty, `detail` the run's error. Gone at the next good run.
+    BackupFailing,
     /// Its value stopped working outside roll. A SaaS rotator's registered credential too (`key`
     /// its name, `environment` empty): roll can't issue or revoke its keys any more.
     Expired,
@@ -133,7 +138,7 @@ impl Issue {
     pub fn level(self) -> Level {
         match self {
             Issue::Leaked | Issue::DecoyUsed => Level::Critical,
-            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped => Level::Serious,
+            Issue::Expired | Issue::Missing | Issue::Exposed | Issue::Public | Issue::SyncStopped | Issue::BackupFailing => Level::Serious,
             _ => Level::Warning,
         }
     }
@@ -623,6 +628,11 @@ impl Secrets {
             out.push(Finding { issue: Issue::StoredCloudKey, environment: env, path, key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
         }
         if caller.allows(Action::Read, &Scope::whole(project)) {
+            let failing: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT bucket, last_error FROM backup_schedules WHERE project_id = ? AND last_error IS NOT NULL AND paused_at IS NULL", [project], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+            if let Some((bucket, error)) = failing {
+                let detail = format!("the last scheduled backup failed: {error}");
+                out.push(Finding { issue: Issue::BackupFailing, environment: String::new(), path: String::new(), key: bucket, detail, owner: None, decoy: None, leak: None, dismissed: None });
+            }
             for (id, detail) in self.refused_identities(project)? {
                 out.push(Finding { issue: Issue::IdentityRefused, environment: String::new(), path: String::new(), key: id, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
