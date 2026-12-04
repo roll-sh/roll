@@ -121,15 +121,43 @@ impl Store {
     /// still covers its rules: a parent narrowed after the exchange narrows its children too.
     /// Its revoke reaches them in the same write already; this holds for every other way a
     /// parent stops. A token made otherwise holds trivially.
+    /// The tokens exchanged from `id`, and from those, at most [`MAX_EXCHANGE_DEPTH`] deep
+    /// (revoked ones too: a row of theirs is still theirs).
+    pub fn descendants(&self, id: &str) -> Result<Vec<String>> {
+        self.db.read(|c| {
+            let (mut out, mut level) = (Vec::new(), vec![id.to_string()]);
+            for _ in 0..MAX_EXCHANGE_DEPTH {
+                let mut next = Vec::new();
+                for p in &level {
+                    next.extend(c.query("SELECT id FROM grants WHERE parent = ?", [p.as_str()], |r| r.get::<_, String>(0))?);
+                }
+                out.extend(next.iter().cloned());
+                level = next;
+            }
+            Ok(out)
+        })
+    }
+
     pub fn lineage_holds(&self, g: &Grant, now: i64) -> Result<bool> {
+        self.lineage_holds_with(g, now, None)
+    }
+
+    /// [`Store::lineage_holds`] with one grant's rules as proposed (`over`: its id and rules), as
+    /// the policy what-if decides a child of a token whose rules it changes.
+    pub fn lineage_holds_with(&self, g: &Grant, now: i64, over: Option<(&str, &roll_auth::scope::Scope)>) -> Result<bool> {
         let mut at = parent_of(g).map(str::to_string);
         for _ in 0..MAX_EXCHANGE_DEPTH {
             let Some(p) = at else { return Ok(true) };
-            let parent = match self.get(&p) {
+            let mut parent = match self.get(&p) {
                 Ok(parent) => parent,
                 Err(Error::NotFound(_)) => return Ok(false),
                 Err(e) => return Err(e),
             };
+            if let Some((id, rules)) = over
+                && id == parent.id
+            {
+                parent.rules = rules.clone();
+            }
             if !parent.usable(now) || parent.decoy || !parent.rules.covers(&g.rules) {
                 return Ok(false);
             }

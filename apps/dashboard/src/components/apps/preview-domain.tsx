@@ -1,9 +1,9 @@
 import { Globe, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type Domain } from "@/lib/apps-api";
-import { btn, input, Panel, primary, useCopy } from "../ui";
-import { Record } from "./domains";
-import { SureButton, type Runner } from "./shared";
+import { btn, input, LoadError, Panel, primary, useCopy } from "../ui";
+import { Record, Records } from "./domains";
+import { absent, message, SureButton, type Runner } from "./shared";
 
 /** A project's own preview domain (Vercel's preview deployment suffix): a wildcard its preview
  *  environments answer under (`<service>-<change>.preview.acme.dev`), verified as a custom domain
@@ -12,12 +12,29 @@ export function PreviewDomainPanel({ project, projectName, runner }: { project: 
   const [d, setD] = useState<Domain | null | undefined>(undefined);
   const [host, setHost] = useState("");
   const { copied, copy } = useCopy();
-  const load = () => appsApi.previewDomain(project).then(setD, () => setD(null));
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    appsApi
+      .previewDomain(project)
+      .catch(absent)
+      .then(
+        (x) => {
+          setD(x);
+          setError(null);
+        },
+        (e: unknown) => setError(message(e)),
+      );
   useEffect(() => {
     void load();
   }, [project]);
   const busy = runner.busy !== null;
-  if (d === undefined) return null;
+  if (d === undefined && !error) return null;
+  if (d === undefined)
+    return (
+      <Panel title="Preview domain">
+        <LoadError what="its preview domain" error={error!} onRetry={() => void load()} />
+      </Panel>
+    );
   return (
     <Panel title="Preview domain">
       <div className="space-y-3 px-5 py-4 text-[13px]">
@@ -56,12 +73,10 @@ export function PreviewDomainPanel({ project, projectName, runner }: { project: 
             </div>
             {d.status !== "active" && (
               <div className="space-y-1.5">
-                <table className="w-full overflow-hidden rounded-lg border border-line font-mono text-[12px]">
-                  <tbody>
-                    {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
-                    {d.token && <Record type="TXT" name={`_roll-challenge.${d.hostname.replace(/^\*\./, "")}`} value={d.token} copied={copied} copy={copy} />}
-                  </tbody>
-                </table>
+                <Records>
+                  {d.record !== "txt" && <Record type="CNAME" name={d.hostname} value={d.target} copied={copied} copy={copy} />}
+                  {d.token && <Record type="TXT" name={`_roll-challenge.${d.hostname.replace(/^\*\./, "")}`} value={d.token} copied={copied} copy={copy} />}
+                </Records>
                 {d.error && <p className="text-[12px] text-danger">{d.error}</p>}
               </div>
             )}

@@ -1,8 +1,8 @@
 import { BellOff } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type Silence } from "@/lib/apps-api";
-import { btn, input } from "../ui";
-import type { Runner } from "./shared";
+import { btn, input, LoadError } from "../ui";
+import { message, type Runner } from "./shared";
 
 const FOR = [
   { label: "30 minutes", ms: 30 * 60_000 },
@@ -25,10 +25,19 @@ export function Silences({ service, env, runner }: { service: string; env: strin
   const [to, setTo] = useState("sat 04:00");
   const weekly = ms === 0;
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const load = () => appsApi.silences(service, env).then(setOpen, () => setOpen([]));
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    appsApi.silences(service, env).then(
+      (s) => {
+        setOpen(s);
+        setError(null);
+      },
+      (e: unknown) => setError(message(e)),
+    );
   useEffect(() => {
     void load();
   }, [service, env]);
+  if (open === null && error) return <LoadError what="its silences" error={error} onRetry={() => void load()} className="border-t border-line px-5 py-4" />;
   if (open === null) return null;
   return (
     <div className="space-y-2 border-t border-line px-5 py-4 text-[12.5px]">
