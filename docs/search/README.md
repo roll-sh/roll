@@ -2983,26 +2983,43 @@ deterministic (#396).
    - Live (the bar's Live, or `live=1` in the hash): a KQL or DQL view with a time field and a
      range up to now, followed as documents arrive, new ones rising in at the top
      (`components/search/discover-live.tsx`, its polls in `lib/search-tail.ts`). A poll searches
-     through the table's own route: the view's query, pills and range, from 10 s before the newest
-     document shown up to `now+30s` on the cluster's clock (a document stamped in the future
-     can't become the cursor), newest first, 100 at a time. While pages come back full it reads
-     on with `search_after` toward the window's start (from the last time again, ties read twice
-     and kept once), at most 4 pages; what's left is a gap, shown as a row where the lines are
-     missing ("Lines not shown (1,234 in that range) between …", counted with one `size: 0`
-     search) with Open in Discover for that range. 4 pages stay under the 500 rows kept, so a gap
-     always has the rows from before it underneath. It isn't a strict `search_after` cursor on
-     purpose: a log drain's batch lands after its lines' own times, and a live search has no
-     tiebreaker that follows arrival (`_doc` is per shard, `_shard_doc` needs a point in time,
-     which never sees new documents), so the overlap catches late lines a cursor would skip.
+     through the table's own route: the view's query, pills and range, newest first, 100 at a
+     time, from 10 s before the newest row shown (never below the oldest row kept once 500 are)
+     up to `now+5s` on the cluster's clock. The ahead bound stays under the overlap, so a host
+     whose clock runs fast can't lift the cursor past everyone else's lines. While pages come back
+     full it reads on with `search_after`, at most 4 pages:
+     - Above the cursor every line is new. What the pages don't reach there is a gap, shown as a
+       row where the lines are missing ("Lines not shown (1,234 in that range) between …", both
+       ends included), counted with one `size: 0` search less the lines already shown, with Open
+       in Discover for that range. A gap that touches an earlier one joins it: one row, never a
+       stack. 4 pages stay under the 500 rows kept, so a gap always has the rows from before it
+       underneath.
+     - Below the cursor only late lines can be new. That part is read again only when the cluster
+       holds more of it than the rows do (one `size: 0` count), and what isn't read there isn't a
+       gap: lines later than the overlap are the limit. A steady stream (100 lines/s) costs two
+       pages and a count a poll, and shows no gap.
+     - A page edge among lines of one time restarts that time once from its top (ties read
+       twice, kept once), then goes strictly by `_doc` through it: a thousand lines of one
+       millisecond are read or inside the gap, never skipped.
+
+     It isn't a strict `search_after` cursor on purpose: a log drain's batch lands after its lines'
+     own times, and a live search has no tiebreaker that follows arrival (`_doc` is per shard,
+     `_shard_doc` needs a point in time, which never sees new documents), so the overlap catches
+     late lines a cursor would skip. `lib/search-tail-flows.test.ts` runs those cases against a
+     simulated cluster: a busy stream, a pause, a burst of one millisecond, late lines, a fast
+     host.
+
      Every 1.5 s while documents arrive, half again slower each quiet poll to 10 s, to 30 s after
-     errors. Nothing polls while the tab is hidden or Live is paused (Pause stops reading; Resume
-     catches up from the newest row). Live stops after 15 minutes with nothing new, and pauses
-     after an hour of following ("Still watching?"), busy or not; its bar says once that it keeps
-     the cluster awake. An hour on a busy stream is about 2,400 small searches, metered as any
-     search. The rows hold still (polling goes on, new ones counted, "4 new") while the pointer or
-     the keyboard's focus is on them, the newest are scrolled out of sight or a document is open.
-     The bar's live region speaks only when Live's state changes. Under reduced motion rows
-     appear without rising.
+     errors. Nothing polls while the tab is hidden or Live is paused (Pause stops reading, and
+     stays available while polls fail; Resume catches up from the newest row). The bar's Live
+     button pulses only while Live is following. Live stops after 15 minutes with nothing new,
+     and pauses after an hour of following ("Still watching?"), busy or not; its bar says once
+     that it keeps the cluster awake. An hour of polls is 2,400 at most: a quiet one reads one
+     page, a busy one two to six requests (pages and counts; 3 at a steady 100 lines/s), so up to
+     about 14,000 small searches an hour, metered as any search. The rows hold still (polling
+     goes on, new ones counted, "4 new") while the pointer or the keyboard's focus is on them,
+     the newest are scrolled out of sight or a document is open. The bar's live region speaks
+     only when Live's state changes. Under reduced motion rows appear without rising.
    - Export (the bar's Export): the view's documents as CSV (with a UTF-8 byte order mark, for
      Excel) or NDJSON, the time field (UTC, ISO 8601) and the visible columns (the whole document
      when none is chosen), at most 100,000 rows (`components/search/discover-export.tsx`,
@@ -3017,7 +3034,9 @@ deterministic (#396).
      it, so a strict edge could skip or repeat ties. A view without a time field pages by `from`
      (then `_doc`), to 10,000. The file is written page by page where the browser has a save
      picker (Chromium); elsewhere it's put together in the browser, at most 200 MB (said in the
-     panel and when it stops). Closing the panel during an export asks first. A CSV text cell that
+     panel and when it stops). An export runs outside the panel: closing it, switching to ES|QL,
+     clearing the view or leaving the tab doesn't stop it (only Cancel does), and the panel shows
+     it again on return. A CSV text cell that
      would start a formula (`=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`, as
      does a header that starts with `@` and reads as a call.
    - An app's logs: a roll apps service's Logs tab links to roll search when the project drains
