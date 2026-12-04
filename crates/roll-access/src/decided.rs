@@ -100,6 +100,8 @@ pub enum AskKind {
     OverQuota,
     /// The flow guard (docs/mcp.md, "Flow guard").
     FlowGuard,
+    /// Unusual for its token, with the policy's `unusual: ask` (docs/permissions.md, "Unusual behaviour").
+    Unusual,
     /// The token asked for one more rule for a while ("Access requests").
     AccessRequest,
     /// A connection's client changed since its person consented ("When a client changes").
@@ -117,6 +119,7 @@ impl AskKind {
             AskKind::AgentsAsk => "roll's policy asks a person first when an agent does this",
             AskKind::OverQuota => "the token used its daily quota for this",
             AskKind::FlowGuard => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+            AskKind::Unusual => "this is unusual for the token, and roll's policy asks a person first then",
             AskKind::AccessRequest => "the token asks for one more rule for a while",
             AskKind::ClientChanged => "the connection's client changed since it was consented to",
             AskKind::Elevation => "a person asks for a role for a while",
@@ -127,7 +130,7 @@ impl AskKind {
 impl AskedBecause {
     /// Why a request the gate holds asked: the flow guard, the policy's `agents_ask` (`agent`), a
     /// spent quota, or else the rule that asked (none: the token asks for anything else).
-    pub fn gate(flow: bool, agent: bool, over_quota: bool, rule: Option<Decided>) -> Self {
+    pub fn gate(flow: bool, unusual: bool, agent: bool, over_quota: bool, rule: Option<Decided>) -> Self {
         let innermost = |mut d: &Decided| loop {
             match d {
                 Decided::Unmet { rule: Some(r), .. } | Decided::OverQuota { rule: r, .. } => d = r,
@@ -136,6 +139,8 @@ impl AskedBecause {
         };
         let kind = if flow {
             AskKind::FlowGuard
+        } else if unusual {
+            AskKind::Unusual
         } else if agent {
             AskKind::AgentsAsk
         } else if over_quota {

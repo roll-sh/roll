@@ -50,6 +50,7 @@ pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
 pub mod upstreams;
+pub mod unusual;
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -794,6 +795,8 @@ pub struct Access {
     pub(crate) dpop_seen: dpop::Seen,
     /// The token policy as last read (`policy_now`).
     policy_cache: std::sync::Mutex<Option<(std::time::Instant, Policy)>>,
+    /// Grants' months for unusual behaviour, as this node read them last (crate::unusual).
+    pub(crate) patterns: unusual::Patterns,
     /// A product's own cap on the lifetime of tokens whose rules reach it (rolld: roll secrets'
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
@@ -819,7 +822,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), lifetime_cap: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -1981,6 +1984,12 @@ pub struct Policy {
     /// guarded: a script's flow is the code a person wrote.
     #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
     pub flow_guard: flow::FlowGuard,
+    /// Unusual behaviour (docs/permissions.md, "Unusual behaviour"): a token's or agent's first use
+    /// in 30 days of a product, an action or an upstream tool, or a spike against its own month, is
+    /// an `unusual` alert (`alert`, the default), and asks a person first (`ask`). People's sessions
+    /// and the operator's own token are never held.
+    #[serde(default, skip_serializing_if = "unusual::Unusual::is_alert")]
+    pub unusual: unusual::Unusual,
     /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
     /// role allows. Checked after the grant's rules on every request the gate decides, admins'
     /// sessions and tokens included; only the operator's own token passes, as break-glass.

@@ -6,7 +6,7 @@ import { WaitingApprovals } from "./waiting";
 
 const approve = vi.fn(async (_id: string) => ({}));
 const deny = vi.fn(async (_id: string) => ({}));
-vi.mock("@/lib/access-api", async (orig) => ({ ...(await orig<typeof import("@/lib/access-api")>()), accessApi: { approve: (id: string) => approve(id), deny: (id: string) => deny(id) } }));
+vi.mock("@/lib/access-approvals", async (orig) => ({ ...(await orig<typeof import("@/lib/access-approvals")>()), approvalsApi: { approve: (id: string) => approve(id), deny: (id: string) => deny(id) } }));
 vi.mock("../link", () => ({ Link: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 
 const waiting = (id: string, action: string): Approval =>

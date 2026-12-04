@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) mod data;
+mod relations;
 mod subset;
 mod secrets;
 mod services;

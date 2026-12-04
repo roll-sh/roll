@@ -6,7 +6,8 @@
  */
 
 import { gatewayApi, type Upstream } from "./mcp-gateway-api";
-import { appsApi, deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, sourceLabel, type Service } from "./apps-api";
+import type { Service } from "./apps-api";
+import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { codeApi, type Repo } from "./code-api";
 import { DIALECT_LABEL, nosqlApi, type NosqlDb } from "./nosql-api";
 import { redisApi, type RedisDb } from "./redis-api";
@@ -428,7 +429,7 @@ export async function loadInventory(): Promise<Inventory> {
     on("queue") ? qapi.vhosts().then((l) => l.map(vhost), () => []) : [],
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
-    on("service") ? appsApi.services().then((l) => l.map(service), () => []) : [],
+    on("service") ? servicesApi.services().then((l) => l.map(service), () => []) : [],
     // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
     gatewayApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
@@ -552,7 +553,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "mcp_upstream":
       return 0;
     case "service":
-      return (await appsApi.usage(ref, PRODUCTION, days)).total_usd;
+      return (await servicesApi.usage(ref, PRODUCTION, days)).total_usd;
   }
 }
 

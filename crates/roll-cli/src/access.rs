@@ -188,7 +188,8 @@ pub enum Token {
     },
     /// roll's rules for every token: `--max-days 90`, `--require-expiry`, `--no-limit`,
     /// `--max-idle-days 60` (`0` for no idle limit), `--approval-rule secrets:reveal@production=2`
-    /// (what needs several approvers); nothing to show them.
+    /// (what needs several approvers), `--unusual ask` (a token's unusual request asks a person);
+    /// nothing to show them.
     Policy {
         #[arg(long)]
         max_days: Option<u32>,
@@ -206,6 +207,11 @@ pub enum Token {
         /// Remove every approval rule (one person decides each request again).
         #[arg(long, conflicts_with = "approval_rules")]
         no_approval_rules: bool,
+        /// A token's unusual request (its first use in 30 days of a product, an action or an
+        /// upstream tool, or a spike against its own month): `alert` (the default) or `ask`, which
+        /// also asks a person first.
+        #[arg(long, value_parser = ["alert", "ask"])]
+        unusual: Option<String>,
     },
 }
 
@@ -1747,7 +1753,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 println!("note: {u} is set too, and isn't used: {source} wins.");
             }
         }
-        Token::Policy { max_days, require_expiry, no_limit, max_idle_days, approval_rules, no_approval_rules } => {
+        Token::Policy { max_days, require_expiry, no_limit, max_idle_days, approval_rules, no_approval_rules, unusual } => {
             let mut p = api.get("/v1/access/policy").await?;
             if let Some(d) = max_idle_days {
                 p["max_idle_days"] = if d == 0 { Value::Null } else { json!(d) };
@@ -1761,7 +1767,10 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 all.extend(approval_rules);
                 p["approval_rules"] = json!(all);
             }
-            if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || rules_changed {
+            if let Some(u) = &unusual {
+                p["unusual"] = json!(u);
+            }
+            if max_days.is_some() || require_expiry.is_some() || no_limit || max_idle_days.is_some() || rules_changed || unusual.is_some() {
                 if let Some(d) = max_days {
                     p["max_days"] = json!(d);
                 }
@@ -1780,6 +1789,8 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 let must = if p["require_expiry"].as_bool() == Some(true) { ", and must expire" } else { "" };
                 let idle = p["max_idle_days"].as_u64().map(|d| format!("; unused for {d} days, they stop")).unwrap_or_default();
                 println!("tokens live {days}{must}{idle}");
+                let asks = if p["unusual"] == "ask" { "alerts and asks a person" } else { "alerts" };
+                println!("a token's unusual request {asks}");
                 for r in p["approval_rules"].as_array().into_iter().flatten() {
                     let names = |k: &str, none: &str| r[k].as_array().map_or_else(|| none.to_string(), |l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
                     println!(
@@ -1923,6 +1934,7 @@ fn asked_because(b: &Value) -> Option<String> {
         "agents_ask" => "roll's policy asks a person first when an agent does this",
         "over_quota" => "the token used its daily quota for this",
         "flow_guard" => "roll's flow guard holds an agent's call that sends data out after it read outside text and private data",
+        "unusual" => "this is unusual for the token, and roll's policy asks a person first then",
         "access_request" => "the token asks for one more rule for a while",
         "client_changed" => "the connection's client changed since it was consented to",
         "elevation" => "a person asks for a role for a while",
