@@ -127,7 +127,7 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	case r.Method == http.MethodPost && id == "":
 		origin := strings.Join(strings.SplitN(fmt.Sprint(b["url"]), "/", 4)[:3], "/")
 		f.upstreamSeq++
-		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"], "hook": nil, "recording": nil}
+		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"], "hook": nil, "recording": nil, "mask": []any{}}
 		if s, ok := b["stdio"].(map[string]any); ok {
 			// As roll's: on roll apps in its project, its credential in the variable stdio.env.
 			service := fmt.Sprintf("svc_%d", f.upstreamSeq)
@@ -169,6 +169,13 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 		}
 		if _, ok := b["limits"]; ok {
 			limits(f.upstreams[id])
+		}
+		if m, ok := b["mask"]; ok {
+			kinds, _ := m.([]any)
+			if kinds == nil {
+				kinds = []any{}
+			}
+			f.upstreams[id]["mask"] = kinds
 		}
 		write(200, f.upstreams[id])
 	case r.Method == http.MethodDelete:
@@ -523,6 +530,27 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/access/check" {
 		f.check(r, write)
+		return
+	}
+	// The what-if: a guardrail on delete would refuse the one delete the fake's log has.
+	if r.URL.Path == "/v1/access/simulate" {
+		var b struct {
+			Policy struct {
+				Never []map[string]any `json:"never"`
+			} `json:"policy"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		lost := 0
+		for _, n := range b.Policy.Never {
+			if fmt.Sprint(n["actions"]) == "[delete]" {
+				lost = 1
+			}
+		}
+		rows := []map[string]any{}
+		if lost == 1 {
+			rows = append(rows, map[string]any{"audit_id": "aud_1", "route": "DELETE /v1/projects/{id}", "resource": "prj_a", "action": "delete", "was": "allow", "would_be": "deny"})
+		}
+		write(200, map[string]any{"days": 7, "rows": rows, "totals": map[string]any{"replayed": 3, "changed": lost, "gained": 0, "lost": lost, "may": 0, "skipped": 0}, "capped": false})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/mcp/upstreams") {

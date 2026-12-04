@@ -128,14 +128,14 @@ impl Secrets {
             let cid = &r.req_cert;
             let ours = digest(&cid.hash_algorithm.oid, &name).is_some_and(|h| h == cid.issuer_name_hash.as_bytes()) && digest(&cid.hash_algorithm.oid, &key_bits).is_some_and(|h| h == cid.issuer_key_hash.as_bytes());
             let serial: String = cid.serial_number.as_bytes().iter().skip_while(|b| **b == 0).map(|b| format!("{b:02x}")).collect();
-            let row: Option<(Option<i64>, i64)> = if ours {
-                self.db.read(|c| c.query_row("SELECT revoked_at, not_after FROM ca_certs WHERE ca_id = ? AND serial = ?", params![id, serial], |r| Ok((r.get(0)?, r.get(1)?))).optional())?
+            let row: Option<(Option<i64>, i64, Option<i64>)> = if ours {
+                self.db.read(|c| c.query_row("SELECT revoked_at, not_after, reason FROM ca_certs WHERE ca_id = ? AND serial = ?", params![id, serial], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?
             } else {
                 None
             };
             let status = match row {
-                Some((Some(at), _)) => CertStatus::revoked(RevokedInfo { revocation_time: time(at)?, revocation_reason: None }),
-                Some((None, end)) if end >= now => CertStatus::Good(Null),
+                Some((Some(at), _, reason)) => CertStatus::revoked(RevokedInfo { revocation_time: time(at)?, revocation_reason: crl_reason(reason) }),
+                Some((None, end, _)) if end >= now => CertStatus::Good(Null),
                 _ => CertStatus::unknown(),
             };
             // Good for ten minutes: how long a revocation can take to reach a client that keeps answers.
@@ -169,4 +169,23 @@ impl Secrets {
         }
         Ok((der, true))
     }
+}
+
+/// A revocation's RFC 5280 reason code as OCSP's `revoked` carries it; none when roll doesn't know
+/// one (or it isn't a code).
+fn crl_reason(code: Option<i64>) -> Option<x509_cert::ext::pkix::CrlReason> {
+    use x509_cert::ext::pkix::CrlReason as R;
+    Some(match code? {
+        0 => R::Unspecified,
+        1 => R::KeyCompromise,
+        2 => R::CaCompromise,
+        3 => R::AffiliationChanged,
+        4 => R::Superseded,
+        5 => R::CessationOfOperation,
+        6 => R::CertificateHold,
+        8 => R::RemoveFromCRL,
+        9 => R::PrivilegeWithdrawn,
+        10 => R::AaCompromise,
+        _ => return None,
+    })
 }

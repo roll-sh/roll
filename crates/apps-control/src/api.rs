@@ -132,6 +132,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
         .route(&format!("{env}/deploys/{{dep}}/rollout"), post(rollout_action))
         .route(&format!("{env}/rollback"), post(rollback_previous))
+        .route(&format!("{env}/data-rollback"), get(data_rollback))
         .route(&format!("{env}/deploys/{{dep}}/cancel"), post(cancel))
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
@@ -1819,6 +1820,9 @@ async fn promote(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 
 async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {
     let o = with_override(body(&b)?, &headers)?;
+    if o.get("data") == Some(&Value::Bool(true)) && (o.get("no_traffic").is_some() || o.get("variables").is_some()) {
+        return Err(Error::BadRequest("data rolls back what's live with its databases; a view (no_traffic, variables) changes neither".into()));
+    }
     // A view with values of its own (roll previews' earlier pushes): never live.
     if let Some(vars) = o.get("variables").filter(|v| !v.is_null()) {
         if o.get("no_traffic") != Some(&Value::Bool(true)) {
@@ -1834,6 +1838,9 @@ async fn rollback(State(apps): S, Path((id, env, dep)): Path<(String, String, St
         return Err(Error::BadRequest("no_traffic on a rollback makes a view, with variables of its own".into()));
     }
     let (keep, over) = (o.get("keep_variables").and_then(Value::as_bool).unwrap_or(false), o.get("override").and_then(Value::as_bool).unwrap_or(false));
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, Some(&dep), None, &ext, keep, dry).await;
+    }
     let d = apps.rollback(&id, &env, &dep, actor(&ext), keep, over).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
 }
@@ -1859,8 +1866,57 @@ async fn rollback_previous(State(apps): S, Path((id, env)): Path<(String, String
         Some(f) => Some(f.as_str().filter(|f| !f.is_empty() && f.len() <= 80).ok_or_else(|| Error::BadRequest("from is the deployment you saw live (dep_…)".into()))?),
         None => None,
     };
+    if let Some(dry) = with_data(&o)? {
+        return rollback_with_data(&apps, &id, &env, None, from, &ext, keep, dry).await;
+    }
     let d = apps.rollback_previous(&id, &env, actor(&ext), keep, from).await?;
     Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+/// `data: true` on a rollback (and `dry_run`): `Some(dry_run)`; `None` without data.
+fn with_data(o: &Value) -> Result<Option<bool>, Error> {
+    let flag = |k: &str| match o.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::BadRequest(format!("{k} is a boolean"))),
+    };
+    match (flag("data")?, flag("dry_run")?) {
+        (true, dry) => Ok(Some(dry)),
+        (false, true) => Err(Error::BadRequest("dry_run goes with data: true (it lists what a rollback with its data would rewind)".into())),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Who a request is, for another product's route roll apps calls for them: their own token, a
+/// signed-in person (as their session), or the operator (its token, an open daemon). Anyone else
+/// is refused: roll apps never calls another product with rights nobody showed.
+fn acting(apps: &Apps, ext: &Extensions) -> Result<crate::integrations::Acting, Error> {
+    use crate::integrations::Acting;
+    if let Some(g) = token(ext) {
+        return Ok(Acting::Grant(g.id.to_string()));
+    }
+    if let Some(u) = ext.get::<roll_auth::SignedIn>() {
+        return Ok(Acting::Person(u.user.clone()));
+    }
+    match roll_auth::Operator::on(ext) || apps.cfg.open {
+        true => Ok(Acting::Operator),
+        false => Err(Error::Forbidden("a rollback with its data calls each database's restore route as you: sign in, or use a token".into())),
+    }
+}
+
+/// A rollback with its data (`crate::data_rollback`): what it would rewind (`dry_run`), or 202
+/// with its record as it began.
+#[allow(clippy::too_many_arguments)]
+async fn rollback_with_data(apps: &Arc<Apps>, id: &str, env: &str, to: Option<&str>, from: Option<&str>, ext: &Extensions, keep: bool, dry_run: bool) -> R {
+    if dry_run {
+        return ok(apps.data_rollback_plan(id, env, to, from, &acting(apps, ext)?).await?);
+    }
+    let d = apps.start_data_rollback(id, env, to, from, acting(apps, ext)?, actor(ext), keep).await?;
+    Ok((StatusCode::ACCEPTED, Json(d)).into_response())
+}
+
+async fn data_rollback(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.latest_data_rollback(&id, &env).await?)
 }
 
 async fn cancel(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>) -> R {

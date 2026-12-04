@@ -291,15 +291,23 @@ async fn branch_history(
     Ok(Json(c.history(&branch.id).await?))
 }
 
+/// A restore's point, and optionally the name of the branch that keeps what it held.
+#[derive(Deserialize)]
+struct RestoreBody {
+    #[serde(flatten)]
+    point: PointInTime,
+    backup_name: Option<String>,
+}
+
 async fn restore_branch(
     State(c): State<AppState>,
     Path((id, branch)): Path<(String, String)>,
-    Json(body): Json<PointInTime>,
+    Json(body): Json<RestoreBody>,
 ) -> ApiResult<Value> {
     let started = std::time::Instant::now();
-    let target = body.target()?.ok_or_else(|| ControlError::Invalid("give `at` or `lsn`".into()))?;
+    let target = body.point.target()?.ok_or_else(|| ControlError::Invalid("give `at` or `lsn`".into()))?;
     let branch = c.branch_in(&id, &branch)?;
-    let backup = c.restore_branch(&id, &branch.id, target).await?;
+    let backup = c.restore_branch(&id, &branch.id, target, body.backup_name.as_deref()).await?;
     Ok(Json(json!({ "backup_branch": backup, "took_ms": started.elapsed().as_millis() as u64 })))
 }
 

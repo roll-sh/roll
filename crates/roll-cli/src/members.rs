@@ -96,6 +96,27 @@ pub enum Access {
         #[arg(long)]
         why: Option<String>,
     },
+    /// What a change would do to the last days' requests (admin): each request whose decision
+    /// would differ. Changes nothing.
+    ///   roll access simulate --token tok_x --rules rules.json --days 14
+    ///   roll access simulate --policy policy.json      (any of never, agents_ask, flow_guard)
+    Simulate {
+        /// The token whose rules change (with --rules).
+        #[arg(long, requires = "rules", conflicts_with = "policy")]
+        token: Option<String>,
+        /// A JSON file of the token's new rules.
+        #[arg(long, requires = "token")]
+        rules: Option<std::path::PathBuf>,
+        /// A JSON file of the policy's new never, agents_ask or flow_guard.
+        #[arg(long, required_unless_present = "token")]
+        policy: Option<std::path::PathBuf>,
+        /// Days of requests to replay (1-90).
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// Rows to read at most.
+        #[arg(long)]
+        max: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -444,8 +465,49 @@ pub async fn access(api: &Api, as_json: bool, cmd: Access) -> anyhow::Result<()>
                 println!("ended {id}");
             }
         }
+        Access::Simulate { token, rules, policy, days, max } => {
+            let file = |p: &std::path::Path| -> anyhow::Result<Value> {
+                let text = std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))?;
+                serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} isn't JSON: {e}", p.display()))
+            };
+            let mut body = match (token, rules, policy) {
+                (Some(t), Some(r), None) => json!({ "token": t, "rules": file(&r)? }),
+                (None, None, Some(p)) => json!({ "policy": file(&p)? }),
+                _ => bail!("--token with --rules, or --policy"),
+            };
+            body["days"] = json!(days);
+            if let Some(m) = max {
+                body["max"] = json!(m);
+            }
+            let out = api.post("/v1/access/simulate", body).await?;
+            if as_json {
+                println!("{out}");
+            } else {
+                print_simulation(&out);
+            }
+        }
     }
     Ok(())
+}
+
+/// A what-if's answer: each request whose decision would change, then the totals.
+fn print_simulation(out: &Value) {
+    for r in out["rows"].as_array().into_iter().flatten() {
+        let who = r["grant"].as_str().or(r["user"].as_str()).unwrap_or("-");
+        let resource = r["resource"].as_str().map(|x| format!(" {x}")).unwrap_or_default();
+        println!("{}  {}  {}{resource}  {}  {} -> {}  {}", crate::access::date(r["at"].as_i64().unwrap_or(0)), who, s(&r["route"]), s(&r["action"]), s(&r["was"]), s(&r["would_be"]), s(&r["audit_id"]));
+    }
+    let t = &out["totals"];
+    println!(
+        "{} requests in {} days: {} would change ({} gained, {} lost, {} may: their decision turns on what the log didn't keep){}",
+        t["replayed"],
+        out["days"],
+        t["changed"],
+        t["gained"],
+        t["lost"],
+        t["may"],
+        if out["capped"] == true { "; capped: older requests weren't read (--max)" } else { "" }
+    );
 }
 
 pub async fn invites(api: &Api, as_json: bool, cmd: Invites) -> anyhow::Result<()> {

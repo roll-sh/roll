@@ -22,6 +22,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access", get(me))
         .route("/v1/access/catalog", get(catalog_view))
         .route("/v1/access/check", post(check))
+        .route("/v1/access/simulate", post(crate::simulate::route))
         .route("/v1/access/tokens", get(list).post(create))
         .route("/v1/access/tokens/revoke", post(revoke_many))
         .route("/v1/access/tokens/{id}", get(get_one).patch(update).delete(revoke))
@@ -118,7 +119,7 @@ fn change_name(method: &axum::http::Method, route: &str) -> String {
 async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
     let route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
-    if method == axum::http::Method::GET || req.extensions().get::<roll_auth::Grant>().is_some() || route == "/v1/access/check" {
+    if method == axum::http::Method::GET || req.extensions().get::<roll_auth::Grant>().is_some() || route == "/v1/access/check" || route == "/v1/access/simulate" {
         return next.run(req).await;
     }
     // The path's own ids, where the route names them: `{id}` (a token, an approval, a sink) and
@@ -376,21 +377,22 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     if c.rules.is_none() && c.ask_otherwise {
         return Err(Error::BadRequest("ask_otherwise goes with rules: a token's own is the token's".into()));
     }
-    // `named`: the grant the rules are (or would be) and its temporary rules' approvals, to name the
-    // rule that decides ([`crate::store::Grant::decided`]).
     let now = code_sql::now_ms();
     let at = crate::parse_at(c.at.as_deref(), now)?;
-    let (scope, ask_otherwise, user, named) = match (&who, &c.token, c.rules.clone()) {
+    let policy = a.policy_now();
+    let with = crate::decide::With { policy: &policy, quotas: true, rules_of: None };
+    use crate::decide::Subject;
+    let subject = match (&who, &c.token, c.rules.clone()) {
         (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
         (_, None, Some(rules)) => {
-            crate::store::check_rules(&rules)?;
             let user = match &who {
                 Who::Operator => None,
-                // A person's token is theirs: decided within their session below.
+                // A person's token is theirs: decided within their session.
                 Who::User(u) => Some(u.user.clone()),
                 // What a grant could make: rules within its own, asking for the rest only if it
                 // does (`check_within`'s rules), so a check answers nothing its own doesn't.
                 Who::Grant(g) => {
+                    crate::store::check_rules(&rules)?;
                     let id = g.id.to_string();
                     let maker = blocking(a.clone(), move |a| a.store.get(&id)).await?;
                     if !maker.rules.covers(&rules) {
@@ -402,8 +404,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
                     g.user.as_deref().map(str::to_string)
                 }
             };
-            let named = crate::store::Grant { rules: rules.clone(), kind: "token", ..Default::default() };
-            (rules, c.ask_otherwise, user, Some((named, Vec::new())))
+            Subject::Rules { rules, ask_otherwise: c.ask_otherwise, user }
         }
         (Who::Grant(g), None, None) => {
             // Decided by the rules the gate decided this request by; named by the stored grant
@@ -411,7 +412,6 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
             let id = g.id.to_string();
             let stored = blocking(a.clone(), move |a| a.store.get(&id)).await.ok();
             let named = stored.and_then(|mut s| {
-                let policy = a.policy_now();
                 let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
                 if eff == *g.scope {
                     return Some((s, temps));
@@ -420,218 +420,42 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
                 let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
                 (eff == *g.scope).then_some((s, temps))
             });
-            (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string), named)
+            let user = g.user.as_deref().map(str::to_string);
+            let held = crate::decide::Held { scope: g.scope.as_ref().clone(), ask_otherwise: g.ask_otherwise, user: user.clone(), named, person: false, admin: false, session: None };
+            // Whose person: as a token of theirs is decided (an admin's is the operator's, narrowed).
+            let held = match a.person_of(held).await? {
+                Ok(h) => h,
+                Err(d) => return Ok(Json(d.json())),
+            };
+            return check_held(&a, &ext, &c, &held, at, &with).await;
         }
         (Who::Grant(_), Some(_), None) => return Err(Error::Forbidden("a token checks only itself".into())),
         (Who::Operator | Who::User(_), Some(id), None) => {
             let g = visible_grant(&a, &who, id).await?;
-            let (scope, temps) = g.effective(now, |r| a.policy_now().asks_again(r));
-            (scope, g.ask_otherwise, g.user.clone(), Some((g, temps)))
+            Subject::Grant(g.id)
         }
-        // An admin signed in acts as the operator, held by the guardrails all the same: decided as
-        // every rule allowed, then the guardrails.
-        (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
-            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, within: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
-            (Scope(vec![all]), false, None, None)
-        }
-        (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
+        (Who::Operator, None, None) => Subject::Operator { admin: ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) },
         (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
     };
-    // Every rule's window decided for the time asked about.
-    let scope = scope.at(at);
-    // A person's token is decided as the gate decides it: as a person's grant (a canvas counts
-    // only where it trusts) unless they're an admin, whose token is the operator's, narrowed.
-    // A token whose person can't sign in is dead at the gate: so it is here.
-    let mut admin = false;
-    let person = match (&user, a.people.get()) {
-        (None, _) => false,
-        (Some(_), None) => return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't sign in: it works for nothing" }))),
-        (Some(u), Some(people)) => match people.person(u).await {
-            Ok(Some(p)) => {
-                admin = p.admin;
-                !p.admin
-            }
-            Ok(None) => return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't sign in: it works for nothing" }))),
-            Err(e) => return Err(Error::Internal(format!("looking up the token's person: {e}"))),
-        },
+    let held = match a.held(subject, now, &with).await? {
+        Ok(h) => h,
+        Err(d) => return Ok(Json(d.json())),
     };
-    let method = c.method.to_ascii_uppercase();
-    let uri: axum::http::Uri = c.path.parse().map_err(|_| Error::BadRequest("path isn't a request path".into()))?;
-    let Some(found) = catalog::by_path(&method, uri.path()) else {
-        return Ok(Json(json!({ "decision": "deny", "why": "no grant can call this route: it's the operator's" })));
-    };
-    let row = found.row;
-    let params = found.params.unwrap_or_default();
-    if !row.body_shape_ok(c.body.as_ref()) {
-        return Ok(Json(json!({ "decision": "deny", "why": "the body isn't the JSON this route reads" })));
-    }
-    // A folder the gate refuses before deciding is refused here too.
-    if let Some(why) = crate::evaluate::bad_folder(row, uri.query()) {
-        return Ok(Json(json!({ "decision": "deny", "why": why })));
-    }
-    // Decided as the gate decides: the request's headers (a create's `X-Roll-Project`), the
-    // project a create's body names, the copy a body asks for, and "ask for anything else".
+    check_held(&a, &ext, &c, &held, at, &with).await
+}
+
+/// [`check`]'s request, decided for `held` ([`Access::decide_held`]).
+async fn check_held(a: &Arc<Access>, ext: &Extensions, c: &Check, held: &crate::decide::Held, at: i64, with: &crate::decide::With<'_>) -> crate::Result<Json<Value>> {
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &c.headers {
         if let (Ok(k), Ok(v)) = (axum::http::HeaderName::try_from(k.as_str()), axum::http::HeaderValue::from_str(v)) {
             headers.insert(k, v);
         }
     }
-    let (a2, q, h, path) = (a.clone(), uri.query().map(str::to_string), headers.clone(), uri.path().to_string());
-    let (params2, body_env) = (params.clone(), row.env_in_body(c.body.as_ref()));
-    let mut target = tokio::task::spawn_blocking(move || crate::evaluate::target(&a2, row, &path, &params2, q.as_deref(), &h, body_env, person))
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))?;
-    crate::evaluate::project_from_body(row, &mut target, c.body.as_ref()).map_err(Error::BadRequest)?;
-    if let Err(why) = crate::evaluate::folder_from_body(row, &mut target, c.body.as_ref()) {
-        return Ok(Json(json!({ "decision": "deny", "why": why })));
-    }
-    let mut action = row.action_with(&method, &params, c.body.as_ref(), &headers);
-    // A call of an upstream's pinned tool, as the gate decides it: at the pin's action, about the
-    // value of its resource argument when it has one. One that isn't pinned stays the strongest.
-    if let catalog::Act::Pinned(tool_param) = row.act
-        && let Target::One(r) = &mut target
-    {
-        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
-        let (upstream, t) = (r.id.clone().unwrap_or_default(), tool.clone());
-        if let Some(pin) = blocking(a.clone(), move |a| a.pinned_tool(&upstream, &t)).await? {
-            action = pin.action();
-            let arguments = c.body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
-            match pin.resource_value(arguments) {
-                Ok(Some(value)) => r.index = Some(roll_auth::scope::valued_part(&tool, &value)),
-                Ok(None) => {}
-                Err(why) => return Ok(Json(json!({ "decision": "deny", "why": why }))),
-            }
-            // Which of its constraint sets the arguments meet, as the gate hands it on.
-            r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
-        }
-    }
-    let asked = action;
-    // The guardrails, as the gate holds the request: an admin's token passes them only when the
-    // policy exempts admins; an agent's call meets the entries for agents too.
-    let policy = a.policy_now();
+    // Decided as a call through roll's MCP server when it's one, or says it is.
     let agent = c.agent || ext.get::<crate::evaluate::McpCall>().is_some();
-    let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && admin);
-    guard.check(&target, action);
-    for more in row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default() {
-        guard.check(&target, more);
-    }
-    // `rule`: the one that decided (its index in `scope`).
-    let (mut outcome, mut rule) = if matches!(row.target, catalog::Tgt::AnyGrant) { (Outcome::Allow, None) } else { scope.decide(&target, action) };
-    // What else its body needs, as the gate asks it: the weakest decides.
-    for more in row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default() {
-        let (o, r) = scope.decide(&target, more);
-        if crate::evaluate::rank(o) < crate::evaluate::rank(outcome) {
-            (outcome, action, rule) = (o, more, r);
-        }
-    }
-    if let Some((copied, _, _, r)) = crate::evaluate::copy_outcome(&a, row, &params, &target, (c.body.as_ref(), uri.query()), &scope, Some(&guard)).await
-        && crate::evaluate::rank(copied) < crate::evaluate::rank(outcome)
-    {
-        (outcome, action, rule) = (copied, Action::Reveal, r);
-    }
-    let mut about: (&str, Option<String>) = (row.product, None);
-    if let Some(l) = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &scope, person, Some(&guard)).await
-        && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
-    {
-        (outcome, action, rule) = (l.outcome, l.action, l.rule);
-        about = (l.product, Some(l.id));
-    }
-    // A person's token on a member product reaches only what their session does too (their
-    // memberships now, and what they own), creates and what a request hands over from others
-    // included: the gate refuses the rest before any rule can ask, so it's a no here.
-    if person
-        && let Some(u) = user.clone()
-        && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-    {
-        let product = row.product;
-        // D19: with their elevations only for `roll login`'s connection.
-        let reach = named.as_ref().is_some_and(|(g, _)| crate::elevation::reaches(g));
-        let session = blocking(a.clone(), move |a| {
-            let s = a.session(&u, None)?;
-            let mut scope = (*if reach { s.grant } else { s.standing_grant() }.scope).clone();
-            scope.0.extend(a.own_rule(product, &u));
-            Ok(scope)
-        })
-        .await?;
-        let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == method && *r == row.route);
-        let reaches = matches!(row.target, catalog::Tgt::AnyGrant | catalog::Tgt::List { .. } | catalog::Tgt::Product) || own_create || session.outcome(&target, asked) == Outcome::Allow;
-        let lends = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &session, true, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
-        if !reaches || !lends {
-            return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't do this themselves: a person's token reaches only what their projects and their own resources let them do", "product": row.product, "action": asked, "route": format!("{} {}", row.method, row.route) })));
-        }
-    }
-    let mut decided = rule.filter(|_| outcome != Outcome::Deny).and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&scope, temps, i)));
-    // The constraint sets the call's arguments missed that kept a stronger rule from deciding.
-    let unmet = crate::decided::unmet(&scope, &target, action, outcome);
-    if let Some((index, n)) = guard.hit() {
-        let outside = crate::guardrails::outside(n, &target);
-        let missed = outside.as_ref().map(|u| format!(": {}", u.words())).unwrap_or_default();
-        let mut guardrail = json!({ "index": index, "text": n.text(), "entry": n });
-        if let Some(u) = &outside {
-            guardrail["unmet"] = json!(u);
-        }
-        return Ok(Json(json!({
-            "decision": "deny",
-            "code": "policy_never",
-            "why": format!("roll's policy refuses this for everyone (guardrail never[{index}], {}){missed}", n.text()),
-            "guardrail": guardrail,
-            "product": about.0,
-            "action": action,
-            "route": format!("{} {}", row.method, row.route),
-            "rule": crate::guardrails::decided(index, n, decided, outside),
-        })));
-    }
-    // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a
-    // rule whose quota is used up asks, and the token's other rules decide again.
-    let mut quota: Option<(String, Value)> = None;
-    if outcome == Outcome::Allow && !matches!(row.target, catalog::Tgt::AnyGrant) {
-        let needs: Vec<Action> = std::iter::once(asked).chain(row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
-        if needs.iter().any(|x| scope.decide(&target, *x).1.is_some_and(|i| scope.0[i].quota_for(*x).is_some())) {
-            let g = named.as_ref().map(|(g, _)| g.clone()).unwrap_or_default();
-            let (s, t, n) = (scope.clone(), target.clone(), needs.clone());
-            let settled = blocking(a.clone(), move |a| a.store.charge(&g, &s, &t, &n, at, false)).await?;
-            match settled.over {
-                Some(over) => {
-                    outcome = Outcome::Ask;
-                    action = over.action;
-                    decided = over.decided(named.as_ref().map_or(&[][..], |(_, t)| t.as_slice()));
-                    quota = Some((format!("would ask: {}", over.words()), over.json(at)));
-                }
-                None => {
-                    let (_, r) = settled.scope.decide(&target, action);
-                    decided = r.and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&settled.scope, temps, i)));
-                }
-            }
-        }
-    }
-    if outcome == Outcome::Deny && ask_otherwise && catalog::placement(row, &params).is_none() {
-        outcome = Outcome::Ask;
-        decided = Some(crate::decided::Decided::AskOtherwise);
-    }
-    // What a path resolves to (an endpoint's project, a replica's database) only for what the
-    // token reaches.
-    // A link that decided is reported as itself: the linked resource's product and id.
-    let resource = if outcome == Outcome::Deny { None } else { about.1.or_else(|| crate::evaluate::describe(&target)) };
-    let mut out = json!({
-        "decision": outcome,
-        "product": about.0,
-        "action": action,
-        "resource": resource,
-        "route": format!("{} {}", row.method, row.route),
-        // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
-        // denial. A call whose arguments missed a rule's constraint set names the set and the
-        // constraint (`kind: "unmet"`), never the values.
-        "rule": crate::decided::with_unmet(decided, &unmet),
-    });
-    if !unmet.is_empty() && outcome != Outcome::Allow {
-        out["why"] = json!(format!("within the token's rules but for the call's arguments: {}", unmet.iter().map(roll_auth::scope::Unmet::words).collect::<Vec<_>>().join("; ")));
-    }
-    if let Some((why, q)) = quota {
-        out["why"] = json!(why);
-        out["quota"] = q;
-    }
-    Ok(Json(out))
+    let req = crate::decide::GateRequest { method: &c.method, path: &c.path, headers: &headers, body: c.body.as_ref(), agent };
+    Ok(Json(a.decide_held(held, req, at, with).await?.json()))
 }
 
 /// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).

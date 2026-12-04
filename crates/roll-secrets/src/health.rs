@@ -531,15 +531,17 @@ impl Secrets {
         // A public certificate's revocation the CA hasn't taken (a leak's, or asked by hand): the
         // job keeps asking. On the registration (`key` its name, `environment` empty).
         if caller.allows(Action::Read, &Scope::whole(project)) {
-            let pending: Vec<(String, String, String)> = self.db.read(|c| {
+            let pending: Vec<(String, String, String, bool)> = self.db.read(|c| {
                 c.query(
-                    "SELECT p.name, r.serial, r.last_error FROM public_cert_revocations r JOIN public_certs p ON p.id = r.cert_id WHERE r.project_id = ? AND r.revoked_at IS NULL AND r.last_error IS NOT NULL AND r.not_after > ? ORDER BY p.name, r.serial",
+                    "SELECT p.name, r.serial, COALESCE(r.held, r.last_error), CASE WHEN r.held IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations r JOIN public_certs p ON p.id = r.cert_id WHERE r.project_id = ? AND r.revoked_at IS NULL AND (r.last_error IS NOT NULL OR r.held IS NOT NULL) AND r.not_after > ? ORDER BY p.name, r.serial",
                     params![project, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 )
             })?;
-            for (name, serial, why) in pending {
-                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail: format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}"), owner: None, decoy: None, leak: None, dismissed: None });
+            for (name, serial, why, held) in pending {
+                // A leak's held for an admin: roll doesn't send it until one asks.
+                let detail = if held { format!("certificate {serial} isn't revoked: {why}") } else { format!("certificate {serial} isn't revoked at the CA yet (roll keeps trying): {why}") };
+                out.push(Finding { issue: Issue::RevokeFailing, environment: String::new(), path: String::new(), key: name, detail, owner: None, decoy: None, leak: None, dismissed: None });
             }
         }
         // What acts later made as the operator account (syncs, identities, folder shares, open secret

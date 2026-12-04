@@ -484,7 +484,7 @@ fn apps_area(method: &str, path: &str) -> Area {
         ["services", "environments", "deploys", "source" | "output"] => "observe",
         ["services"] | ["services", "environments"] | ["projects", "services"] => "configure",
         ["services", "environments", s, ..] => match *s {
-            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" => "observe",
+            "analytics" | "app-metrics" | "csp-reports" | "errors" | "logs" | "metrics" | "profiles" | "routes" | "slo" | "traces" | "usage" | "vitals" | "push" | "fetch" | "advice" | "checks" | "silences" | "data-rollback" => "observe",
             "deploys" | "promote" | "redeploy" | "rollback" | "pending" | "diff" | "jobs" | "runs" | "restart" | "sleep" | "wake" | "instances" | "cache" | "sandboxes" => "deploy",
             "private-network" => "configure",
             "visitors" if read => "observe",
@@ -535,6 +535,9 @@ const IDEMPOTENCY: P = P { name: "idempotency_key", ty: Ty::Str, at: At::Header(
 /// Past an environment's deploy freeze: an admin's call (roll-access makes the request `admin` and
 /// binds the header into its approval), audited by roll apps as `freeze.overridden`.
 const OVERRIDE: P = P { name: "override", ty: Ty::Bool, at: At::Header("x-roll-override"), required: false, desc: "Go past the environment's deploy freeze: an admin's call (a token that may only deploy can't), audited" };
+/// A rollback with its data (roll apps' "The data rolled back with the code").
+const DATA_TOO: P = P { name: "data", ty: Ty::Bool, at: At::Body, required: false, desc: "Also rewind the linked roll Postgres and Redis to before the deploy that replaced it, through their own restore routes with your own rights on each: what was written since is gone from them (kept only as a branch or archive). The environment is stopped meanwhile (maintenance, paused, schedules off) and takes no other deploy. Follow it with apps_data_rollback" };
+const DRY_RUN: P = P { name: "dry_run", ty: Ty::Bool, at: At::Body, required: false, desc: "With data: only list each database, the time it would go back to, and whether you may rewind it; nothing changes" };
 const IN_PROJECT: P = P { name: "workspace_project", ty: Ty::Str, at: At::Header("x-roll-project"), required: false, desc: "Workspace project (prj_…) to put the new resource in" };
 
 /// What a call of a tool could need a person for: the actions its route can be decided as (every
@@ -801,6 +804,22 @@ static TOOLS: &[Tool] = &[
         "POST",
         "/v1/access/check",
         &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
+    ),
+    t(
+        "access_simulate",
+        "What would change",
+        "Replay the last days' requests against a proposed change (a token's new rules; the policy's guardrails, what agents ask first or its flow guard; an upstream tool's pinned action) and list each request whose decision would differ: was, would_be (may when it turns on a body or path the log didn't keep) and the rules that decide. Changes nothing; admin only.",
+        "access",
+        "POST",
+        "/v1/access/simulate",
+        &[
+            b("token", Ty::Str, "The token whose rules change (tok_…), with rules"),
+            b("rules", Ty::Arr, "The token's new rules"),
+            b("policy", Ty::Obj, "A policy change: any of its never (guardrails), agents ask (what agents ask a person first) and flow guard fields, each replacing the policy's"),
+            b("upstream", Ty::Obj, "An upstream tool's pin: {id, tool, action} or {id, tool, constraints: true}"),
+            b("days", Ty::Int, "Days of requests to replay (1-90; default 7)"),
+            b("max", Ty::Int, "Rows to read at most (default 5,000)"),
+        ],
     ),
     t(
         "access_request_access",
@@ -1904,7 +1923,9 @@ static TOOLS: &[Tool] = &[
     t("apps_list_forms", "List a site's forms", "A static site's forms with their submission counts and the last one's time (never what people sent; apps_form_submissions reads that).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms", &[SERVICE, ENV]),
     t("apps_form_submissions", "Read form submissions", "What people sent through a site's form, newest first: each submission's id, time and fields. People's own data: every read is audited.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions", &[SERVICE, ENV, req("form", "Form name"), q("limit", Ty::Int, "At most (1-200, default 50)"), q("before", Ty::Str, "A submission's id: the page after it")]).outside(&["fields"]),
     t("apps_delete_form_submission", "Delete a form submission", "Delete one submission for good (someone asked to be forgotten, or spam). Audited.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/forms/{form}/submissions/{submission}", &[SERVICE, ENV, req("form", "Form name"), req("submission", "Submission id")]),
-    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), OVERRIDE]),
+    t("apps_rollback", "Roll back a deployment", "Roll an environment back to an earlier deploy, with the variables it went live with (keep_variables: true keeps today's). With no_traffic and variables: a view of that deploy at its own URL with some of the environment's variables given values of its own (another copy of the data), never put live.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback", &[SERVICE, ENV, req("deploy", "Deploy id"), b("keep_variables", Ty::Bool, "Keep the variables as they are now"), b("no_traffic", Ty::Bool, "With variables: a view at its own URL, nothing switches"), b("variables", Ty::Obj, "With no_traffic: {NAME: value} for some of the environment's own variables (sealed, never listed)"), DATA_TOO, DRY_RUN, OVERRIDE])
+    // With data it drops what the databases held since (not only because its action is deploy).
+    .destructive(),
     t("apps_deploy_source", "A deployment's source", "What a folder upload (roll up) deployed, kept until the deployment is pruned: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the source")]),
     t("apps_deploy_output", "A static build's files", "What a static build serves (its output), from its site's index: its paths, or with path one's text (UTF-8, at most 1 MiB).", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)"), q("path", Ty::Str, "One file's path in the output")]),
     t("apps_pin_deploy", "Pin a deployment", "Keep a deployment from pruning (its image stays, so rolling back to it stays instant), until unpinned.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin", &[SERVICE, ENV, req("deploy", "The deployment's id (dep_…)")]),
@@ -1914,7 +1935,11 @@ static TOOLS: &[Tool] = &[
         ENV,
         b("keep_variables", Ty::Bool, "Keep the variables as they are now"),
         b("from", Ty::Str, "Only while this deploy (the one you saw live) is still what's live and no rollback is on its way: a 409 otherwise, so asking twice walks back once"),
-    ]),
+        DATA_TOO,
+        DRY_RUN,
+    ])
+    .destructive(),
+    t("apps_data_rollback", "Rollback with data: progress", "The environment's newest rollback with its data (apps_rollback with data: true): its state (maintenance, rewinding, deploying, done, failed), each database with the time it went back to and what keeps what it held, and the rollback's deployment.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/data-rollback", &[SERVICE, ENV]),
     t("apps_logs", "Service logs", "Recent logs of a service's environment, or with http its requests (method, path, status, ms): the quickest way to find failing or slow ones.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/logs", &[
         SERVICE,
         ENV,
@@ -1984,6 +2009,7 @@ static TOOLS: &[Tool] = &[
     t("previews_routes", "Preview route times against main", "Each route's p50 and p95 in a preview (from its traces, 5-360 minutes back, default 60) against the same route on main's preview, the slower ones first: `slower` when both sides have 5 traces and the preview's p50 is half again main's and 100 ms more. A slower route's `grew` names the span whose time grew most against main's (span, ms, main_ms): where to look. Which request got slower before it merges. Names are masked as its traces are.", "previews", "GET", "/v1/previews/{id}/routes", &[req("id", "Preview id"), q("minutes", Ty::Int, "How far back, 5-360 (default 60)")]),
     t("previews_get_trace", "A preview trace's spans", "One trace's spans, oldest first: where a slow or failing request spent its time across the preview's services (names and attributes masked).", "previews", "GET", "/v1/previews/{id}/traces/{trace}", &[req("id", "Preview id"), req("trace", "Trace id (from previews_traces)")]),
     t("previews_mask_suggestions", "Unmasked personal data", "Columns in a project's databases and indices that look like people's data (emails, names, phone numbers…) and aren't masked in its previews yet, with the masking rule each would take and why; only resources this token can read.", "previews", "GET", "/v1/previews/projects/{project}/mask-suggestions", &[req("project", "Workspace project")]),
+    t("previews_subset_estimate", "A subset's size before it runs", "How many rows a subset of one of a project's Postgres databases would keep, table by table (whole or not) and in all, against the 10,000,000-row cap and the 15-minute deadline, with warnings (a where the planner couldn't estimate, a foreign key followed down without an index). From the parent's statistics alone, never its rows: an estimate that leans high. rules is a draft, as the settings' subset holds one (a person saves them, in the dashboard); without it, the saved ones. A 409 while the database sleeps; an admin's, as the rules are.", "previews", "POST", "/v1/previews/projects/{project}/subset-estimate", &[req("project", "Workspace project"), breq("resource", Ty::Str, "postgres:<ref>, the database as the settings' subset names it"), b("rules", Ty::Obj, "Draft rules: {percent?, tables?: {\"schema.table\": \"all\" | \"none\" | \"5%\" | \"where …\"}, children?: {\"schema.table\": [\"schema.table\"]}}")]),
     t("previews_metrics", "Preview metrics", "Each of a preview's services' CPU and memory now: which one is slow or about to run out.", "previews", "GET", "/v1/previews/{id}/metrics", &[req("id", "Preview id")]),
     t("previews_logs", "Preview logs", "A preview's deploy and service logs.", "previews", "GET", "/v1/previews/{id}/logs", &[req("id", "Preview id"), q("service", Ty::Str, "One service's logs (default: the first)"), q("lines", Ty::Int, "Last lines")]),
     t("previews_requests", "A preview's requests", "A preview's latest 200 requests through roll, newest first: service, method, path (never its query), status and time. Start here to find the request that failed.", "previews", "GET", "/v1/previews/{id}/requests", &[req("id", "Preview id")]),
@@ -2919,6 +2945,7 @@ mod tests {
             ("previews_metrics", "numbers"),
             ("previews_usage", "costs"),
             ("previews_mask_suggestions", "the project's own databases, not a branch"),
+            ("previews_subset_estimate", "the project's own database's statistics, not a branch"),
             ("previews_list_shares", "links people made"),
             ("previews_revoke_share", "a link people made"),
             ("previews_list_webhooks", "webhook URLs people made"),

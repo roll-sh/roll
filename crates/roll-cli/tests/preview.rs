@@ -36,6 +36,7 @@ fn server() -> Server {
         let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(path.join("ws.db")), Default::default()).unwrap());
         let shop = ws.create("", "shop", "", None).unwrap();
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+        ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Postgres, "prj_db", 0.0, 0.0).unwrap();
         let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(path.join("previews.db")), Default::default()).unwrap());
         let store_for_test = store.clone();
         let source = roll_previews::code::CodeSource::new(code.clone());
@@ -45,7 +46,7 @@ fn server() -> Server {
             store,
             ws.clone(),
             source,
-            Vec::new(),
+            vec![Arc::new(FakePostgres)],
             runtime,
             Arc::new(roll_previews::ports::NoSecrets),
             Box::new(|| false),
@@ -64,6 +65,45 @@ fn server() -> Server {
     });
     let (api, store) = api;
     Server { api, store, _home: home, _rt: rt }
+}
+
+/// A Postgres whose statistics are fixed: `public.orders` (20,000 rows, a `where` the planner
+/// puts at 2,000) and `public.items` (60,000), the items' key to orders unindexed. It branches
+/// nothing (the reconciler doesn't run here).
+struct FakePostgres;
+
+#[async_trait::async_trait]
+impl roll_previews::ports::Brancher for FakePostgres {
+    fn kind(&self) -> roll_previews::Kind {
+        roll_previews::Kind::Postgres
+    }
+    async fn branch(&self, _: &str, _: &str, _: roll_previews::Mode) -> anyhow::Result<roll_previews::ports::Branched> {
+        anyhow::bail!("not here")
+    }
+    async fn reset(&self, _: &str, _: &str, _: Option<&str>, _: &str, _: roll_previews::Mode) -> anyhow::Result<roll_previews::ports::Branched> {
+        anyhow::bail!("not here")
+    }
+    async fn delete(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn connect(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+    async fn usage(&self, _: &str, _: &str) -> anyhow::Result<roll_previews::ports::Usage> {
+        Ok(Default::default())
+    }
+    async fn subset_stats(&self, _: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Option<roll_previews::subset::Stats>> {
+        use roll_previews::subset::{Key, Limits, Stats, Table};
+        let planned = rules.tables.get("public.orders").is_some_and(|r| r.starts_with("where")).then_some(Ok(2_000.0));
+        Ok(Some(Stats {
+            tables: vec![
+                Table { name: "public.orders".into(), rows: 20_000.0, analyzed: true, extension: false, r#where: planned },
+                Table { name: "public.items".into(), rows: 60_000.0, analyzed: true, extension: false, r#where: None },
+            ],
+            keys: vec![Key { child: "public.items".into(), parent: "public.orders".into(), columns: vec!["order_id".into()], indexed: false, distinct: None, null_frac: 0.0 }],
+            limits: Some(Limits { max_rows: 10_000_000, deadline_s: 900, statement_s: 60, batch: 20_000 }),
+        }))
+    }
 }
 
 impl Server {
@@ -304,6 +344,26 @@ fn mask_suggestions_from_the_cli() {
     assert!(s.ok(&["masks", "shop"]).contains("nothing unmasked looks like personal data"));
     s.ok(&["masks", "shop", "--apply"]);
     assert_eq!(s.json(&["masks", "shop"])["suggestions"].as_array().map(Vec::len), Some(0));
+}
+
+/// `roll preview subset --estimate` prints each table's rows kept under the saved rules (the
+/// default share here) or `--rules`' draft (orders by a `where`, their items with them), the
+/// total against the cap and the warnings; a table the parent doesn't have is refused.
+#[test]
+fn a_subset_estimated_from_the_cli() {
+    let s = server();
+    let saved = s.json(&["subset", "shop", "prj_db", "--estimate"]);
+    let items = saved["tables"].as_array().unwrap().iter().find(|t| t["table"] == "public.items").cloned().unwrap_or_default();
+    assert_eq!((items["kept"].as_u64(), items["rule"].as_str(), saved["max_rows"].as_u64()), (Some(6_000), Some("10%"), Some(10_000_000)), "{saved}");
+    let draft = r#"{"tables":{"public.orders":"where placed > now() - interval '30 days'"},"children":{"public.items":["public.orders"]}}"#;
+    let (ok, out, err) = s.roll(&["subset", "shop", "postgres:prj_db", "--estimate", "--rules", draft]);
+    assert!(ok, "{out}\n{err}");
+    let items = out.lines().find(|l| l.starts_with("public.items")).unwrap_or_else(|| panic!("{out}"));
+    assert!(items.contains("60000") && items.contains("6000") && items.contains("children"), "{out}");
+    assert!(out.contains("about 8000 rows in all, 0.1% of the 10000000-row cap"), "{out}");
+    assert!(err.contains("public.items has no index on (order_id)"), "{err}");
+    let (ok, _, err) = s.roll(&["subset", "shop", "prj_db", "--estimate", "--rules", r#"{"tables":{"public.nope":"all"}}"#]);
+    assert!(!ok && err.contains("public.nope, which isn't a table of the parent's"), "{err}");
 }
 
 /// `roll preview errors` answers a preview's grouped errors (none here: nothing runs in this

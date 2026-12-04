@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { appsApi, type ProjectUsage, type SpendLimits } from "@/lib/apps-api";
 import { Field } from "../redis/shared";
-import { input, Panel, primary } from "../ui";
-import type { Runner } from "./shared";
+import { input, LoadError, Panel, primary } from "../ui";
+import { message, type Runner } from "./shared";
 
 const dollars = (v: string) => (v.trim() === "" ? null : Number(v));
 const shown = (v: number | null) => (v == null ? "" : String(v));
@@ -11,17 +11,33 @@ const shown = (v: number | null) => (v == null ? "" : String(v));
 export function SpendPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [limits, setLimits] = useState<SpendLimits | null>(null);
   const [usage, setUsage] = useState<ProjectUsage | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const loadUsage = () =>
+    appsApi.projectUsage(project).then(
+      (u) => {
+        setUsage(u);
+        setUsageError(null);
+      },
+      (e: unknown) => setUsageError(message(e)),
+    );
   useEffect(() => {
-    appsApi.projectUsage(project).then(setUsage, () => setUsage(null));
+    void loadUsage();
   }, [project]);
   const [alert, setAlert] = useState("");
   const [hard, setHard] = useState("");
+  const [limitsError, setLimitsError] = useState<string | null>(null);
+  const loadLimits = () =>
+    appsApi.limits(project).then(
+      (l) => {
+        setLimits(l);
+        setAlert(shown(l.alert_usd));
+        setHard(shown(l.hard_usd));
+        setLimitsError(null);
+      },
+      (e: unknown) => setLimitsError(message(e)),
+    );
   useEffect(() => {
-    appsApi.limits(project).then((l) => {
-      setLimits(l);
-      setAlert(shown(l.alert_usd));
-      setHard(shown(l.hard_usd));
-    }, () => setLimits(null));
+    void loadLimits();
   }, [project]);
   const [a, h] = [dollars(alert), dollars(hard)];
   const valid = [a, h].every((x) => x === null || (Number.isFinite(x) && x > 0)) && !(a !== null && h !== null && a > h);
@@ -45,6 +61,7 @@ export function SpendPanel({ project, projectName, runner }: { project: string; 
           void runner.run("limits", () => appsApi.setLimits(project, { alert_usd: a, hard_usd: h }).then(setLimits));
         }}
       >
+        {limitsError && !limits && <LoadError what="the limits" error={limitsError} onRetry={() => void loadLimits()} className="" />}
         <p className="text-[13px] text-muted">
           For every service in <span className="text-fg">{projectName}</span>, this calendar month (UTC). Past the alert, the project's notification targets hear of it. At the limit its services stop and
           visitors get a "paused" page until you raise the limit or the month ends.
@@ -64,6 +81,7 @@ export function SpendPanel({ project, projectName, runner }: { project: string; 
           </button>
         </div>
       </form>
+      {usageError && !usage && <LoadError what="this month's costs" error={usageError} onRetry={() => void loadUsage()} className="border-t border-line px-5 py-4" />}
       {usage && usage.rows.length > 0 && (
         <div className="border-t border-line px-5 py-4">
           <p className="mb-2 flex items-baseline justify-between text-[12px] text-muted">

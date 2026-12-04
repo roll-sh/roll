@@ -17,6 +17,7 @@ mod bootstrap;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
+pub mod decide;
 pub mod decided;
 pub mod dpop;
 pub mod elevation;
@@ -28,6 +29,7 @@ pub mod event_subs;
 pub mod oauth;
 pub mod rate;
 pub mod reach;
+pub mod simulate;
 pub mod sinks;
 pub mod client_credentials;
 pub mod client_change;
@@ -117,6 +119,19 @@ impl IntoResponse for Error {
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
+}
+
+/// An approval decided over the approvals as they were read (a token's or an elevation's): one
+/// landing in between makes the write answer "moved" (409), and it's counted again, so two people
+/// approving at once never leave it short. At most 5 tries.
+pub(crate) fn counted_again<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..5 {
+        match once() {
+            Err(Error::Code(_, "moved", _)) => continue,
+            r => return r,
+        }
+    }
+    Err(Error::Conflict("the approvals kept changing: try again".into()))
 }
 
 /// `prefix_` and 16 random characters of lowercase base32.
@@ -875,6 +890,25 @@ impl Access {
         let Ok(g) = self.store.get(grant) else { return false };
         let now = code_sql::now_ms();
         g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+    }
+
+    /// Whether who roll acts for in process may make `method path` now, as the gate would decide
+    /// that request: `acting` is a person (`usr_…`, as their session is now: `ActAsPerson`) or a
+    /// grant's id (`ActAs`: a token or a connection, and for a person's own token the person
+    /// too). The catalogue's row for the route says the action and the resource, resolved as the
+    /// gate resolves it; an `ask` is a no, and so is a route with no row of its own resource.
+    /// What a product asks before it acts on another product's resources for someone, so a
+    /// refusal comes before anything changes (roll apps' rollback with its data asks it of each
+    /// database's restore route). The call itself still goes through the gate. Decided by
+    /// [`Access::decide_as_gate`], so it can't drift from the gate; never cached.
+    pub async fn acting_may(self: &Arc<Self>, acting: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
+        // grant with its standing, lineage, temporary rules and the policy's guardrails. An
+        // in-process call isn't an agent's (no MCP context).
+        let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
+        let headers = axum::http::HeaderMap::new();
+        let req = decide::GateRequest { method, path, headers: &headers, body, agent: false };
+        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -1663,6 +1697,10 @@ impl Access {
     /// `factor`: the fresh second factor `by` proved for this approval, when it takes one (the
     /// caller checked it, bound to this approval); without one such an approval isn't approved.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
+        counted_again(|| self.decide_once(id, approve, by, reason, factor))
+    }
+
+    fn decide_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, factor: Option<roll_auth::Factor>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
         // A client's change is its connection's person's consent again, not a request.
         if found.method == client_change::CLIENT_CHANGED {
@@ -1697,17 +1735,13 @@ impl Access {
         };
         let grants = rule.as_ref().map(|(r, ms)| (r, *ms, !gates.is_empty()));
         // Who counts is read now, outside the write (it asks the accounts), for everyone who has
-        // approved and `by`; an approval landing meanwhile counts once its name is a rule's.
+        // approved and `by`; the write takes them only over the same approvals (else "moved", and
+        // `decide` counts again: 59th review, item 3).
         let mut known: Vec<String> = found.approved_by.clone();
         known.push(by.to_string());
-        let counted: Vec<(String, Vec<bool>)> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
-        let enough = |who: &[String]| {
-            gates.iter().enumerate().all(|(i, g)| {
-                let n = who.iter().filter(|w| counted.iter().find(|(k, _)| k == *w).map_or_else(|| g.approvers.as_ref().is_some_and(|l| l.contains(w)), |(_, c)| c[i])).count();
-                n >= usize::from(g.approvals)
-            })
-        };
-        self.store.decide(id, approve, by, reason, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
+        let counted: std::collections::HashMap<String, Vec<bool>> = known.iter().map(|w| (w.clone(), gates.iter().map(|g| self.rule_counts(g, w)).collect())).collect();
+        let enough = |who: &[String]| gates.iter().enumerate().all(|(i, g)| who.iter().filter(|w| counted.get(*w).is_some_and(|c| c[i])).count() >= usize::from(g.approvals));
+        self.store.decide(id, approve, by, reason, &found.approved_by, &enough, grants, factor.map(|f| f.as_str())).map(|a| self.gated(a))
     }
 
     /// Whether `by` counts toward roll's approval rule `r` (docs/permissions.md, "Two-person

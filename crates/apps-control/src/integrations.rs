@@ -856,6 +856,60 @@ pub trait Resources: Send + Sync {
     async fn produce(&self, _stream: &str, _topic: &str, _record: &StreamRecord) -> anyhow::Result<()> {
         anyhow::bail!("roll streams isn't on this node")
     }
+    /// Where a linked database is now (`branch`: an environment's own branch of it, as
+    /// [`Resources::branch`] named it), for [`Resources::rewind`] to put it back there later
+    /// (`crate::data_rollback`): read, never copied, in one round trip at most. None: a kind
+    /// whose product can't rewind it.
+    async fn restore_point(&self, _kind: LinkKind, _ref: &str, _branch: Option<&str>) -> anyhow::Result<Option<crate::model::RestorePoint>> {
+        Ok(None)
+    }
+    /// Why the product can't rewind to `point` any more (it's past its history's window), if so.
+    async fn rewindable(&self, _point: &crate::model::RestorePoint) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Whether `who` may rewind `point`'s database now: roll-access decides it as it would their
+    /// own request to the product's restore route (never roll apps' rights). Asked of every
+    /// database before any is rewound.
+    async fn may_rewind(&self, who: &Acting, _point: &crate::model::RestorePoint) -> bool {
+        *who == Acting::Operator
+    }
+    /// Rewind `point`'s database through its product's own restore route, called as `who` through
+    /// the gate: what keeps the state it had until now (a branch, an archive), named. `backup`
+    /// names it; asked again with the same name, the product keeps the first one it made.
+    async fn rewind(&self, _who: &Acting, point: &crate::model::RestorePoint, _backup: &str) -> anyhow::Result<String> {
+        anyhow::bail!("roll {} isn't on this node", point.kind.as_str())
+    }
+}
+
+/// Who roll apps acts as on another product, for someone who asked (a rollback with its data):
+/// kept with the work, so a resumed one acts as them again, as they are then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acting {
+    /// The operator (its token, an open daemon).
+    Operator,
+    /// A person (`usr_…`), as their session would be.
+    Person(String),
+    /// A roll-access grant (`tok_…`), as its rules are.
+    Grant(String),
+}
+
+impl Acting {
+    /// As it's kept: `operator`, `usr_…`, `token:tok_…`.
+    pub fn as_kept(&self) -> String {
+        match self {
+            Acting::Operator => "operator".into(),
+            Acting::Person(u) => u.clone(),
+            Acting::Grant(g) => format!("token:{g}"),
+        }
+    }
+
+    pub fn from_kept(s: &str) -> Option<Acting> {
+        match s {
+            "operator" => Some(Acting::Operator),
+            u if u.starts_with("usr_") => Some(Acting::Person(u.into())),
+            t => t.strip_prefix("token:").map(|g| Acting::Grant(g.into())),
+        }
+    }
 }
 
 /// One record of a roll stream, as `run.push` delivers it.

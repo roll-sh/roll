@@ -605,7 +605,8 @@ function Quickstart({ cluster }: { cluster: SearchCluster }) {
           </button>
         ))}
       </div>
-      <pre className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted">{text}</pre>
+      {/* It scrolls sideways, so the keyboard can reach it to scroll (axe scrollable-region-focusable). */}
+      <pre tabIndex={0} aria-label={`Quickstart: ${client}`} className="min-h-56 flex-1 overflow-x-auto px-5 py-4 font-mono text-[12px] leading-relaxed text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-inset">{text}</pre>
     </Panel>
   );
 }
@@ -1131,13 +1132,6 @@ function RestoredNote({
 
 // --- Usage ---------------------------------------------------------------------------------------
 
-/** Dollars, keeping fractions of a cent visible: scale-to-zero bills are often tiny. */
-function usd(n: number) {
-  if (n === 0) return "$0";
-  if (n < 0.0001) return "<$0.0001";
-  return formatUsd(n);
-}
-
 /** A row of the cost estimate: a price (`v`), or a figure roll doesn't price (`shown`). */
 type CostRow = { label: string; detail: string; v?: number; shown?: string };
 
@@ -1240,12 +1234,12 @@ function UsageTab({ cluster, info, busy, run }: { cluster: SearchCluster; info: 
                         <p>{r.label}</p>
                         <p className="text-[11px] text-subtle">{r.detail}</p>
                       </td>
-                      <td className="py-2.5 text-right align-top font-mono tabular-nums">{r.shown ?? usd(r.v ?? 0)}</td>
+                      <td className="py-2.5 text-right align-top font-mono tabular-nums">{r.shown ?? formatUsd(r.v ?? 0)}</td>
                     </tr>
                   ))}
                   <tr>
                     <td className="pt-3 font-medium">Total</td>
-                    <td className="pt-3 text-right font-mono font-semibold tabular-nums">{usd(c.total_usd)}</td>
+                    <td className="pt-3 text-right font-mono font-semibold tabular-nums">{formatUsd(c.total_usd)}</td>
                   </tr>
                 </tbody>
               </table>
@@ -1308,7 +1302,7 @@ function SpendCap({ cluster, monthUsd, busy, run }: { cluster: SearchCluster; mo
       title="Spend cap"
       aside={
         <span className={`text-[12px] ${capped ? "text-danger" : "text-subtle"}`}>
-          {capped ? "reached: its endpoint answers 429" : cap ? `${usd(monthUsd ?? 0)} of ${usd(cap)} this month` : "off"}
+          {capped ? "reached: its endpoint answers 429" : cap ? `${formatUsd(monthUsd ?? 0)} of ${formatUsd(cap)} this month` : "off"}
         </span>
       }
     >
@@ -1364,7 +1358,7 @@ function CompareBars({ rows }: { rows: { label: string; usd: number; accent?: bo
         <div key={r.label} title={`${r.label}: $${r.usd.toPrecision(3)}`}>
           <div className="flex items-baseline justify-between text-[12px]">
             <span className="text-muted">{r.label}</span>
-            <span className="font-mono tabular-nums">{usd(r.usd)}</span>
+            <span className="font-mono tabular-nums">{formatUsd(r.usd)}</span>
           </div>
           <div className="mt-1.5 h-2 rounded-full bg-line">
             <div

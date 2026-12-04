@@ -133,10 +133,12 @@ async fn branch(State(c): State<AppState>, Path(id): Path<String>, Json(r): Json
 #[derive(Deserialize)]
 struct RestoreReq {
     at: i64,
+    /// The archive's suffix (`<id>.<archive>`), chosen by the caller; default the time.
+    archive: Option<String>,
 }
 
 async fn restore(State(c): State<AppState>, Path(id): Path<String>, Json(r): Json<RestoreReq>) -> ApiResult<Value> {
-    let archive = c.restore(&id, r.at).await?;
+    let archive = c.restore(&id, r.at, r.archive.as_deref()).await?;
     Ok(Json(json!({ "restored_to": r.at, "previous_state": archive })))
 }
 

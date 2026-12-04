@@ -1300,6 +1300,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/access", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/catalog", "access", R, Tgt::AnyGrant),
     row("POST", "/v1/access/check", "access", R, Tgt::AnyGrant),
+    // The policy what-if: it replays every grant's recent requests, so it's admin (it changes nothing).
+    row("POST", "/v1/access/simulate", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens", "access", R, Tgt::Product),
     row("POST", "/v1/access/tokens", "access", ADMIN, Tgt::Product),
     row("GET", "/v1/access/tokens/{id}", "access", R, Tgt::Product),
@@ -2365,6 +2367,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
     // Setting them answers them all, values too: admin, hidden as reading them is.
     row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // A subset's size before it runs, under draft rules: admin, as saving them is (a draft's
+    // `where` is SQL the parent's planner reads, as a role that can only read). The handler also
+    // asks the grant for read on the Postgres resource it estimates.
+    row("POST", "/v1/previews/projects/{project}/subset-estimate", "previews", ADMIN, one(&["project"], "project")),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
