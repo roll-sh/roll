@@ -291,11 +291,26 @@ impl Access {
             // Whether a token's request was unusual then reads its month before it, which no row
             // keeps: one the rules allow is `may` when `unusual` changes. A person's never is.
             let unusual = row.grant.is_some() && current.unusual != proposed.unusual && was.outcome == Outcome::Allow && would.outcome == Outcome::Allow;
+            // What the route also writes as the caller in another product (`also`): its row keeps no
+            // environment, so a change to rules about that product's environments is `may`.
+            let also = also_changes(&was.also, &would.also, |a| touches(Unknown { env: unknown.env, ..Unknown::default() }, a.product, (a.action, a.action), (&scope_of(&was_h), &scope_of(&new_h)), (&current, &current), false, false));
+            let also_shift = also.iter().filter(|c| !c.may).map(|c| crate::evaluate::rank(c.would).cmp(&crate::evaluate::rank(c.was))).find(|o| o.is_ne());
             let would_be = if unsure || flow || unusual {
                 may += 1;
                 json!("may")
             } else if was.outcome != would.outcome {
                 if crate::evaluate::rank(would.outcome) > crate::evaluate::rank(was.outcome) {
+                    gained += 1;
+                } else {
+                    lost += 1;
+                }
+                json!(would.outcome)
+            } else if also.iter().any(|c| c.may) {
+                // The route's own decision stands; only its second write may change.
+                may += 1;
+                json!(would.outcome)
+            } else if let Some(o) = also_shift {
+                if o.is_gt() {
                     gained += 1;
                 } else {
                     lost += 1;
@@ -319,6 +334,11 @@ impl Access {
                 "rule_was": was.rule,
                 "rule_would_be": if may_row { None } else { would.rule },
             }));
+            if !also.is_empty()
+                && let Some(last) = changed.last_mut()
+            {
+                last["also"] = json!(also.iter().map(|c| json!({ "product": c.of.product, "action": c.of.action, "resource": c.of.resource, "was": c.was, "would_be": if c.may { json!("may") } else { json!(c.would) } })).collect::<Vec<_>>());
+            }
         }
         Ok(json!({
             "days": days,
@@ -381,6 +401,26 @@ impl Access {
         };
         Some((Located { row: crow, method: row.method.clone(), params: Vec::new(), query: None, body: None, target, action, whole: false }, unknown))
     }
+}
+
+/// One second write of a replayed row ([`crate::decide::Also`]) before and after the change.
+struct AlsoChange<'a> {
+    of: &'a crate::decide::Also,
+    was: Outcome,
+    would: Outcome,
+    /// The change touches rules that read what the row didn't keep (its environment).
+    may: bool,
+}
+
+/// Each second write before and after the change. A side without it (its route refused there, so
+/// nothing was written) counts as a refusal; `unsure` says whether the row can't tell.
+fn also_changes<'a>(was: &'a [crate::decide::Also], would: &'a [crate::decide::Also], unsure: impl Fn(&crate::decide::Also) -> bool) -> Vec<AlsoChange<'a>> {
+    (0..was.len().max(would.len()))
+        .filter_map(|i| {
+            let of = was.get(i).or(would.get(i))?;
+            Some(AlsoChange { of, was: was.get(i).map_or(Outcome::Deny, |a| a.outcome), would: would.get(i).map_or(Outcome::Deny, |a| a.outcome), may: unsure(of) })
+        })
+        .collect()
 }
 
 /// Whether the change could turn a row's decision on what the row doesn't keep: the rules, guardrails
