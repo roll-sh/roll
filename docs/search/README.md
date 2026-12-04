@@ -2007,7 +2007,7 @@ Then:
   - then the same runs on S3 and with several shards and tenants;
 - single sign-on's next slices: OIDC (the browser flow, for Kibana and Dashboards) and SAML;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
-- **app search without a designed mapping** (gap 8; #1683, round-2 fixes gated, `q` on one catch-all field: the `app` preset
+- **app search without a designed mapping** (gap 8; #1683, round-3 fixes gated, `q` on one catch-all field: the `app` preset
   in the CLI, the new-index editor, `/v1/search` and MCP, a search application a browser key calls
   once, guides/app-search.md; a browser key's highlight work charged as the highlighter works and
   its queries capped at 1,024 clauses, search applications' dictionaries checked on save and on
