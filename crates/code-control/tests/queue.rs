@@ -9,7 +9,7 @@ mod common;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
-use code_control::{Caller, Ran, Runner, Tree};
+use code_control::{Caller, Ran, Runner, Stage, Tree};
 use common::{App, app, git, git_raw, open_in, write};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -33,6 +33,8 @@ struct QueueRunner {
     gate: Option<Arc<Semaphore>>,
     /// Plans that fail outright (the runner broke) before planning works again.
     fail_plans: AtomicUsize,
+    /// Each run's stage and whether its tree was all the repo's own.
+    seen: parking_lot::Mutex<Vec<(Stage, bool)>>,
 }
 
 impl QueueRunner {
@@ -70,6 +72,7 @@ impl Runner for QueueRunner {
             g.acquire().await?.forget();
         }
         self.runs.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().push((tree.stage, tree.trusted));
         let store = &tree.code.store;
         let bad = store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree()) || store.entry(tree.repo, &tree.cs, &format!("bad-{}", check.name))?.is_some();
         Ok(Check {
@@ -1566,6 +1569,29 @@ async fn changes_that_stop_being_mergeable_while_waiting_are_ejected() {
     assert_eq!(c["queue"]["state"], "ejected");
     assert!(c["queue"]["error"].as_str().unwrap().contains("approve"), "{c}");
     assert_eq!(file(&a, "f").await, None);
+}
+
+/// A batch holding a fork's change (approved to run) is tested as a landing that isn't all the
+/// repo's own, so the runner gives it no warm runner and no cache (code-preview's runner then
+/// runs it alone); a batch of the repo's own changes is trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_holding_a_forks_change_is_tested_as_untrusted() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = queue_app("", runner.clone()).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let u = a.code.create_change_as(&r, &Caller::Admin, &json!({ "title": "fork", "message": "fork", "files": { "f": { "content": "f\n" } } }), None, false).await.unwrap();
+    a.ok("POST", &format!("/v1/code/changes/{}/approve-run", u.id), None).await;
+    enqueue(&a, &json!({ "id": u.id }), "normal").await;
+    a.code.start_queues().unwrap();
+    drained(&a).await;
+    assert_eq!(file(&a, "f").await.as_deref(), Some("f\n"));
+    let seen = std::mem::take(&mut *runner.seen.lock());
+    assert!(!seen.is_empty() && seen.iter().all(|s| *s == (Stage::Landing, false)), "{seen:?}");
+    let c = change(&a, "ours", json!({ "g": { "content": "g\n" } })).await;
+    enqueue(&a, &c, "normal").await;
+    drained(&a).await;
+    let seen = runner.seen.lock().clone();
+    assert!(!seen.is_empty() && seen.iter().all(|s| *s == (Stage::Landing, true)), "{seen:?}");
 }
 
 /// A required check that goes red while the change's batch is under test keeps it from

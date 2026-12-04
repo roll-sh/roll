@@ -465,7 +465,7 @@ fn assert_isolated(run: &Value, secrets: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
-    use code_control::{Caller, Code, Config, Tree};
+    use code_control::{Caller, Code, Config, Stage, Tree};
     let e = env().await;
     let dir = tempfile::tempdir().unwrap();
     let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
@@ -480,7 +480,7 @@ async fn checks_run_as_fargate_tasks_and_leave_nothing_behind() {
     let files = json!({ "message": "init", "files": { "README.md": { "content": "# hi\n" }, "roll.toml": { "content": toml } } });
     let l = code.land_api(&repo, &Caller::Admin, &serde_json::from_value(files).unwrap(), None, false).await.unwrap();
     let cs = code.store.resolve_or_404(&repo.id, l["changeset"].as_str().unwrap()).unwrap();
-    let tree = Tree { code: &code, repo: &repo.id, cs };
+    let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted: true };
     let runner = CheckRunner::new(e.fargate.clone(), 3);
     let plan = runner.plan(&repo, &tree).await.unwrap();
     assert_eq!(plan.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["bad", "ok", "slow"]);

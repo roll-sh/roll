@@ -65,6 +65,9 @@ pub struct Job {
     /// joins it instead of the default one, publishes nothing, and is reached at its address
     /// there; `host.docker.internal` is the network's gateway (roll's products).
     pub network: Option<Network>,
+    /// A check of roll CI's: hardened ([`crate::docker::Hardening`]). Others (previews, roll
+    /// previews' seeds) run as they always have.
+    pub hardened: bool,
 }
 
 /// A job's own network ([`Job::network`]).

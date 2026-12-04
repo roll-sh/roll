@@ -289,15 +289,16 @@ impl RollToml {
     /// The same from a tree in the store, before anything is checked out.
     pub async fn load_at(tree: &code_control::Tree<'_>) -> Result<Option<RollToml>, String> {
         let entry = tree.code.store.entry(tree.repo, &tree.cs, FILE).map_err(|e| format!("{FILE}: {e}"))?;
-        match entry.map(|e| e.file_mode()) {
-            None => return Ok(None),
-            Some(Some(code_store::Mode::Regular | code_store::Mode::Executable)) => {}
-            Some(_) => return Err(format!("{FILE} must be a regular file")),
+        let Some(entry) = entry else { return Ok(None) };
+        if !matches!(entry.file_mode(), Some(code_store::Mode::Regular | code_store::Mode::Executable)) {
+            return Err(format!("{FILE} must be a regular file"));
         }
-        let data = tree.read(FILE).await.map_err(|e| format!("{FILE}: {e}"))?.unwrap_or_default();
-        if data.len() > MAX_BYTES {
+        // Its size first: a big blob is never read.
+        let size = tree.code.store.blob_size(tree.repo, &entry.oid).map_err(|e| format!("{FILE}: {e}"))?;
+        if size.is_none_or(|n| n as usize > MAX_BYTES) {
             return Err(format!("{FILE} is larger than {} KiB", MAX_BYTES >> 10));
         }
+        let data = tree.code.store.get_blob(tree.repo, &entry.oid).await.map_err(|e| format!("{FILE}: {e}"))?.unwrap_or_default();
         let text = String::from_utf8(data.to_vec()).map_err(|_| format!("{FILE}: stream did not contain valid UTF-8"))?;
         Self::parse(&text).map(Some)
     }

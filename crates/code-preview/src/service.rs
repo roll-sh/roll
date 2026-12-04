@@ -14,7 +14,7 @@ use crate::config::{FILE, RollToml};
 use futures::future::join_all;
 use code_control::Code;
 use code_control::broken::Source;
-use code_control::Runner;
+use code_control::{Runner, Stage};
 use code_control::cluster::RepoOwnership;
 use code_control::model::{Change, ChangeState, Check, CheckStatus, RepoRow};
 use code_store::{ChangesetId, Landed};
@@ -215,7 +215,7 @@ impl Service {
         if self.code.store.entry(&r.id, &cs, FILE)?.is_none() {
             return Ok(());
         }
-        let tree = code_control::Tree { code: &self.code, repo: &r.id, cs };
+        let tree = code_control::Tree { code: &self.code, repo: &r.id, cs, stage: Stage::Change, trusted: c.trusted };
         if let Ok(Some(RollToml { preview: Some(p), .. })) = RollToml::load_at(&tree).await
             && p.auto
             && self.code.previews.read().is_some()
@@ -243,7 +243,7 @@ impl Service {
                 }
                 let running = Check { status: CheckStatus::Running, ..k.clone() };
                 this.report(&c.id, &head, &running);
-                let tree = code_control::Tree { code: &this.code, repo: &r.id, cs };
+                let tree = code_control::Tree { code: &this.code, repo: &r.id, cs, stage: Stage::Change, trusted: c.trusted };
                 let done = match this.runner.run(&r, Some(&c), &tree, &k).await {
                     Ok(done) => done.check,
                     Err(e) => Check { status: CheckStatus::Failure, summary: Some(format!("the runner failed: {e:#}")), ..k },
@@ -302,7 +302,8 @@ impl Service {
             return Ok(());
         }
         let r = self.code.repo_by_id(repo_id)?;
-        let tree = code_control::Tree { code: &self.code, repo: repo_id, cs };
+        // What landed is the repo's own, whoever wrote it.
+        let tree = code_control::Tree { code: &self.code, repo: repo_id, cs, stage: Stage::Landing, trusted: true };
         let plan = self.runner.plan(&r, &tree).await;
         let results = match plan {
             Ok(plan) => {

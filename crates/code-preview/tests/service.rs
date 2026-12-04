@@ -326,6 +326,9 @@ struct FakeRunners {
     most: std::sync::atomic::AtomicUsize,
     /// The next job's runner goes away under it.
     lose: std::sync::atomic::AtomicBool,
+    /// Releases wait until this is false again.
+    hold: std::sync::atomic::AtomicBool,
+    held: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -366,13 +369,18 @@ impl code_preview::pool::Backend for FakeRunners {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             drop(tx);
             running.fetch_sub(1, SeqCst);
-            Ok(if killed { 137 } else if fail { 1 } else { 0 })
+            Ok(code_preview::pool::Exit { code: if killed { 137 } else if fail { 1 } else { 0 }, clean: !killed })
         });
         Ok(code_preview::pool::Started { synced: code_preview::pool::Synced { kind: code_preview::pool::SyncKind::Delta, files: 2 }, output, exit })
     }
-    async fn stop(&self, _runner: &str, _slot: usize) {}
+    async fn stop(&self, _runner: &str, _slot: usize) -> bool {
+        true
+    }
     async fn release(&self, _runner: &str, _slot: usize) -> code_preview::pool::After {
-        code_preview::pool::After { oom: Some(false), gone: self.lose.swap(false, std::sync::atomic::Ordering::SeqCst) }
+        while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tokio::time::timeout(Duration::from_millis(50), self.held.notified()).await;
+        }
+        code_preview::pool::After { limit: Some(false), gone: self.lose.swap(false, std::sync::atomic::Ordering::SeqCst), stray: false }
     }
 }
 
@@ -440,6 +448,7 @@ fn config(runner_cpus: u32, node_cpus: u32) -> code_preview::PoolConfig {
         runners: 8,
         idle: Duration::from_secs(600),
         keep: Duration::from_secs(3600),
+        disk_mb: 20 << 10,
     }
 }
 
@@ -449,7 +458,8 @@ impl Pooled {
     }
 
     async fn run(&self, check: &str, change: Option<&Change>) -> Check {
-        let tree = Tree { code: &self.a.code, repo: &self.a.repo.id, cs: self.head() };
+        let trusted = change.is_none_or(|c| c.trusted);
+        let tree = Tree { code: &self.a.code, repo: &self.a.repo.id, cs: self.head(), stage: code_control::Stage::Change, trusted };
         let k = code_preview::runner::queued(check);
         self.runner.run(&self.a.repo, change, &tree, &k).await.unwrap().check
     }
@@ -487,6 +497,18 @@ async fn a_lost_job_runs_again_alone_and_a_forks_head_never_shares_a_runner() {
     assert_eq!(k.status, CheckStatus::Success);
     assert!(!k.summary.unwrap().contains("runner"));
     assert_eq!((p.pool.counts().created, *p.alone.runs.lock()), (created, 2), "a container of its own, no runner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_dropped_while_its_runner_is_looked_at_frees_its_slot() {
+    let p = pooled(&[("t", "10")], config(4, 8)).await;
+    p.backend.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The merge queue's timeout drops a run while its runner is being looked at after the job.
+    assert!(tokio::time::timeout(Duration::from_millis(300), p.run("t", None)).await.is_err());
+    p.backend.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    p.backend.held.notify_waiters();
+    let k = tokio::time::timeout(Duration::from_secs(10), p.run("t", None)).await.expect("the next run of the check isn't wedged behind it");
+    assert_eq!(k.status, CheckStatus::Success, "{:?}", k.summary);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

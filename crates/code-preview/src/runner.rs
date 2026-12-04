@@ -71,7 +71,7 @@ impl CheckRunner {
             },
         };
         let queued = begun.elapsed();
-        let job = check_job(spec, env, None);
+        let job = check_job(spec, env, None, true);
         // The work tree is leased only while it's copied in.
         let prepare = async {
             let co = tree.checkout().await?;
@@ -199,12 +199,13 @@ impl Runner for CheckRunner {
         let started = now();
         let begun = Instant::now();
         let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
-        // Code from outside the repo never shares a runner, a cache or a tree with anything.
-        let untrusted = change.is_some_and(|c| !c.trusted);
-        let pooled = self.pool.as_ref().filter(|_| !spec.fresh && !untrusted);
+        // A tree holding code from outside the repo (a fork's change, a queue batch or bisect
+        // holding one) never shares a runner, a cache or a tree with anything: the caller says
+        // so on the tree, wherever it's tested.
+        let pooled = self.pool.as_ref().filter(|_| !spec.fresh && tree.trusted);
         let (outcome, how, mut timings) = match pooled {
             Some(pool) => {
-                let key = Key { repo: repo.id.clone(), image: spec.image.clone(), secrets: spec.secrets.clone() };
+                let key = Key { repo: repo.id.clone(), stage: tree.stage, image: spec.image.clone(), secrets: spec.secrets.clone() };
                 // The cache's variables first: the check's own env wins.
                 let job_env: Vec<(String, String)> =
                     CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())).chain(spec.env.iter().map(|(k, v)| (k.clone(), v.clone()))).chain(env.iter().cloned()).collect();
@@ -291,7 +292,7 @@ pub struct RunOutput {
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A single-use container for a check.
-fn check_job(spec: &CheckSpec, env: &[(String, String)], network: Option<crate::isolation::Network>) -> Job {
+fn check_job(spec: &CheckSpec, env: &[(String, String)], network: Option<crate::isolation::Network>, hardened: bool) -> Job {
     Job {
         kind: Kind::Check,
         name: format!("roll-check-{}", docker::random_suffix()),
@@ -305,13 +306,15 @@ fn check_job(spec: &CheckSpec, env: &[(String, String)], network: Option<crate::
         deadline: PREPARE_TIMEOUT + spec.timeout + Duration::from_secs(60),
         cache: None,
         network,
+        hardened,
     }
 }
 
 /// Run `spec` in a container of its own made from `dir` (on `network`, a preview's own with no
-/// route out, when one is given), and always remove it.
+/// route out, when one is given), and always remove it. roll previews' seeds: run with the flags
+/// they always had (hardening them is roll previews' call).
 pub async fn run_check_on(isolation: &Arc<dyn Isolation>, spec: &CheckSpec, dir: &Path, env: &[(String, String)], network: Option<crate::isolation::Network>) -> RunOutput {
-    let job = check_job(spec, env, network);
+    let job = check_job(spec, env, network, false);
     let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
     let start = Instant::now();
     let (result, _, _) = run_job(isolation, &job, spec.timeout, &tail, isolation.prepare(&job, dir)).await;

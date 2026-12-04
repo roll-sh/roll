@@ -76,6 +76,11 @@ pub fn set_home(home: &Path) {
     let _ = HOME.set(home.display().to_string());
 }
 
+/// The home [`set_home`] named, if any.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    HOME.get().map(std::path::PathBuf::from)
+}
+
 /// `sh.roll.code.home=<home>` for containers this daemon makes, when [`set_home`] was called.
 pub fn home_label() -> Option<String> {
     HOME.get().map(|h| format!("{LABEL}.home={h}"))
@@ -97,22 +102,26 @@ pub async fn remove_leftovers(kind: &str) {
     }
 }
 
-/// How check containers (single-use ones and runners) are hardened, as the agents' Docker
-/// sandboxes are (`code_control::agents::sandbox::docker`): an init, no new privileges, every
-/// capability dropped (some added back if the operator says so), a process limit, gVisor's
-/// `runsc` when Docker has it, and a bridge network of their own with traffic between its
-/// containers off.
+/// How check containers (single-use ones and runners) are hardened: an init, no new privileges, a
+/// process limit, gVisor's `runsc` when Docker has it, a bridge network of their own with traffic
+/// between its containers off, and only the capabilities a check needs (package managers
+/// running as root: `apt-get` switches user, `chown`s and writes as root), not what CI never
+/// does (raw sockets, device nodes, `chroot`, file capabilities, low ports, audit).
 #[derive(Clone, Debug)]
 pub struct Hardening {
     /// `None`: `runsc` when Docker has it, else Docker's default. `Some("")`: Docker's default.
     pub runtime: Option<String>,
-    pub cap_add: Vec<String>,
+    /// The capabilities kept; every other is dropped.
+    pub caps: Vec<String>,
     pub network: String,
 }
 
+/// What check containers keep by default ([`Hardening::caps`]).
+pub const CHECK_CAPS: [&str; 7] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL"];
+
 impl Default for Hardening {
     fn default() -> Hardening {
-        Hardening { runtime: None, cap_add: Vec::new(), network: CHECKS_NETWORK.into() }
+        Hardening { runtime: None, caps: CHECK_CAPS.map(String::from).to_vec(), network: CHECKS_NETWORK.into() }
     }
 }
 
@@ -125,7 +134,7 @@ static NETWORK: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 impl Hardening {
     /// `ROLL_CODE_RUNNER_RUNTIME` (`auto`, `default` or a runtime's name) and
-    /// `ROLL_CODE_RUNNER_CAP_ADD` (capabilities, comma-separated).
+    /// `ROLL_CODE_RUNNER_CAPS` (the capabilities kept, comma-separated, or `none`).
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Hardening> {
         let runtime = match get("ROLL_CODE_RUNNER_RUNTIME").map(|v| v.trim().to_string()).as_deref() {
             None | Some("") | Some("auto") => None,
@@ -133,16 +142,23 @@ impl Hardening {
             Some(r) if r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) => Some(r.to_string()),
             Some(r) => bail!("ROLL_CODE_RUNNER_RUNTIME is auto, default or a runtime's name, not {r:?}"),
         };
-        let mut cap_add = Vec::new();
-        for c in get("ROLL_CODE_RUNNER_CAP_ADD").unwrap_or_default().split(',').map(str::trim).filter(|c| !c.is_empty()) {
-            let c = c.to_ascii_uppercase();
-            let c = c.strip_prefix("CAP_").unwrap_or(&c).to_string();
-            if c == "ALL" || !c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
-                bail!("ROLL_CODE_RUNNER_CAP_ADD names capabilities (CHOWN,SETUID…), not {c:?}");
+        let caps = match get("ROLL_CODE_RUNNER_CAPS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => CHECK_CAPS.map(String::from).to_vec(),
+            Some(v) if v.eq_ignore_ascii_case("none") => Vec::new(),
+            Some(v) => {
+                let mut caps = Vec::new();
+                for c in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                    let c = c.to_ascii_uppercase();
+                    let c = c.strip_prefix("CAP_").unwrap_or(&c).to_string();
+                    if c == "ALL" || !c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+                        bail!("ROLL_CODE_RUNNER_CAPS names capabilities (CHOWN,SETUID…) or is none, not {c:?}");
+                    }
+                    caps.push(c);
+                }
+                caps
             }
-            cap_add.push(c);
-        }
-        Ok(Hardening { runtime, cap_add, ..Hardening::default() })
+        };
+        Ok(Hardening { runtime, caps, ..Hardening::default() })
     }
 
     /// Use this for every check container this process makes (once, at startup).
@@ -158,7 +174,7 @@ impl Hardening {
     /// `network`: false when the container joins a network of its own.
     pub async fn args(&self, network: bool) -> anyhow::Result<Vec<String>> {
         let mut a: Vec<String> = ["--init", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"].map(String::from).to_vec();
-        for c in &self.cap_add {
+        for c in &self.caps {
             a.extend(["--cap-add".into(), c.clone()]);
         }
         let runtime = match &self.runtime {
@@ -455,7 +471,7 @@ impl Isolation for Docker {
                 args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
             }
         }
-        if job.kind == Kind::Check {
+        if job.hardened {
             args.extend(Hardening::current().args(job.network.is_none()).await?);
         }
         args.extend(limits(job.memory_mb, job.cpus));
